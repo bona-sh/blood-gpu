@@ -2480,6 +2480,24 @@ uint64_t wgpu_mtl_surface_create_layer(void) {
     }
 }
 
+uint64_t wgpu_mtl_surface_from_raw_layer(uint64_t raw_ca_metal_layer_ptr) {
+    @autoreleasepool {
+        if (raw_ca_metal_layer_ptr == 0) return 0;
+        id obj = (__bridge id)(void *)(uintptr_t)raw_ca_metal_layer_ptr;
+        if (!obj || ![obj isKindOfClass:[CAMetalLayer class]]) return 0;
+        CAMetalLayer *layer = (CAMetalLayer *)obj;
+        return handle_insert(layer);
+    }
+}
+
+uint64_t wgpu_mtl_surface_raw_layer_ptr(uint64_t layer_h) {
+    @autoreleasepool {
+        CAMetalLayer *layer = handle_get_fast(layer_h);
+        if (!layer) return 0;
+        return (uint64_t)(uintptr_t)(__bridge void *)layer;
+    }
+}
+
 uint64_t wgpu_mtl_surface_configure(
     uint64_t layer_h,
     uint64_t device_h,
