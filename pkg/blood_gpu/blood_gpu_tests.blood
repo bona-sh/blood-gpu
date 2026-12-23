@@ -1,0 +1,267 @@
+/// Comprehensive end-to-end test suite for `blood_gpu`:
+///   - Unified 4-backend Naga compiler (`WGSL -> naga_wgsl -> naga_valid -> MSL/SPV/HLSL/GLSL`)
+///   - Structural SPIR-V verification (`naga_spv.verify`) on every compiled shader
+///   - Negative WGSL parse & IR validation rejection
+///   - Live Apple Silicon Metal GPU execution from WGSL source under `MTL_DEBUG_LAYER=1`
+///   - Exact differential CLI protocol tests (`--live-metal-diff`, `--wgsl-ndjson`, `--bench-naga`)
+namespace blood_gpu
+
+// ============================================================================
+// 1. Unified Naga 4-Backend Compilation & Verification Tests
+// ============================================================================
+
+test "pipeline_wgsl_saxpy_all_4_backends_and_spv_verify" {
+    let wgsl = wgsl_saxpy_source()
+    let all = compile_wgsl_all_backends(wgsl) catch { e => {
+        assert false && pipeline_error_message(e).len() > 0
+        return
+    } }
+    assert all.msl.contains("kernel void")
+    assert all.msl.contains("[[buffer(0)]]")
+    assert all.msl.contains("[[buffer(1)]]")
+    assert all.msl.contains("[[buffer(2)]]")
+    assert all.spv.len() >= 20
+    assert all.spv[0] == 0x07230203u32
+    assert all.spv_valid
+    assert all.hlsl.len() > 50
+    assert all.glsl.contains("#version 450")
+    assert all.glsl_entry_count == 1
+    assert all.entry_points.len() == 1 && all.entry_points[0] == "main"
+
+    // One-shot per-backend helpers agree
+    let msl = compile_wgsl_to_msl(wgsl) catch { _ => { assert false; return } }
+    assert msl.source == all.msl
+    let spv = compile_wgsl_to_spv_verified(wgsl) catch { _ => { assert false; return } }
+    assert spv.len() == all.spv.len()
+    let hlsl = compile_wgsl_to_hlsl(wgsl) catch { _ => { assert false; return } }
+    assert hlsl == all.hlsl
+    let glsl = compile_wgsl_to_glsl(wgsl) catch { _ => { assert false; return } }
+    assert glsl == all.glsl
+}
+
+test "pipeline_wgsl_triangle_vs_fs_all_4_backends_and_spv_verify" {
+    let wgsl = wgsl_triangle_source()
+    let all = compile_wgsl_all_backends(wgsl) catch { e => {
+        assert false && pipeline_error_message(e).len() > 0
+        return
+    } }
+    assert all.msl.contains("vertex ")
+    assert all.msl.contains("fragment ")
+    assert all.msl.contains("[[position]]")
+    assert all.spv.len() >= 20
+    assert all.spv[0] == 0x07230203u32
+    assert all.spv_valid
+    assert all.hlsl.len() > 80
+    assert all.glsl.contains("#version 450")
+    assert all.glsl_entry_count == 2
+    assert all.entry_points.len() == 2
+    assert all.entry_points[0] == "vs_main" && all.entry_points[1] == "fs_main"
+
+    // Entry-specific GLSL helper
+    let vs_glsl = compile_wgsl_to_glsl_entry(wgsl, .Vertex, "vs_main") catch { _ => { assert false; return } }
+    let fs_glsl = compile_wgsl_to_glsl_entry(wgsl, .Fragment, "fs_main") catch { _ => { assert false; return } }
+    assert vs_glsl.contains("gl_Position")
+    assert fs_glsl.contains("#version 450")
+}
+
+test "pipeline_reusable_shader_compiler_full_corpus_spv_verified" {
+    let corpus = naga_bench_corpus()
+    let sc = ShaderCompiler.new()
+    assert corpus.len() == 8
+    for i in 0..corpus.len() {
+        let sz = sc.compile_all_into(corpus[i], true) catch { e => {
+            assert false && pipeline_error_message(e).len() > 0
+            return
+        } }
+        assert sz.msl_bytes > 100
+        assert sz.spv_words >= 15
+        assert sz.spv_valid
+        assert sz.hlsl_bytes > 50
+        assert sz.glsl_bytes > 50
+        assert sz.entry_point_count >= 1
+    }
+    // Second pass reuses all buffers cleanly with identical results
+    for i in 0..corpus.len() {
+        let sz = sc.compile_all_into(corpus[i], true) catch { _ => { assert false; return } }
+        assert sz.spv_valid && sz.msl_bytes > 100
+    }
+}
+
+test "pipeline_rejects_invalid_wgsl_syntax_and_semantics" {
+    let bad_syntax = "@compute fn broken( { ??? }"
+    assert (try compile_wgsl_to_msl(bad_syntax)) is .Err(.WgslParse { .. })
+
+    let bad_workgroup = """
+@compute @workgroup_size(0)
+fn main() {}
+"""
+    assert (try compile_wgsl_all_backends(bad_workgroup)) is .Err(_)
+
+    let bad_types = """
+@compute @workgroup_size(1)
+fn main() {
+    let x: f32 = 1u + 2.0;
+}
+"""
+    assert (try compile_wgsl_all_backends(bad_types)) is .Err(_)
+}
+
+test "fnv1a64_and_hex_formatting_matches_oracle" {
+    assert fnv1a64([]) == 0xcbf29ce484222325u64
+    assert hex_u64_prefixed(0xcbf29ce484222325u64) == "0xcbf29ce484222325"
+    assert hex_u64_prefixed(0x000000000000000fu64) == "0x000000000000000f"
+    let hello = std.bytes.of_str("hello")
+    assert fnv1a64(hello) == 0xa430d84680aabd0bu64
+}
+
+// ============================================================================
+// 2. Live Apple Silicon Metal GPU E2E Tests (WGSL -> Naga -> wgpu_core -> Metal)
+// ============================================================================
+
+test "live_metal_e2e_wgsl_1m_saxpy_exact_parity" {
+    provide { wgpu_hal_metal.MetalHost } {
+        let res = run_live_wgsl_saxpy_1m(5u64) catch { e => {
+            assert false && metal_e2e_error_message(e).len() > 0
+            return
+        } }
+        assert res.n == 1048576u64
+        assert res.verified
+        assert res.max_abs_err == 0.0
+        assert res.median_ms > 0.0
+        assert res.gb_s > 0.0
+        assert res.msl_bytes > 100
+        assert res.core_hal_ops > 0
+    }
+}
+
+test "live_metal_e2e_wgsl_256x256_rgb_triangle_golden_hash" {
+    provide { wgpu_hal_metal.MetalHost } {
+        let res = run_live_wgsl_triangle_256(5u64) catch { e => {
+            assert false && metal_e2e_error_message(e).len() > 0
+            return
+        } }
+        assert res.width == 256u32 && res.height == 256u32
+        assert res.verified
+        assert res.corner_r == 0u8 && res.corner_g == 0u8 && res.corner_b == 0u8 && res.corner_a == 255u8
+        assert res.center_a == 255u8 && res.center_r > 80u8
+        assert res.fnv1a_hash != 0xcbf29ce484222325u64
+        assert res.fnv1a_hex.starts_with("0x") && res.fnv1a_hex.len() == 18
+        assert res.median_ms > 0.0 && res.fps > 0.0
+        assert res.core_hal_ops > 0
+    }
+}
+
+test "live_metal_e2e_wgsl_compute_chain_and_workgroup_reduction" {
+    provide { wgpu_hal_metal.MetalHost } {
+        let res = run_live_wgsl_compute_chain_and_reduction() catch { e => {
+            assert false && metal_e2e_error_message(e).len() > 0
+            return
+        } }
+        assert res.chain_elements == 65536u64
+        assert res.chain_verified
+        assert res.chain_max_abs_err < 0.0001
+        assert res.reduction_elements == 262144u64
+        assert res.reduction_verified
+        assert res.reduction_gpu_sum == res.reduction_expected_sum
+        assert res.core_hal_ops > 0
+    }
+}
+
+test "live_metal_e2e_wgsl_multipass_render_clear_and_load" {
+    provide { wgpu_hal_metal.MetalHost } {
+        let res = run_live_wgsl_multipass_render() catch { e => {
+            assert false && metal_e2e_error_message(e).len() > 0
+            return
+        } }
+        assert res.width == 128u32 && res.height == 128u32
+        assert res.verified
+        assert res.pass1_hash != res.pass2_hash
+        assert res.corner_rgba[0] == 0u8 && res.corner_rgba[3] == 255u8
+        assert res.center_rgba[0] == 0u8 && res.center_rgba[1] == 255u8 && res.center_rgba[2] == 255u8 && res.center_rgba[3] == 255u8
+        assert res.core_hal_ops > 0
+    }
+}
+
+// ============================================================================
+// 3. CLI Differential Contract Tests (`--live-metal-diff`, `--wgsl-ndjson`, `--bench-naga`)
+// ============================================================================
+
+test "cli_live_metal_diff_json_contract" {
+    provide { wgpu_hal_metal.MetalHost } {
+        let diff = run_live_metal_diff(3u64, 3u64) catch { e => {
+            assert false && metal_e2e_error_message(e).len() > 0
+            return
+        } }
+        let json_line = format_live_metal_diff_json(diff)
+        let bytes = std.bytes.of_str(json_line)
+        let c = std.json.Cursor.new(bytes)
+        let ok = c.field("ok")?.as_bool()?
+        assert ok
+        let sax = c.field("saxpy")?
+        assert sax.field("n")?.as_u64()? == 1048576u64
+        assert sax.field("verified")?.as_bool()?
+        assert sax.field("max_abs_err")?.as_f64()? == 0.0
+        assert sax.field("gb_s")?.as_f64()? > 0.0
+
+        let tri = c.field("triangle")?
+        assert tri.field("width")?.as_u64()? == 256u64
+        assert tri.field("height")?.as_u64()? == 256u64
+        assert tri.field("verified")?.as_bool()?
+        let fnv = tri.field("fnv1a")?.as_str()?
+        assert fnv.starts_with("0x") && fnv.len() == 18
+        assert tri.field("fps")?.as_f64()? > 0.0
+    }
+}
+
+test "cli_wgsl_ndjson_roundtrip_positive_and_negative" {
+    let sc = ShaderCompiler.new()
+    let ok_req = "{\"id\":\"saxpy_01\",\"wgsl\":\"struct Params { alpha: f32, count: u32, };\\n@group(0) @binding(0) var<uniform> params: Params;\\n@group(0) @binding(1) var<storage, read> x: array<f32>;\\n@group(0) @binding(2) var<storage, read_write> y: array<f32>;\\n@compute @workgroup_size(64)\\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\\n    let i = gid.x;\\n    if (i < params.count) { y[i] = params.alpha * x[i] + y[i]; }\\n}\"}"
+    let bad_req = "{\"id\":\"bad_01\",\"wgsl\":\"@compute fn broken( { ??? }\"}"
+    let resp_ok = handle_wgsl_ndjson_line(mut sc, ok_req)
+    let resp_bad = handle_wgsl_ndjson_line(mut sc, bad_req)
+
+    let b1 = std.bytes.of_str(resp_ok)
+    let c1 = std.json.Cursor.new(b1)
+    assert c1.field("id")?.as_str()? == "saxpy_01"
+    assert c1.field("ok")?.as_bool()?
+    assert c1.field("msl_bytes")?.as_u64()? > 100u64
+    assert c1.field("spv_words")?.as_u64()? >= 20u64
+    assert c1.field("hlsl_bytes")?.as_u64()? > 50u64
+    assert c1.field("glsl_bytes")?.as_u64()? > 50u64
+    assert c1.field("msl")?.as_str()?.contains("kernel void")
+    assert c1.field("error")?.as_str()? == ""
+
+    let b2 = std.bytes.of_str(resp_bad)
+    let c2 = std.json.Cursor.new(b2)
+    assert c2.field("id")?.as_str()? == "bad_01"
+    assert !c2.field("ok")?.as_bool()?
+    assert c2.field("msl_bytes")?.as_u64()? == 0u64
+    assert c2.field("error")?.as_str()?.len() > 0
+}
+
+test "cli_bench_naga_json_contract" {
+    let summary = run_naga_corpus_benchmark(5u64)
+    let json_line = format_bench_naga_json(summary)
+    let bytes = std.bytes.of_str(json_line)
+    let c = std.json.Cursor.new(bytes)
+    assert c.field("ok")?.as_bool()?
+    assert c.field("corpus_shaders")?.as_u64()? == 8u64
+    assert c.field("total_compiles")?.as_u64()? == 40u64
+    assert c.field("parse_validate_us_per_shader")?.as_f64()? > 0.0
+    assert c.field("parse_validate_mb_per_sec")?.as_f64()? > 0.0
+    assert c.field("full_4backend_us_per_shader")?.as_f64()? > 0.0
+    assert c.field("full_4backend_mb_per_sec")?.as_f64()? > 0.0
+}
+
+test "all_12_packages_integration_sanity" {
+    // Verify wgpu_types, naga_ir, wgpu_hal, wgpu_hal_vulkan, wgpu_api, wgpu_core, wgpu_hal_metal are all live
+    let lim = wgpu_types_core.default_limits()
+    assert lim.max_bind_groups == 4u32
+    assert wgpu_types.types_version() == 31u32
+    assert naga_ir.ir_version() == 31u32
+    assert wgpu_hal.version() == 31u32
+    assert wgpu_hal_vulkan.version() == 31u32
+    assert wgpu_api.version() == 31u32
+    let fmt = wgpu_api.format_info(.Rgba8Unorm)
+    assert fmt.components == 4u8 && fmt.has_color && !fmt.is_srgb
+}

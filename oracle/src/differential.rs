@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CabiHeadToHead {
+    pub library_name: String,
     pub cabi_tests_passed: bool,
     pub c_header_exports: usize,
     pub c_fmt_ns_per_op: f64,
@@ -49,11 +50,28 @@ pub struct DifferentialReport {
     pub cabi: Option<CabiHeadToHead>,
 }
 
-fn wgpu_api_pkg_dir() -> Result<PathBuf, String> {
-    Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+pub fn workspace_root() -> Result<PathBuf, String> {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .ok_or("oracle has no parent dir")?
-        .join("pkg/wgpu_api"))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "oracle has no parent workspace directory".to_string())
+}
+
+pub fn blood_db_dir(root: &Path) -> PathBuf {
+    if let Ok(db) = std::env::var("BLOOD_GPU_DB") {
+        if !db.trim().is_empty() {
+            return PathBuf::from(db);
+        }
+    }
+    root.join(".blood/db-w2-2")
+}
+
+pub fn oracle_blood_out_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/blood-out")
+}
+
+fn wgpu_api_pkg_dir() -> Result<PathBuf, String> {
+    Ok(workspace_root()?.join("pkg/wgpu_api"))
 }
 
 pub fn ensure_blood_cli(custom_bin: Option<&Path>) -> Result<PathBuf, String> {
@@ -63,20 +81,41 @@ pub fn ensure_blood_cli(custom_bin: Option<&Path>) -> Result<PathBuf, String> {
         }
         return Err(format!("Provided blood binary does not exist: {}", p.display()));
     }
-    let pkg_dir = wgpu_api_pkg_dir()?;
-    let out_bin = pkg_dir.join(".blood/out/wgpu_api_cli");
-    if out_bin.exists() {
-        return Ok(out_bin);
+    let root = workspace_root()?;
+    let candidates = [
+        root.join(".blood/out/wgpu_api_cli"),
+        oracle_blood_out_dir().join("wgpu_api_cli"),
+    ];
+    for c in &candidates {
+        if c.exists() {
+            return Ok(c.clone());
+        }
     }
-    std::fs::create_dir_all(out_bin.parent().ok_or("bad out path")?)
-        .map_err(|e| format!("mkdir failed: {e}"))?;
-    let status = Command::new("blood")
-        .current_dir(&pkg_dir)
-        .args(["build", "wgpu_api.main", "--release", "-o", out_bin.to_str().ok_or("non-utf8 path")?])
-        .status()
+
+    let out_dir = oracle_blood_out_dir();
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let out_bin = out_dir.join("wgpu_api_cli");
+    let db_dir = blood_db_dir(&root);
+
+    let output = Command::new("blood")
+        .current_dir(&root)
+        .args([
+            "--db",
+            db_dir.to_str().ok_or("non-utf8 db path")?,
+            "build",
+            "wgpu_api.main",
+            "--release",
+            "-o",
+            out_bin.to_str().ok_or("non-utf8 out path")?,
+        ])
+        .output()
         .map_err(|e| format!("failed to invoke blood build: {e}"))?;
-    if !status.success() {
-        return Err(format!("blood build failed with status {status}"));
+    if !output.status.success() {
+        return Err(format!(
+            "blood build wgpu_api.main failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
     Ok(out_bin)
 }
@@ -85,73 +124,110 @@ pub fn run_cabi_consumer_benchmark(
     rust_fmt_49_ns: f64,
     rust_encode_dps: f64,
 ) -> Result<CabiHeadToHead, String> {
+    let root = workspace_root()?;
     let pkg_dir = wgpu_api_pkg_dir()?;
-    let out_dir = pkg_dir.join(".blood/out");
+    let out_dir = oracle_blood_out_dir();
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let blood_dylib = out_dir.join("libwgpu_blood.dylib");
-    let webgpu_dylib = out_dir.join("libwgpu_webgpu.dylib");
+    let db_dir = blood_db_dir(&root);
+
+    let blood_core_dylib = out_dir.join("libblood_gpu_core.dylib");
+    let umbrella_dylib = out_dir.join("libblood_gpu.dylib");
     let core_header = out_dir.join("webgpu_blood_core.h");
     let umbrella_header = pkg_dir.join("include/webgpu.h");
     let bin = out_dir.join("cabi_consumer");
 
-    if !blood_dylib.exists() || !core_header.exists() {
-        let st = Command::new("blood")
-            .current_dir(&pkg_dir)
+    if !blood_core_dylib.exists() || !core_header.exists() {
+        let out = Command::new("blood")
+            .current_dir(&root)
             .args([
-                "build", "wgpu_api", "--release", "--emit", "cdylib",
-                "--emit-header", core_header.to_str().ok_or("non-utf8")?,
-                "-o", blood_dylib.to_str().ok_or("non-utf8")?,
+                "--db",
+                db_dir.to_str().ok_or("non-utf8 db path")?,
+                "build",
+                "wgpu_api",
+                "--release",
+                "--emit",
+                "cdylib",
+                "--emit-header",
+                core_header.to_str().ok_or("non-utf8 header path")?,
+                "-o",
+                blood_core_dylib.to_str().ok_or("non-utf8 dylib path")?,
             ])
-            .status()
+            .output()
             .map_err(|e| format!("blood cdylib build failed: {e}"))?;
-        if !st.success() {
-            return Err(format!("blood cdylib build exited {st}"));
+        if !out.status.success() {
+            return Err(format!(
+                "blood cdylib build exited ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
         }
     }
 
-    if !webgpu_dylib.exists() {
+    if !umbrella_dylib.exists() {
         let fast_c = pkg_dir.join("csrc/wgpu_fast_cabi.c");
-        let reexport = format!("-Wl,-reexport_library,{}", blood_dylib.to_str().ok_or("non-utf8")?);
-        let st = Command::new("cc")
+        let reexport = format!(
+            "-Wl,-reexport_library,{}",
+            blood_core_dylib.to_str().ok_or("non-utf8")?
+        );
+        let out = Command::new("cc")
             .args([
-                "-O3", "-std=c11", "-shared", "-fPIC",
+                "-O3",
+                "-std=c11",
+                "-shared",
+                "-fPIC",
                 fast_c.to_str().ok_or("non-utf8")?,
                 &reexport,
                 "-Wl,-rpath,@loader_path",
-                "-Wl,-install_name,@rpath/libwgpu_webgpu.dylib",
-                "-o", webgpu_dylib.to_str().ok_or("non-utf8")?,
+                "-Wl,-install_name,@rpath/libblood_gpu.dylib",
+                "-o",
+                umbrella_dylib.to_str().ok_or("non-utf8")?,
             ])
-            .status()
-            .map_err(|e| format!("libwgpu_webgpu build failed: {e}"))?;
-        if !st.success() {
-            return Err(format!("libwgpu_webgpu build exited {st}"));
+            .output()
+            .map_err(|e| format!("libblood_gpu.dylib build failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "libblood_gpu.dylib build exited ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
         }
     }
 
     let core_txt = std::fs::read_to_string(&core_header).map_err(|e| e.to_string())?;
     let umb_txt = std::fs::read_to_string(&umbrella_header).map_err(|e| e.to_string())?;
-    let c_header_exports = core_txt.lines().chain(umb_txt.lines())
+    let c_header_exports = core_txt
+        .lines()
+        .chain(umb_txt.lines())
         .filter(|l| l.starts_with("extern ") && l.contains(" wgpu"))
         .count();
 
     if !bin.exists() {
         let c_src = pkg_dir.join("tests/cabi_consumer.c");
         let inc_dir = pkg_dir.join("include");
-        let st = Command::new("cc")
+        let out = Command::new("cc")
             .args([
-                "-O3", "-std=c11",
-                "-I", inc_dir.to_str().ok_or("non-utf8")?,
-                "-I", out_dir.to_str().ok_or("non-utf8")?,
+                "-O3",
+                "-std=c11",
+                "-I",
+                inc_dir.to_str().ok_or("non-utf8")?,
+                "-I",
+                out_dir.to_str().ok_or("non-utf8")?,
                 c_src.to_str().ok_or("non-utf8")?,
-                "-L", out_dir.to_str().ok_or("non-utf8")?,
-                "-lwgpu_webgpu",
+                "-L",
+                out_dir.to_str().ok_or("non-utf8")?,
+                "-lblood_gpu",
                 "-Wl,-rpath,@executable_path",
-                "-o", bin.to_str().ok_or("non-utf8")?,
+                "-o",
+                bin.to_str().ok_or("non-utf8")?,
             ])
-            .status()
+            .output()
             .map_err(|e| format!("cc compile failed: {e}"))?;
-        if !st.success() {
-            return Err(format!("cc compile exited {st}"));
+        if !out.status.success() {
+            return Err(format!(
+                "cc compile exited ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
         }
     }
 
@@ -159,7 +235,10 @@ pub fn run_cabi_consumer_benchmark(
         .output()
         .map_err(|e| format!("run cabi_consumer failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("cabi_consumer failed: {}", String::from_utf8_lossy(&out.stderr)));
+        return Err(format!(
+            "cabi_consumer failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("bad cabi json: {e}"))?;
@@ -177,6 +256,7 @@ pub fn run_cabi_consumer_benchmark(
     let c_draw_batch_dps = draw_count * 1e9 / draw_batch_ns;
 
     Ok(CabiHeadToHead {
+        library_name: "libblood_gpu.dylib".to_string(),
         cabi_tests_passed: v["cabi_tests_passed"].as_bool().unwrap_or(false),
         c_header_exports,
         c_fmt_ns_per_op,
@@ -207,11 +287,19 @@ fn run_ndjson_batch(
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", blood_bin.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes()).map_err(|e| format!("stdin write failed: {e}"))?;
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("stdin write failed: {e}"))?;
     }
-    let out = child.wait_with_output().map_err(|e| format!("wait failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("blood cli exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr)));
+        return Err(format!(
+            "blood cli exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     let stdout = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
     let mut responses = Vec::with_capacity(requests.len());
@@ -224,7 +312,11 @@ fn run_ndjson_batch(
         }
     }
     if responses.len() != requests.len() {
-        return Err(format!("NDJSON count mismatch: sent {}, received {}", requests.len(), responses.len()));
+        return Err(format!(
+            "NDJSON count mismatch: sent {}, received {}",
+            requests.len(),
+            responses.len()
+        ));
     }
     Ok(responses)
 }
@@ -260,7 +352,9 @@ pub fn run_differential_comparison(
         .map_err(|e| format!("parse blood limits: {e}"))?;
     let limits_match = blood_limits == rust_limits;
     if !limits_match {
-        mismatches.push(format!("Limits mismatch:\n  rust={rust_limits:?}\n  blood={blood_limits:?}"));
+        mismatches.push(format!(
+            "Limits mismatch:\n  rust={rust_limits:?}\n  blood={blood_limits:?}"
+        ));
     }
 
     let blood_formats_118: Vec<FullFormatGolden> =
@@ -270,7 +364,10 @@ pub fn run_differential_comparison(
     for rf in &rust_formats_118 {
         match blood_formats_118.iter().find(|bf| bf.format == rf.format) {
             Some(bf) if bf == rf => formats_118_matched += 1,
-            Some(bf) => mismatches.push(format!("Format {} mismatch: rust={rf:?} vs blood={bf:?}", rf.format)),
+            Some(bf) => mismatches.push(format!(
+                "Format {} mismatch: rust={rf:?} vs blood={bf:?}",
+                rf.format
+            )),
             None => mismatches.push(format!("Format {} missing in Blood", rf.format)),
         }
     }
@@ -282,7 +379,10 @@ pub fn run_differential_comparison(
     for rvf in &rust_vformats_46 {
         match blood_vformats.iter().find(|bvf| bvf.format == rvf.format) {
             Some(bvf) if bvf == rvf => vertex_formats_matched += 1,
-            Some(bvf) => mismatches.push(format!("VertexFormat {} mismatch: rust={rvf:?} vs blood={bvf:?}", rvf.format)),
+            Some(bvf) => mismatches.push(format!(
+                "VertexFormat {} mismatch: rust={rvf:?} vs blood={bvf:?}",
+                rvf.format
+            )),
             None => mismatches.push(format!("VertexFormat {} missing in Blood", rvf.format)),
         }
     }
@@ -306,10 +406,14 @@ pub fn run_differential_comparison(
     let rust_enc = bench_command_encoding(encode_draws);
 
     let base = 3 + rust_validations.len();
-    let b_fmt_49_ns = resps[base]["elapsed_ns"].as_u64().unwrap_or(1) as f64 / format_iters as f64;
-    let b_fmt_118_ns = resps[base + 1]["elapsed_ns"].as_u64().unwrap_or(1) as f64 / format_iters as f64;
-    let b_enc_pc_dps = (encode_draws as f64) * 1e9 / (resps[base + 2]["elapsed_ns"].as_u64().unwrap_or(1) as f64);
-    let b_enc_batch_dps = (encode_draws as f64) * 1e9 / (resps[base + 3]["elapsed_ns"].as_u64().unwrap_or(1) as f64);
+    let b_fmt_49_ns =
+        resps[base]["elapsed_ns"].as_u64().unwrap_or(1) as f64 / format_iters as f64;
+    let b_fmt_118_ns =
+        resps[base + 1]["elapsed_ns"].as_u64().unwrap_or(1) as f64 / format_iters as f64;
+    let b_enc_pc_dps =
+        (encode_draws as f64) * 1e9 / (resps[base + 2]["elapsed_ns"].as_u64().unwrap_or(1) as f64);
+    let b_enc_batch_dps =
+        (encode_draws as f64) * 1e9 / (resps[base + 3]["elapsed_ns"].as_u64().unwrap_or(1) as f64);
 
     let cabi = run_cabi_consumer_benchmark(rust_fmt_49.ns_per_op, rust_enc.draws_per_sec).ok();
 
@@ -347,11 +451,24 @@ mod tests {
         let report = run_differential_comparison(None, 2_000_000, 100_000)
             .expect("differential run must succeed");
         assert!(report.limits_match, "mismatches: {:?}", report.mismatches);
-        assert_eq!(report.formats_118_matched, 118, "mismatches: {:?}", report.mismatches);
-        assert_eq!(report.vertex_formats_matched, 46, "mismatches: {:?}", report.mismatches);
-        assert!(report.validation_total >= 2200, "got {}", report.validation_total);
         assert_eq!(
-            report.validation_matched, report.validation_total,
+            report.formats_118_matched, 118,
+            "mismatches: {:?}",
+            report.mismatches
+        );
+        assert_eq!(
+            report.vertex_formats_matched, 46,
+            "mismatches: {:?}",
+            report.mismatches
+        );
+        assert!(
+            report.validation_total >= 2200,
+            "got {}",
+            report.validation_total
+        );
+        assert_eq!(
+            report.validation_matched,
+            report.validation_total,
             "mismatches ({}): {:?}",
             report.mismatches.len(),
             &report.mismatches[..report.mismatches.len().min(10)]

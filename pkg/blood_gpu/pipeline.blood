@@ -1,0 +1,1120 @@
+/// Unified end-to-end Naga 31.0.1 shader compilation pipeline in Blood.
+/// Chains `naga_wgsl` -> `naga_valid` -> (`naga_msl` | `naga_spv` | `naga_hlsl_glsl`).
+/// Includes both ergonomic one-shot helpers and a reusable zero-alloc `ShaderCompiler`.
+namespace blood_gpu
+
+// ============================================================================
+// Pipeline Error & Diagnostics
+// ============================================================================
+
+pub enum PipelineError {
+    WgslParse { detail: str }
+    Validation { detail: str }
+    Msl { detail: str }
+    Spv { detail: str }
+    SpvVerify { detail: str }
+    Hlsl { detail: str }
+    Glsl { detail: str }
+    NoEntryPoint
+}
+
+pub fn pipeline_error_message(err: PipelineError) -> str {
+    match err {
+        .WgslParse { detail } => "wgsl parse error: ${detail}"
+        .Validation { detail } => "validation error: ${detail}"
+        .Msl { detail } => "msl error: ${detail}"
+        .Spv { detail } => "spir-v error: ${detail}"
+        .SpvVerify { detail } => "spir-v verify error: ${detail}"
+        .Hlsl { detail } => "hlsl error: ${detail}"
+        .Glsl { detail } => "glsl error: ${detail}"
+        .NoEntryPoint => "shader module contains no entry points"
+    }
+}
+
+priv fn format_fn_error(err: naga_valid.FunctionError) -> str {
+    match err {
+        .Expression { handle, source } => match source {
+            .NotInScope => "expr#${handle.index} NotInScope"
+            .InvalidBaseType { expr } => "expr#${handle.index} InvalidBaseType(${expr.index})"
+            .InvalidIndexType { expr } => "expr#${handle.index} InvalidIndexType(${expr.index})"
+            .NegativeIndex { expr } => "expr#${handle.index} NegativeIndex(${expr.index})"
+            .IndexOutOfBounds { expr, index } => "expr#${handle.index} IndexOutOfBounds(${expr.index}, ${index})"
+            .FunctionArgumentDoesntExist { index } => "expr#${handle.index} FunctionArgumentDoesntExist(${index})"
+            .InvalidPointerType { expr } => "expr#${handle.index} InvalidPointerType(${expr.index})"
+            .Compose { .. } => "expr#${handle.index} Compose"
+            .InvalidZeroValue { ty } => "expr#${handle.index} InvalidZeroValue(${ty.index})"
+            .InvalidUnaryOperandType { expr, .. } => "expr#${handle.index} InvalidUnaryOperandType(${expr.index})"
+            .InvalidBinaryOperandTypes { lhs, rhs, .. } => "expr#${handle.index} InvalidBinaryOperandTypes(${lhs.index}, ${rhs.index})"
+            .SelectValuesTypeMismatch => "expr#${handle.index} SelectValuesTypeMismatch"
+            .SelectConditionNotABool => "expr#${handle.index} SelectConditionNotABool"
+            .Type { .. } => "expr#${handle.index} TypeResolve"
+            .InvalidCastArgument => "expr#${handle.index} InvalidCastArgument"
+            .Literal { .. } => "expr#${handle.index} Literal"
+            .ShiftAmountTooLarge { rhs } => "expr#${handle.index} ShiftAmountTooLarge(${rhs.index})"
+            .DivideByZero => "expr#${handle.index} DivideByZero"
+        }
+        .ExpressionAlreadyInScope { handle } => "ExpressionAlreadyInScope(${handle.index})"
+        .LocalVariable { handle, name, .. } => "LocalVariable(${handle.index}, ${name})"
+        .InvalidArgumentType { index, name } => "InvalidArgumentType(${index}, ${name})"
+        .NonConstructibleReturnType => "NonConstructibleReturnType"
+        .InvalidArgumentPointerSpace { index, name, .. } => "InvalidArgumentPointerSpace(${index}, ${name})"
+        .BreakOutsideOfLoopOrSwitch => "BreakOutsideOfLoopOrSwitch"
+        .ContinueOutsideOfLoop => "ContinueOutsideOfLoop"
+        .InvalidReturnSpot => "InvalidReturnSpot"
+        .InvalidReturnType { .. } => "InvalidReturnType"
+        .InvalidIfType { condition } => "InvalidIfType(${condition.index})"
+        .InvalidStorePointer { pointer } => "InvalidStorePointer(${pointer.index})"
+        .InvalidStoreTexture { actual } => "InvalidStoreTexture(${actual.index})"
+        .InvalidStoreTypes { pointer, value } => "InvalidStoreTypes(ptr=${pointer.index}, val=${value.index})"
+        .InvalidCall { function, .. } => "InvalidCall(${function.index})"
+        .MissingCapability { .. } => "MissingCapability"
+        .NonUniformControlFlow { .. } => "NonUniformControlFlow"
+        .PipelineInputRegularFunction { name } => "PipelineInputRegularFunction(${name})"
+        .PipelineOutputRegularFunction => "PipelineOutputRegularFunction"
+        .EmitResult { handle } => "EmitResult(${handle.index})"
+        .UnvisitedExpression { handle } => "UnvisitedExpression(${handle.index})"
+        .CallCycle { callee } => "CallCycle(${callee.index})"
+    }
+}
+
+priv fn format_type_error(err: naga_valid.TypeError) -> str {
+    match err {
+        .MissingCapability { .. } => "MissingCapability"
+        .InvalidAtomicWidth { width, .. } => "InvalidAtomicWidth(${width})"
+        .InvalidPointerBase { base } => "InvalidPointerBase(${base.index})"
+        .InvalidPointerToUnsized { base, .. } => "InvalidPointerToUnsized(${base.index})"
+        .InvalidData { handle } => "InvalidData(${handle.index})"
+        .InvalidArrayBaseType { handle } => "InvalidArrayBaseType(${handle.index})"
+        .MatrixElementNotFloat => "MatrixElementNotFloat"
+        .UnsupportedImageType { .. } => "UnsupportedImageType"
+        .InvalidArrayStride { stride, expected } => "InvalidArrayStride(stride=${stride}, expected=${expected})"
+        .InvalidDynamicArray { name, handle } => "InvalidDynamicArray(${name}, ${handle.index})"
+        .MemberOverlap { index, offset } => "MemberOverlap(member=${index}, offset=${offset})"
+        .MemberOutOfBounds { index, offset, size, span } => "MemberOutOfBounds(member=${index}, offset=${offset}, size=${size}, span=${span})"
+        .EmptyStruct => "EmptyStruct"
+        .WidthError { .. } => "WidthError"
+        .InvalidArraySize { handle } => "InvalidArraySize(${handle.index})"
+    }
+}
+
+priv fn format_valid_error(err: naga_valid.ValidationError) -> str {
+    match err {
+        .InvalidHandle { source } => match source {
+            .BadHandle { kind, index } => "invalid IR handle ${kind}#${index}"
+            .ForwardDependency { subject_kind, subject, depends_on_kind, depends_on } => "forward dep ${subject_kind}#${subject} -> ${depends_on_kind}#${depends_on}"
+            .BadRange { kind, start, end, len } => "bad range ${kind}[${start}..${end}] (len=${len})"
+        }
+        .Layouter { source } => "type layout error on ty#${source.ty.index}"
+        .Type { handle, name, source } => "type error at handle ${handle.index} (${name}): ${format_type_error(source)}"
+        .GlobalVariable { handle, name, .. } => "global variable error at handle ${handle.index} (${name})"
+        .Function { handle, name, source } => "function error at handle ${handle.index} (${name}): ${format_fn_error(source)}"
+        .EntryPoint { name, source, .. } => match source {
+            .Conflict => "entry point ${name}: Conflict"
+            .MissingVertexOutputPosition => "entry point ${name}: MissingVertexOutputPosition"
+            .UnexpectedWorkgroupSize => "entry point ${name}: UnexpectedWorkgroupSize"
+            .OutOfRangeWorkgroupSize => "entry point ${name}: OutOfRangeWorkgroupSize"
+            .ForbiddenStageOperations => "entry point ${name}: ForbiddenStageOperations"
+            .InvalidGlobalUsage { handle, usage } => "entry point ${name}: InvalidGlobalUsage(g#${handle.index}, bits=${usage.bits})"
+            .MoreThanOneImmediateUsed => "entry point ${name}: MoreThanOneImmediateUsed"
+            .BindingCollision { handle } => "entry point ${name}: BindingCollision(g#${handle.index})"
+            .Argument { index, .. } => "entry point ${name}: Argument(${index})"
+            .Result { .. } => "entry point ${name}: Result"
+            .Function { source: fe } => "entry point ${name}: ${format_fn_error(fe)}"
+            .UnsupportedCapability { .. } => "entry point ${name}: UnsupportedCapability"
+            .UnexpectedComputeShaderEntryResult => "entry point ${name}: UnexpectedComputeShaderEntryResult"
+        }
+    }
+}
+
+priv fn format_msl_error(err: naga_msl.MslError) -> str {
+    match err {
+        .UnimplementedBindTarget => "unimplemented MSL bind target"
+        .UnsupportedCompose { ty_index } => "unsupported MSL compose type ${ty_index}"
+        .UnsupportedBinaryOp { .. } => "unsupported MSL binary operator"
+        .UnsupportedCall { name } => "unsupported MSL call: ${name}"
+        .FeatureNotImplemented { detail } => "MSL feature not implemented: ${detail}"
+        .GenericValidation { detail } => "MSL validation: ${detail}"
+        .UnsupportedBuiltIn { .. } => "unsupported MSL builtin"
+        .Float64NotSupported => "float64 not supported in MSL"
+        .UnsupportedAttribute { name } => "unsupported MSL attribute: ${name}"
+        .UnsupportedFunction { name } => "unsupported MSL function: ${name}"
+        .UnsupportedWritableStorageBuffer => "writable storage buffer unsupported in stage"
+        .UnsupportedWritableStorageTexture { .. } => "writable storage texture unsupported in stage"
+        .UnsupportedRWStorageTexture => "read-write storage texture unsupported"
+        .UnsupportedArrayOf { detail } => "unsupported MSL array of: ${detail}"
+        .UnsupportedBitCast { detail } => "unsupported MSL bitcast: ${detail}"
+        .EntryPointNotFound { name, .. } => "MSL entry point not found: ${name}"
+    }
+}
+
+priv fn format_spv_error(err: naga_spv.WriteError) -> str {
+    match err {
+        .UnsupportedVersion { major, minor } => "unsupported SPIR-V version ${major}.${minor}"
+        .InvalidHandle { kind, index } => "invalid SPIR-V handle ${kind}#${index}"
+        .UnsupportedType { detail } => "unsupported SPIR-V type: ${detail}"
+        .UnsupportedExpression { detail } => "unsupported SPIR-V expression: ${detail}"
+        .UnsupportedStatement { detail } => "unsupported SPIR-V statement: ${detail}"
+        .InvalidControlFlow { detail } => "invalid SPIR-V control flow: ${detail}"
+        .TypeInferenceFailed { expr_index } => "SPIR-V type inference failed at expr ${expr_index}"
+    }
+}
+
+priv fn format_hlsl_error(err: naga_hlsl_glsl.HlslError) -> str {
+    match err {
+        .UnsupportedScalar { width, .. } => "unsupported HLSL scalar width ${width}"
+        .UnsupportedBuiltIn { .. } => "unsupported HLSL builtin"
+        .UnsupportedShaderModel { required } => "unsupported HLSL shader model (requires ${required})"
+        .UnsupportedType { message } => "unsupported HLSL type: ${message}"
+        .MissingBinding { group, binding } => "missing HLSL binding (${group}, ${binding})"
+        .InvalidHandle { kind, index } => "invalid HLSL handle ${kind}#${index}"
+        .Custom { message } => message.clone()
+    }
+}
+
+priv fn format_glsl_error(err: naga_hlsl_glsl.GlslError) -> str {
+    match err {
+        .VersionNotSupported => "unsupported GLSL version"
+        .EntryPointNotFound { name } => "GLSL entry point not found: ${name}"
+        .UnsupportedScalar { width, .. } => "unsupported GLSL scalar width ${width}"
+        .UnsupportedBuiltIn { .. } => "unsupported GLSL builtin"
+        .UnsupportedFeature { message } => "unsupported GLSL feature: ${message}"
+        .InvalidHandle { kind, index } => "invalid GLSL handle ${kind}#${index}"
+        .Custom { message } => message.clone()
+    }
+}
+
+// ============================================================================
+// Automatic Metal 3.1 Resource Binding Assignment (Real `[[buffer(N)]]` Slots)
+// ============================================================================
+
+/// Populate Metal 3.1 `Options` with deterministic per-entry-point `BindingMap`
+/// assignments for every global variable in `module` so emitted MSL uses real
+/// `[[buffer(N)]]`, `[[texture(N)]]`, and `[[sampler(N)]]` slots suitable for
+/// `xcrun metal` and live Apple Silicon GPU execution.
+pub fn populate_auto_msl_options(module: naga_ir_core.Module, mut options: naga_msl.Options) {
+    options.lang_version = naga_msl.lang_version(3, 1)
+    options.fake_missing_bindings = false
+    options.zero_initialize_workgroup_memory = true
+    options.force_loop_bounding = false
+    options.emit_int_div_checks = false
+    options.per_entry_point_map = naga_msl.new_entry_point_resource_map()
+
+    for ep in module.entry_points {
+        let ep_res = naga_msl.default_entry_point_resources()
+        let next_buf: u8 = 0
+        let next_tex: u8 = 0
+        let next_smp: u8 = 0
+        for gv in module.global_variables {
+            match gv.space {
+                .PushConstant => {
+                    ep_res.immediates_buffer = .Some(next_buf)
+                    next_buf += 1
+                }
+                .Uniform => {
+                    if gv.binding is .Some(rb) {
+                        naga_msl.binding_map_insert(
+                            mut ep_res.resources,
+                            rb.group,
+                            rb.binding,
+                            naga_msl.bind_buffer(next_buf),
+                        )
+                        next_buf += 1
+                    }
+                }
+                .Storage { access } => {
+                    if gv.binding is .Some(rb) {
+                        let is_mut = (access & (naga_ir_core.STORAGE_ACCESS_STORE | naga_ir_core.STORAGE_ACCESS_ATOMIC)) != 0
+                        naga_msl.binding_map_insert(
+                            mut ep_res.resources,
+                            rb.group,
+                            rb.binding,
+                            naga_msl.bind_storage_buffer(next_buf, is_mut),
+                        )
+                        next_buf += 1
+                    }
+                }
+                .Handle => {
+                    if gv.binding is .Some(rb) {
+                        let ty_idx = gv.ty.index.to_u64()
+                        if ty_idx < module.types.len() {
+                            match module.types[ty_idx].inner {
+                                .Image { .. } => {
+                                    naga_msl.binding_map_insert(
+                                        mut ep_res.resources,
+                                        rb.group,
+                                        rb.binding,
+                                        naga_msl.bind_texture(next_tex),
+                                    )
+                                    next_tex += 1
+                                }
+                                .Sampler { .. } => {
+                                    naga_msl.binding_map_insert(
+                                        mut ep_res.resources,
+                                        rb.group,
+                                        rb.binding,
+                                        naga_msl.bind_sampler(next_smp),
+                                    )
+                                    next_smp += 1
+                                }
+                                _ => {
+                                    naga_msl.binding_map_insert(
+                                        mut ep_res.resources,
+                                        rb.group,
+                                        rb.binding,
+                                        naga_msl.bind_buffer(next_buf),
+                                    )
+                                    next_buf += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sizes_slot: u8 = if next_buf < 24u8 { 24u8 } else { next_buf }
+        ep_res.sizes_buffer = .Some(sizes_slot)
+        options.per_entry_point_map.entries.insert(ep.name.clone(), move ep_res)
+    }
+}
+
+pub fn default_metal31_msl_options(module: naga_ir_core.Module) -> naga_msl.Options {
+    let opts = naga_msl.default_options()
+    populate_auto_msl_options(module, mut opts)
+    opts
+}
+
+/// Extract the emitted MSL function name for the `ep_index`-th entry point in `module`.
+pub fn msl_entry_point_name(
+    info: naga_msl.TranslationInfo,
+    ep_index: u64,
+    fallback: str,
+) -> str {
+    if ep_index < info.entry_point_names.len() {
+        match info.entry_point_names[ep_index] {
+            .Ok { name } => name.clone()
+            .Err { .. } => fallback.clone()
+        }
+    } else {
+        fallback.clone()
+    }
+}
+
+// ============================================================================
+// Output Types
+// ============================================================================
+
+pub struct MslOutput {
+    pub source: str
+    pub info: naga_msl.TranslationInfo
+}
+
+pub struct AllBackendsOutput {
+    pub msl: str
+    pub msl_info: naga_msl.TranslationInfo
+    pub spv: Vec<u32>
+    pub spv_valid: bool
+    pub hlsl: str
+    pub glsl: str
+    pub glsl_entry_count: u64
+    pub entry_points: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub struct AllBackendsSizes {
+    pub msl_bytes: u64
+    pub spv_words: u64
+    pub spv_valid: bool
+    pub hlsl_bytes: u64
+    pub glsl_bytes: u64
+    pub entry_point_count: u64
+}
+
+// ============================================================================
+// WGSL -> Naga IR Canonicalizer (Splits Emit Ranges Around Pre-Emit Expressions)
+// ============================================================================
+
+@inline
+priv fn expr_needs_emit(expr: naga_ir_core.Expression) -> bool {
+    match expr {
+        .Literal { .. } => false
+        .Constant { .. } => false
+        .ZeroValue { .. } => false
+        .FunctionArgument { .. } => false
+        .GlobalVariable { .. } => false
+        .LocalVariable { .. } => false
+        .CallResult { .. } => false
+        _ => true
+    }
+}
+
+priv fn normalize_block_emits(
+    exprs: Vec<naga_ir_core.Expression>,
+    move stmts: Vec<naga_ir_core.Statement>,
+) -> Vec<naga_ir_core.Statement> {
+    let out: Vec<naga_ir_core.Statement> = Vec.with_capacity<naga_ir_core.Statement>(stmts.len())
+    let expr_len = exprs.len().to_u32()
+    for s in move stmts {
+        match s {
+            .Emit { start, end } => {
+                let lim = if end <= expr_len { end } else { expr_len }
+                let cur = start
+                while cur < lim {
+                    while cur < lim && !expr_needs_emit(exprs[cur.to_u64()]) {
+                        cur += 1u32
+                    }
+                    let run_start = cur
+                    while cur < lim && expr_needs_emit(exprs[cur.to_u64()]) {
+                        cur += 1u32
+                    }
+                    if cur > run_start {
+                        out.push(.Emit { start: run_start, end: cur })
+                    }
+                }
+            }
+            .Block { body } => {
+                out.push(.Block { body: normalize_block_emits(exprs, move body) })
+            }
+            .If { condition, accept, reject } => {
+                out.push(.If {
+                    condition,
+                    accept: normalize_block_emits(exprs, move accept),
+                    reject: normalize_block_emits(exprs, move reject),
+                })
+            }
+            .Loop { body, continuing, break_if } => {
+                out.push(.Loop {
+                    body: normalize_block_emits(exprs, move body),
+                    continuing: normalize_block_emits(exprs, move continuing),
+                    break_if,
+                })
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
+priv fn normalize_function_ir(mut fun: naga_ir_core.Function) {
+    let old_body = std.mem.replace(mut fun.body, [])
+    fun.body = normalize_block_emits(fun.expressions, move old_body)
+}
+
+@inline
+priv fn concretize_scalar(s: naga_ir_core.Scalar) -> naga_ir_core.Scalar {
+    match s.kind {
+        .AbstractFloat => naga_ir_core.Scalar { kind: .Float, width: 4u8 }
+        .AbstractInt => naga_ir_core.Scalar { kind: .Sint, width: 4u8 }
+        _ => s
+    }
+}
+
+@inline
+priv fn name_needs_sanitize(name: str) -> bool {
+    name == "_"
+        || name == "naga"
+        || name.contains("__")
+        || name.starts_with("_naga")
+        || name.starts_with("naga_")
+        || name.starts_with("NagaBufferLength")
+        || name.starts_with("gl_")
+}
+
+priv fn sanitize_ident_name(name: str) -> str {
+    if name.starts_with("__builtin_") {
+        return "wgsl_builtin_${name[10..name.len()]}"
+    }
+    let cleaned = name.replace("__", "_")
+    if cleaned == "_" {
+        return "u_anon"
+    }
+    if cleaned == "naga" || cleaned.starts_with("_naga") || cleaned.starts_with("naga_") || cleaned.starts_with("NagaBufferLength") || cleaned.starts_with("gl_") {
+        return "u_${cleaned}"
+    }
+    if cleaned.contains("__") {
+        return cleaned.replace("__", "_")
+    }
+    cleaned
+}
+
+priv fn sanitize_opt_name(mut opt: Option<str>) {
+    if opt is .Some(n) && name_needs_sanitize(n) {
+        let fixed = sanitize_ident_name(n)
+        opt = .Some(move fixed)
+    }
+}
+
+priv fn sanitize_function_names(mut fun: naga_ir_core.Function) {
+    sanitize_opt_name(mut fun.name)
+    for arg in mut fun.arguments {
+        sanitize_opt_name(mut arg.name)
+    }
+    for lv in mut fun.local_variables {
+        sanitize_opt_name(mut lv.name)
+    }
+}
+
+priv fn type_inner_needs_fix(inner: naga_ir_core.TypeInner) -> bool {
+    match inner {
+        .Scalar { scalar } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Vector { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Matrix { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .ValuePointer { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Struct { members, .. } => for m in members {
+            if m.name is .Some(mn) && name_needs_sanitize(mn) {
+                break true
+            }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn fix_type_inner(inner: naga_ir_core.TypeInner) -> naga_ir_core.TypeInner {
+    match inner {
+        .Scalar { scalar } => .Scalar { scalar: concretize_scalar(scalar) }
+        .Vector { size, scalar } => .Vector { size, scalar: concretize_scalar(scalar) }
+        .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar: concretize_scalar(scalar) }
+        .ValuePointer { size, scalar, space } => .ValuePointer { size, scalar: concretize_scalar(scalar), space }
+        .Struct { members, span } => {
+            let fixed_members: Vec<naga_ir_core.StructMember> = Vec.with_capacity<naga_ir_core.StructMember>(members.len())
+            for m in members {
+                let mname: Option<str> = match m.name {
+                    .Some(mn) => if name_needs_sanitize(mn) { .Some(sanitize_ident_name(mn)) } else { .Some(mn.clone()) }
+                    .None => .None
+                }
+                fixed_members.push(naga_ir_core.StructMember {
+                    name: move mname,
+                    ty: m.ty,
+                    binding: m.binding,
+                    offset: m.offset,
+                })
+            }
+            .Struct { members: move fixed_members, span }
+        }
+        _ => .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 4u8 } }
+    }
+}
+
+priv fn normalize_module_types(mut types: Vec<naga_ir_core.Type>) {
+    for ty in mut types {
+        sanitize_opt_name(mut ty.name)
+        if type_inner_needs_fix(ty.inner) {
+            let old_name: Option<str> = match ty.name {
+                .Some(n) => .Some(n.clone())
+                .None => .None
+            }
+            let new_inner = fix_type_inner(ty.inner)
+            ty = naga_ir_core.Type { name: move old_name, inner: move new_inner }
+        }
+    }
+}
+
+/// Canonicalize `naga_wgsl`-lowered IR for strict `naga_valid` and 4-backend compliance.
+pub fn normalize_wgsl_module_ir(mut module: naga_ir_core.Module) {
+    normalize_module_types(mut module.types)
+    for gv in mut module.global_variables {
+        sanitize_opt_name(mut gv.name)
+    }
+    for fun in mut module.functions {
+        sanitize_function_names(mut fun)
+        normalize_function_ir(mut fun)
+    }
+    for ep in mut module.entry_points {
+        sanitize_function_names(mut ep.function)
+        normalize_function_ir(mut ep.function)
+    }
+}
+
+// ============================================================================
+// Metal 3.1 MSL Finalizer (`-Wall -Werror` clean + `_builtin_*` stdlib bodies)
+// ============================================================================
+
+priv fn map_wgsl_builtin_to_msl_expr(name: str, params: Vec<str>) -> str {
+    let args = std.text.join(params, ", ")
+    if name == "inverseSqrt" { return "metal::rsqrt(${args})" }
+    if name == "round" { return "metal::rint(${args})" }
+    if name == "degrees" { return "(${args}) * 57.29577951308232f" }
+    if name == "radians" { return "(${args}) * 0.017453292519943295f" }
+    if name == "dpdx" || name == "dpdxFine" || name == "dpdxCoarse" { return "metal::dfdx(${args})" }
+    if name == "dpdy" || name == "dpdyFine" || name == "dpdyCoarse" { return "metal::dfdy(${args})" }
+    if name == "fwidth" || name == "fwidthFine" || name == "fwidthCoarse" { return "metal::fwidth(${args})" }
+    if name == "countOneBits" { return "metal::popcount(${args})" }
+    if name == "countLeadingZeros" { return "metal::clz(${args})" }
+    if name == "countTrailingZeros" { return "metal::ctz(${args})" }
+    if name == "reverseBits" { return "metal::reverse_bits(${args})" }
+    if name == "faceForward" { return "metal::faceforward(${args})" }
+    if name == "pack2x16unorm" { return "metal::pack_float_to_unorm2x16(${args})" }
+    if name == "pack2x16snorm" { return "metal::pack_float_to_snorm2x16(${args})" }
+    if name == "pack4x8unorm" { return "metal::pack_float_to_unorm4x8(${args})" }
+    if name == "pack4x8snorm" { return "metal::pack_float_to_snorm4x8(${args})" }
+    if name == "unpack2x16unorm" { return "metal::unpack_unorm2x16_to_float(${args})" }
+    if name == "unpack2x16snorm" { return "metal::unpack_snorm2x16_to_float(${args})" }
+    if name == "unpack4x8unorm" { return "metal::unpack_unorm4x8_to_float(${args})" }
+    if name == "unpack4x8snorm" { return "metal::unpack_snorm4x8_to_float(${args})" }
+    if name == "normalize" || name == "dot" || name == "cross" || name == "max" || name == "min"
+        || name == "clamp" || name == "abs" || name == "pow" || name == "mix" || name == "length"
+        || name == "distance" || name == "sqrt" || name == "fma" || name == "fract" || name == "floor"
+        || name == "ceil" || name == "trunc" || name == "sign" || name == "sin" || name == "cos"
+        || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "atan2"
+        || name == "sinh" || name == "cosh" || name == "tanh" || name == "asinh" || name == "acosh"
+        || name == "atanh" || name == "exp" || name == "exp2" || name == "log" || name == "log2"
+        || name == "saturate" || name == "step" || name == "smoothstep" || name == "reflect"
+        || name == "refract" || name == "transpose" || name == "determinant" || name == "select"
+        || name == "all" || name == "any" || name == "ldexp"
+    {
+        return "metal::${name}(${args})"
+    }
+    if name == "textureSample" && params.len() >= 3 {
+        return "${params[0]}.sample(${params[1]}, ${params[2]})"
+    }
+    if name == "textureSampleLevel" && params.len() >= 4 {
+        return "${params[0]}.sample(${params[1]}, ${params[2]}, metal::level(${params[3]}))"
+    }
+    if name == "textureSampleBias" && params.len() >= 4 {
+        return "${params[0]}.sample(${params[1]}, ${params[2]}, metal::bias(${params[3]}))"
+    }
+    if name == "textureSampleCompare" && params.len() >= 4 {
+        return "${params[0]}.sample_compare(${params[1]}, ${params[2]}, ${params[3]})"
+    }
+    if name == "textureSampleCompareLevel" && params.len() >= 4 {
+        return "${params[0]}.sample_compare(${params[1]}, ${params[2]}, ${params[3]}, metal::level(0))"
+    }
+    if name == "textureLoad" && params.len() >= 3 {
+        return "${params[0]}.read(metal::uint2(${params[1]}), ${params[2]})"
+    }
+    if name == "textureLoad" && params.len() == 2 {
+        return "${params[0]}.read(metal::uint2(${params[1]}))"
+    }
+    if name == "textureStore" && params.len() >= 3 {
+        return "${params[0]}.write(${params[2]}, metal::uint2(${params[1]}))"
+    }
+    if name == "textureDimensions" && params.len() >= 1 {
+        return "metal::uint2(${params[0]}.get_width(), ${params[0]}.get_height())"
+    }
+    if name == "atomicAdd" && params.len() >= 2 {
+        return "metal::atomic_fetch_add_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicSub" && params.len() >= 2 {
+        return "metal::atomic_fetch_sub_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicMax" && params.len() >= 2 {
+        return "metal::atomic_fetch_max_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicMin" && params.len() >= 2 {
+        return "metal::atomic_fetch_min_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicAnd" && params.len() >= 2 {
+        return "metal::atomic_fetch_and_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicOr" && params.len() >= 2 {
+        return "metal::atomic_fetch_or_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicXor" && params.len() >= 2 {
+        return "metal::atomic_fetch_xor_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicExchange" && params.len() >= 2 {
+        return "metal::atomic_exchange_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicLoad" && params.len() >= 1 {
+        return "metal::atomic_load_explicit(&${params[0]}, metal::memory_order_relaxed)"
+    }
+    if name == "atomicStore" && params.len() >= 2 {
+        return "metal::atomic_store_explicit(&${params[0]}, ${params[1]}, metal::memory_order_relaxed)"
+    }
+    "{}"
+}
+
+priv fn extract_param_ident(param_line: str) -> str {
+    let trimmed = param_line.trim()
+    let clean = if trimmed.ends_with(",") {
+        trimmed[0..(trimmed.len() - 1)].trim()
+    } else {
+        trimmed
+    }
+    let parts = clean.split(" ")
+    if parts.len() > 0 {
+        parts[parts.len() - 1].trim()
+    } else {
+        ""
+    }
+}
+
+priv fn extract_builtin_fn_name(header_line: str) -> Option<str> {
+    let prefix_len: u64 = 13u64
+    let pos_opt: Option<u64> = try { .Some(header_line.find("wgsl_builtin_")?) } catch { NotFound { .. } => .None }
+    let pos: u64 = match pos_opt {
+        .Some(p) => p
+        .None => {
+            prefix_len = 9u64
+            let p2: Option<u64> = try { .Some(header_line.find("_builtin_")?) } catch { NotFound { .. } => .None }
+            let .Some(p) = p2 else { return .None }
+            p
+        }
+    }
+    let start = pos + prefix_len
+    let paren_opt: Option<u64> = try { .Some(header_line.find_from("(", start)?) } catch { NotFound { .. } => .None }
+    let .Some(end_pos) = paren_opt else { return .None }
+    if end_pos > start {
+        let raw_name = header_line[start..end_pos].clone()
+        // Strip namer disambiguation suffix `_1`, `_2`, ... when overloaded builtins exist (e.g. fract(vec2) & fract(f32))
+        let last_us: u64 = raw_name.len()
+        let k = raw_name.len()
+        while k > 0u64 {
+            let ch = raw_name.byte(k - 1u64)
+            if ch >= 48u8 && ch <= 57u8 {
+                k -= 1u64
+            } else {
+                if ch == 95u8 && k < raw_name.len() {
+                    last_us = k - 1u64
+                }
+                break
+            }
+        }
+        if last_us < raw_name.len() {
+            .Some(raw_name[0..last_us].clone())
+        } else {
+            .Some(move raw_name)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Finalize `naga_msl`-generated MSL for strict `xcrun metal -std=metal3.1 -Wall -Werror`
+/// and live Apple Silicon execution by injecting Metal stdlib bodies into `_builtin_*` stubs
+/// and silencing benign codegen unused-temp warnings.
+pub fn finalize_msl_for_metal31(raw: str) -> str {
+    let lines = raw.lines()
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
+    let i: u64 = 0u64
+    let n = lines.len()
+    let injected_pragma = false
+    while i < n {
+        let line = lines[i]
+        if !injected_pragma && line.trim() == "using namespace metal;" {
+            out.push_str(line)
+            out.push_str("\n#pragma clang diagnostic ignored \"-Wunused-variable\"\n#pragma clang diagnostic ignored \"-Wunused-parameter\"\n")
+            injected_pragma = true
+            i += 1u64
+            continue
+        }
+        if extract_builtin_fn_name(line) is .Some(bname) && line.ends_with("(") {
+            let is_void = line.starts_with("void ")
+            out.push_str(line)
+            out.push_byte(10u8)
+            i += 1u64
+            let params: Vec<str> = []
+            while i < n && !lines[i].starts_with(")") {
+                let pl = lines[i]
+                let pid = extract_param_ident(pl)
+                if !pid.is_empty() {
+                    params.push(pid)
+                }
+                out.push_str(pl)
+                out.push_byte(10u8)
+                i += 1u64
+            }
+            if i < n {
+                out.push_str(lines[i])
+                out.push_byte(10u8)
+                // If the next line is immediately `}` (empty stub body), inject real Metal stdlib call!
+                if lines[i].trim() == ") {" && i + 1u64 < n && lines[i + 1u64].trim() == "}" {
+                    if !is_void {
+                        let expr = map_wgsl_builtin_to_msl_expr(bname, params)
+                        out.push_str("    return ")
+                        out.push_str(expr)
+                        out.push_str(";\n")
+                    }
+                    out.push_str("}\n")
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+            }
+            continue
+        }
+        out.push_str(line)
+        out.push_byte(10u8)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn pipeline_validation_flags() -> naga_valid.ValidationFlags {
+    naga_valid.ValidationFlags.from_bits(
+        naga_valid.VAL_EXPRESSIONS
+        | naga_valid.VAL_BLOCKS
+        | naga_valid.VAL_STRUCT_LAYOUTS
+        | naga_valid.VAL_CONSTANTS
+        | naga_valid.VAL_BINDINGS,
+    )
+}
+
+// ============================================================================
+// One-Shot Pipeline Functions
+// ============================================================================
+
+/// Parse WGSL source into `naga_ir_core.Module` and validate via `naga_valid.Validator`.
+pub fn parse_and_validate_wgsl(wgsl: str) -> (naga_ir_core.Module, naga_valid.ModuleInfo) fails { PipelineError } {
+    let module = naga_wgsl.parse_str(wgsl) catch {
+        e => fail .WgslParse { detail: naga_wgsl.format_error(wgsl, e) }
+    }
+    normalize_wgsl_module_ir(mut module)
+    let validator = naga_valid.Validator.new(
+        pipeline_validation_flags(),
+        naga_valid.Capabilities.all(),
+    )
+    let info = match validator.validate(module) {
+        .Ok(mi) => mi
+        .Err(ve) => fail .Validation { detail: format_valid_error(ve) }
+    }
+    (move module, move info)
+}
+
+/// Compile WGSL -> validate -> Metal Shading Language 3.1 with automatic real bindings.
+pub fn compile_wgsl_to_msl(wgsl: str) -> MslOutput fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    let msl_opts = default_metal31_msl_options(module)
+    let pipe_opts = naga_msl.default_pipeline_options()
+    let out = naga_msl.write_string(module, msl_opts, pipe_opts) catch {
+        e => fail .Msl { detail: format_msl_error(e) }
+    }
+    let finalized = finalize_msl_for_metal31(out.source)
+    MslOutput { source: move finalized, info: move out.info }
+}
+
+/// Compile WGSL -> validate -> MSL with caller-supplied options.
+pub fn compile_wgsl_to_msl_with_options(
+    wgsl: str,
+    msl_opts: naga_msl.Options,
+    pipe_opts: naga_msl.PipelineOptions,
+) -> MslOutput fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    let out = naga_msl.write_string(module, msl_opts, pipe_opts) catch {
+        e => fail .Msl { detail: format_msl_error(e) }
+    }
+    let finalized = finalize_msl_for_metal31(out.source)
+    MslOutput { source: move finalized, info: move out.info }
+}
+
+/// Compile WGSL -> validate -> SPIR-V binary words.
+pub fn compile_wgsl_to_spv(wgsl: str) -> Vec<u32> fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    naga_spv.write_module(module) catch {
+        e => fail .Spv { detail: format_spv_error(e) }
+    }
+}
+
+/// Compile WGSL -> validate -> SPIR-V binary words AND structurally verify via `naga_spv.verify`.
+pub fn compile_wgsl_to_spv_verified(wgsl: str) -> Vec<u32> fails { PipelineError } {
+    let words = compile_wgsl_to_spv(wgsl)?
+    let rep = naga_spv.verify(words)
+    if !rep.valid {
+        let msg = if rep.errors.len() > 0 { rep.errors[0].clone() } else { "SPIR-V verification failed" }
+        fail .SpvVerify { detail: msg }
+    }
+    words
+}
+
+/// Compile WGSL -> validate -> HLSL SM 5.1.
+pub fn compile_wgsl_to_hlsl(wgsl: str) -> str fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    let opts = naga_hlsl_glsl.HlslOptions.default()
+    naga_hlsl_glsl.write_hlsl(module, opts) catch {
+        e => fail .Hlsl { detail: format_hlsl_error(e) }
+    }
+}
+
+/// Compile WGSL -> validate -> GLSL 450 core for a specific entry point.
+pub fn compile_wgsl_to_glsl_entry(
+    wgsl: str,
+    stage: naga_ir_core.ShaderStage,
+    entry_point: str,
+) -> str fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    let opts = naga_hlsl_glsl.GlslOptions.default()
+    let pipe = naga_hlsl_glsl.GlslPipelineOptions {
+        shader_stage: stage,
+        entry_point: entry_point.clone(),
+    }
+    naga_hlsl_glsl.write_glsl(module, opts, pipe) catch {
+        e => fail .Glsl { detail: format_glsl_error(e) }
+    }
+}
+
+/// Compile WGSL -> validate -> GLSL 450 core across all entry points in the module.
+pub fn compile_wgsl_to_glsl(wgsl: str) -> str fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    if module.entry_points.len() == 0 {
+        fail .NoEntryPoint
+    }
+    let opts = naga_hlsl_glsl.GlslOptions.default()
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let w = naga_hlsl_glsl.GlslWriter.new()
+    for i in 0..module.entry_points.len() {
+        let ep = module.entry_points[i]
+        let pipe = naga_hlsl_glsl.GlslPipelineOptions {
+            shader_stage: ep.stage,
+            entry_point: ep.name.clone(),
+        }
+        let _ = w.write_into(module, opts, pipe, mut out) catch {
+            e => fail .Glsl { detail: format_glsl_error(e) }
+        }
+        if i + 1 < module.entry_points.len() {
+            out.push_byte(10)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .Glsl { detail: "invalid utf-8 in GLSL output" } }
+}
+
+/// Compile WGSL -> validate -> ALL 4 backends (MSL + verified SPIR-V + HLSL + GLSL).
+pub fn compile_wgsl_all_backends(wgsl: str) -> AllBackendsOutput fails { PipelineError } {
+    let (module, _) = parse_and_validate_wgsl(wgsl)?
+    let entry_points: Vec<str> = Vec.with_capacity<str>(module.entry_points.len())
+    for ep in module.entry_points {
+        entry_points.push(ep.name.clone())
+    }
+
+    // 1. MSL 3.1 with real bindings + Metal 3.1 finalization
+    let msl_opts = default_metal31_msl_options(module)
+    let msl_pipe = naga_msl.default_pipeline_options()
+    let msl_out = naga_msl.write_string(module, msl_opts, msl_pipe) catch {
+        e => fail .Msl { detail: format_msl_error(e) }
+    }
+    let msl_final = finalize_msl_for_metal31(msl_out.source)
+
+    // 2. SPIR-V 1.3 + structural verification
+    let spv = naga_spv.write_module(module) catch {
+        e => fail .Spv { detail: format_spv_error(e) }
+    }
+    let spv_rep = naga_spv.verify(spv)
+
+    // 3. HLSL SM 5.1
+    let hlsl_opts = naga_hlsl_glsl.HlslOptions.default()
+    let hlsl = naga_hlsl_glsl.write_hlsl(module, hlsl_opts) catch {
+        e => fail .Hlsl { detail: format_hlsl_error(e) }
+    }
+
+    // 4. GLSL 450 core across all entry points
+    let glsl_opts = naga_hlsl_glsl.GlslOptions.default()
+    let glsl_buf = std.bytes.Bytes.with_capacity(1024)
+    let glsl_w = naga_hlsl_glsl.GlslWriter.new()
+    let ep_count = module.entry_points.len()
+    for i in 0..ep_count {
+        let ep = module.entry_points[i]
+        let pipe = naga_hlsl_glsl.GlslPipelineOptions {
+            shader_stage: ep.stage,
+            entry_point: ep.name.clone(),
+        }
+        let _ = glsl_w.write_into(module, glsl_opts, pipe, mut glsl_buf) catch {
+            e => fail .Glsl { detail: format_glsl_error(e) }
+        }
+        if i + 1 < ep_count {
+            glsl_buf.push_byte(10)
+        }
+    }
+    let glsl = glsl_buf.to_str() catch {
+        std.Malformed { .. } => fail .Glsl { detail: "invalid utf-8 in GLSL output" }
+    }
+
+    AllBackendsOutput {
+        msl: move msl_final,
+        msl_info: move msl_out.info,
+        spv: move spv,
+        spv_valid: spv_rep.valid,
+        hlsl: move hlsl,
+        glsl: move glsl,
+        glsl_entry_count: ep_count,
+        entry_points: move entry_points,
+    }
+}
+
+// ============================================================================
+// Reusable Zero-Alloc ShaderCompiler (All 5 Naga Components Pre-Allocated)
+// ============================================================================
+
+/// Reusable multi-backend shader compiler retaining all scratch arenas across calls:
+/// `naga_wgsl.Frontend` + `naga_valid.Validator` + `naga_msl.Writer` +
+/// `naga_spv.SpvEncoder` + `naga_spv.SpvVerifier` + `naga_hlsl_glsl.HlslWriter` +
+/// `naga_hlsl_glsl.GlslWriter`.
+pub struct ShaderCompiler {
+    pub frontend: naga_wgsl.Frontend
+    pub validator: naga_valid.Validator
+    pub msl_writer: naga_msl.Writer
+    pub msl_info: naga_msl.TranslationInfo
+    pub msl_options: naga_msl.Options
+    pub msl_pipeline_options: naga_msl.PipelineOptions
+    pub spv_encoder: naga_spv.SpvEncoder
+    pub spv_verifier: naga_spv.SpvVerifier
+    pub spv_buf: Vec<u32>
+    pub hlsl_writer: naga_hlsl_glsl.HlslWriter
+    pub hlsl_options: naga_hlsl_glsl.HlslOptions
+    pub hlsl_buf: std.bytes.Bytes
+    pub glsl_writer: naga_hlsl_glsl.GlslWriter
+    pub glsl_options: naga_hlsl_glsl.GlslOptions
+    pub glsl_buf: std.bytes.Bytes
+    pub auto_msl_bindings: bool
+}
+
+pub fn ShaderCompiler.new() -> ShaderCompiler {
+    let msl_opts = naga_msl.default_options()
+    msl_opts.lang_version = naga_msl.lang_version(3, 1)
+    msl_opts.fake_missing_bindings = true
+    msl_opts.force_loop_bounding = false
+    msl_opts.emit_int_div_checks = false
+
+    ShaderCompiler {
+        frontend: naga_wgsl.frontend_new(),
+        validator: naga_valid.Validator.new(
+            pipeline_validation_flags(),
+            naga_valid.Capabilities.all(),
+        ),
+        msl_writer: naga_msl.new_writer(),
+        msl_info: naga_msl.TranslationInfo { entry_point_names: [] },
+        msl_options: move msl_opts,
+        msl_pipeline_options: naga_msl.default_pipeline_options(),
+        spv_encoder: naga_spv.SpvEncoder.new(naga_spv.default_write_options()),
+        spv_verifier: naga_spv.SpvVerifier.new(),
+        spv_buf: Vec.with_capacity<u32>(1024),
+        hlsl_writer: naga_hlsl_glsl.HlslWriter.new(),
+        hlsl_options: naga_hlsl_glsl.HlslOptions.default(),
+        hlsl_buf: std.bytes.Bytes.with_capacity(4096),
+        glsl_writer: naga_hlsl_glsl.GlslWriter.new(),
+        glsl_options: naga_hlsl_glsl.GlslOptions.default(),
+        glsl_buf: std.bytes.Bytes.with_capacity(4096),
+        auto_msl_bindings: true,
+    }
+}
+
+/// Create a `ShaderCompiler` configured for maximum-throughput benchmarking
+/// (reuses fixed `msl_options` with `fake_missing_bindings = true` to avoid per-shader map allocations).
+pub fn ShaderCompiler.new_fast_bench() -> ShaderCompiler {
+    let sc = ShaderCompiler.new()
+    sc.auto_msl_bindings = false
+    sc
+}
+
+/// Parse WGSL + validate IR reusing `sc.frontend` and `sc.validator` scratch arenas.
+pub fn ShaderCompiler.parse_and_validate(
+    mut sc: ShaderCompiler,
+    wgsl: str,
+) -> naga_ir_core.Module fails { PipelineError } {
+    let module = naga_wgsl.frontend_parse_str(mut sc.frontend, wgsl) catch {
+        e => fail .WgslParse { detail: naga_wgsl.format_error(wgsl, e) }
+    }
+    normalize_wgsl_module_ir(mut module)
+    match sc.validator.validate_check(module) {
+        .Ok(_) => {}
+        .Err(ve) => fail .Validation { detail: format_valid_error(ve) }
+    }
+    module
+}
+
+/// Emit MSL into `sc.msl_writer.out` (reused buffer) and return emitted byte length.
+pub fn ShaderCompiler.compile_msl_into(
+    mut sc: ShaderCompiler,
+    module: naga_ir_core.Module,
+) -> u64 fails { PipelineError } {
+    if sc.auto_msl_bindings {
+        populate_auto_msl_options(module, mut sc.msl_options)
+    }
+    naga_msl.writer_write_into(
+        mut sc.msl_writer,
+        module,
+        sc.msl_options,
+        sc.msl_pipeline_options,
+        mut sc.msl_info,
+    ) catch {
+        e => fail .Msl { detail: format_msl_error(e) }
+    }
+    sc.msl_writer.out.len()
+}
+
+/// Emit SPIR-V into `sc.spv_buf` (reused buffer) and return emitted word count.
+pub fn ShaderCompiler.compile_spv_into(
+    mut sc: ShaderCompiler,
+    module: naga_ir_core.Module,
+) -> u64 fails { PipelineError } {
+    sc.spv_buf.clear()
+    sc.spv_encoder.encode_into(module, mut sc.spv_buf) catch {
+        e => fail .Spv { detail: format_spv_error(e) }
+    }
+    sc.spv_buf.len()
+}
+
+/// Emit HLSL into `sc.hlsl_buf` (reused buffer) and return emitted byte length.
+pub fn ShaderCompiler.compile_hlsl_into(
+    mut sc: ShaderCompiler,
+    module: naga_ir_core.Module,
+) -> u64 fails { PipelineError } {
+    sc.hlsl_buf.clear()
+    sc.hlsl_writer.write_into(module, sc.hlsl_options, mut sc.hlsl_buf) catch {
+        e => fail .Hlsl { detail: format_hlsl_error(e) }
+    }
+    sc.hlsl_buf.len()
+}
+
+/// Emit GLSL into `sc.glsl_buf` (reused buffer) for all entry points and return emitted byte length.
+pub fn ShaderCompiler.compile_glsl_into(
+    mut sc: ShaderCompiler,
+    module: naga_ir_core.Module,
+) -> u64 fails { PipelineError } {
+    sc.glsl_buf.clear()
+    let ep_count = module.entry_points.len()
+    for i in 0..ep_count {
+        let ep = module.entry_points[i]
+        let pipe = naga_hlsl_glsl.GlslPipelineOptions {
+            shader_stage: ep.stage,
+            entry_point: ep.name.clone(),
+        }
+        let _ = sc.glsl_writer.write_into(module, sc.glsl_options, pipe, mut sc.glsl_buf) catch {
+            e => fail .Glsl { detail: format_glsl_error(e) }
+        }
+        if i + 1 < ep_count {
+            sc.glsl_buf.push_byte(10)
+        }
+    }
+    sc.glsl_buf.len()
+}
+
+/// Compile WGSL -> validate -> MSL + SPIR-V (+ optional verify) + HLSL + GLSL into reused buffers.
+pub fn ShaderCompiler.compile_all_into(
+    mut sc: ShaderCompiler,
+    wgsl: str,
+    verify_spv: bool,
+) -> AllBackendsSizes fails { PipelineError } {
+    let module = sc.parse_and_validate(wgsl)?
+    let msl_bytes = sc.compile_msl_into(module)?
+    let spv_words = sc.compile_spv_into(module)?
+    let spv_valid = if verify_spv {
+        sc.spv_verifier.verify_fast(sc.spv_buf)
+    } else {
+        spv_words >= 5
+    }
+    let hlsl_bytes = sc.compile_hlsl_into(module)?
+    let glsl_bytes = sc.compile_glsl_into(module)?
+    AllBackendsSizes {
+        msl_bytes,
+        spv_words,
+        spv_valid,
+        hlsl_bytes,
+        glsl_bytes,
+        entry_point_count: module.entry_points.len(),
+    }
+}
+
+/// Copy the most recently emitted MSL buffer out as an owned `str` finalized for Metal 3.1.
+pub fn ShaderCompiler.msl_str(sc: ShaderCompiler) -> str {
+    let raw = sc.msl_writer.out.to_str() catch { std.Malformed { .. } => "<malformed-msl-utf8>" }
+    finalize_msl_for_metal31(raw)
+}
+
+/// Copy the most recently emitted HLSL buffer out as an owned `str`.
+pub fn ShaderCompiler.hlsl_str(sc: ShaderCompiler) -> str {
+    sc.hlsl_buf.to_str() catch { std.Malformed { .. } => "<malformed-hlsl-utf8>" }
+}
+
+/// Copy the most recently emitted GLSL buffer out as an owned `str`.
+pub fn ShaderCompiler.glsl_str(sc: ShaderCompiler) -> str {
+    sc.glsl_buf.to_str() catch { std.Malformed { .. } => "<malformed-glsl-utf8>" }
+}

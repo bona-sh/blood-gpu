@@ -1,0 +1,1407 @@
+/// Real live end-to-end WGSL -> Blood Naga (`naga_wgsl` + `naga_valid` + `naga_msl`)
+/// -> Blood `wgpu_core` WebGPU validation -> Blood `wgpu_hal_metal` Apple Silicon GPU execution.
+///
+/// Workloads match `oracle/src/metal_gpu.rs` bit-for-bit for differential verification:
+///   1. 1M-element SAXPY compute (`N = 1,048,576`, `a = 2.5`, `max_abs_err == 0.0`)
+///   2. 256x256 RGB Triangle render pass (`Rgba8Unorm`, FNV-1a 64-bit framebuffer hash + center/corner pixels)
+///   3. Two-stage storage-buffer compute chain + workgroup-shared parallel reduction (262,144 u32s)
+///   4. Multi-pass render compositing (`LoadOp.Clear` pass 1 -> `LoadOp.Load` overlay pass 2)
+namespace blood_gpu
+
+// ============================================================================
+// Error & Result Types
+// ============================================================================
+
+pub enum MetalE2EError {
+    Pipeline { err: PipelineError }
+    CoreValidation { detail: str }
+    Metal { detail: str }
+    Verification { detail: str }
+}
+
+pub fn metal_e2e_error_message(err: MetalE2EError) -> str {
+    match err {
+        .Pipeline { err: pe } => pipeline_error_message(pe)
+        .CoreValidation { detail } => "wgpu_core validation error: ${detail}"
+        .Metal { detail } => "wgpu_hal_metal error: ${detail}"
+        .Verification { detail } => "verification error: ${detail}"
+    }
+}
+
+priv fn format_metal_error(err: wgpu_hal_metal.MetalError) -> str {
+    match err {
+        .NoDevice => "no Metal device available"
+        .OutOfMemory => "Metal out of memory"
+        .ShaderCompile { message } => "Metal shader compile failed: ${message}"
+        .PipelineCreate { message } => "Metal pipeline creation failed: ${message}"
+        .CommandBufferFailed { status } => "Metal command buffer failed (status=${status})"
+        .SurfaceError { message } => "Metal surface error: ${message}"
+        .QueryError { message } => "Metal query error: ${message}"
+        .ArchiveError { message } => "Metal archive error: ${message}"
+        .InvalidArgument { message } => "Metal invalid argument: ${message}"
+    }
+}
+
+@derive(Copy)
+pub struct SaxpyE2EResult {
+    pub n: u64
+    pub verified: bool
+    pub max_abs_err: f64
+    pub median_ms: f64
+    pub gb_s: f64
+    pub msl_bytes: u64
+    pub core_hal_ops: u64
+}
+
+pub struct TriangleE2EResult {
+    pub width: u32
+    pub height: u32
+    pub verified: bool
+    pub center_r: u8
+    pub center_g: u8
+    pub center_b: u8
+    pub center_a: u8
+    pub corner_r: u8
+    pub corner_g: u8
+    pub corner_b: u8
+    pub corner_a: u8
+    pub fnv1a_hash: u64
+    pub fnv1a_hex: str
+    pub median_ms: f64
+    pub fps: f64
+    pub msl_bytes: u64
+    pub core_hal_ops: u64
+}
+
+@derive(Copy)
+pub struct ComputeChainE2EResult {
+    pub chain_elements: u64
+    pub chain_verified: bool
+    pub chain_max_abs_err: f64
+    pub reduction_elements: u64
+    pub reduction_expected_sum: u64
+    pub reduction_gpu_sum: u64
+    pub reduction_verified: bool
+    pub core_hal_ops: u64
+}
+
+@derive(Copy)
+pub struct MultiPassRenderE2EResult {
+    pub width: u32
+    pub height: u32
+    pub pass1_hash: u64
+    pub pass2_hash: u64
+    pub corner_rgba: [u8; 4]
+    pub center_rgba: [u8; 4]
+    pub verified: bool
+    pub core_hal_ops: u64
+}
+
+pub struct LiveMetalDiffResult {
+    pub adapter_name: str
+    pub saxpy: SaxpyE2EResult
+    pub triangle: TriangleE2EResult
+}
+
+// ============================================================================
+// Hashing, Formatting & Math Helpers
+// ============================================================================
+
+/// Canonical 64-bit FNV-1a hash matching `oracle/src/metal_gpu.rs` bit-for-bit.
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * 0x100000001b3u64
+    }
+    h
+}
+
+/// Format a `u64` as `"0x0123456789abcdef"` (16 lowercase hex digits, matching Rust `{:#018x}`).
+pub fn hex_u64_prefixed(v: u64) -> str {
+    let hex: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_str("0x")
+    let i: u64 = 0
+    while i < 16 {
+        let shift: u64 = (15 - i) * 4
+        let nib: u64 = (v >> shift) & 0xFu64
+        out.push_byte(hex.byte(nib))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "0x0000000000000000" }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn sort_f64_insertion(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+}
+
+priv fn make_zero_f32_vec(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        v.push(0.0f32)
+    }
+    v
+}
+
+priv fn make_zero_u32_vec(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        v.push(0u32)
+    }
+    v
+}
+
+priv fn make_zero_u8_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+// ============================================================================
+// Canonical WGSL Shaders (Matching `oracle/src/metal_gpu.rs` Exact Math/Geometry)
+// ============================================================================
+
+pub fn wgsl_saxpy_source() -> str {
+    """
+struct Params { alpha: f32, count: u32, _pad0: u32, _pad1: u32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < params.count) { y[i] = params.alpha * x[i] + y[i]; }
+}
+"""
+}
+
+pub fn wgsl_triangle_source() -> str {
+    """
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32>, };
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.8), vec2<f32>(-0.8, -0.8), vec2<f32>(0.8, -0.8));
+    var col = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    var out: VsOut;
+    out.pos = vec4<f32>(pos[idx], 0.0, 1.0);
+    out.color = col[idx];
+    return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> { return vec4<f32>(in.color, 1.0); }
+"""
+}
+
+pub fn wgsl_vector_stage_a_source() -> str {
+    """
+struct ChainParams { count: u32, scale: f32, bias: f32, _pad: u32, };
+@group(0) @binding(0) var<uniform> p: ChainParams;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mid: array<f32>;
+@compute @workgroup_size(256)
+fn stage_a(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < p.count) {
+        mid[i] = src[i] * p.scale + p.bias;
+    }
+}
+"""
+}
+
+pub fn wgsl_vector_stage_b_source() -> str {
+    """
+struct ChainParams { count: u32, scale: f32, bias: f32, _pad: u32, };
+@group(0) @binding(0) var<uniform> p: ChainParams;
+@group(0) @binding(1) var<storage, read> mid: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(256)
+fn stage_b(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < p.count) {
+        let v = mid[i];
+        dst[i] = v * v - p.bias;
+    }
+}
+"""
+}
+
+pub fn wgsl_workgroup_reduction_source() -> str {
+    """
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> partials: array<u32>;
+var<workgroup> scratch: array<u32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    scratch[lid.x] = src[wid.x * 256u + lid.x];
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (lid.x < stride) { scratch[lid.x] = scratch[lid.x] + scratch[lid.x + stride]; }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid.x == 0u) { partials[wid.x] = scratch[0]; }
+}
+"""
+}
+
+pub fn wgsl_overlay_quad_source() -> str {
+    """
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32>, };
+@vertex
+fn vs_overlay(@builtin(vertex_index) idx: u32) -> VsOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-0.25, -0.25), vec2<f32>(0.25, -0.25), vec2<f32>(0.25, 0.25),
+        vec2<f32>(-0.25, -0.25), vec2<f32>(0.25, 0.25), vec2<f32>(-0.25, 0.25),
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(quad[idx], 0.0, 1.0);
+    out.color = vec4<f32>(0.0, 1.0, 1.0, 1.0);
+    return out;
+}
+@fragment
+fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> { return in.color; }
+"""
+}
+
+// ============================================================================
+// Workload 1: Live WGSL -> Naga -> wgpu_core -> Metal 1M-Element SAXPY
+// ============================================================================
+
+priv fn validate_saxpy_with_wgpu_core(
+    move module: naga_ir_core.Module,
+    n: u64,
+) -> u64 fails { MetalE2EError } {
+    let byte_len: u64 = n * 4u64
+    let g = wgpu_core.Global.new()
+    let param_buf = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "saxpy_params",
+        size: 16u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_UNIFORM | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "saxpy param buffer creation failed" } }
+    let x_buf = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "saxpy_x",
+        size: byte_len,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "saxpy x buffer creation failed" } }
+    let y_buf = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "saxpy_y",
+        size: byte_len,
+        usage: wgpu_types_core.BufferUsages {
+            bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_COPY_DST | wgpu_types_core.BUFFER_USAGE_COPY_SRC,
+        },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "saxpy y buffer creation failed" } }
+    let rb_buf = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "saxpy_readback",
+        size: byte_len,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "saxpy readback buffer creation failed" } }
+
+    let compute_vis = wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE }
+    let bgl = g.create_bind_group_layout(wgpu_core.BindGroupLayoutDescriptor {
+        label: "saxpy_bgl",
+        entries: [
+            wgpu_core.BindGroupLayoutEntry {
+                binding: 0u32,
+                visibility: compute_vis,
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: 16u64 },
+            },
+            wgpu_core.BindGroupLayoutEntry {
+                binding: 1u32,
+                visibility: compute_vis,
+                ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: 4u64 },
+            },
+            wgpu_core.BindGroupLayoutEntry {
+                binding: 2u32,
+                visibility: compute_vis,
+                ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 4u64 },
+            },
+        ],
+    }) catch { _ => fail .CoreValidation { detail: "saxpy bind group layout validation failed" } }
+    let bg = g.create_bind_group(wgpu_core.BindGroupDescriptor {
+        label: "saxpy_bg",
+        layout: bgl,
+        entries: [
+            wgpu_core.BindGroupEntry { binding: 0u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: param_buf, offset: 0u64, size: 16u64 } } },
+            wgpu_core.BindGroupEntry { binding: 1u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: x_buf, offset: 0u64, size: byte_len } } },
+            wgpu_core.BindGroupEntry { binding: 2u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: y_buf, offset: 0u64, size: byte_len } } },
+        ],
+    }) catch { _ => fail .CoreValidation { detail: "saxpy bind group validation failed" } }
+    let pl = g.create_pipeline_layout(wgpu_core.PipelineLayoutDescriptor {
+        label: "saxpy_pl",
+        bind_group_layouts: [bgl],
+    }) catch { _ => fail .CoreValidation { detail: "saxpy pipeline layout validation failed" } }
+    let sm = g.create_shader_module("saxpy", move module)
+    let pipe = g.create_compute_pipeline(wgpu_core.ComputePipelineDescriptor {
+        label: "saxpy_pipe",
+        layout: pl,
+        module: sm,
+        entry_point: "main",
+    }) catch { _ => fail .CoreValidation { detail: "saxpy compute pipeline validation failed" } }
+
+    g.queue_write_buffer(param_buf, 0u64, 16u64) catch { _ => fail .CoreValidation { detail: "queue_write_buffer params failed" } }
+    g.queue_write_buffer(x_buf, 0u64, byte_len) catch { _ => fail .CoreValidation { detail: "queue_write_buffer x failed" } }
+    g.queue_write_buffer(y_buf, 0u64, byte_len) catch { _ => fail .CoreValidation { detail: "queue_write_buffer y failed" } }
+
+    let enc = g.create_command_encoder("saxpy_enc")
+    g.begin_compute_pass(enc, wgpu_core.ComputePassDescriptor { label: "saxpy_pass" }) catch {
+        _ => fail .CoreValidation { detail: "begin_compute_pass failed" }
+    }
+    g.compute_pass_set_pipeline(enc, pipe) catch { _ => fail .CoreValidation { detail: "set compute pipeline failed" } }
+    g.compute_pass_set_bind_group(enc, 0u32, bg, []) catch { _ => fail .CoreValidation { detail: "set compute bind group failed" } }
+    let workgroups: u32 = ((n + 255u64) / 256u64).to_u32()
+    g.compute_pass_dispatch_workgroups(enc, workgroups, 1u32, 1u32) catch {
+        _ => fail .CoreValidation { detail: "dispatch_workgroups failed" }
+    }
+    g.end_compute_pass(enc) catch { _ => fail .CoreValidation { detail: "end_compute_pass failed" } }
+    g.encoder_copy_buffer_to_buffer(enc, y_buf, 0u64, rb_buf, 0u64, byte_len) catch {
+        _ => fail .CoreValidation { detail: "copy_buffer_to_buffer failed" }
+    }
+    let cb = g.finish_encoder(enc) catch { _ => fail .CoreValidation { detail: "finish_encoder failed" } }
+    g.queue_submit([cb]) catch { _ => fail .CoreValidation { detail: "queue_submit failed" } }
+    let tape = g.drain_hal_tape()
+    tape.len()
+}
+
+pub fn run_live_wgsl_saxpy_on_device(
+    dev: wgpu_hal_metal.Device,
+    queue: wgpu_hal_metal.Queue,
+    timing_runs: u64,
+) -> SaxpyE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let n: u64 = 1048576u64
+    let byte_len: u64 = n * 4u64
+    let alpha: f32 = 2.5f32
+    let wgsl = wgsl_saxpy_source()
+
+    // 1. Parse WGSL -> Validate IR
+    let (module, _) = parse_and_validate_wgsl(wgsl) catch { e => fail .Pipeline { err: e } }
+
+    // 2. Compile to Metal 3.1 MSL with explicit buffer(0..2) bindings
+    let msl_opts = default_metal31_msl_options(module)
+    let msl_out = naga_msl.write_string(module, msl_opts, naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let msl_src = finalize_msl_for_metal31(msl_out.source)
+    let entry_name = msl_entry_point_name(msl_out.info, 0, "main_")
+    let msl_bytes = msl_src.len()
+
+    // 3. Validate full WebGPU compute descriptor/bind-group/command lifecycle through wgpu_core
+    let core_hal_ops = validate_saxpy_with_wgpu_core(move module, n)?
+
+    // 4. Compile MSL on live Apple Silicon Metal device & build compute PSO
+    let shader = wgpu_hal_metal.create_shader_module_msl(dev, msl_src) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let pso = wgpu_hal_metal.create_compute_pipeline(dev, shader, entry_name) catch {
+        e => {
+            wgpu_hal_metal.destroy_shader_module(shader)
+            fail .Metal { detail: format_metal_error(e) }
+        }
+    }
+
+    // 5. Allocate shared buffers & populate exact oracle input data
+    let shared_usage = wgpu_types_core.BufferUsages {
+        bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_MAP_WRITE,
+    }
+    let buf_p = wgpu_hal_metal.create_buffer_with_options(
+        dev, 16u64, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, shared_usage, "saxpy_params",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let buf_x = wgpu_hal_metal.create_buffer_with_options(
+        dev, byte_len, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, shared_usage, "saxpy_x",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let buf_y = wgpu_hal_metal.create_buffer_with_options(
+        dev, byte_len, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, shared_usage, "saxpy_y",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let x_host: Vec<f32> = Vec.with_capacity<f32>(n)
+    let y_init: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        x_host.push((i % 1024).to_f32() * 0.25f32 - 128.0f32)
+        y_init.push((i % 512).to_f32() * 0.5f32 + 1.0f32)
+    }
+    let _ = wgpu_hal_metal.buffer_write_f32(buf_p, 0u64, [alpha])
+    let _ = wgpu_hal_metal.buffer_write_u32(buf_p, 4u64, [n.to_u32(), 0u32, 0u32])
+    let _ = wgpu_hal_metal.buffer_write_f32(buf_x, 0u64, x_host)
+    let _ = wgpu_hal_metal.buffer_write_f32(buf_y, 0u64, y_init)
+
+    let workgroups: u64 = (n + 255u64) / 256u64
+
+    // 6. Correctness dispatch + readback verification
+    let cb = wgpu_hal_metal.create_command_buffer(queue) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let cp = wgpu_hal_metal.begin_compute_pass(cb) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    wgpu_hal_metal.compute_set_pipeline(cp, pso)
+    wgpu_hal_metal.compute_set_buffer(cp, buf_p, 0u64, 0u64)
+    wgpu_hal_metal.compute_set_buffer(cp, buf_x, 0u64, 1u64)
+    wgpu_hal_metal.compute_set_buffer(cp, buf_y, 0u64, 2u64)
+    wgpu_hal_metal.compute_dispatch_threadgroups(cp, workgroups, 1u64, 1u64, 256u64, 1u64, 1u64)
+    wgpu_hal_metal.end_compute_pass(cp)
+    wgpu_hal_metal.command_buffer_commit(cb)
+    let _ = wgpu_hal_metal.command_buffer_wait_completed(cb) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    wgpu_hal_metal.destroy_command_buffer(cb)
+
+    let y_out = make_zero_f32_vec(n)
+    let read_cnt = wgpu_hal_metal.buffer_read_f32(buf_y, 0u64, mut y_out)
+    if read_cnt != n {
+        fail .Verification { detail: "saxpy readback count mismatch" }
+    }
+    let max_abs_err: f64 = 0.0
+    for i in 0..n {
+        let expected: f32 = alpha * x_host[i] + y_init[i]
+        let err = abs_f64(y_out[i].to_f64() - expected.to_f64())
+        if err > max_abs_err {
+            max_abs_err = err
+        }
+    }
+
+    // 7. Timed benchmark runs
+    let runs = if timing_runs > 0 { timing_runs } else { 1u64 }
+    let times_ms: Vec<f64> = Vec.with_capacity<f64>(runs)
+    for _ in 0..runs {
+        let t0 = wgpu_hal_metal.MetalHost.now_ns()
+        let tcb = wgpu_hal_metal.create_command_buffer(queue) catch {
+            e => fail .Metal { detail: format_metal_error(e) }
+        }
+        let tcp = wgpu_hal_metal.begin_compute_pass(tcb) catch {
+            e => fail .Metal { detail: format_metal_error(e) }
+        }
+        wgpu_hal_metal.compute_set_pipeline(tcp, pso)
+        wgpu_hal_metal.compute_set_buffer(tcp, buf_p, 0u64, 0u64)
+        wgpu_hal_metal.compute_set_buffer(tcp, buf_x, 0u64, 1u64)
+        wgpu_hal_metal.compute_set_buffer(tcp, buf_y, 0u64, 2u64)
+        wgpu_hal_metal.compute_dispatch_threadgroups(tcp, workgroups, 1u64, 1u64, 256u64, 1u64, 1u64)
+        wgpu_hal_metal.end_compute_pass(tcp)
+        wgpu_hal_metal.command_buffer_commit(tcb)
+        let _ = wgpu_hal_metal.command_buffer_wait_completed(tcb) catch {
+            e => fail .Metal { detail: format_metal_error(e) }
+        }
+        let t1 = wgpu_hal_metal.MetalHost.now_ns()
+        wgpu_hal_metal.destroy_command_buffer(tcb)
+        let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+        times_ms.push(elapsed_ns.to_f64() / 1000000.0)
+    }
+    sort_f64_insertion(mut times_ms)
+    let median_ms = times_ms[times_ms.len() / 2]
+    let gb_s = (n.to_f64() * 12.0 / 1000000000.0) / (median_ms / 1000.0)
+
+    wgpu_hal_metal.destroy_buffer(buf_y)
+    wgpu_hal_metal.destroy_buffer(buf_x)
+    wgpu_hal_metal.destroy_buffer(buf_p)
+    wgpu_hal_metal.destroy_compute_pipeline(pso)
+    wgpu_hal_metal.destroy_shader_module(shader)
+
+    SaxpyE2EResult {
+        n,
+        verified: max_abs_err < 0.0001,
+        max_abs_err,
+        median_ms,
+        gb_s,
+        msl_bytes,
+        core_hal_ops,
+    }
+}
+
+pub fn run_live_wgsl_saxpy_1m(timing_runs: u64) -> SaxpyE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let opened = wgpu_hal_metal.open_default_device() catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let res = try run_live_wgsl_saxpy_on_device(opened.device, opened.queue, timing_runs)
+    wgpu_hal_metal.destroy_queue(opened.queue)
+    wgpu_hal_metal.destroy_device(opened.device)
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
+// Workload 2: Live WGSL -> Naga -> wgpu_core -> Metal 256x256 RGB Triangle
+// ============================================================================
+
+priv fn validate_triangle_with_wgpu_core(
+    move module: naga_ir_core.Module,
+    w: u32,
+    h: u32,
+) -> u64 fails { MetalE2EError } {
+    let bpr: u32 = w * 4u32
+    let total_bytes: u64 = bpr.to_u64() * h.to_u64()
+    let g = wgpu_core.Global.new()
+
+    let rt_tex = g.create_texture(wgpu_core.TextureDescriptor {
+        label: "tri_rt",
+        size: wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages {
+            bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC,
+        },
+        view_formats: [],
+    }) catch { _ => fail .CoreValidation { detail: "triangle rt texture creation failed" } }
+    let rt_view = g.create_texture_view(rt_tex, wgpu_core.TextureViewDescriptor {
+        label: "tri_rt_view",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    }) catch { _ => fail .CoreValidation { detail: "triangle rt view creation failed" } }
+    let rb_buf = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "tri_rb",
+        size: total_bytes,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "triangle readback buffer creation failed" } }
+
+    let pl = g.create_pipeline_layout(wgpu_core.PipelineLayoutDescriptor {
+        label: "tri_pl",
+        bind_group_layouts: [],
+    }) catch { _ => fail .CoreValidation { detail: "triangle pipeline layout failed" } }
+    let sm = g.create_shader_module("tri_shader", move module)
+    let pipe = g.create_render_pipeline(wgpu_core.RenderPipelineDescriptor {
+        label: "tri_pipe",
+        layout: pl,
+        vertex: wgpu_core.VertexState {
+            module: sm,
+            entry_point: "vs_main",
+            buffers: [],
+        },
+        primitive: wgpu_core.PrimitiveState {
+            topology: .TriangleList,
+            strip_index_format: .None,
+            front_face: .Ccw,
+            cull_mode: .None,
+        },
+        depth_stencil: .None,
+        multisample: wgpu_core.MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(wgpu_core.FragmentState {
+            module: sm,
+            entry_point: "fs_main",
+            targets: [.Some(wgpu_core.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    }) catch { _ => fail .CoreValidation { detail: "triangle render pipeline validation failed" } }
+
+    let enc = g.create_command_encoder("tri_enc")
+    g.begin_render_pass(enc, wgpu_core.RenderPassDescriptor {
+        label: "tri_pass",
+        color_attachments: [.Some(wgpu_core.RenderPassColorAttachment {
+            view: rt_view,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    }) catch { _ => fail .CoreValidation { detail: "triangle begin_render_pass failed" } }
+    g.render_pass_set_pipeline(enc, pipe) catch { _ => fail .CoreValidation { detail: "triangle set_pipeline failed" } }
+    g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32) catch { _ => fail .CoreValidation { detail: "triangle draw failed" } }
+    g.end_render_pass(enc) catch { _ => fail .CoreValidation { detail: "triangle end_render_pass failed" } }
+    g.encoder_copy_texture_to_buffer(
+        enc,
+        wgpu_core.TexelCopyTextureInfo {
+            texture: rt_tex,
+            mip_level: 0u32,
+            origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+            aspect: .All,
+        },
+        wgpu_core.TexelCopyBufferInfo {
+            buffer: rb_buf,
+            layout: wgpu_core.TexelCopyBufferLayout {
+                offset: 0u64,
+                bytes_per_row: .Some(bpr),
+                rows_per_image: .Some(h),
+            },
+        },
+        wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+    ) catch { _ => fail .CoreValidation { detail: "triangle copy_texture_to_buffer failed" } }
+    let cb = g.finish_encoder(enc) catch { _ => fail .CoreValidation { detail: "triangle finish_encoder failed" } }
+    g.queue_submit([cb]) catch { _ => fail .CoreValidation { detail: "triangle queue_submit failed" } }
+    let tape = g.drain_hal_tape()
+    tape.len()
+}
+
+pub fn run_live_wgsl_triangle_on_device(
+    dev: wgpu_hal_metal.Device,
+    queue: wgpu_hal_metal.Queue,
+    timing_runs: u64,
+) -> TriangleE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let w: u32 = 256u32
+    let h: u32 = 256u32
+    let bpr: u64 = w.to_u64() * 4u64
+    let total_bytes: u64 = bpr * h.to_u64()
+    let wgsl = wgsl_triangle_source()
+
+    // 1. Parse WGSL -> Validate IR
+    let (module, _) = parse_and_validate_wgsl(wgsl) catch { e => fail .Pipeline { err: e } }
+
+    // 2. Compile to Metal 3.1 MSL
+    let msl_opts = default_metal31_msl_options(module)
+    let msl_out = naga_msl.write_string(module, msl_opts, naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let msl_src = finalize_msl_for_metal31(msl_out.source)
+    let vs_entry = msl_entry_point_name(msl_out.info, 0, "vs_main")
+    let fs_entry = msl_entry_point_name(msl_out.info, 1, "fs_main")
+    let msl_bytes = msl_src.len()
+
+    // 3. Validate WebGPU render pass, texture, pipeline & copy through wgpu_core
+    let core_hal_ops = validate_triangle_with_wgpu_core(move module, w, h)?
+
+    // 4. Compile MSL on live Apple Silicon Metal device & build render PSO
+    let shader = wgpu_hal_metal.create_shader_module_msl(dev, msl_src) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let pso = wgpu_hal_metal.create_render_pipeline(
+        dev,
+        wgpu_hal_metal.RenderPipelineDescriptor {
+            vertex_module: shader,
+            vertex_entry: vs_entry,
+            fragment_module: .Some(shader),
+            fragment_entry: fs_entry,
+            color_targets: [wgpu_hal_metal.ColorTargetState {
+                format: .Rgba8Unorm,
+                blend: .None,
+                write_mask: wgpu_hal_metal.COLOR_WRITES_ALL,
+            }],
+            depth_format: .None,
+            stencil_format: .None,
+            sample_count: 1u32,
+            alpha_to_coverage_enabled: false,
+            topology: .TriangleList,
+            vertex_attributes: [],
+            vertex_layouts: [],
+        },
+    ) catch {
+        e => {
+            wgpu_hal_metal.destroy_shader_module(shader)
+            fail .Metal { detail: format_metal_error(e) }
+        }
+    }
+
+    let rt_tex = wgpu_hal_metal.create_texture(
+        dev,
+        wgpu_hal_metal.TextureDescriptor {
+            label: "tri_rt",
+            size: wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+            mip_level_count: 1u32,
+            sample_count: 1u32,
+            dimension: .D2,
+            format: .Rgba8Unorm,
+            usage: wgpu_types_core.TextureUsages {
+                bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC,
+            },
+            cpu_accessible: false,
+            transient: false,
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let fb_rb = wgpu_hal_metal.create_buffer_with_options(
+        dev,
+        total_bytes,
+        wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED,
+        wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        "tri_rb",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    // 5. Render triangle + blit copy to readback buffer
+    let cb = wgpu_hal_metal.create_command_buffer(queue) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let rp = wgpu_hal_metal.begin_render_pass(
+        cb,
+        wgpu_hal_metal.RenderPassDescriptor {
+            color_attachments: [wgpu_hal_metal.ColorAttachment {
+                view: rt_tex.handle,
+                resolve_target: 0u64,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            }],
+            depth_attachment: .None,
+            stencil_attachment: .None,
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.render_set_pipeline(rp, pso)
+    wgpu_hal_metal.render_draw(rp, pso.primitive_type, 0u64, 3u64, 1u64, 0u64)
+    wgpu_hal_metal.end_render_pass(rp)
+
+    let bp = wgpu_hal_metal.begin_blit_pass(cb) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    wgpu_hal_metal.blit_copy_texture_to_buffer(
+        bp,
+        rt_tex,
+        0u32,
+        0u32,
+        wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+        wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        fb_rb,
+        0u64,
+        bpr,
+        total_bytes,
+        .All,
+    )
+    wgpu_hal_metal.end_blit_pass(bp)
+    wgpu_hal_metal.command_buffer_commit(cb)
+    let _ = wgpu_hal_metal.command_buffer_wait_completed(cb) catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    wgpu_hal_metal.destroy_command_buffer(cb)
+
+    let px = make_zero_u8_vec(total_bytes)
+    let read_bytes = wgpu_hal_metal.buffer_read_bytes(fb_rb, 0u64, mut px)
+    if read_bytes != total_bytes {
+        fail .Verification { detail: "triangle readback byte count mismatch" }
+    }
+    let corner_r = px[0]
+    let corner_g = px[1]
+    let corner_b = px[2]
+    let corner_a = px[3]
+    let ci: u64 = (h.to_u64() / 2u64) * bpr + (w.to_u64() / 2u64) * 4u64
+    let center_r = px[ci]
+    let center_g = px[ci + 1]
+    let center_b = px[ci + 2]
+    let center_a = px[ci + 3]
+    let hash = fnv1a64(px)
+    let hash_hex = hex_u64_prefixed(hash)
+    let verified = corner_r == 0u8 && corner_g == 0u8 && corner_b == 0u8 && corner_a == 255u8 && center_a == 255u8 && center_r > 80u8
+
+    // 6. Timed benchmark runs
+    let runs = if timing_runs > 0 { timing_runs } else { 1u64 }
+    let times_ms: Vec<f64> = Vec.with_capacity<f64>(runs)
+    for _ in 0..runs {
+        let t0 = wgpu_hal_metal.MetalHost.now_ns()
+        let tcb = wgpu_hal_metal.create_command_buffer(queue) catch {
+            e => fail .Metal { detail: format_metal_error(e) }
+        }
+        let trp = wgpu_hal_metal.begin_render_pass(
+            tcb,
+            wgpu_hal_metal.RenderPassDescriptor {
+                color_attachments: [wgpu_hal_metal.ColorAttachment {
+                    view: rt_tex.handle,
+                    resolve_target: 0u64,
+                    load_op: .Clear,
+                    store_op: .Store,
+                    clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                }],
+                depth_attachment: .None,
+                stencil_attachment: .None,
+            },
+        ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+        wgpu_hal_metal.render_set_pipeline(trp, pso)
+        wgpu_hal_metal.render_draw(trp, pso.primitive_type, 0u64, 3u64, 1u64, 0u64)
+        wgpu_hal_metal.end_render_pass(trp)
+        wgpu_hal_metal.command_buffer_commit(tcb)
+        let _ = wgpu_hal_metal.command_buffer_wait_completed(tcb) catch {
+            e => fail .Metal { detail: format_metal_error(e) }
+        }
+        let t1 = wgpu_hal_metal.MetalHost.now_ns()
+        wgpu_hal_metal.destroy_command_buffer(tcb)
+        let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+        times_ms.push(elapsed_ns.to_f64() / 1000000.0)
+    }
+    sort_f64_insertion(mut times_ms)
+    let median_ms = times_ms[times_ms.len() / 2]
+    let fps = 1000.0 / median_ms
+
+    wgpu_hal_metal.destroy_buffer(fb_rb)
+    wgpu_hal_metal.destroy_texture(rt_tex)
+    wgpu_hal_metal.destroy_render_pipeline(pso)
+    wgpu_hal_metal.destroy_shader_module(shader)
+
+    TriangleE2EResult {
+        width: w,
+        height: h,
+        verified,
+        center_r,
+        center_g,
+        center_b,
+        center_a,
+        corner_r,
+        corner_g,
+        corner_b,
+        corner_a,
+        fnv1a_hash: hash,
+        fnv1a_hex: hash_hex,
+        median_ms,
+        fps,
+        msl_bytes,
+        core_hal_ops,
+    }
+}
+
+pub fn run_live_wgsl_triangle_256(timing_runs: u64) -> TriangleE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let opened = wgpu_hal_metal.open_default_device() catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let res = try run_live_wgsl_triangle_on_device(opened.device, opened.queue, timing_runs)
+    wgpu_hal_metal.destroy_queue(opened.queue)
+    wgpu_hal_metal.destroy_device(opened.device)
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+/// Combined live Metal differential runner (SAXPY 1M + Triangle 256x256) sharing one Metal device.
+pub fn run_live_metal_diff(
+    compute_runs: u64,
+    render_runs: u64,
+) -> LiveMetalDiffResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let opened = wgpu_hal_metal.open_default_device() catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let adapter_name = opened.device.info.name.clone()
+    let saxpy_res = try run_live_wgsl_saxpy_on_device(opened.device, opened.queue, compute_runs)
+    let tri_res = try run_live_wgsl_triangle_on_device(opened.device, opened.queue, render_runs)
+    wgpu_hal_metal.destroy_queue(opened.queue)
+    wgpu_hal_metal.destroy_device(opened.device)
+
+    let saxpy = match saxpy_res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+    let triangle = match tri_res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+    LiveMetalDiffResult { adapter_name, saxpy, triangle }
+}
+
+// ============================================================================
+// Workload 3: Live WGSL Storage-Buffer Chain + Workgroup Parallel Reduction
+// ============================================================================
+
+pub fn run_live_wgsl_compute_chain_and_reduction() -> ComputeChainE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let opened = wgpu_hal_metal.open_default_device() catch {
+        e => fail .Metal { detail: format_metal_error(e) }
+    }
+    let dev = opened.device
+    let queue = opened.queue
+
+    // --- Part A: Two-stage storage-buffer chain (WGSL stage_a -> mid -> WGSL stage_b -> dst) ---
+    let chain_n: u64 = 65536u64
+    let chain_bytes: u64 = chain_n * 4u64
+    let scale: f32 = 3.0f32
+    let bias: f32 = 1.5f32
+
+    let (mod_a, _) = parse_and_validate_wgsl(wgsl_vector_stage_a_source()) catch { e => fail .Pipeline { err: e } }
+    let msl_a = naga_msl.write_string(mod_a, default_metal31_msl_options(mod_a), naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let entry_a = msl_entry_point_name(msl_a.info, 0, "stage_a")
+
+    let (mod_b, _) = parse_and_validate_wgsl(wgsl_vector_stage_b_source()) catch { e => fail .Pipeline { err: e } }
+    let msl_b = naga_msl.write_string(mod_b, default_metal31_msl_options(mod_b), naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let entry_b = msl_entry_point_name(msl_b.info, 0, "stage_b")
+
+    // Validate chained storage buffer barriers via wgpu_core (Stage A writes mid -> Stage B reads mid!)
+    let g = wgpu_core.Global.new()
+    let c_p = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "chain_p",
+        size: 16u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_UNIFORM | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "chain_p failed" } }
+    let c_src = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "chain_src",
+        size: chain_bytes,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "chain_src failed" } }
+    let c_mid = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "chain_mid",
+        size: chain_bytes,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "chain_mid failed" } }
+    let c_dst = g.create_buffer(wgpu_core.BufferDescriptor {
+        label: "chain_dst",
+        size: chain_bytes,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_COPY_SRC },
+        mapped_at_creation: false,
+    }) catch { _ => fail .CoreValidation { detail: "chain_dst failed" } }
+    let c_vis = wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE }
+    let c_bgl = g.create_bind_group_layout(wgpu_core.BindGroupLayoutDescriptor {
+        label: "chain_bgl",
+        entries: [
+            wgpu_core.BindGroupLayoutEntry { binding: 0u32, visibility: c_vis, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: 16u64 } },
+            wgpu_core.BindGroupLayoutEntry { binding: 1u32, visibility: c_vis, ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: 4u64 } },
+            wgpu_core.BindGroupLayoutEntry { binding: 2u32, visibility: c_vis, ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 4u64 } },
+        ],
+    }) catch { _ => fail .CoreValidation { detail: "chain_bgl failed" } }
+    let c_bg_a = g.create_bind_group(wgpu_core.BindGroupDescriptor {
+        label: "chain_bg_a",
+        layout: c_bgl,
+        entries: [
+            wgpu_core.BindGroupEntry { binding: 0u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_p, offset: 0u64, size: 16u64 } } },
+            wgpu_core.BindGroupEntry { binding: 1u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_src, offset: 0u64, size: chain_bytes } } },
+            wgpu_core.BindGroupEntry { binding: 2u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_mid, offset: 0u64, size: chain_bytes } } },
+        ],
+    }) catch { _ => fail .CoreValidation { detail: "chain_bg_a failed" } }
+    let c_bg_b = g.create_bind_group(wgpu_core.BindGroupDescriptor {
+        label: "chain_bg_b",
+        layout: c_bgl,
+        entries: [
+            wgpu_core.BindGroupEntry { binding: 0u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_p, offset: 0u64, size: 16u64 } } },
+            wgpu_core.BindGroupEntry { binding: 1u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_mid, offset: 0u64, size: chain_bytes } } },
+            wgpu_core.BindGroupEntry { binding: 2u32, resource: .Buffer { binding: wgpu_core.BufferBinding { buffer: c_dst, offset: 0u64, size: chain_bytes } } },
+        ],
+    }) catch { _ => fail .CoreValidation { detail: "chain_bg_b failed" } }
+    let c_pl = g.create_pipeline_layout(wgpu_core.PipelineLayoutDescriptor { label: "chain_pl", bind_group_layouts: [c_bgl] }) catch {
+        _ => fail .CoreValidation { detail: "chain_pl failed" }
+    }
+    let sm_a = g.create_shader_module("stage_a", move mod_a)
+    let sm_b = g.create_shader_module("stage_b", move mod_b)
+    let pipe_a = g.create_compute_pipeline(wgpu_core.ComputePipelineDescriptor { label: "pa", layout: c_pl, module: sm_a, entry_point: "stage_a" }) catch {
+        _ => fail .CoreValidation { detail: "pipe_a failed" }
+    }
+    let pipe_b = g.create_compute_pipeline(wgpu_core.ComputePipelineDescriptor { label: "pb", layout: c_pl, module: sm_b, entry_point: "stage_b" }) catch {
+        _ => fail .CoreValidation { detail: "pipe_b failed" }
+    }
+    let enc = g.create_command_encoder("chain_enc")
+    g.begin_compute_pass(enc, wgpu_core.ComputePassDescriptor { label: "chain_pass_a" }) catch { _ => fail .CoreValidation { detail: "cp a" } }
+    g.compute_pass_set_pipeline(enc, pipe_a) catch { _ => fail .CoreValidation { detail: "sp a" } }
+    g.compute_pass_set_bind_group(enc, 0u32, c_bg_a, []) catch { _ => fail .CoreValidation { detail: "bg a" } }
+    g.compute_pass_dispatch_workgroups(enc, (chain_n / 256u64).to_u32(), 1u32, 1u32) catch { _ => fail .CoreValidation { detail: "disp a" } }
+    g.end_compute_pass(enc) catch { _ => fail .CoreValidation { detail: "end a" } }
+    g.begin_compute_pass(enc, wgpu_core.ComputePassDescriptor { label: "chain_pass_b" }) catch { _ => fail .CoreValidation { detail: "cp b" } }
+    g.compute_pass_set_pipeline(enc, pipe_b) catch { _ => fail .CoreValidation { detail: "sp b" } }
+    g.compute_pass_set_bind_group(enc, 0u32, c_bg_b, []) catch { _ => fail .CoreValidation { detail: "bg b" } }
+    g.compute_pass_dispatch_workgroups(enc, (chain_n / 256u64).to_u32(), 1u32, 1u32) catch { _ => fail .CoreValidation { detail: "disp b" } }
+    g.end_compute_pass(enc) catch { _ => fail .CoreValidation { detail: "end b" } }
+    let core_cb = g.finish_encoder(enc) catch { _ => fail .CoreValidation { detail: "finish chain" } }
+    g.queue_submit([core_cb]) catch { _ => fail .CoreValidation { detail: "submit chain" } }
+    let core_hal_ops = g.drain_hal_tape().len()
+
+    // Execute Stage A -> Stage B live on Metal
+    let sh_a = wgpu_hal_metal.create_shader_module_msl(dev, finalize_msl_for_metal31(msl_a.source)) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let sh_b = wgpu_hal_metal.create_shader_module_msl(dev, finalize_msl_for_metal31(msl_b.source)) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let pso_a = wgpu_hal_metal.create_compute_pipeline(dev, sh_a, entry_a) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let pso_b = wgpu_hal_metal.create_compute_pipeline(dev, sh_b, entry_b) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let usage = wgpu_types_core.BufferUsages {
+        bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_MAP_WRITE,
+    }
+    let bp = wgpu_hal_metal.create_buffer_with_options(dev, 16u64, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "ch_p") catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let bsrc = wgpu_hal_metal.create_buffer_with_options(dev, chain_bytes, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "ch_src") catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let bmid = wgpu_hal_metal.create_buffer_with_options(dev, chain_bytes, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "ch_mid") catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let bdst = wgpu_hal_metal.create_buffer_with_options(dev, chain_bytes, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "ch_dst") catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let host_src: Vec<f32> = Vec.with_capacity<f32>(chain_n)
+    for i in 0..chain_n {
+        host_src.push((i % 128).to_f32() * 0.125f32 - 4.0f32)
+    }
+    let _ = wgpu_hal_metal.buffer_write_u32(bp, 0u64, [chain_n.to_u32()])
+    let _ = wgpu_hal_metal.buffer_write_f32(bp, 4u64, [scale, bias])
+    let _ = wgpu_hal_metal.buffer_write_u32(bp, 12u64, [0u32])
+    let _ = wgpu_hal_metal.buffer_write_f32(bsrc, 0u64, host_src)
+
+    let cb = wgpu_hal_metal.create_command_buffer(queue) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let cp1 = wgpu_hal_metal.begin_compute_pass(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.compute_set_pipeline(cp1, pso_a)
+    wgpu_hal_metal.compute_set_buffer(cp1, bp, 0u64, 0u64)
+    wgpu_hal_metal.compute_set_buffer(cp1, bsrc, 0u64, 1u64)
+    wgpu_hal_metal.compute_set_buffer(cp1, bmid, 0u64, 2u64)
+    wgpu_hal_metal.compute_dispatch_threadgroups(cp1, chain_n / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)
+    wgpu_hal_metal.end_compute_pass(cp1)
+
+    let cp2 = wgpu_hal_metal.begin_compute_pass(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.compute_set_pipeline(cp2, pso_b)
+    wgpu_hal_metal.compute_set_buffer(cp2, bp, 0u64, 0u64)
+    wgpu_hal_metal.compute_set_buffer(cp2, bmid, 0u64, 1u64)
+    wgpu_hal_metal.compute_set_buffer(cp2, bdst, 0u64, 2u64)
+    wgpu_hal_metal.compute_dispatch_threadgroups(cp2, chain_n / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)
+    wgpu_hal_metal.end_compute_pass(cp2)
+    wgpu_hal_metal.command_buffer_commit(cb)
+    let _ = wgpu_hal_metal.command_buffer_wait_completed(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.destroy_command_buffer(cb)
+
+    let host_dst = make_zero_f32_vec(chain_n)
+    let _ = wgpu_hal_metal.buffer_read_f32(bdst, 0u64, mut host_dst)
+    let max_err: f64 = 0.0
+    for i in 0..chain_n {
+        let mid_v: f32 = host_src[i] * scale + bias
+        let exp_v: f32 = mid_v * mid_v - bias
+        let err = abs_f64(host_dst[i].to_f64() - exp_v.to_f64())
+        if err > max_err { max_err = err }
+    }
+
+    wgpu_hal_metal.destroy_buffer(bdst)
+    wgpu_hal_metal.destroy_buffer(bmid)
+    wgpu_hal_metal.destroy_buffer(bsrc)
+    wgpu_hal_metal.destroy_buffer(bp)
+    wgpu_hal_metal.destroy_compute_pipeline(pso_b)
+    wgpu_hal_metal.destroy_compute_pipeline(pso_a)
+    wgpu_hal_metal.destroy_shader_module(sh_b)
+    wgpu_hal_metal.destroy_shader_module(sh_a)
+
+    // --- Part B: Workgroup-shared memory parallel reduction (262,144 u32s matching oracle!) ---
+    let red_n: u64 = 262144u64
+    let red_wgs: u64 = red_n / 256u64
+    let (mod_r, _) = parse_and_validate_wgsl(wgsl_workgroup_reduction_source()) catch { e => fail .Pipeline { err: e } }
+    let msl_r = naga_msl.write_string(mod_r, default_metal31_msl_options(mod_r), naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let entry_r = msl_entry_point_name(msl_r.info, 0, "main_")
+
+    let sh_r = wgpu_hal_metal.create_shader_module_msl(dev, finalize_msl_for_metal31(msl_r.source)) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let pso_r = wgpu_hal_metal.create_compute_pipeline(dev, sh_r, entry_r) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let r_src = wgpu_hal_metal.create_buffer_with_options(dev, red_n * 4u64, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "red_src") catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let r_out = wgpu_hal_metal.create_buffer_with_options(dev, red_wgs * 4u64, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "red_out") catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let red_in: Vec<u32> = Vec.with_capacity<u32>(red_n)
+    let expected_sum: u64 = 0u64
+    for i in 0..red_n {
+        let v: u32 = ((i * 17u64 + 3u64) % 100u64).to_u32()
+        red_in.push(v)
+        expected_sum += v.to_u64()
+    }
+    let _ = wgpu_hal_metal.buffer_write_u32(r_src, 0u64, red_in)
+
+    let rcb = wgpu_hal_metal.create_command_buffer(queue) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let rcp = wgpu_hal_metal.begin_compute_pass(rcb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.compute_set_pipeline(rcp, pso_r)
+    wgpu_hal_metal.compute_set_buffer(rcp, r_src, 0u64, 0u64)
+    wgpu_hal_metal.compute_set_buffer(rcp, r_out, 0u64, 1u64)
+    wgpu_hal_metal.compute_set_threadgroup_memory(rcp, 1024u64, 0u64)
+    wgpu_hal_metal.compute_dispatch_threadgroups(rcp, red_wgs, 1u64, 1u64, 256u64, 1u64, 1u64)
+    wgpu_hal_metal.end_compute_pass(rcp)
+    wgpu_hal_metal.command_buffer_commit(rcb)
+    let _ = wgpu_hal_metal.command_buffer_wait_completed(rcb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.destroy_command_buffer(rcb)
+
+    let partials = make_zero_u32_vec(red_wgs)
+    let _ = wgpu_hal_metal.buffer_read_u32(r_out, 0u64, mut partials)
+    let gpu_sum: u64 = 0u64
+    for i in 0..red_wgs {
+        gpu_sum += partials[i].to_u64()
+    }
+
+    wgpu_hal_metal.destroy_buffer(r_out)
+    wgpu_hal_metal.destroy_buffer(r_src)
+    wgpu_hal_metal.destroy_compute_pipeline(pso_r)
+    wgpu_hal_metal.destroy_shader_module(sh_r)
+    wgpu_hal_metal.destroy_queue(queue)
+    wgpu_hal_metal.destroy_device(dev)
+
+    ComputeChainE2EResult {
+        chain_elements: chain_n,
+        chain_verified: max_err < 0.0001,
+        chain_max_abs_err: max_err,
+        reduction_elements: red_n,
+        reduction_expected_sum: expected_sum,
+        reduction_gpu_sum: gpu_sum,
+        reduction_verified: gpu_sum == expected_sum,
+        core_hal_ops,
+    }
+}
+
+// ============================================================================
+// Workload 4: Live WGSL Multi-Pass Render (Pass 1 Clear+Tri -> Pass 2 Load+Quad)
+// ============================================================================
+
+pub fn run_live_wgsl_multipass_render() -> MultiPassRenderE2EResult needs { wgpu_hal_metal.MetalHost } fails { MetalE2EError } {
+    let w: u32 = 128u32
+    let h: u32 = 128u32
+    let bpr: u64 = w.to_u64() * 4u64
+    let total_bytes: u64 = bpr * h.to_u64()
+
+    // Compile Pass 1 (RGB Triangle) and Pass 2 (Cyan Center Overlay Quad) from WGSL
+    let (mod_tri, _) = parse_and_validate_wgsl(wgsl_triangle_source()) catch { e => fail .Pipeline { err: e } }
+    let msl_tri = naga_msl.write_string(mod_tri, default_metal31_msl_options(mod_tri), naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let tri_vs = msl_entry_point_name(msl_tri.info, 0, "vs_main")
+    let tri_fs = msl_entry_point_name(msl_tri.info, 1, "fs_main")
+
+    let (mod_ov, _) = parse_and_validate_wgsl(wgsl_overlay_quad_source()) catch { e => fail .Pipeline { err: e } }
+    let msl_ov = naga_msl.write_string(mod_ov, default_metal31_msl_options(mod_ov), naga_msl.default_pipeline_options()) catch {
+        e => fail .Pipeline { err: .Msl { detail: format_msl_error(e) } }
+    }
+    let ov_vs = msl_entry_point_name(msl_ov.info, 0, "vs_overlay")
+    let ov_fs = msl_entry_point_name(msl_ov.info, 1, "fs_overlay")
+
+    // Validate multi-pass LoadOp.Clear -> LoadOp.Load sequence in wgpu_core
+    let g = wgpu_core.Global.new()
+    let c_tex = g.create_texture(wgpu_core.TextureDescriptor {
+        label: "mp_rt",
+        size: wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC },
+        view_formats: [],
+    }) catch { _ => fail .CoreValidation { detail: "mp_rt failed" } }
+    let c_view = g.create_texture_view(c_tex, wgpu_core.TextureViewDescriptor {
+        label: "mp_view",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    }) catch { _ => fail .CoreValidation { detail: "mp_view failed" } }
+    let c_pl = g.create_pipeline_layout(wgpu_core.PipelineLayoutDescriptor { label: "mp_pl", bind_group_layouts: [] }) catch {
+        _ => fail .CoreValidation { detail: "mp_pl failed" }
+    }
+    let sm1 = g.create_shader_module("mp_tri", move mod_tri)
+    let sm2 = g.create_shader_module("mp_ov", move mod_ov)
+    let rp1_pipe = g.create_render_pipeline(wgpu_core.RenderPipelineDescriptor {
+        label: "mp_p1",
+        layout: c_pl,
+        vertex: wgpu_core.VertexState { module: sm1, entry_point: "vs_main", buffers: [] },
+        primitive: wgpu_core.PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: wgpu_core.MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(wgpu_core.FragmentState {
+            module: sm1,
+            entry_point: "fs_main",
+            targets: [.Some(wgpu_core.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    }) catch { _ => fail .CoreValidation { detail: "mp_p1 failed" } }
+    let rp2_pipe = g.create_render_pipeline(wgpu_core.RenderPipelineDescriptor {
+        label: "mp_p2",
+        layout: c_pl,
+        vertex: wgpu_core.VertexState { module: sm2, entry_point: "vs_overlay", buffers: [] },
+        primitive: wgpu_core.PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: wgpu_core.MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(wgpu_core.FragmentState {
+            module: sm2,
+            entry_point: "fs_overlay",
+            targets: [.Some(wgpu_core.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    }) catch { _ => fail .CoreValidation { detail: "mp_p2 failed" } }
+    let enc = g.create_command_encoder("mp_enc")
+    g.begin_render_pass(enc, wgpu_core.RenderPassDescriptor {
+        label: "pass1",
+        color_attachments: [.Some(wgpu_core.RenderPassColorAttachment {
+            view: c_view,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    }) catch { _ => fail .CoreValidation { detail: "pass1 begin failed" } }
+    g.render_pass_set_pipeline(enc, rp1_pipe) catch { _ => fail .CoreValidation { detail: "pass1 sp failed" } }
+    g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32) catch { _ => fail .CoreValidation { detail: "pass1 draw failed" } }
+    g.end_render_pass(enc) catch { _ => fail .CoreValidation { detail: "pass1 end failed" } }
+    g.begin_render_pass(enc, wgpu_core.RenderPassDescriptor {
+        label: "pass2",
+        color_attachments: [.Some(wgpu_core.RenderPassColorAttachment {
+            view: c_view,
+            resolve_target: .None,
+            load_op: .Load,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    }) catch { _ => fail .CoreValidation { detail: "pass2 begin failed" } }
+    g.render_pass_set_pipeline(enc, rp2_pipe) catch { _ => fail .CoreValidation { detail: "pass2 sp failed" } }
+    g.render_pass_draw(enc, 6u32, 1u32, 0u32, 0u32) catch { _ => fail .CoreValidation { detail: "pass2 draw failed" } }
+    g.end_render_pass(enc) catch { _ => fail .CoreValidation { detail: "pass2 end failed" } }
+    let core_cb = g.finish_encoder(enc) catch { _ => fail .CoreValidation { detail: "mp finish failed" } }
+    g.queue_submit([core_cb]) catch { _ => fail .CoreValidation { detail: "mp submit failed" } }
+    let core_hal_ops = g.drain_hal_tape().len()
+
+    // Execute both passes live on Apple Silicon Metal
+    let opened = wgpu_hal_metal.open_default_device() catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let dev = opened.device
+    let queue = opened.queue
+
+    let sh_tri = wgpu_hal_metal.create_shader_module_msl(dev, finalize_msl_for_metal31(msl_tri.source)) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let sh_ov = wgpu_hal_metal.create_shader_module_msl(dev, finalize_msl_for_metal31(msl_ov.source)) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let pso_tri = wgpu_hal_metal.create_render_pipeline(
+        dev,
+        wgpu_hal_metal.RenderPipelineDescriptor {
+            vertex_module: sh_tri,
+            vertex_entry: tri_vs,
+            fragment_module: .Some(sh_tri),
+            fragment_entry: tri_fs,
+            color_targets: [wgpu_hal_metal.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: wgpu_hal_metal.COLOR_WRITES_ALL }],
+            depth_format: .None,
+            stencil_format: .None,
+            sample_count: 1u32,
+            alpha_to_coverage_enabled: false,
+            topology: .TriangleList,
+            vertex_attributes: [],
+            vertex_layouts: [],
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let pso_ov = wgpu_hal_metal.create_render_pipeline(
+        dev,
+        wgpu_hal_metal.RenderPipelineDescriptor {
+            vertex_module: sh_ov,
+            vertex_entry: ov_vs,
+            fragment_module: .Some(sh_ov),
+            fragment_entry: ov_fs,
+            color_targets: [wgpu_hal_metal.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: wgpu_hal_metal.COLOR_WRITES_ALL }],
+            depth_format: .None,
+            stencil_format: .None,
+            sample_count: 1u32,
+            alpha_to_coverage_enabled: false,
+            topology: .TriangleList,
+            vertex_attributes: [],
+            vertex_layouts: [],
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let rt = wgpu_hal_metal.create_texture(
+        dev,
+        wgpu_hal_metal.TextureDescriptor {
+            label: "mp_rt",
+            size: wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+            mip_level_count: 1u32,
+            sample_count: 1u32,
+            dimension: .D2,
+            format: .Rgba8Unorm,
+            usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC },
+            cpu_accessible: false,
+            transient: false,
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let rb1 = wgpu_hal_metal.create_buffer_with_options(
+        dev, total_bytes, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED,
+        wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST }, "mp_rb1",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    let rb2 = wgpu_hal_metal.create_buffer_with_options(
+        dev, total_bytes, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED,
+        wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST }, "mp_rb2",
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+
+    let cb = wgpu_hal_metal.create_command_buffer(queue) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    // Pass 1: Clear + draw RGB triangle
+    let rp1 = wgpu_hal_metal.begin_render_pass(
+        cb,
+        wgpu_hal_metal.RenderPassDescriptor {
+            color_attachments: [wgpu_hal_metal.ColorAttachment {
+                view: rt.handle,
+                resolve_target: 0u64,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            }],
+            depth_attachment: .None,
+            stencil_attachment: .None,
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.render_set_pipeline(rp1, pso_tri)
+    wgpu_hal_metal.render_draw(rp1, pso_tri.primitive_type, 0u64, 3u64, 1u64, 0u64)
+    wgpu_hal_metal.end_render_pass(rp1)
+
+    let bp1 = wgpu_hal_metal.begin_blit_pass(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.blit_copy_texture_to_buffer(
+        bp1, rt, 0u32, 0u32,
+        wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+        wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        rb1, 0u64, bpr, total_bytes, .All,
+    )
+    wgpu_hal_metal.end_blit_pass(bp1)
+
+    // Pass 2: Load existing triangle + draw cyan overlay quad over center
+    let rp2 = wgpu_hal_metal.begin_render_pass(
+        cb,
+        wgpu_hal_metal.RenderPassDescriptor {
+            color_attachments: [wgpu_hal_metal.ColorAttachment {
+                view: rt.handle,
+                resolve_target: 0u64,
+                load_op: .Load,
+                store_op: .Store,
+                clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            }],
+            depth_attachment: .None,
+            stencil_attachment: .None,
+        },
+    ) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.render_set_pipeline(rp2, pso_ov)
+    wgpu_hal_metal.render_draw(rp2, pso_ov.primitive_type, 0u64, 6u64, 1u64, 0u64)
+    wgpu_hal_metal.end_render_pass(rp2)
+
+    let bp2 = wgpu_hal_metal.begin_blit_pass(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.blit_copy_texture_to_buffer(
+        bp2, rt, 0u32, 0u32,
+        wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 },
+        wgpu_types_core.Extent3d { width: w, height: h, depth_or_array_layers: 1u32 },
+        rb2, 0u64, bpr, total_bytes, .All,
+    )
+    wgpu_hal_metal.end_blit_pass(bp2)
+    wgpu_hal_metal.command_buffer_commit(cb)
+    let _ = wgpu_hal_metal.command_buffer_wait_completed(cb) catch { e => fail .Metal { detail: format_metal_error(e) } }
+    wgpu_hal_metal.destroy_command_buffer(cb)
+
+    let px1 = make_zero_u8_vec(total_bytes)
+    let px2 = make_zero_u8_vec(total_bytes)
+    let _ = wgpu_hal_metal.buffer_read_bytes(rb1, 0u64, mut px1)
+    let _ = wgpu_hal_metal.buffer_read_bytes(rb2, 0u64, mut px2)
+    let h1 = fnv1a64(px1)
+    let h2 = fnv1a64(px2)
+
+    let corner_rgba: [u8; 4] = [px2[0], px2[1], px2[2], px2[3]]
+    let ci: u64 = (h.to_u64() / 2u64) * bpr + (w.to_u64() / 2u64) * 4u64
+    let center_rgba: [u8; 4] = [px2[ci], px2[ci + 1], px2[ci + 2], px2[ci + 3]]
+    // Check an outer triangle pixel (near top apex, outside the [-0.25, 0.25] overlay quad) preserved from Pass 1!
+    let apex_y: u64 = (h.to_u64() * 20u64) / 100u64
+    let apex_i: u64 = apex_y * bpr + (w.to_u64() / 2u64) * 4u64
+    let apex_preserved = px2[apex_i] > 150u8 && px2[apex_i] == px1[apex_i]
+    let center_cyan = center_rgba[0] == 0u8 && center_rgba[1] == 255u8 && center_rgba[2] == 255u8 && center_rgba[3] == 255u8
+    let corner_black = corner_rgba[0] == 0u8 && corner_rgba[1] == 0u8 && corner_rgba[2] == 0u8 && corner_rgba[3] == 255u8
+
+    wgpu_hal_metal.destroy_buffer(rb2)
+    wgpu_hal_metal.destroy_buffer(rb1)
+    wgpu_hal_metal.destroy_texture(rt)
+    wgpu_hal_metal.destroy_render_pipeline(pso_ov)
+    wgpu_hal_metal.destroy_render_pipeline(pso_tri)
+    wgpu_hal_metal.destroy_shader_module(sh_ov)
+    wgpu_hal_metal.destroy_shader_module(sh_tri)
+    wgpu_hal_metal.destroy_queue(queue)
+    wgpu_hal_metal.destroy_device(dev)
+
+    MultiPassRenderE2EResult {
+        width: w,
+        height: h,
+        pass1_hash: h1,
+        pass2_hash: h2,
+        corner_rgba,
+        center_rgba,
+        verified: h1 != h2 && corner_black && center_cyan && apex_preserved,
+        core_hal_ops,
+    }
+}

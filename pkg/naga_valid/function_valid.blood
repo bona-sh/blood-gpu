@@ -289,6 +289,33 @@ priv fn fail_fn_code(
 }
 
 @cold
+priv fn is_wgsl_builtin_atomic_fn(fun: naga_ir_core.Function) -> bool {
+    match fun.name {
+        .Some(n) => n.starts_with("wgsl_builtin_atomic") || n.starts_with("__builtin_atomic")
+        .None => false
+    }
+}
+
+@inline
+priv fn is_wgsl_builtin_tex_query(fun: naga_ir_core.Function) -> bool {
+    match fun.name {
+        .Some(n) => n.starts_with("wgsl_builtin_textureDimensions")
+            || n.starts_with("__builtin_textureDimensions")
+            || n.starts_with("wgsl_builtin_textureNum")
+            || n.starts_with("__builtin_textureNum")
+        .None => false
+    }
+}
+
+@inline
+priv fn is_wgsl_builtin_tex_store(fun: naga_ir_core.Function) -> bool {
+    match fun.name {
+        .Some(n) => n.starts_with("wgsl_builtin_textureStore") || n.starts_with("__builtin_textureStore")
+        .None => false
+    }
+}
+
+@cold
 priv fn fail_fn_arg_ptr_space(
     mut v: Validator,
     entry_point: bool,
@@ -940,12 +967,15 @@ priv fn validate_block_impl_fused(
                 if check_blocks && callee.arguments.len() != arg_len {
                     return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), arg_len.to_u32(), 0)
                 }
+                let is_tex_store = is_wgsl_builtin_tex_store(callee)
+                let is_tex_query = is_wgsl_builtin_tex_query(callee)
                 for a in 0u64..arg_len {
                     let arg_idx = args[a].index
                     let a_u64 = arg_idx.to_u64()
                     if a_u64 >= expr_len { return fail_bad_handle(mut v, "Expression", arg_idx) }
                     let ae = expr_infos[a_u64]
-                    let _ = record_expr_ref(ae, mut bs, mut overflow_uses, GU_READ)
+                    let arg_use = if a == 0u64 && is_tex_store { GU_WRITE } else if a == 0u64 && is_tex_query { GU_QUERY } else { GU_READ }
+                    let _ = record_expr_ref(ae, mut bs, mut overflow_uses, arg_use)
                     if check_blocks {
                         if !is_in_scope(v, bs, fast_scope, arg_idx) {
                             return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
@@ -1408,12 +1438,20 @@ priv fn validate_block_fast64(
                 if callee.arguments.len() != arg_len {
                     return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), arg_len.to_u32(), 0)
                 }
+                let is_tex_store = is_wgsl_builtin_tex_store(callee)
+                let is_tex_query = is_wgsl_builtin_tex_query(callee)
                 for a in 0u64..arg_len {
                     let arg_idx = args[a].index
                     let a_u64 = arg_idx.to_u64()
                     if a_u64 >= e_len { return fail_bad_handle(mut v, "Expression", arg_idx) }
                     let ae = expr_infos[a_u64]
-                    read_sh |= 1u64 << ae.ag_and_req
+                    if a == 0u64 && is_tex_store {
+                        write_sh |= 1u64 << ae.ag_and_req
+                    } else if a == 0u64 && is_tex_query {
+                        // Texture dimension/level/layer queries are GU_QUERY (allowed on write-only storage textures)
+                    } else {
+                        read_sh |= 1u64 << ae.ag_and_req
+                    }
                     if (fs.valid_mask & (1u64 << arg_idx)) == 0 {
                         return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
                     }
@@ -1632,11 +1670,13 @@ priv fn validate_function_fast64(
         if atag == PT_POINTER || atag == PT_VALUE_POINTER {
             let sp = (ct.packed >> 20) & 7
             if sp != SP_PRIVATE && sp != SP_FUNCTION {
-                let _ = fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
-                return 0
+                if !((sp == SP_STORAGE || sp == SP_WORKGROUP) && is_wgsl_builtin_atomic_fn(fun)) {
+                    let _ = fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
+                    return 0
+                }
             }
         }
-        if (ct.flags & TF_ARGUMENT) == 0 {
+        if (ct.flags & TF_ARGUMENT) == 0 && !is_wgsl_builtin_atomic_fn(fun) {
             let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_ARG_TY, i.to_u32(), 0)
             return 0
         }
@@ -2368,12 +2408,20 @@ priv fn validate_function_fast64(
                     let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), c_arg_len.to_u32(), 0)
                     return 0
                 }
+                let is_tex_store = is_wgsl_builtin_tex_store(callee)
+                let is_tex_query = is_wgsl_builtin_tex_query(callee)
                 for a in 0u64..c_arg_len {
                     let arg_idx = c_args[a].index
                     let a_u64 = arg_idx.to_u64()
                     if a_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", arg_idx); return 0 }
                     let ae = expr_slice[a_u64]
-                    read_mask_sh |= 1u64 << ae.ag_and_req
+                    if a == 0u64 && is_tex_store {
+                        write_mask_sh |= 1u64 << ae.ag_and_req
+                    } else if a == 0u64 && is_tex_query {
+                        // Texture dimension/level/layer queries are GU_QUERY (allowed on write-only storage textures)
+                    } else {
+                        read_mask_sh |= 1u64 << ae.ag_and_req
+                    }
                     if (valid_mask & (1u64 << arg_idx)) == 0 {
                         let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
                         return 0
@@ -2613,10 +2661,12 @@ priv fn validate_function_general(
         if atag == PT_POINTER || atag == PT_VALUE_POINTER {
             let sp = (ct.packed >> 20) & 7
             if sp != SP_PRIVATE && sp != SP_FUNCTION {
-                return fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
+                if !((sp == SP_STORAGE || sp == SP_WORKGROUP) && is_wgsl_builtin_atomic_fn(fun)) {
+                    return fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
+                }
             }
         }
-        if (ct.flags & TF_ARGUMENT) == 0 {
+        if (ct.flags & TF_ARGUMENT) == 0 && !is_wgsl_builtin_atomic_fn(fun) {
             return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_ARG_TY, i.to_u32(), 0)
         }
         if !entry_point && arg.binding is .Some(_) {

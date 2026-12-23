@@ -1,0 +1,440 @@
+/// CLI entry point (`blood_gpu.main`) for live Apple Metal differential verification,
+/// NDJSON Naga shader differential verification, and Naga compiler benchmarking.
+namespace blood_gpu
+
+// ============================================================================
+// JSON Serialization Helpers
+// ============================================================================
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let hex: str = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            out.push_str("\\\"")
+        } else if ch == 92u8 {
+            out.push_str("\\\\")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch == 9u8 {
+            out.push_str("\\t")
+        } else if ch < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((ch >> 4).to_u64() & 0xFu64))
+            out.push_byte(hex.byte(ch.to_u64() & 0xFu64))
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Format a finite non-negative or signed `f64` cleanly for JSON with `decimals` fractional digits.
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, val: f64, decimals: u64) {
+    if val != val {
+        out.push_str("0.0")
+        return
+    }
+    let v = val
+    if v < 0.0 {
+        out.push_byte(45u8)
+        v = 0.0 - v
+    }
+    let scale: u64 = 1u64
+    let d: u64 = 0u64
+    while d < decimals {
+        scale = scale * 10u64
+        d += 1u64
+    }
+    let scaled: u64 = (v * scale.to_f64() + 0.5).to_u64()
+    let int_part: u64 = scaled / scale
+    let frac_part: u64 = scaled % scale
+    out.push_u64(int_part)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div: u64 = scale / 10u64
+        while div > 0u64 {
+            let digit: u8 = ((frac_part / div) % 10u64).to_u8()
+            out.push_byte(48u8 + digit)
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn push_f64_err(mut out: std.bytes.Bytes, val: f64) {
+    if val == 0.0 {
+        out.push_str("0.0")
+    } else {
+        push_f64_fixed(mut out, val, 6u64)
+    }
+}
+
+// ============================================================================
+// Realistic Multi-Shader WGSL Benchmark Corpus
+// ============================================================================
+
+pub fn naga_bench_corpus() -> Vec<str> {
+    [
+        wgsl_saxpy_source(),
+        wgsl_triangle_source(),
+        """
+struct Camera { view_proj: mat4x4<f32>, eye_pos: vec4<f32>, };
+@group(0) @binding(0) var<uniform> cam: Camera;
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world_pos: vec3<f32>, @location(1) normal: vec3<f32>, };
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>) -> VsOut {
+    var out: VsOut;
+    out.clip = cam.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    out.normal = normalize(nrm);
+    return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let l = normalize(vec3<f32>(0.4, 0.8, 0.4));
+    let v = normalize(cam.eye_pos.xyz - in.world_pos);
+    let h = normalize(l + v);
+    let n = normalize(in.normal);
+    let ndotl = max(dot(n, l), 0.0);
+    let spec = pow(max(dot(n, h), 0.0), 32.0);
+    return vec4<f32>(vec3<f32>(0.1, 0.12, 0.15) + vec3<f32>(0.8, 0.6, 0.4) * ndotl + vec3<f32>(0.3) * spec, 1.0);
+}
+""",
+        wgsl_workgroup_reduction_source(),
+        wgsl_vector_stage_a_source(),
+        wgsl_vector_stage_b_source(),
+        wgsl_overlay_quad_source(),
+        """
+struct Instance { offset: vec4<f32>, color: vec4<f32>, };
+@group(0) @binding(0) var<storage, read> instances: array<Instance>;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32>, };
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
+    var q = array<vec2<f32>, 6>(
+        vec2<f32>(-0.07, -0.07), vec2<f32>(0.07, -0.07), vec2<f32>(0.07, 0.07),
+        vec2<f32>(-0.07, -0.07), vec2<f32>(0.07, 0.07), vec2<f32>(-0.07, 0.07),
+    );
+    let inst = instances[iid];
+    return VsOut(vec4<f32>(q[vid] + inst.offset.xy, inst.offset.z, 1.0), inst.color);
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> { return in.color; }
+""",
+    ]
+}
+
+// ============================================================================
+// Mode 1: `--live-metal-diff`
+// ============================================================================
+
+pub fn format_live_metal_diff_json(res: LiveMetalDiffResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let all_ok = res.saxpy.verified && res.triangle.verified
+    out.push_str("{\"ok\":")
+    push_bool(mut out, all_ok)
+    out.push_str(",\"adapter\":")
+    push_json_escaped(mut out, res.adapter_name)
+    out.push_str(",\"saxpy\":{\"n\":")
+    out.push_u64(res.saxpy.n)
+    out.push_str(",\"verified\":")
+    push_bool(mut out, res.saxpy.verified)
+    out.push_str(",\"max_abs_err\":")
+    push_f64_err(mut out, res.saxpy.max_abs_err)
+    out.push_str(",\"median_ms\":")
+    push_f64_fixed(mut out, res.saxpy.median_ms, 4u64)
+    out.push_str(",\"gb_s\":")
+    push_f64_fixed(mut out, res.saxpy.gb_s, 2u64)
+    out.push_str("},\"triangle\":{\"width\":")
+    out.push_u64(res.triangle.width.to_u64())
+    out.push_str(",\"height\":")
+    out.push_u64(res.triangle.height.to_u64())
+    out.push_str(",\"verified\":")
+    push_bool(mut out, res.triangle.verified)
+    out.push_str(",\"center\":[")
+    out.push_u64(res.triangle.center_r.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.center_g.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.center_b.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.center_a.to_u64())
+    out.push_str("],\"corner\":[")
+    out.push_u64(res.triangle.corner_r.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.corner_g.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.corner_b.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(res.triangle.corner_a.to_u64())
+    out.push_str("],\"fnv1a\":")
+    push_json_escaped(mut out, res.triangle.fnv1a_hex)
+    out.push_str(",\"median_ms\":")
+    push_f64_fixed(mut out, res.triangle.median_ms, 4u64)
+    out.push_str(",\"fps\":")
+    push_f64_fixed(mut out, res.triangle.fps, 1u64)
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"utf8\"}" }
+}
+
+priv fn cmd_live_metal_diff() -> str needs { wgpu_hal_metal.MetalHost } {
+    let res = try run_live_metal_diff(11u64, 15u64)
+    match res {
+        .Ok(r) => format_live_metal_diff_json(r)
+        .Err(e) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"ok\":false,\"error\":")
+            push_json_escaped(mut out, metal_e2e_error_message(e))
+            out.push_str("}")
+            out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"metal_e2e\"}" }
+        }
+    }
+}
+
+// ============================================================================
+// Mode 2: `--wgsl-ndjson`
+// ============================================================================
+
+pub fn handle_wgsl_ndjson_line(mut sc: ShaderCompiler, line: str) -> str {
+    let raw_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw_bytes)
+    let id = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => "unknown" }
+    let wgsl_opt: Option<str> = try { .Some(c.field("wgsl")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let .Some(wgsl) = wgsl_opt else {
+        out.push_str("{\"id\":")
+        push_json_escaped(mut out, id)
+        out.push_str(",\"ok\":false,\"msl_bytes\":0,\"spv_words\":0,\"hlsl_bytes\":0,\"glsl_bytes\":0,\"msl\":\"\",\"error\":\"missing or invalid wgsl field\"}")
+        return out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"json\"}" }
+    }
+
+    let r = try sc.compile_all_into(wgsl, true)
+    match r {
+        .Ok(sz) => {
+            let msl_src = sc.msl_str()
+            out.push_str("{\"id\":")
+            push_json_escaped(mut out, id)
+            out.push_str(",\"ok\":true,\"msl_bytes\":")
+            out.push_u64(sz.msl_bytes)
+            out.push_str(",\"spv_words\":")
+            out.push_u64(sz.spv_words)
+            out.push_str(",\"hlsl_bytes\":")
+            out.push_u64(sz.hlsl_bytes)
+            out.push_str(",\"glsl_bytes\":")
+            out.push_u64(sz.glsl_bytes)
+            out.push_str(",\"msl\":")
+            push_json_escaped(mut out, msl_src)
+            out.push_str(",\"error\":\"\"}")
+        }
+        .Err(e) => {
+            out.push_str("{\"id\":")
+            push_json_escaped(mut out, id)
+            out.push_str(",\"ok\":false,\"msl_bytes\":0,\"spv_words\":0,\"hlsl_bytes\":0,\"glsl_bytes\":0,\"msl\":\"\",\"error\":")
+            push_json_escaped(mut out, pipeline_error_message(e))
+            out.push_str("}")
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
+}
+
+pub fn run_wgsl_ndjson(input: str) -> str {
+    let sc = ShaderCompiler.new()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    for line in input.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push_str(handle_wgsl_ndjson_line(mut sc, trimmed))
+            out.push_byte(10u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}\n" }
+}
+
+// ============================================================================
+// Mode 3: `--bench-naga`
+// ============================================================================
+
+pub struct NagaBenchSummary {
+    pub corpus_shaders: u64
+    pub iterations_per_shader: u64
+    pub total_compiles: u64
+    pub total_input_bytes: u64
+    pub parse_validate_us_per_shader: f64
+    pub parse_validate_mb_per_sec: f64
+    pub wgsl_to_msl_us_per_shader: f64
+    pub wgsl_to_msl_mb_per_sec: f64
+    pub full_4backend_us_per_shader: f64
+    pub full_4backend_mb_per_sec: f64
+}
+
+pub fn run_naga_corpus_benchmark(iters_per_shader: u64) -> NagaBenchSummary {
+    let corpus = naga_bench_corpus()
+    let sc = ShaderCompiler.new_fast_bench()
+    let iters = if iters_per_shader > 0u64 { iters_per_shader } else { 1u64 }
+
+    let single_pass_bytes: u64 = 0u64
+    let warmup_acc: u64 = 0u64
+    for s in corpus {
+        single_pass_bytes += s.len()
+        // Warmup all scratch arenas
+        if (try sc.compile_all_into(s, false)) is .Ok(sz) {
+            warmup_acc = warmup_acc.wrapping_add(sz.msl_bytes)
+        }
+    }
+    let _ = warmup_acc.black_box()
+    let total_compiles = corpus.len() * iters
+    let total_input_bytes = single_pass_bytes * iters
+
+    // 1. Parse + Validate throughput
+    let acc_pv: u64 = 0u64
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        for s in corpus {
+            let r = try sc.parse_and_validate(s)
+            if r is .Ok(m) {
+                acc_pv = acc_pv.wrapping_add(m.types.len() + m.entry_points.len())
+            }
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = acc_pv.black_box()
+    let pv_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+
+    // 2. WGSL -> Validate -> MSL throughput
+    let acc_msl: u64 = 0u64
+    let tm0 = std.perf.now_ns()
+    for _ in 0..iters {
+        for s in corpus {
+            if (try sc.parse_and_validate(s)) is .Ok(m) {
+                if (try sc.compile_msl_into(m)) is .Ok(sz) {
+                    acc_msl = acc_msl.wrapping_add(sz)
+                }
+            }
+        }
+    }
+    let tm1 = std.perf.now_ns()
+    let _ = acc_msl.black_box()
+    let msl_ns = if tm1 > tm0 { tm1 - tm0 } else { 1u64 }
+
+    // 3. Full 4-backend (WGSL -> Validate -> MSL + SPV + HLSL + GLSL) throughput
+    let acc_full: u64 = 0u64
+    let t2 = std.perf.now_ns()
+    for _ in 0..iters {
+        for s in corpus {
+            let r = try sc.compile_all_into(s, false)
+            if r is .Ok(sz) {
+                acc_full = acc_full.wrapping_add(sz.msl_bytes + sz.spv_words + sz.hlsl_bytes + sz.glsl_bytes)
+            }
+        }
+    }
+    let t3 = std.perf.now_ns()
+    let _ = acc_full.black_box()
+    let full_ns = if t3 > t2 { t3 - t2 } else { 1u64 }
+
+    let pv_us = (pv_ns.to_f64() / total_compiles.to_f64()) / 1000.0
+    let pv_mbs = (total_input_bytes.to_f64() * 1000.0) / pv_ns.to_f64()
+    let msl_us = (msl_ns.to_f64() / total_compiles.to_f64()) / 1000.0
+    let msl_mbs = (total_input_bytes.to_f64() * 1000.0) / msl_ns.to_f64()
+    let full_us = (full_ns.to_f64() / total_compiles.to_f64()) / 1000.0
+    let full_mbs = (total_input_bytes.to_f64() * 1000.0) / full_ns.to_f64()
+
+    NagaBenchSummary {
+        corpus_shaders: corpus.len(),
+        iterations_per_shader: iters,
+        total_compiles,
+        total_input_bytes,
+        parse_validate_us_per_shader: pv_us,
+        parse_validate_mb_per_sec: pv_mbs,
+        wgsl_to_msl_us_per_shader: msl_us,
+        wgsl_to_msl_mb_per_sec: msl_mbs,
+        full_4backend_us_per_shader: full_us,
+        full_4backend_mb_per_sec: full_mbs,
+    }
+}
+
+pub fn format_bench_naga_json(b: NagaBenchSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"corpus_shaders\":")
+    out.push_u64(b.corpus_shaders)
+    out.push_str(",\"iterations_per_shader\":")
+    out.push_u64(b.iterations_per_shader)
+    out.push_str(",\"total_compiles\":")
+    out.push_u64(b.total_compiles)
+    out.push_str(",\"total_input_bytes\":")
+    out.push_u64(b.total_input_bytes)
+    out.push_str(",\"parse_validate_us_per_shader\":")
+    push_f64_fixed(mut out, b.parse_validate_us_per_shader, 3u64)
+    out.push_str(",\"parse_validate_mb_per_sec\":")
+    push_f64_fixed(mut out, b.parse_validate_mb_per_sec, 2u64)
+    out.push_str(",\"wgsl_to_msl_us_per_shader\":")
+    push_f64_fixed(mut out, b.wgsl_to_msl_us_per_shader, 3u64)
+    out.push_str(",\"wgsl_to_msl_mb_per_sec\":")
+    push_f64_fixed(mut out, b.wgsl_to_msl_mb_per_sec, 2u64)
+    out.push_str(",\"full_4backend_us_per_shader\":")
+    push_f64_fixed(mut out, b.full_4backend_us_per_shader, 3u64)
+    out.push_str(",\"full_4backend_mb_per_sec\":")
+    push_f64_fixed(mut out, b.full_4backend_mb_per_sec, 2u64)
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"utf8\"}" }
+}
+
+// ============================================================================
+// Main Entry Point (`blood_gpu.main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, wgpu_hal_metal.MetalHost } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            let msg = "{\"ok\":true,\"usage\":\"blood_gpu_cli [--live-metal-diff | --wgsl-ndjson | --bench-naga]\",\"version\":\"${version()}\"}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "--live-metal-diff" {
+            let line = cmd_live_metal_diff()
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if cmd == "--wgsl-ndjson" {
+            let buf = std.bytes.Bytes.new()
+            let read_ok = try {
+                while std.sys.Stdio.read_in(mut buf)? > 0 {}
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !read_ok { return 1 }
+            let text_opt: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+            let .Some(text) = text_opt else { return 2 }
+            let resp = run_wgsl_ndjson(text)
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(resp))? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if cmd == "--bench-naga" {
+            let iters: u64 = 200u64
+            if args.len() > 1 {
+                iters = try { std.num.parse_u64(args[1])? } catch {
+                    std.Malformed { .. } => 200u64
+                    std.Overflow { .. } => 200u64
+                }
+            }
+            let summary = run_naga_corpus_benchmark(iters)
+            let line = format_bench_naga_json(summary)
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let err_out = std.bytes.Bytes.new()
+        err_out.push_str("{\"ok\":false,\"error\":")
+        push_json_escaped(mut err_out, "unknown argument: ${cmd}")
+        err_out.push_str("}\n")
+        let _ = try { std.sys.Stdio.write_out(err_out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+        2
+    }
+}

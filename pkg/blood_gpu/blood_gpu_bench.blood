@@ -1,0 +1,264 @@
+/// Release `-O3` benchmarks (`blood bench pkg/blood_gpu`) for unified end-to-end
+/// WGSL -> Naga (MSL / SPIR-V / HLSL / GLSL) compilation and live Apple Silicon Metal execution.
+namespace blood_gpu
+
+pub fn bench_wgsl_parse_validate_saxpy(mut b: std.perf.Bencher) -> u64 {
+    let src = wgsl_saxpy_source()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    if (try sc.parse_and_validate(src)) is .Ok(m0) {
+        acc = acc.wrapping_add(m0.types.len())
+    }
+    while b.step() {
+        if (try sc.parse_and_validate(src)) is .Ok(m) {
+            acc = acc.wrapping_add(m.types.len() + m.entry_points.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_wgsl_to_msl_saxpy(mut b: std.perf.Bencher) -> u64 {
+    let src = wgsl_saxpy_source()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    if (try sc.parse_and_validate(src)) is .Ok(m0) {
+        if (try sc.compile_msl_into(m0)) is .Ok(w0) {
+            acc = acc.wrapping_add(w0)
+        }
+    }
+    while b.step() {
+        if (try sc.parse_and_validate(src)) is .Ok(m) {
+            if (try sc.compile_msl_into(m)) is .Ok(sz) {
+                acc = acc.wrapping_add(sz)
+            }
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_wgsl_to_msl_triangle(mut b: std.perf.Bencher) -> u64 {
+    let src = wgsl_triangle_source()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    if (try sc.parse_and_validate(src)) is .Ok(m0) {
+        if (try sc.compile_msl_into(m0)) is .Ok(w0) {
+            acc = acc.wrapping_add(w0)
+        }
+    }
+    while b.step() {
+        if (try sc.parse_and_validate(src)) is .Ok(m) {
+            if (try sc.compile_msl_into(m)) is .Ok(sz) {
+                acc = acc.wrapping_add(sz)
+            }
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_wgsl_all_4_backends_saxpy(mut b: std.perf.Bencher) -> u64 {
+    let src = wgsl_saxpy_source()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    if (try sc.compile_all_into(src, false)) is .Ok(w0) {
+        acc = acc.wrapping_add(w0.msl_bytes)
+    }
+    while b.step() {
+        if (try sc.compile_all_into(src, false)) is .Ok(sz) {
+            acc = acc.wrapping_add(sz.msl_bytes + sz.spv_words + sz.hlsl_bytes + sz.glsl_bytes)
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_wgsl_all_4_backends_triangle(mut b: std.perf.Bencher) -> u64 {
+    let src = wgsl_triangle_source()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    if (try sc.compile_all_into(src, false)) is .Ok(w0) {
+        acc = acc.wrapping_add(w0.msl_bytes)
+    }
+    while b.step() {
+        if (try sc.compile_all_into(src, false)) is .Ok(sz) {
+            acc = acc.wrapping_add(sz.msl_bytes + sz.spv_words + sz.hlsl_bytes + sz.glsl_bytes)
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_wgsl_all_4_backends_corpus_8(mut b: std.perf.Bencher) -> u64 {
+    let corpus = naga_bench_corpus()
+    let sc = ShaderCompiler.new_fast_bench()
+    let acc: u64 = 0u64
+    for s in corpus {
+        if (try sc.compile_all_into(s, false)) is .Ok(w0) {
+            acc = acc.wrapping_add(w0.msl_bytes)
+        }
+    }
+    while b.step() {
+        for s in corpus {
+            if (try sc.compile_all_into(s, false)) is .Ok(sz) {
+                acc = acc.wrapping_add(sz.msl_bytes + sz.spv_words + sz.hlsl_bytes + sz.glsl_bytes)
+            }
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_live_metal_wgsl_saxpy_1m_dispatch(mut b: std.perf.Bencher) -> u64 needs { wgpu_hal_metal.MetalHost } {
+    let opened = try wgpu_hal_metal.open_default_device()
+    let .Ok(op) = opened else { return 0u64 }
+    let dev = op.device
+    let queue = op.queue
+    let n: u64 = 1048576u64
+    let byte_len: u64 = n * 4u64
+    let msl_res = try compile_wgsl_to_msl(wgsl_saxpy_source())
+    let .Ok(msl_out) = msl_res else {
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let entry = msl_entry_point_name(msl_out.info, 0, "main_")
+    let sh_res = try wgpu_hal_metal.create_shader_module_msl(dev, msl_out.source)
+    let .Ok(sh) = sh_res else {
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let pso_res = try wgpu_hal_metal.create_compute_pipeline(dev, sh, entry)
+    let .Ok(pso) = pso_res else {
+        wgpu_hal_metal.destroy_shader_module(sh)
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let usage = wgpu_types_core.BufferUsages {
+        bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_MAP_WRITE,
+    }
+    let bp = try wgpu_hal_metal.create_buffer_with_options(dev, 16u64, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "b_p")
+    let bx = try wgpu_hal_metal.create_buffer_with_options(dev, byte_len, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "b_x")
+    let by = try wgpu_hal_metal.create_buffer_with_options(dev, byte_len, wgpu_hal_metal.MTL_RESOURCE_STORAGE_MODE_SHARED, usage, "b_y")
+    let acc: u64 = 0u64
+    if bp is .Ok(buf_p) && bx is .Ok(buf_x) && by is .Ok(buf_y) {
+        let _ = wgpu_hal_metal.buffer_write_f32(buf_p, 0u64, [2.5f32])
+        let _ = wgpu_hal_metal.buffer_write_u32(buf_p, 4u64, [n.to_u32(), 0u32, 0u32])
+        while b.step() {
+            if (try wgpu_hal_metal.create_command_buffer(queue)) is .Ok(cb) {
+                if (try wgpu_hal_metal.begin_compute_pass(cb)) is .Ok(cp) {
+                    wgpu_hal_metal.compute_set_pipeline(cp, pso)
+                    wgpu_hal_metal.compute_set_buffer(cp, buf_p, 0u64, 0u64)
+                    wgpu_hal_metal.compute_set_buffer(cp, buf_x, 0u64, 1u64)
+                    wgpu_hal_metal.compute_set_buffer(cp, buf_y, 0u64, 2u64)
+                    wgpu_hal_metal.compute_dispatch_threadgroups(cp, n / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)
+                    wgpu_hal_metal.end_compute_pass(cp)
+                }
+                wgpu_hal_metal.command_buffer_commit(cb)
+                if (try wgpu_hal_metal.command_buffer_wait_completed(cb)) is .Ok(st) {
+                    acc = acc.wrapping_add(st)
+                }
+                wgpu_hal_metal.destroy_command_buffer(cb)
+            }
+        }
+        wgpu_hal_metal.destroy_buffer(buf_y)
+        wgpu_hal_metal.destroy_buffer(buf_x)
+        wgpu_hal_metal.destroy_buffer(buf_p)
+    }
+    wgpu_hal_metal.destroy_compute_pipeline(pso)
+    wgpu_hal_metal.destroy_shader_module(sh)
+    wgpu_hal_metal.destroy_queue(queue)
+    wgpu_hal_metal.destroy_device(dev)
+    acc.black_box()
+}
+
+pub fn bench_live_metal_wgsl_triangle_256_render(mut b: std.perf.Bencher) -> u64 needs { wgpu_hal_metal.MetalHost } {
+    let opened = try wgpu_hal_metal.open_default_device()
+    let .Ok(op) = opened else { return 0u64 }
+    let dev = op.device
+    let queue = op.queue
+    let msl_res = try compile_wgsl_to_msl(wgsl_triangle_source())
+    let .Ok(msl_out) = msl_res else {
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let vs_e = msl_entry_point_name(msl_out.info, 0, "vs_main")
+    let fs_e = msl_entry_point_name(msl_out.info, 1, "fs_main")
+    let sh_res = try wgpu_hal_metal.create_shader_module_msl(dev, msl_out.source)
+    let .Ok(sh) = sh_res else {
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let pso_res = try wgpu_hal_metal.create_render_pipeline(
+        dev,
+        wgpu_hal_metal.RenderPipelineDescriptor {
+            vertex_module: sh,
+            vertex_entry: vs_e,
+            fragment_module: .Some(sh),
+            fragment_entry: fs_e,
+            color_targets: [wgpu_hal_metal.ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: wgpu_hal_metal.COLOR_WRITES_ALL }],
+            depth_format: .None,
+            stencil_format: .None,
+            sample_count: 1u32,
+            alpha_to_coverage_enabled: false,
+            topology: .TriangleList,
+            vertex_attributes: [],
+            vertex_layouts: [],
+        },
+    )
+    let .Ok(pso) = pso_res else {
+        wgpu_hal_metal.destroy_shader_module(sh)
+        wgpu_hal_metal.destroy_queue(queue)
+        wgpu_hal_metal.destroy_device(dev)
+        return 0u64
+    }
+    let tex_res = try wgpu_hal_metal.create_texture(
+        dev,
+        wgpu_hal_metal.TextureDescriptor {
+            label: "b_tri_rt",
+            size: wgpu_types_core.Extent3d { width: 256u32, height: 256u32, depth_or_array_layers: 1u32 },
+            mip_level_count: 1u32,
+            sample_count: 1u32,
+            dimension: .D2,
+            format: .Rgba8Unorm,
+            usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+            cpu_accessible: false,
+            transient: false,
+        },
+    )
+    let acc: u64 = 0u64
+    if tex_res is .Ok(rt) {
+        while b.step() {
+            if (try wgpu_hal_metal.create_command_buffer(queue)) is .Ok(cb) {
+                if (try wgpu_hal_metal.begin_render_pass(
+                    cb,
+                    wgpu_hal_metal.RenderPassDescriptor {
+                        color_attachments: [wgpu_hal_metal.ColorAttachment {
+                            view: rt.handle,
+                            resolve_target: 0u64,
+                            load_op: .Clear,
+                            store_op: .Store,
+                            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                        }],
+                        depth_attachment: .None,
+                        stencil_attachment: .None,
+                    },
+                )) is .Ok(rp) {
+                    wgpu_hal_metal.render_set_pipeline(rp, pso)
+                    wgpu_hal_metal.render_draw(rp, pso.primitive_type, 0u64, 3u64, 1u64, 0u64)
+                    wgpu_hal_metal.end_render_pass(rp)
+                }
+                wgpu_hal_metal.command_buffer_commit(cb)
+                if (try wgpu_hal_metal.command_buffer_wait_completed(cb)) is .Ok(st) {
+                    acc = acc.wrapping_add(st)
+                }
+                wgpu_hal_metal.destroy_command_buffer(cb)
+            }
+        }
+        wgpu_hal_metal.destroy_texture(rt)
+    }
+    wgpu_hal_metal.destroy_render_pipeline(pso)
+    wgpu_hal_metal.destroy_shader_module(sh)
+    wgpu_hal_metal.destroy_queue(queue)
+    wgpu_hal_metal.destroy_device(dev)
+    acc.black_box()
+}
