@@ -1,4 +1,4 @@
-// High-Performance Objective-C ARC Metal HAL bridge for wgpu-blood (`pkg/wgpu_hal_metal`).
+// High-Performance Objective-C ARC Metal HAL bridge for blood-gpu (`pkg/wgpu_hal_metal`).
 // 100% wgpu-hal 31.0.1 Metal backend parity: lock-free direct-indexed handle reads,
 // batched command-stream executors with cached Obj-C IMPs, unretained command buffers,
 // MTLIndirectCommandBuffer, MTLArgumentEncoder, MSAA resolve, MRT, 1D/2D/Array/Cube/3D/swizzled
