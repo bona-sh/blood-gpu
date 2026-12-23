@@ -1,0 +1,1790 @@
+/// High-performance WGSL dependency ordering, type/layout calculation, automatic numeric
+/// conversions, swizzle validation, built-in overload table, and zero-alloc `@derive(Copy)`
+/// constant folder mirroring naga 31.0.1.
+namespace naga_wgsl
+
+// Canonical Scalar constants matching naga_ir_core.Scalar
+pub const SCALAR_BOOL: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Bool, width: 1 }
+pub const SCALAR_I32: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Sint, width: 4 }
+pub const SCALAR_U32: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Uint, width: 4 }
+pub const SCALAR_F32: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Float, width: 4 }
+pub const SCALAR_F16: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Float, width: 2 }
+pub const SCALAR_I16: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Sint, width: 2 }
+pub const SCALAR_U16: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Uint, width: 2 }
+pub const SCALAR_I64: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Sint, width: 8 }
+pub const SCALAR_U64: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Uint, width: 8 }
+pub const SCALAR_F64: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .Float, width: 8 }
+pub const SCALAR_ABSTRACT_INT: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .AbstractInt, width: 8 }
+pub const SCALAR_ABSTRACT_FLOAT: naga_ir_core.Scalar = naga_ir_core.Scalar { kind: .AbstractFloat, width: 8 }
+
+// Barrier flags matching Naga Barrier bitflags
+pub const BARRIER_STORAGE: u32 = 1
+pub const BARRIER_WORKGROUP: u32 = 2
+pub const BARRIER_SUBGROUP: u32 = 4
+pub const BARRIER_TEXTURE: u32 = 8
+
+pub const TD_SCALAR: u8 = 0
+pub const TD_VEC: u8 = 1
+pub const TD_MAT: u8 = 2
+pub const TD_PTR: u8 = 3
+pub const TD_ARRAY: u8 = 4
+pub const TD_STRUCT: u8 = 5
+pub const TD_IMAGE: u8 = 6
+pub const TD_SAMPLER: u8 = 7
+pub const TD_ATOMIC: u8 = 8
+pub const TD_VPTR: u8 = 9
+
+/// Compact 8-byte copyable descriptor cached parallel to `Module.types`.
+/// Eliminates `TypeInner` matching/cloning on all hot lowering paths.
+@derive(Copy, Eq)
+pub struct TypeDesc {
+    pub kind: u8
+    pub scalar: u8
+    pub cols: u8
+    pub rows: u8
+    pub base: u32
+}
+
+@inline(always)
+pub fn scalar_slot(s: naga_ir_core.Scalar) -> u64 {
+    match s.kind {
+        .Bool => 0
+        .Sint => if s.width == 4 { 1 } else if s.width == 8 { 2 } else { 3 }
+        .Uint => if s.width == 4 { 4 } else if s.width == 8 { 5 } else { 6 }
+        .Float => if s.width == 4 { 7 } else if s.width == 2 { 8 } else { 9 }
+        .AbstractInt => 10
+        .AbstractFloat => 11
+    }
+}
+
+@inline(always)
+pub fn scalar_from_slot(slot: u8) -> naga_ir_core.Scalar {
+    match slot {
+        0 => SCALAR_BOOL
+        1 => SCALAR_I32
+        2 => SCALAR_I64
+        3 => SCALAR_I16
+        4 => SCALAR_U32
+        5 => SCALAR_U64
+        6 => SCALAR_U16
+        7 => SCALAR_F32
+        8 => SCALAR_F16
+        9 => SCALAR_F64
+        10 => SCALAR_ABSTRACT_INT
+        _ => SCALAR_ABSTRACT_FLOAT
+    }
+}
+
+@inline
+pub fn type_desc_of_inner(inner: naga_ir_core.TypeInner) -> TypeDesc {
+    match inner {
+        .Scalar { scalar } => TypeDesc { kind: TD_SCALAR, scalar: scalar_slot(scalar).to_u8(), cols: 1, rows: 1, base: 0 }
+        .Vector { size, scalar } => TypeDesc { kind: TD_VEC, scalar: scalar_slot(scalar).to_u8(), cols: vector_size_len(size).to_u8(), rows: 1, base: 0 }
+        .Matrix { columns, rows, scalar } => TypeDesc { kind: TD_MAT, scalar: scalar_slot(scalar).to_u8(), cols: vector_size_len(columns).to_u8(), rows: vector_size_len(rows).to_u8(), base: 0 }
+        .Pointer { base, .. } => TypeDesc { kind: TD_PTR, scalar: 0, cols: 0, rows: 0, base: base.index }
+        .Array { base, .. } => TypeDesc { kind: TD_ARRAY, scalar: 0, cols: 0, rows: 0, base: base.index }
+        .Struct { .. } => TypeDesc { kind: TD_STRUCT, scalar: 0, cols: 0, rows: 0, base: 0 }
+        .Image { .. } => TypeDesc { kind: TD_IMAGE, scalar: 0, cols: 0, rows: 0, base: 0 }
+        .Sampler { .. } => TypeDesc { kind: TD_SAMPLER, scalar: 0, cols: 0, rows: 0, base: 0 }
+        .Atomic { scalar } => TypeDesc { kind: TD_ATOMIC, scalar: scalar_slot(scalar).to_u8(), cols: 1, rows: 1, base: 0 }
+        .ValuePointer { scalar, .. } => TypeDesc { kind: TD_VPTR, scalar: scalar_slot(scalar).to_u8(), cols: 0, rows: 0, base: 0 }
+    }
+}
+
+@inline(always)
+pub fn vector_size_slot(s: naga_ir_core.VectorSize) -> u64 {
+    match s {
+        .Bi => 0
+        .Tri => 1
+        .Quad => 2
+    }
+}
+
+@inline(always)
+pub fn vector_size_len(s: naga_ir_core.VectorSize) -> u32 {
+    match s {
+        .Bi => 2
+        .Tri => 3
+        .Quad => 4
+    }
+}
+
+@inline(always)
+pub fn vector_size_from_len(n: u32) -> Option<naga_ir_core.VectorSize> {
+    match n {
+        2 => .Some(.Bi)
+        3 => .Some(.Tri)
+        4 => .Some(.Quad)
+        _ => .None
+    }
+}
+
+@inline(always)
+pub fn scalar_is_abstract(s: naga_ir_core.Scalar) -> bool {
+    s.kind is .AbstractInt || s.kind is .AbstractFloat
+}
+
+@inline(always)
+pub fn scalar_is_integer(s: naga_ir_core.Scalar) -> bool {
+    s.kind is .Sint || s.kind is .Uint || s.kind is .AbstractInt
+}
+
+@inline(always)
+pub fn scalar_is_float(s: naga_ir_core.Scalar) -> bool {
+    s.kind is .Float || s.kind is .AbstractFloat
+}
+
+@inline(always)
+pub fn scalar_is_numeric(s: naga_ir_core.Scalar) -> bool {
+    !(s.kind is .Bool)
+}
+
+@inline(always)
+pub fn scalar_concretize(s: naga_ir_core.Scalar) -> naga_ir_core.Scalar {
+    match s.kind {
+        .AbstractInt => SCALAR_I32
+        .AbstractFloat => SCALAR_F32
+        _ => s
+    }
+}
+
+@inline(always)
+pub fn scalar_auto_combine(a: naga_ir_core.Scalar, b: naga_ir_core.Scalar) -> Option<naga_ir_core.Scalar> {
+    if a.kind == b.kind {
+        if a.width == b.width { return .Some(a) }
+        return .None
+    }
+    match (a.kind, b.kind) {
+        (.AbstractFloat, .AbstractInt) => .Some(a)
+        (.AbstractInt, .AbstractFloat) => .Some(b)
+        (.AbstractFloat, .Float) => .Some(b)
+        (.Float, .AbstractFloat) => .Some(a)
+        (.AbstractInt, .Uint | .Sint | .Float) => .Some(b)
+        (.Uint | .Sint | .Float, .AbstractInt) => .Some(a)
+        _ => .None
+    }
+}
+
+@inline(always)
+pub fn scalar_auto_converts_to(from: naga_ir_core.Scalar, to: naga_ir_core.Scalar) -> bool {
+    match scalar_auto_combine(from, to) {
+        .Some(c) => c == to
+        .None => false
+    }
+}
+
+pub fn scalar_name(s: naga_ir_core.Scalar) -> str {
+    match s.kind {
+        .Bool => "bool"
+        .Sint => if s.width == 2 { "i16" } else if s.width == 8 { "i64" } else { "i32" }
+        .Uint => if s.width == 2 { "u16" } else if s.width == 8 { "u64" } else { "u32" }
+        .Float => if s.width == 2 { "f16" } else if s.width == 8 { "f64" } else { "f32" }
+        .AbstractInt => "abstract_int"
+        .AbstractFloat => "abstract_float"
+    }
+}
+
+pub fn round_up(val: u32, align: u32) -> u32 {
+    if align <= 1 { return val }
+    let rem = val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+pub fn is_power_of_two(n: u32) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+@derive(Copy, Eq)
+pub struct TypeLayout {
+    pub size: u32
+    pub align: u32
+}
+
+pub fn compute_type_layout(types: [naga_ir_core.Type], handle: naga_ir_core.Handle) -> TypeLayout {
+    let idx = handle.index.to_u64()
+    if idx >= types.len() {
+        return TypeLayout { size: 4, align: 4 }
+    }
+    match types[idx].inner {
+        .Scalar { scalar } => {
+            let w: u32 = if scalar.kind is .Bool { 4 } else if scalar.width == 0 { 4 } else { scalar.width.to_u32() }
+            TypeLayout { size: w, align: w }
+        }
+        .Vector { size, scalar } => {
+            let w: u32 = if scalar.kind is .Bool { 4 } else if scalar.width == 0 { 4 } else { scalar.width.to_u32() }
+            match size {
+                .Bi => TypeLayout { size: 2 * w, align: 2 * w }
+                .Tri => TypeLayout { size: 3 * w, align: 4 * w }
+                .Quad => TypeLayout { size: 4 * w, align: 4 * w }
+            }
+        }
+        .Matrix { columns, rows, scalar } => {
+            let w: u32 = if scalar.width == 0 { 4 } else { scalar.width.to_u32() }
+            let col_align: u32 = match rows { .Bi => 2 * w, .Tri => 4 * w, .Quad => 4 * w }
+            let col_stride = round_up(vector_size_len(rows) * w, col_align)
+            TypeLayout { size: vector_size_len(columns) * col_stride, align: col_align }
+        }
+        .Atomic { scalar } => {
+            let w: u32 = if scalar.width == 0 { 4 } else { scalar.width.to_u32() }
+            TypeLayout { size: w, align: w }
+        }
+        .Array { base, size, stride } => {
+            let base_layout = compute_type_layout(types, base)
+            let total = match size { .Some(n) => n * stride, .None => stride }
+            TypeLayout { size: total, align: base_layout.align }
+        }
+        .Struct { members, span } => {
+            let max_align: u32 = 1
+            for m in members {
+                let ml = compute_type_layout(types, m.ty)
+                if ml.align > max_align { max_align = ml.align }
+            }
+            TypeLayout { size: span, align: max_align }
+        }
+        _ => TypeLayout { size: 0, align: 1 }
+    }
+}
+
+pub fn type_inner_eq(a: naga_ir_core.TypeInner, b: naga_ir_core.TypeInner) -> bool {
+    match a {
+        .Scalar { scalar: sa } => match b { .Scalar { scalar: sb } => sa == sb, _ => false }
+        .Vector { size: sza, scalar: sa } => match b { .Vector { size: szb, scalar: sb } => sza == szb && sa == sb, _ => false }
+        .Matrix { columns: ca, rows: ra, scalar: sa } => match b { .Matrix { columns: cb, rows: rb, scalar: sb } => ca == cb && ra == rb && sa == sb, _ => false }
+        .Atomic { scalar: sa } => match b { .Atomic { scalar: sb } => sa == sb, _ => false }
+        .Pointer { base: ba, space: spa } => match b { .Pointer { base: bb, space: spb } => ba == bb && spa == spb, _ => false }
+        .ValuePointer { size: sza, scalar: sa, space: spa } => match b { .ValuePointer { size: szb, scalar: sb, space: spb } => sza == szb && sa == sb && spa == spb, _ => false }
+        .Array { base: ba, size: sza, stride: sta } => match b { .Array { base: bb, size: szb, stride: stb } => ba == bb && sza == szb && sta == stb, _ => false }
+        .Image { dim: da, arrayed: aa, class: ca } => match b { .Image { dim: db, arrayed: ab, class: cb } => da == db && aa == ab && ca == cb, _ => false }
+        .Sampler { comparison: ca } => match b { .Sampler { comparison: cb } => ca == cb, _ => false }
+        .Struct { .. } => false
+    }
+}
+
+pub fn type_inner_scalar(inner: naga_ir_core.TypeInner) -> Option<naga_ir_core.Scalar> {
+    match inner {
+        .Scalar { scalar } => .Some(scalar)
+        .Vector { scalar, .. } => .Some(scalar)
+        .Matrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+pub fn type_is_abstract(types: [naga_ir_core.Type], handle: naga_ir_core.Handle) -> bool {
+    let idx = handle.index.to_u64()
+    if idx >= types.len() { return false }
+    match types[idx].inner {
+        .Scalar { scalar } => scalar_is_abstract(scalar)
+        .Vector { scalar, .. } => scalar_is_abstract(scalar)
+        .Matrix { scalar, .. } => scalar_is_abstract(scalar)
+        .Array { base, .. } => type_is_abstract(types, base)
+        _ => false
+    }
+}
+
+/// Zero-hash O(1) topological sort of global declarations using SymId-indexed arrays.
+priv fn decl_sym_and_span(decl: GlobalDecl) -> (u32, Span) {
+    match decl.kind {
+        .Struct { decl: s } => (s.sym, s.name_span)
+        .Alias { decl: a } => (a.sym, a.name_span)
+        .Const { decl: c } => (c.sym, c.name_span)
+        .Override { decl: o } => (o.sym, o.name_span)
+        .Var { decl: v } => (v.sym, v.name_span)
+        .Fn { decl: f } => (f.sym, f.name_span)
+        .ConstAssert { .. } => (NONE_U32, SPAN_UNDEFINED)
+    }
+}
+
+priv fn topo_dfs(
+    source: str,
+    tu: TranslationUnit,
+    decl_by_sym: [u32],
+    id: u64,
+    mut state: Vec<u8>,
+    mut out: Vec<u32>,
+) fails { WgslError } {
+    state[id] = 1
+    let deps = tu.decls[id].dependencies
+    let di: u64 = deps.start.to_u64()
+    let dend = di + deps.len.to_u64()
+    while di < dend {
+        let dep = tu.deps_pool[di]
+        let dep_decl = decl_by_sym[dep.sym.to_u64()]
+        if dep_decl != NONE_U32 {
+            let did = dep_decl.to_u64()
+            if state[did] == 1 {
+                let w: view str = sym_text(source, tu.syms, dep.sym)
+                if did == id {
+                    fail wgsl_error(.RecursiveDeclaration, dep.span, "declaration '$w' cannot refer to itself recursively")
+                } else {
+                    fail wgsl_error(.CyclicDeclaration, dep.span, "cyclic dependency involving declaration '$w'")
+                }
+            }
+            if state[did] == 0 {
+                topo_dfs(source, tu, decl_by_sym, did, mut state, mut out)?
+            }
+        }
+        di += 1
+    }
+    state[id] = 2
+    out.push(id.to_u32())
+}
+
+@overflow(wrap)
+pub fn order_global_decls(source: str, tu: TranslationUnit) -> Vec<u32> fails { WgslError } {
+    let n_syms = tu.syms.entries.len()
+    let n_decls = tu.decls.len()
+    let decl_by_sym = Vec.with_capacity<u32>(n_syms)
+    let s: u64 = 0
+    while s < n_syms {
+        decl_by_sym.push(NONE_U32)
+        s += 1
+    }
+
+    let i: u64 = 0
+    while i < n_decls {
+        let ns = decl_sym_and_span(tu.decls[i])
+        if ns.0 != NONE_U32 {
+            let sidx = ns.0.to_u64()
+            let prev = decl_by_sym[sidx]
+            if prev != NONE_U32 {
+                let w: view str = sym_text(source, tu.syms, ns.0)
+                let prev_span = decl_sym_and_span(tu.decls[prev.to_u64()]).1
+                fail wgsl_error_with_secondary(
+                    .Redefinition,
+                    ns.1,
+                    prev_span,
+                    "redefinition of global declaration '$w'",
+                )
+            }
+            decl_by_sym[sidx] = i.to_u32()
+        }
+        i += 1
+    }
+
+    // Fast path: if every dependency appears strictly earlier in source order (true for ~99% of shaders),
+    // skip `state` allocation and recursive DFS entirely.
+    let needs_dfs = false
+    let ci: u64 = 0
+    while ci < n_decls {
+        let deps = tu.decls[ci].dependencies
+        let di = deps.start.to_u64()
+        let dend = di + deps.len.to_u64()
+        while di < dend {
+            let dep_decl = decl_by_sym[tu.deps_pool[di].sym.to_u64()]
+            if dep_decl != NONE_U32 && dep_decl.to_u64() >= ci {
+                needs_dfs = true
+                break
+            }
+            di += 1
+        }
+        if needs_dfs { break }
+        ci += 1
+    }
+
+    let out = Vec.with_capacity<u32>(n_decls)
+    if !needs_dfs {
+        let oi: u64 = 0
+        while oi < n_decls {
+            out.push(oi.to_u32())
+            oi += 1
+        }
+        return out
+    }
+
+    let state = Vec.with_capacity<u8>(n_decls)
+    let k: u64 = 0
+    while k < n_decls {
+        state.push(0)
+        k += 1
+    }
+    let idx: u64 = 0
+    while idx < n_decls {
+        if state[idx] == 0 {
+            topo_dfs(source, tu, decl_by_sym, idx, mut state, mut out)?
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn map_address_space(word: str, span: Span) -> naga_ir_core.AddressSpace fails { WgslError } {
+    match word {
+        "private" => .Private
+        "workgroup" => .WorkGroup
+        "uniform" => .Uniform
+        "storage" => .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD }
+        "function" => .Function
+        "immediate" | "push_constant" => .PushConstant
+        _ => fail wgsl_error(.UnknownAddressSpace, span, "unknown address space '$word'")
+    }
+}
+
+pub fn map_access_mode(word: str, span: Span) -> u32 fails { WgslError } {
+    match word {
+        "read" => naga_ir_core.STORAGE_ACCESS_LOAD
+        "write" => naga_ir_core.STORAGE_ACCESS_STORE
+        "read_write" => naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+        "atomic" => naga_ir_core.STORAGE_ACCESS_ATOMIC | naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+        _ => fail wgsl_error(.UnknownAccessMode, span, "unknown access mode '$word'")
+    }
+}
+
+pub fn map_storage_format(word: str, span: Span) -> u32 fails { WgslError } {
+    match word {
+        "r8unorm" => 0
+        "r8snorm" => 1
+        "r8uint" => 2
+        "r8sint" => 3
+        "r16unorm" => 4
+        "r16snorm" => 5
+        "r16uint" => 6
+        "r16sint" => 7
+        "r16float" => 8
+        "rg8unorm" => 9
+        "rg8snorm" => 10
+        "rg8uint" => 11
+        "rg8sint" => 12
+        "r32uint" => 13
+        "r32sint" => 14
+        "r32float" => 15
+        "rg16unorm" => 16
+        "rg16snorm" => 17
+        "rg16uint" => 18
+        "rg16sint" => 19
+        "rg16float" => 20
+        "rgba8unorm" => 21
+        "rgba8snorm" => 22
+        "rgba8uint" => 23
+        "rgba8sint" => 24
+        "rgb10a2uint" => 25
+        "rgb10a2unorm" => 26
+        "rg11b10ufloat" => 27
+        "r64uint" => 28
+        "rg32uint" => 29
+        "rg32sint" => 30
+        "rg32float" => 31
+        "rgba16unorm" => 32
+        "rgba16snorm" => 33
+        "rgba16uint" => 34
+        "rgba16sint" => 35
+        "rgba16float" => 36
+        "rgba32uint" => 37
+        "rgba32sint" => 38
+        "rgba32float" => 39
+        "bgra8unorm" => 40
+        _ => fail wgsl_error(.UnknownStorageFormat, span, "unknown storage texture format '$word'")
+    }
+}
+
+pub fn storage_format_scalar(fmt: u32) -> naga_ir_core.Scalar {
+    match fmt {
+        2 | 6 | 11 | 13 | 18 | 23 | 25 | 28 | 29 | 34 | 37 => SCALAR_U32
+        3 | 7 | 12 | 14 | 19 | 24 | 30 | 35 | 38 => SCALAR_I32
+        _ => SCALAR_F32
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SwizzleSpec {
+    pub count: u8
+    pub c0: u8
+    pub c1: u8
+    pub c2: u8
+    pub c3: u8
+}
+
+pub fn parse_swizzle(field: str, vec_len: u32, span: Span) -> SwizzleSpec fails { WgslError } {
+    let bytes: [u8] = field
+    let len = bytes.len()
+    if len == 0 || len > 4 {
+        fail wgsl_error(.InvalidSwizzle, span, "invalid swizzle '.$field'")
+    }
+    let is_xyzw = false
+    let is_rgba = false
+    let c0: u8 = 0
+    let c1: u8 = 0
+    let c2: u8 = 0
+    let c3: u8 = 0
+    let i: u64 = 0
+    while i < len {
+        let ch = bytes[i]
+        let comp: u8 = if ch == 'x' { is_xyzw = true; 0 }
+        else if ch == 'y' { is_xyzw = true; 1 }
+        else if ch == 'z' { is_xyzw = true; 2 }
+        else if ch == 'w' { is_xyzw = true; 3 }
+        else if ch == 'r' { is_rgba = true; 0 }
+        else if ch == 'g' { is_rgba = true; 1 }
+        else if ch == 'b' { is_rgba = true; 2 }
+        else if ch == 'a' { is_rgba = true; 3 }
+        else { fail wgsl_error(.InvalidSwizzle, span, "invalid swizzle component in '.$field'") }
+        if is_xyzw && is_rgba {
+            fail wgsl_error(.InvalidSwizzle, span, "swizzle '.$field' cannot mix xyzw and rgba sets")
+        }
+        if comp.to_u32() >= vec_len {
+            fail wgsl_error(.InvalidSwizzle, span, "swizzle component out of bounds for vec$vec_len in '.$field'")
+        }
+        if i == 0 { c0 = comp }
+        else if i == 1 { c1 = comp }
+        else if i == 2 { c2 = comp }
+        else { c3 = comp }
+        i += 1
+    }
+    SwizzleSpec { count: len.to_u8(), c0, c1, c2, c3 }
+}
+
+/// Zero-allocation `@derive(Copy)` compile-time constant value supporting scalars and up to vec4.
+/// `lanes == 1` => scalar; `lanes == 2..=4` => vector of `scalar`.
+/// Lane bit encoding:
+/// - `Bool`: 0 or 1
+/// - `Sint` / `AbstractInt`: two's-complement `i64.to_u64()`
+/// - `Uint`: raw `u64`
+/// - `Float` / `AbstractFloat`: IEEE-754 `f64.to_bits()` (f32/f16 stored as exact f64 value)
+@derive(Copy, Eq)
+pub struct ConstVal {
+    pub scalar: naga_ir_core.Scalar
+    pub lanes: u8
+    pub pad: u8
+    pub v0: u64
+    pub v1: u64
+    pub v2: u64
+    pub v3: u64
+}
+
+pub fn cv_scalar(scalar: naga_ir_core.Scalar, bits: u64) -> ConstVal {
+    ConstVal { scalar, lanes: 1, pad: 0, v0: bits, v1: 0, v2: 0, v3: 0 }
+}
+
+pub fn cv_bool(v: bool) -> ConstVal {
+    cv_scalar(SCALAR_BOOL, if v { 1 } else { 0 })
+}
+
+pub fn cv_f64(scalar: naga_ir_core.Scalar, f: f64) -> ConstVal {
+    cv_scalar(scalar, f.to_bits())
+}
+
+pub fn cv_lane(c: ConstVal, idx: u32) -> u64 {
+    if idx == 0 { c.v0 } else if idx == 1 { c.v1 } else if idx == 2 { c.v2 } else { c.v3 }
+}
+
+pub fn cv_with_lane(c: ConstVal, idx: u32, bits: u64) -> ConstVal {
+    if idx == 0 { ConstVal { v0: bits, ..c } }
+    else if idx == 1 { ConstVal { v1: bits, ..c } }
+    else if idx == 2 { ConstVal { v2: bits, ..c } }
+    else { ConstVal { v3: bits, ..c } }
+}
+
+pub fn const_val_from_number(num: NumberLiteral) -> ConstVal {
+    match num {
+        .AbstractInt { value } => cv_scalar(SCALAR_ABSTRACT_INT, value.to_u64())
+        .AbstractFloat { bits } => cv_scalar(SCALAR_ABSTRACT_FLOAT, bits)
+        .I32 { value } => cv_scalar(SCALAR_I32, value.to_i64().to_u64())
+        .U32 { value } => cv_scalar(SCALAR_U32, value.to_u64())
+        .I64 { value } => cv_scalar(SCALAR_I64, value.to_u64())
+        .U64 { value } => cv_scalar(SCALAR_U64, value)
+        .F32 { bits } => cv_f64(SCALAR_F32, std.f32.from_bits(bits).to_f64())
+        .F64 { bits } => cv_scalar(SCALAR_F64, bits)
+        .F16 { f32_bits } => cv_f64(SCALAR_F16, std.f32.from_bits(f32_bits).to_f64())
+    }
+}
+
+priv fn lane_as_f64(sc: naga_ir_core.Scalar, bits: u64) -> f64 {
+    match sc.kind {
+        .Bool => if bits != 0 { 1.0 } else { 0.0 }
+        .Sint | .AbstractInt => bits.to_i64().to_f64()
+        .Uint => bits.to_f64()
+        .Float | .AbstractFloat => std.f64.from_bits(bits)
+    }
+}
+
+priv fn lane_as_i64(sc: naga_ir_core.Scalar, bits: u64) -> i64 {
+    match sc.kind {
+        .Bool => if bits != 0 { 1 } else { 0 }
+        .Sint | .AbstractInt => bits.to_i64()
+        .Uint => bits.to_i64()
+        .Float | .AbstractFloat => std.f64.from_bits(bits).to_i64()
+    }
+}
+
+priv fn lane_as_u64(sc: naga_ir_core.Scalar, bits: u64) -> u64 {
+    match sc.kind {
+        .Bool => if bits != 0 { 1 } else { 0 }
+        .Sint | .AbstractInt => bits
+        .Uint => bits
+        .Float | .AbstractFloat => std.f64.from_bits(bits).to_u64()
+    }
+}
+
+priv fn cast_lane(from_sc: naga_ir_core.Scalar, bits: u64, to_sc: naga_ir_core.Scalar) -> u64 {
+    if from_sc == to_sc { return bits }
+    match to_sc.kind {
+        .Bool => {
+            let nz = match from_sc.kind {
+                .Float | .AbstractFloat => std.f64.from_bits(bits) != 0.0
+                _ => bits != 0
+            }
+            if nz { 1 } else { 0 }
+        }
+        .Sint => {
+            let iv = lane_as_i64(from_sc, bits)
+            if to_sc.width == 4 { iv.to_i32().to_i64().to_u64() }
+            else if to_sc.width == 2 { iv.to_i16().to_i64().to_u64() }
+            else { iv.to_u64() }
+        }
+        .Uint => {
+            let uv = lane_as_u64(from_sc, bits)
+            if to_sc.width == 4 { uv.to_u32().to_u64() }
+            else if to_sc.width == 2 { uv.to_u16().to_u64() }
+            else { uv }
+        }
+        .AbstractInt => lane_as_i64(from_sc, bits).to_u64()
+        .Float => {
+            let fv = lane_as_f64(from_sc, bits)
+            if to_sc.width == 4 || to_sc.width == 2 {
+                fv.to_f32().to_f64().to_bits()
+            } else {
+                fv.to_bits()
+            }
+        }
+        .AbstractFloat => lane_as_f64(from_sc, bits).to_bits()
+    }
+}
+
+pub fn const_val_cast_scalar(val: ConstVal, target: naga_ir_core.Scalar) -> ConstVal {
+    let out = ConstVal { scalar: target, lanes: val.lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+    let i: u32 = 0
+    while i < val.lanes.to_u32() {
+        out = cv_with_lane(out, i, cast_lane(val.scalar, cv_lane(val, i), target))
+        i += 1
+    }
+    out
+}
+
+pub fn const_val_as_u32(val: ConstVal, span: Span) -> u32 fails { WgslError } {
+    if val.lanes != 1 || !scalar_is_integer(val.scalar) {
+        fail wgsl_error(.ConstEvalFailed, span, "expected integer constant expression")
+    }
+    if val.scalar.kind is .Uint {
+        if val.v0 > 4294967295 {
+            fail wgsl_error(.ConstEvalFailed, span, "constant integer out of u32 range")
+        }
+        return val.v0.to_u32()
+    }
+    let iv = val.v0.to_i64()
+    if iv < 0 || iv > 4294967295 {
+        fail wgsl_error(.ConstEvalFailed, span, "expected non-negative u32 constant")
+    }
+    iv.to_u32()
+}
+
+pub fn const_val_as_bool(val: ConstVal, span: Span) -> bool fails { WgslError } {
+    if val.lanes != 1 || !(val.scalar.kind is .Bool) {
+        fail wgsl_error(.ConstEvalFailed, span, "expected boolean constant expression")
+    }
+    val.v0 != 0
+}
+
+pub fn const_lane_to_literal(sc: naga_ir_core.Scalar, bits: u64) -> naga_ir_core.Literal {
+    match sc.kind {
+        .Bool => .Bool { v: bits != 0 }
+        .AbstractInt => .I32 { v: bits.to_i64().to_i32() }
+        .Sint => if sc.width == 8 { .I64 { v: bits.to_i64() } } else { .I32 { v: bits.to_i64().to_i32() } }
+        .Uint => if sc.width == 8 { .U64 { v: bits } } else { .U32 { v: bits.to_u32() } }
+        .AbstractFloat => .F32 { v: std.f64.from_bits(bits).to_f32().to_bits() }
+        .Float => if sc.width == 8 { .F64 { v: bits } } else { .F32 { v: std.f64.from_bits(bits).to_f32().to_bits() } }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_unary_lane(op: naga_ir_core.UnaryOperator, sc: naga_ir_core.Scalar, bits: u64, span: Span) -> u64 fails { WgslError } {
+    match op {
+        .Negate => {
+            if sc.kind is .Bool || sc.kind is .Uint {
+                fail wgsl_error(.InvalidOperator, span, "unary '-' is not defined for type ${scalar_name(sc)}")
+            }
+            if scalar_is_float(sc) {
+                return (-std.f64.from_bits(bits)).to_bits()
+            }
+            let iv = -bits.to_i64()
+            if sc.kind is .Sint && sc.width == 4 { iv.to_i32().to_i64().to_u64() } else { iv.to_u64() }
+        }
+        .LogicalNot => {
+            if !(sc.kind is .Bool) {
+                fail wgsl_error(.InvalidOperator, span, "unary '!' requires bool operand")
+            }
+            if bits == 0 { 1 } else { 0 }
+        }
+        .BitwiseNot => {
+            if !scalar_is_integer(sc) {
+                fail wgsl_error(.InvalidOperator, span, "unary '~' requires integer operand")
+            }
+            let res = ~bits
+            if sc.width == 4 && sc.kind is .Uint { res.to_u32().to_u64() }
+            else if sc.width == 4 && sc.kind is .Sint { res.to_i32().to_i64().to_u64() }
+            else { res }
+        }
+    }
+}
+
+pub fn fold_unary(op: naga_ir_core.UnaryOperator, val: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    let out = val
+    let i: u32 = 0
+    while i < val.lanes.to_u32() {
+        out = cv_with_lane(out, i, fold_unary_lane(op, val.scalar, cv_lane(val, i), span)?)
+        i += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fold_bin_int_lane(op: naga_ir_core.BinaryOperator, a: i64, b: i64, span: Span) -> (bool, u64) fails { WgslError } {
+    match op {
+        .Add => (false, (a + b).to_u64())
+        .Subtract => (false, (a - b).to_u64())
+        .Multiply => (false, (a * b).to_u64())
+        .Divide => {
+            if b == 0 { fail wgsl_error(.ConstEvalFailed, span, "division by zero in constant expression") }
+            (false, (a / b).to_u64())
+        }
+        .Modulo => {
+            if b == 0 { fail wgsl_error(.ConstEvalFailed, span, "modulo by zero in constant expression") }
+            (false, (a % b).to_u64())
+        }
+        .And => (false, (a & b).to_u64())
+        .InclusiveOr => (false, (a | b).to_u64())
+        .ExclusiveOr => (false, (a ^ b).to_u64())
+        .ShiftLeft => (false, (a << b).to_u64())
+        .ShiftRight => (false, (a >> b).to_u64())
+        .Equal => (true, if a == b { 1 } else { 0 })
+        .NotEqual => (true, if a != b { 1 } else { 0 })
+        .Less => (true, if a < b { 1 } else { 0 })
+        .LessEqual => (true, if a <= b { 1 } else { 0 })
+        .Greater => (true, if a > b { 1 } else { 0 })
+        .GreaterEqual => (true, if a >= b { 1 } else { 0 })
+        _ => fail wgsl_error(.InvalidOperator, span, "invalid integer binary operator")
+    }
+}
+
+@overflow(wrap)
+priv fn fold_bin_uint_lane(op: naga_ir_core.BinaryOperator, a: u64, b: u64, span: Span) -> (bool, u64) fails { WgslError } {
+    match op {
+        .Add => (false, a + b)
+        .Subtract => (false, a - b)
+        .Multiply => (false, a * b)
+        .Divide => {
+            if b == 0 { fail wgsl_error(.ConstEvalFailed, span, "division by zero in constant expression") }
+            (false, a / b)
+        }
+        .Modulo => {
+            if b == 0 { fail wgsl_error(.ConstEvalFailed, span, "modulo by zero in constant expression") }
+            (false, a % b)
+        }
+        .And => (false, a & b)
+        .InclusiveOr => (false, a | b)
+        .ExclusiveOr => (false, a ^ b)
+        .ShiftLeft => (false, a << b)
+        .ShiftRight => (false, a >> b)
+        .Equal => (true, if a == b { 1 } else { 0 })
+        .NotEqual => (true, if a != b { 1 } else { 0 })
+        .Less => (true, if a < b { 1 } else { 0 })
+        .LessEqual => (true, if a <= b { 1 } else { 0 })
+        .Greater => (true, if a > b { 1 } else { 0 })
+        .GreaterEqual => (true, if a >= b { 1 } else { 0 })
+        _ => fail wgsl_error(.InvalidOperator, span, "invalid unsigned binary operator")
+    }
+}
+
+priv fn fold_bin_float_lane(op: naga_ir_core.BinaryOperator, a: f64, b: f64, span: Span) -> (bool, u64) fails { WgslError } {
+    match op {
+        .Add => (false, (a + b).to_bits())
+        .Subtract => (false, (a - b).to_bits())
+        .Multiply => (false, (a * b).to_bits())
+        .Divide => (false, (a / b).to_bits())
+        .Modulo => (false, (a - std.f64.trunc(a / b) * b).to_bits())
+        .Equal => (true, if a == b { 1 } else { 0 })
+        .NotEqual => (true, if a != b { 1 } else { 0 })
+        .Less => (true, if a < b { 1 } else { 0 })
+        .LessEqual => (true, if a <= b { 1 } else { 0 })
+        .Greater => (true, if a > b { 1 } else { 0 })
+        .GreaterEqual => (true, if a >= b { 1 } else { 0 })
+        _ => fail wgsl_error(.InvalidOperator, span, "invalid floating-point binary operator")
+    }
+}
+
+pub fn fold_binary(op: naga_ir_core.BinaryOperator, lhs: ConstVal, rhs: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    let lanes: u8 = if lhs.lanes == rhs.lanes {
+        lhs.lanes
+    } else if lhs.lanes == 1 {
+        rhs.lanes
+    } else if rhs.lanes == 1 {
+        lhs.lanes
+    } else {
+        fail wgsl_error(.TypeMismatch, span, "vector binary operand size mismatch")
+    }
+
+    if op is .LogicalAnd || op is .LogicalOr {
+        if !(lhs.scalar.kind is .Bool) || !(rhs.scalar.kind is .Bool) || lanes != 1 {
+            fail wgsl_error(.TypeMismatch, span, "logical operator requires scalar bool operands")
+        }
+        let lb = lhs.v0 != 0
+        let rb = rhs.v0 != 0
+        return cv_bool(if op is .LogicalAnd { lb && rb } else { lb || rb })
+    }
+
+    if op is .ShiftLeft || op is .ShiftRight {
+        if !scalar_is_integer(lhs.scalar) || !(rhs.scalar.kind is .Uint || rhs.scalar.kind is .AbstractInt) {
+            fail wgsl_error(.InvalidOperator, span, "shift operator requires integer left and unsigned right operand")
+        }
+        let out = ConstVal { scalar: lhs.scalar, lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+        let i: u32 = 0
+        while i < lanes.to_u32() {
+            let lb = cv_lane(lhs, if lhs.lanes == 1 { 0 } else { i })
+            let rb = cv_lane(rhs, if rhs.lanes == 1 { 0 } else { i })
+            let r = if lhs.scalar.kind is .Uint {
+                fold_bin_uint_lane(op, lb, rb, span)?.1
+            } else {
+                fold_bin_int_lane(op, lb.to_i64(), rb.to_i64(), span)?.1
+            }
+            out = cv_with_lane(out, i, cast_lane(lhs.scalar, r, lhs.scalar))
+            i += 1
+        }
+        return out
+    }
+
+    let .Some(common) = scalar_auto_combine(lhs.scalar, rhs.scalar) else {
+        fail wgsl_error(.TypeMismatch, span, "incompatible constant operand types")
+    }
+    let is_cmp = op is .Equal || op is .NotEqual || op is .Less || op is .LessEqual || op is .Greater || op is .GreaterEqual
+    let out_sc = if is_cmp { SCALAR_BOOL } else { common }
+    let out = ConstVal { scalar: out_sc, lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+
+    let i: u32 = 0
+    while i < lanes.to_u32() {
+        let la = cast_lane(lhs.scalar, cv_lane(lhs, if lhs.lanes == 1 { 0 } else { i }), common)
+        let rb = cast_lane(rhs.scalar, cv_lane(rhs, if rhs.lanes == 1 { 0 } else { i }), common)
+        let res_bits: u64 = if common.kind is .Bool {
+            match op {
+                .Equal => if la == rb { 1 } else { 0 }
+                .NotEqual => if la != rb { 1 } else { 0 }
+                _ => fail wgsl_error(.InvalidOperator, span, "invalid binary operator on bool")
+            }
+        } else if scalar_is_float(common) {
+            let r = fold_bin_float_lane(op, std.f64.from_bits(la), std.f64.from_bits(rb), span)?
+            if r.0 { r.1 } else { cast_lane(SCALAR_ABSTRACT_FLOAT, r.1, common) }
+        } else if common.kind is .Uint {
+            let r = fold_bin_uint_lane(op, la, rb, span)?
+            if r.0 { r.1 } else { cast_lane(SCALAR_U64, r.1, common) }
+        } else {
+            let r = fold_bin_int_lane(op, la.to_i64(), rb.to_i64(), span)?
+            if r.0 { r.1 } else { cast_lane(SCALAR_ABSTRACT_INT, r.1, common) }
+        }
+        out = cv_with_lane(out, i, res_bits)
+        i += 1
+    }
+    out
+}
+
+priv fn fold_math_1_f64(name: str, af: f64) -> Option<f64> {
+    match name {
+        "abs" => .Some(std.f64.abs(af))
+        "sin" => .Some(std.f64.sin(af))
+        "cos" => .Some(std.f64.cos(af))
+        "tan" => .Some(std.f64.tan(af))
+        "asin" => .Some(std.f64.asin(af))
+        "acos" => .Some(std.f64.acos(af))
+        "atan" => .Some(std.f64.atan(af))
+        "sinh" => .Some(std.f64.sinh(af))
+        "cosh" => .Some(std.f64.cosh(af))
+        "tanh" => .Some(std.f64.tanh(af))
+        "exp" => .Some(std.f64.exp(af))
+        "exp2" => .Some(std.f64.exp2(af))
+        "log" => .Some(std.f64.ln(af))
+        "log2" => .Some(std.f64.log2(af))
+        "sqrt" => .Some(std.f64.sqrt(af))
+        "inverseSqrt" => .Some(1.0 / std.f64.sqrt(af))
+        "floor" => .Some(std.f64.floor(af))
+        "ceil" => .Some(std.f64.ceil(af))
+        "round" => .Some(std.f64.round_ties_even(af))
+        "trunc" => .Some(std.f64.trunc(af))
+        "fract" => .Some(af - std.f64.floor(af))
+        "saturate" => .Some(if af < 0.0 { 0.0 } else if af > 1.0 { 1.0 } else { af })
+        "sign" => .Some(if af > 0.0 { 1.0 } else if af < 0.0 { -1.0 } else { 0.0 })
+        "radians" => .Some(af * (std.f64.PI / 180.0))
+        "degrees" => .Some(af * (180.0 / std.f64.PI))
+        _ => .None
+    }
+}
+
+pub fn fold_builtin_math(name: str, args: [ConstVal], span: Span) -> Option<ConstVal> {
+    let _ = span
+    if args.len() == 1 {
+        let a = args[0]
+        if a.lanes > 1 {
+            if name == "length" {
+                let sum: f64 = 0.0
+                let i: u32 = 0
+                while i < a.lanes.to_u32() {
+                    let f = lane_as_f64(a.scalar, cv_lane(a, i))
+                    sum += f * f
+                    i += 1
+                }
+                return .Some(const_val_cast_scalar(cv_f64(SCALAR_ABSTRACT_FLOAT, std.f64.sqrt(sum)), a.scalar))
+            }
+            if name == "normalize" {
+                let sum: f64 = 0.0
+                let i: u32 = 0
+                while i < a.lanes.to_u32() {
+                    let f = lane_as_f64(a.scalar, cv_lane(a, i))
+                    sum += f * f
+                    i += 1
+                }
+                let len = std.f64.sqrt(sum)
+                if len == 0.0 { return .None }
+                let out = ConstVal { scalar: a.scalar, lanes: a.lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+                let j: u32 = 0
+                while j < a.lanes.to_u32() {
+                    let f = lane_as_f64(a.scalar, cv_lane(a, j)) / len
+                    out = cv_with_lane(out, j, cast_lane(SCALAR_ABSTRACT_FLOAT, f.to_bits(), a.scalar))
+                    j += 1
+                }
+                return .Some(out)
+            }
+        }
+        let out = ConstVal { scalar: a.scalar, lanes: a.lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+        let i: u32 = 0
+        while i < a.lanes.to_u32() {
+            let af = lane_as_f64(a.scalar, cv_lane(a, i))
+            let .Some(rf) = fold_math_1_f64(name, af) else { return .None }
+            out = cv_with_lane(out, i, cast_lane(SCALAR_ABSTRACT_FLOAT, rf.to_bits(), a.scalar))
+            i += 1
+        }
+        return .Some(out)
+    }
+    if args.len() == 2 {
+        let a = args[0]
+        let b = args[1]
+        if a.lanes != b.lanes { return .None }
+        let .Some(common) = scalar_auto_combine(a.scalar, b.scalar) else { return .None }
+        if a.lanes > 1 {
+            if name == "dot" {
+                let acc: f64 = 0.0
+                let i: u32 = 0
+                while i < a.lanes.to_u32() {
+                    acc += lane_as_f64(a.scalar, cv_lane(a, i)) * lane_as_f64(b.scalar, cv_lane(b, i))
+                    i += 1
+                }
+                return .Some(const_val_cast_scalar(cv_f64(SCALAR_ABSTRACT_FLOAT, acc), common))
+            }
+            if name == "cross" && a.lanes == 3 {
+                let ax = lane_as_f64(a.scalar, a.v0)
+                let ay = lane_as_f64(a.scalar, a.v1)
+                let az = lane_as_f64(a.scalar, a.v2)
+                let bx = lane_as_f64(b.scalar, b.v0)
+                let by = lane_as_f64(b.scalar, b.v1)
+                let bz = lane_as_f64(b.scalar, b.v2)
+                return .Some(ConstVal {
+                    scalar: common,
+                    lanes: 3,
+                    pad: 0,
+                    v0: cast_lane(SCALAR_ABSTRACT_FLOAT, (ay * bz - az * by).to_bits(), common),
+                    v1: cast_lane(SCALAR_ABSTRACT_FLOAT, (az * bx - ax * bz).to_bits(), common),
+                    v2: cast_lane(SCALAR_ABSTRACT_FLOAT, (ax * by - ay * bx).to_bits(), common),
+                    v3: 0,
+                })
+            }
+        }
+        let out = ConstVal { scalar: common, lanes: a.lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+        let i: u32 = 0
+        while i < a.lanes.to_u32() {
+            let af = lane_as_f64(a.scalar, cv_lane(a, i))
+            let bf = lane_as_f64(b.scalar, cv_lane(b, i))
+            let rf_opt: Option<f64> = match name {
+                "min" => .Some(if af < bf { af } else { bf })
+                "max" => .Some(if af > bf { af } else { bf })
+                "pow" => .Some(std.f64.pow(af, bf))
+                "atan2" => .Some(std.f64.atan2(af, bf))
+                "step" => .Some(if bf < af { 0.0 } else { 1.0 })
+                "distance" => .Some(std.f64.abs(af - bf))
+                _ => .None
+            }
+            let .Some(rf) = rf_opt else { return .None }
+            out = cv_with_lane(out, i, cast_lane(SCALAR_ABSTRACT_FLOAT, rf.to_bits(), common))
+            i += 1
+        }
+        return .Some(out)
+    }
+    if args.len() == 3 {
+        let a = args[0]
+        let b = args[1]
+        let c = args[2]
+        if a.lanes != 1 || b.lanes != 1 || c.lanes != 1 { return .None }
+        let .Some(c1) = scalar_auto_combine(a.scalar, b.scalar) else { return .None }
+        let .Some(common) = scalar_auto_combine(c1, c.scalar) else { return .None }
+        let af = lane_as_f64(a.scalar, a.v0)
+        let bf = lane_as_f64(b.scalar, b.v0)
+        let cf = lane_as_f64(c.scalar, c.v0)
+        let rf_opt: Option<f64> = match name {
+            "clamp" => .Some(if af < bf { bf } else if af > cf { cf } else { af })
+            "mix" => .Some(af + (bf - af) * cf)
+            "fma" => .Some(af * bf + cf)
+            "smoothstep" => {
+                let t = (cf - af) / (bf - af)
+                let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+                .Some(tc * tc * (3.0 - 2.0 * tc))
+            }
+            _ => .None
+        }
+        if rf_opt is .Some(rf) {
+            return .Some(const_val_cast_scalar(cv_f64(SCALAR_ABSTRACT_FLOAT, rf), common))
+        }
+    }
+    .None
+}
+
+pub const FBO_VOID: u8 = 0
+pub const FBO_SCALAR: u8 = 1
+pub const FBO_VEC: u8 = 2
+pub const FBO_MAT: u8 = 3
+pub const FBO_HANDLE: u8 = 4
+
+/// Compact 12-byte `@derive(Copy)` overload result (zero `TypeInner` copies!).
+@derive(Copy, Eq)
+pub struct FastBuiltinOverload {
+    pub ret_kind: u8
+    pub ret_scalar: u8
+    pub ret_cols: u8
+    pub ret_rows: u8
+    pub ret_handle: u32
+    pub has_consensus: bool
+    pub consensus_slot: u8
+    pub barrier_flags: u16
+}
+
+@inline(always)
+priv fn fbo_void(barrier: u16) -> FastBuiltinOverload {
+    FastBuiltinOverload { ret_kind: FBO_VOID, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: 0, has_consensus: false, consensus_slot: 0, barrier_flags: barrier }
+}
+
+@inline(always)
+priv fn fbo_scalar(sc_slot: u8, has_c: bool, c_slot: u8) -> FastBuiltinOverload {
+    FastBuiltinOverload { ret_kind: FBO_SCALAR, ret_scalar: sc_slot, ret_cols: 1, ret_rows: 1, ret_handle: 0, has_consensus: has_c, consensus_slot: c_slot, barrier_flags: 0 }
+}
+
+@inline(always)
+priv fn fbo_vec(cols: u8, sc_slot: u8, has_c: bool, c_slot: u8) -> FastBuiltinOverload {
+    FastBuiltinOverload { ret_kind: FBO_VEC, ret_scalar: sc_slot, ret_cols: cols, ret_rows: 1, ret_handle: 0, has_consensus: has_c, consensus_slot: c_slot, barrier_flags: 0 }
+}
+
+@cold
+priv fn err_wrong_arity(got: u64, min_a: u64, max_a: u64, span: Span) fails { WgslError } {
+    fail wgsl_error(.WrongArgumentCount, span, "wrong number of arguments: expected $min_a..$max_a, found $got")
+}
+
+@inline(always)
+priv fn check_arity_fast(got: u64, min_a: u64, max_a: u64, span: Span) fails { WgslError } {
+    if got < min_a || got > max_a { err_wrong_arity(got, min_a, max_a, span)? }
+}
+
+/// Fast `TypeDesc`-based same-shape numeric checker (zero `TypeInner` matching!).
+@inline
+priv fn require_same_shape_td(
+    descs: [TypeDesc],
+    arg_tys: [naga_ir_core.Handle],
+    n_check: u64,
+    float_only: bool,
+    int_only: bool,
+    span: Span,
+) -> (u8, u8, u8) fails { WgslError } {
+    let d0 = descs[arg_tys[0].index.to_u64()]
+    if d0.kind != TD_SCALAR && d0.kind != TD_VEC {
+        fail wgsl_error(.WrongArgumentType, span, "built-in requires scalar or vector numeric argument")
+    }
+    let consensus = scalar_from_slot(d0.scalar)
+    let i: u64 = 1
+    while i < n_check {
+        let di = descs[arg_tys[i].index.to_u64()]
+        if di.kind != d0.kind || di.cols != d0.cols {
+            fail wgsl_error(.WrongArgumentType, span, "built-in argument shape mismatch")
+        }
+        let .Some(comb) = scalar_auto_combine(consensus, scalar_from_slot(di.scalar)) else {
+            fail wgsl_error(.WrongArgumentType, span, "built-in incompatible argument scalar types")
+        }
+        consensus = comb
+        i += 1
+    }
+    if float_only {
+        if consensus.kind is .AbstractInt { consensus = SCALAR_ABSTRACT_FLOAT }
+        else if !scalar_is_float(consensus) {
+            fail wgsl_error(.WrongArgumentType, span, "built-in requires floating-point arguments")
+        }
+    }
+    if int_only && !scalar_is_integer(consensus) {
+        fail wgsl_error(.WrongArgumentType, span, "built-in requires integer arguments")
+    }
+    if !scalar_is_numeric(consensus) {
+        fail wgsl_error(.WrongArgumentType, span, "built-in does not accept bool")
+    }
+    let rk: u8 = if d0.kind == TD_SCALAR { FBO_SCALAR } else { FBO_VEC }
+    (rk, d0.cols, scalar_slot(consensus).to_u8())
+}
+
+/// O(1) integer jump-table overload resolver using cached `SymEntry.builtin_id` and `TypeDesc`.
+pub fn resolve_builtin_by_id(
+    bid: u8,
+    descs: [TypeDesc],
+    types: [naga_ir_core.Type],
+    arg_tys: [naga_ir_core.Handle],
+    span: Span,
+) -> Option<FastBuiltinOverload> fails { WgslError } {
+    let argc = arg_tys.len()
+    match bid {
+        BI_FLOAT_1 => {
+            check_arity_fast(argc, 1, 1, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_FLOAT_2 => {
+            check_arity_fast(argc, 2, 2, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_FLOAT_3 => {
+            check_arity_fast(argc, 3, 3, span)?
+            let r = require_same_shape_td(descs, arg_tys, 3, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_NUM_1 => {
+            check_arity_fast(argc, 1, 1, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, false, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_NUM_2 => {
+            check_arity_fast(argc, 2, 2, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, false, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_NUM_3 => {
+            check_arity_fast(argc, 3, 3, span)?
+            let r = require_same_shape_td(descs, arg_tys, 3, false, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_MIX => {
+            check_arity_fast(argc, 3, 3, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, true, false, span)?
+            let d2 = descs[arg_tys[2].index.to_u64()]
+            if d2.kind != TD_SCALAR && d2.kind != TD_VEC {
+                fail wgsl_error(.WrongArgumentType, span, "mix third argument must be float scalar or matching vector")
+            }
+            let sc2 = scalar_from_slot(d2.scalar)
+            let sc2_adj = if sc2.kind is .AbstractInt { SCALAR_ABSTRACT_FLOAT } else { sc2 }
+            let .Some(comb) = scalar_auto_combine(scalar_from_slot(r.2), sc2_adj) else {
+                fail wgsl_error(.WrongArgumentType, span, "mix third argument scalar type incompatible")
+            }
+            let cslot = scalar_slot(comb).to_u8()
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: cslot, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: cslot, barrier_flags: 0 })
+        }
+        BI_DOT => {
+            check_arity_fast(argc, 2, 2, span)?
+            if descs[arg_tys[0].index.to_u64()].kind != TD_VEC {
+                fail wgsl_error(.WrongArgumentType, span, "dot requires vector arguments")
+            }
+            let r = require_same_shape_td(descs, arg_tys, 2, false, false, span)?
+            .Some(fbo_scalar(r.2, true, r.2))
+        }
+        BI_LENGTH => {
+            check_arity_fast(argc, 1, 1, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, true, false, span)?
+            .Some(fbo_scalar(r.2, true, r.2))
+        }
+        BI_DISTANCE => {
+            check_arity_fast(argc, 2, 2, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, true, false, span)?
+            .Some(fbo_scalar(r.2, true, r.2))
+        }
+        BI_NORMALIZE => {
+            check_arity_fast(argc, 1, 1, span)?
+            if descs[arg_tys[0].index.to_u64()].kind != TD_VEC {
+                fail wgsl_error(.WrongArgumentType, span, "normalize requires a floating-point vector")
+            }
+            let r = require_same_shape_td(descs, arg_tys, 1, true, false, span)?
+            .Some(fbo_vec(r.1, r.2, true, r.2))
+        }
+        BI_CROSS => {
+            check_arity_fast(argc, 2, 2, span)?
+            let d0 = descs[arg_tys[0].index.to_u64()]
+            if d0.kind != TD_VEC || d0.cols != 3 {
+                fail wgsl_error(.WrongArgumentType, span, "cross requires vec3 arguments")
+            }
+            let r = require_same_shape_td(descs, arg_tys, 2, true, false, span)?
+            .Some(fbo_vec(3, r.2, true, r.2))
+        }
+        BI_REFRACT => {
+            check_arity_fast(argc, 3, 3, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_LDEXP => {
+            check_arity_fast(argc, 2, 2, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_TEX_SAMPLE => {
+            check_arity_fast(argc, 3, 7, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { class, .. } => match class {
+                    .Depth { .. } => .Some(fbo_scalar(7, false, 0))
+                    _ => .Some(fbo_vec(4, 7, false, 0))
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureSample first argument must be a texture")
+            }
+        }
+        BI_TEX_SAMPLE_CMP => {
+            check_arity_fast(argc, 4, 6, span)?
+            .Some(fbo_scalar(7, false, 0))
+        }
+        BI_TEX_LOAD => {
+            if argc < 1 { fail wgsl_error(.WrongArgumentCount, span, "textureLoad requires at least 2 arguments") }
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { arrayed, class, .. } => match class {
+                    .Sampled { kind, .. } => {
+                        let expected: u64 = if arrayed { 4 } else { 3 }
+                        check_arity_fast(argc, expected, expected, span)?
+                        let sc = naga_ir_core.Scalar { kind, width: 4 }
+                        .Some(fbo_vec(4, scalar_slot(sc).to_u8(), false, 0))
+                    }
+                    .Depth { .. } => {
+                        let expected: u64 = if arrayed { 4 } else { 3 }
+                        check_arity_fast(argc, expected, expected, span)?
+                        .Some(fbo_scalar(7, false, 0))
+                    }
+                    .Storage { format, .. } => {
+                        let expected: u64 = if arrayed { 3 } else { 2 }
+                        check_arity_fast(argc, expected, expected, span)?
+                        let sc = storage_format_scalar(format)
+                        .Some(fbo_vec(4, scalar_slot(sc).to_u8(), false, 0))
+                    }
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureLoad first argument must be a texture")
+            }
+        }
+        BI_TEX_STORE => {
+            if argc < 1 { fail wgsl_error(.WrongArgumentCount, span, "textureStore requires 3 or 4 arguments") }
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { arrayed, .. } => {
+                    let expected: u64 = if arrayed { 4 } else { 3 }
+                    check_arity_fast(argc, expected, expected, span)?
+                    .Some(fbo_void(0))
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureStore first argument must be a storage texture")
+            }
+        }
+        BI_TEX_GATHER => { check_arity_fast(argc, 3, 6, span)?; .Some(fbo_vec(4, 7, false, 0)) }
+        BI_TEX_DIMS => {
+            check_arity_fast(argc, 1, 2, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { dim, .. } => match dim {
+                    .D1 => .Some(fbo_scalar(4, false, 0))
+                    .D2 | .Cube => .Some(fbo_vec(2, 4, false, 0))
+                    .D3 => .Some(fbo_vec(3, 4, false, 0))
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureDimensions first argument must be a texture")
+            }
+        }
+        BI_TEX_NUM => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_scalar(4, false, 0)) }
+        BI_BARRIER_WG => { check_arity_fast(argc, 0, 0, span)?; .Some(fbo_void(BARRIER_WORKGROUP.to_u16())) }
+        BI_BARRIER_STORAGE => { check_arity_fast(argc, 0, 0, span)?; .Some(fbo_void(BARRIER_STORAGE.to_u16())) }
+        BI_BARRIER_TEXTURE => { check_arity_fast(argc, 0, 0, span)?; .Some(fbo_void(BARRIER_TEXTURE.to_u16())) }
+        BI_BARRIER_SUBGROUP => { check_arity_fast(argc, 0, 0, span)?; .Some(fbo_void(BARRIER_SUBGROUP.to_u16())) }
+        BI_WG_UNIFORM_LOAD => {
+            check_arity_fast(argc, 1, 1, span)?
+            let d0 = descs[arg_tys[0].index.to_u64()]
+            if d0.kind != TD_PTR { fail wgsl_error(.WrongArgumentType, span, "workgroupUniformLoad requires pointer argument") }
+            .Some(FastBuiltinOverload { ret_kind: FBO_HANDLE, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: d0.base, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_ARRAY_LENGTH => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_scalar(4, false, 0)) }
+        BI_BOOL_REDUCE => {
+            check_arity_fast(argc, 1, 1, span)?
+            let d0 = descs[arg_tys[0].index.to_u64()]
+            if (d0.kind != TD_SCALAR && d0.kind != TD_VEC) || d0.scalar != 0 {
+                fail wgsl_error(.WrongArgumentType, span, "all/any requires bool or vec<bool>")
+            }
+            .Some(fbo_scalar(0, false, 0))
+        }
+        BI_INT_1 => {
+            check_arity_fast(argc, 1, 1, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, false, true, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_EXTRACT_BITS => {
+            check_arity_fast(argc, 3, 3, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, false, true, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_INSERT_BITS => {
+            check_arity_fast(argc, 4, 4, span)?
+            let r = require_same_shape_td(descs, arg_tys, 2, false, true, span)?
+            .Some(FastBuiltinOverload { ret_kind: r.0, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_DOT4_I8 => { check_arity_fast(argc, 2, 2, span)?; .Some(fbo_scalar(1, true, 4)) }
+        BI_DOT4_U8 => { check_arity_fast(argc, 2, 2, span)?; .Some(fbo_scalar(4, true, 4)) }
+        BI_TRANSPOSE => {
+            check_arity_fast(argc, 1, 1, span)?
+            let d0 = descs[arg_tys[0].index.to_u64()]
+            if d0.kind != TD_MAT { fail wgsl_error(.WrongArgumentType, span, "transpose requires a matrix argument") }
+            .Some(FastBuiltinOverload { ret_kind: FBO_MAT, ret_scalar: d0.scalar, ret_cols: d0.rows, ret_rows: d0.cols, ret_handle: 0, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_DETERMINANT => {
+            check_arity_fast(argc, 1, 1, span)?
+            let d0 = descs[arg_tys[0].index.to_u64()]
+            if d0.kind != TD_MAT || d0.cols != d0.rows { fail wgsl_error(.WrongArgumentType, span, "determinant requires a square matrix") }
+            .Some(fbo_scalar(d0.scalar, false, 0))
+        }
+        BI_PACK_U32 => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_scalar(4, false, 0)) }
+        BI_UNPACK_4F => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(4, 7, true, 4)) }
+        BI_UNPACK_2F => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(2, 7, true, 4)) }
+        BI_UNPACK_4I => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(4, 1, true, 4)) }
+        BI_UNPACK_4U => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(4, 4, true, 4)) }
+        BI_ATOMIC_LOAD => {
+            check_arity_fast(argc, 1, 1, span)?
+            let sc = atomic_ptr_scalar(types, arg_tys[0], span)?
+            .Some(fbo_scalar(scalar_slot(sc).to_u8(), false, 0))
+        }
+        BI_ATOMIC_STORE => {
+            check_arity_fast(argc, 2, 2, span)?
+            let sc = atomic_ptr_scalar(types, arg_tys[0], span)?
+            let sl = scalar_slot(sc).to_u8()
+            .Some(FastBuiltinOverload { ret_kind: FBO_VOID, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: 0, has_consensus: true, consensus_slot: sl, barrier_flags: 0 })
+        }
+        BI_ATOMIC_RMW => {
+            check_arity_fast(argc, 2, 2, span)?
+            let sc = atomic_ptr_scalar(types, arg_tys[0], span)?
+            let sl = scalar_slot(sc).to_u8()
+            .Some(fbo_scalar(sl, true, sl))
+        }
+        BI_ATOMIC_CAS => {
+            check_arity_fast(argc, 3, 3, span)?
+            let sc = atomic_ptr_scalar(types, arg_tys[0], span)?
+            let sl = scalar_slot(sc).to_u8()
+            .Some(fbo_scalar(sl, true, sl))
+        }
+        BI_SUBGROUP_BOOL => { check_arity_fast(argc, 0, 1, span)?; .Some(fbo_scalar(0, false, 0)) }
+        BI_SUBGROUP_BALLOT => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(4, 4, false, 0)) }
+        BI_SUBGROUP_UNARY => {
+            check_arity_fast(argc, 1, 1, span)?
+            .Some(FastBuiltinOverload { ret_kind: FBO_HANDLE, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: arg_tys[0].index, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        BI_SUBGROUP_BINARY => {
+            check_arity_fast(argc, 2, 2, span)?
+            .Some(FastBuiltinOverload { ret_kind: FBO_HANDLE, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: arg_tys[0].index, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
+        }
+        _ => .None
+    }
+}
+
+pub struct BuiltinOverload {
+    pub return_type: Option<naga_ir_core.TypeInner>
+    pub consensus_scalar: Option<naga_ir_core.Scalar>
+    pub barrier_flags: u32
+}
+
+priv fn check_arity(name: str, got: u64, min_a: u64, max_a: u64, span: Span) fails { WgslError } {
+    if got < min_a || got > max_a {
+        fail wgsl_error(.WrongArgumentCount, span, "wrong number of arguments for '$name': expected $min_a..$max_a, found $got")
+    }
+}
+
+priv fn require_same_shape_numeric(
+    name: str,
+    types: [naga_ir_core.Type],
+    arg_tys: [naga_ir_core.Handle],
+    float_only: bool,
+    int_only: bool,
+    span: Span,
+) -> (naga_ir_core.TypeInner, naga_ir_core.Scalar) fails { WgslError } {
+    let first = types[arg_tys[0].index.to_u64()].inner
+    let first_vec: Option<naga_ir_core.VectorSize> = match first {
+        .Scalar { .. } => .None
+        .Vector { size, .. } => .Some(size)
+        _ => fail wgsl_error(.WrongArgumentType, span, "built-in '$name' requires scalar or vector numeric argument")
+    }
+    let .Some(sc0) = type_inner_scalar(first) else {
+        fail wgsl_error(.WrongArgumentType, span, "built-in '$name' requires numeric argument")
+    }
+    let consensus = sc0
+    let i: u64 = 1
+    while i < arg_tys.len() {
+        let cur = types[arg_tys[i].index.to_u64()].inner
+        let cur_vec: Option<naga_ir_core.VectorSize> = match cur {
+            .Scalar { .. } => .None
+            .Vector { size, .. } => .Some(size)
+            _ => fail wgsl_error(.WrongArgumentType, span, "built-in '$name' argument $i must be scalar or vector")
+        }
+        if cur_vec != first_vec {
+            fail wgsl_error(.WrongArgumentType, span, "built-in '$name' argument $i shape mismatch")
+        }
+        let .Some(sci) = type_inner_scalar(cur) else {
+            fail wgsl_error(.WrongArgumentType, span, "built-in '$name' argument $i must be numeric")
+        }
+        let .Some(comb) = scalar_auto_combine(consensus, sci) else {
+            fail wgsl_error(.WrongArgumentType, span, "built-in '$name' incompatible argument scalar types")
+        }
+        consensus = comb
+        i += 1
+    }
+    if float_only {
+        if consensus.kind is .AbstractInt { consensus = SCALAR_ABSTRACT_FLOAT }
+        else if !scalar_is_float(consensus) {
+            fail wgsl_error(.WrongArgumentType, span, "built-in '$name' requires floating-point arguments")
+        }
+    }
+    if int_only && !scalar_is_integer(consensus) {
+        fail wgsl_error(.WrongArgumentType, span, "built-in '$name' requires integer arguments")
+    }
+    if !scalar_is_numeric(consensus) {
+        fail wgsl_error(.WrongArgumentType, span, "built-in '$name' does not accept bool")
+    }
+    let ret: naga_ir_core.TypeInner = match first_vec {
+        .None => .Scalar { scalar: consensus }
+        .Some(sz) => .Vector { size: sz, scalar: consensus }
+    }
+    (ret, consensus)
+}
+
+priv fn atomic_ptr_scalar(
+    types: [naga_ir_core.Type],
+    arg_ty: naga_ir_core.Handle,
+    span: Span,
+) -> naga_ir_core.Scalar fails { WgslError } {
+    match types[arg_ty.index.to_u64()].inner {
+        .Pointer { base, .. } => match types[base.index.to_u64()].inner {
+            .Atomic { scalar } => scalar
+            _ => fail wgsl_error(.WrongArgumentType, span, "atomic built-in requires pointer to atomic<u32|i32>")
+        }
+        .Atomic { scalar } => scalar
+        _ => fail wgsl_error(.WrongArgumentType, span, "atomic built-in requires pointer to atomic<u32|i32>")
+    }
+}
+
+/// Resolve a WGSL 1.0 + wgpu built-in function call against the complete overload table.
+/// Enforces exact WGSL/Naga 31.0.1 arities including textureLoad/textureStore per-dimension rules.
+pub fn resolve_builtin_overload(
+    name: str,
+    types: [naga_ir_core.Type],
+    arg_tys: [naga_ir_core.Handle],
+    span: Span,
+) -> Option<BuiltinOverload> fails { WgslError } {
+    let argc = arg_tys.len()
+    if name.len() == 0 { return .None }
+
+    match name {
+        "workgroupBarrier" => {
+            check_arity(name, argc, 0, 0, span)?
+            return .Some(BuiltinOverload { return_type: .None, consensus_scalar: .None, barrier_flags: BARRIER_WORKGROUP })
+        }
+        "storageBarrier" => {
+            check_arity(name, argc, 0, 0, span)?
+            return .Some(BuiltinOverload { return_type: .None, consensus_scalar: .None, barrier_flags: BARRIER_STORAGE })
+        }
+        "textureBarrier" => {
+            check_arity(name, argc, 0, 0, span)?
+            return .Some(BuiltinOverload { return_type: .None, consensus_scalar: .None, barrier_flags: BARRIER_TEXTURE })
+        }
+        "workgroupUniformLoad" => {
+            check_arity(name, argc, 1, 1, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Pointer { base, .. } => return .Some(BuiltinOverload { return_type: .Some(types[base.index.to_u64()].inner.clone()), consensus_scalar: .None, barrier_flags: 0 })
+                _ => fail wgsl_error(.WrongArgumentType, span, "workgroupUniformLoad requires pointer argument")
+            }
+        }
+        "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh"
+        | "ceil" | "cos" | "cosh" | "degrees" | "exp" | "exp2"
+        | "floor" | "fract" | "inverseSqrt" | "log" | "log2"
+        | "quantizeToF16" | "radians" | "round" | "saturate"
+        | "sin" | "sinh" | "sqrt" | "tan" | "tanh" | "trunc"
+        | "dpdx" | "dpdxCoarse" | "dpdxFine"
+        | "dpdy" | "dpdyCoarse" | "dpdyFine"
+        | "fwidth" | "fwidthCoarse" | "fwidthFine" => {
+            check_arity(name, argc, 1, 1, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "abs" | "sign" => {
+            check_arity(name, argc, 1, 1, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, false, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "min" | "max" => {
+            check_arity(name, argc, 2, 2, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, false, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "atan2" | "pow" | "step" | "reflect" => {
+            check_arity(name, argc, 2, 2, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "clamp" => {
+            check_arity(name, argc, 3, 3, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, false, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "fma" | "smoothstep" | "faceForward" => {
+            check_arity(name, argc, 3, 3, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "mix" => {
+            check_arity(name, argc, 3, 3, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys[0..2], true, false, span)?
+            let t2 = types[arg_tys[2].index.to_u64()].inner
+            let .Some(sc2) = type_inner_scalar(t2) else {
+                fail wgsl_error(.WrongArgumentType, span, "mix third argument must be float scalar or matching vector")
+            }
+            let sc2_adj = if sc2.kind is .AbstractInt { SCALAR_ABSTRACT_FLOAT } else { sc2 }
+            let .Some(comb) = scalar_auto_combine(res.1, sc2_adj) else {
+                fail wgsl_error(.WrongArgumentType, span, "mix third argument scalar type incompatible")
+            }
+            let ret: naga_ir_core.TypeInner = match res.0 {
+                .Vector { size, .. } => .Vector { size, scalar: comb }
+                _ => .Scalar { scalar: comb }
+            }
+            return .Some(BuiltinOverload { return_type: .Some(ret), consensus_scalar: .Some(comb), barrier_flags: 0 })
+        }
+        "refract" => {
+            check_arity(name, argc, 3, 3, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys[0..2], true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "ldexp" => {
+            check_arity(name, argc, 2, 2, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys[0..1], true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "length" => {
+            check_arity(name, argc, 1, 1, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: res.1 }), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "distance" => {
+            check_arity(name, argc, 2, 2, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: res.1 }), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "normalize" => {
+            check_arity(name, argc, 1, 1, span)?
+            if !(types[arg_tys[0].index.to_u64()].inner is .Vector) {
+                fail wgsl_error(.WrongArgumentType, span, "normalize requires a floating-point vector")
+            }
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "dot" => {
+            check_arity(name, argc, 2, 2, span)?
+            if !(types[arg_tys[0].index.to_u64()].inner is .Vector) {
+                fail wgsl_error(.WrongArgumentType, span, "dot requires vector arguments")
+            }
+            let res = require_same_shape_numeric(name, types, arg_tys, false, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: res.1 }), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "cross" => {
+            check_arity(name, argc, 2, 2, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Vector { size, .. } => {
+                    if !(size is .Tri) { fail wgsl_error(.WrongArgumentType, span, "cross requires vec3 arguments") }
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "cross requires vec3 arguments")
+            }
+            let res = require_same_shape_numeric(name, types, arg_tys, true, false, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "dot4I8Packed" => {
+            check_arity(name, argc, 2, 2, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_I32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "dot4U8Packed" => {
+            check_arity(name, argc, 2, 2, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_U32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "transpose" => {
+            check_arity(name, argc, 1, 1, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Matrix { columns, rows, scalar } => return .Some(BuiltinOverload { return_type: .Some(.Matrix { columns: rows, rows: columns, scalar }), consensus_scalar: .None, barrier_flags: 0 })
+                _ => fail wgsl_error(.WrongArgumentType, span, "transpose requires a matrix argument")
+            }
+        }
+        "determinant" => {
+            check_arity(name, argc, 1, 1, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Matrix { columns, rows, scalar } => {
+                    if columns != rows { fail wgsl_error(.WrongArgumentType, span, "determinant requires a square matrix") }
+                    return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar }), consensus_scalar: .None, barrier_flags: 0 })
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "determinant requires a square matrix")
+            }
+        }
+        "countLeadingZeros" | "countOneBits" | "countTrailingZeros"
+        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits" => {
+            check_arity(name, argc, 1, 1, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys, false, true, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .Some(res.1), barrier_flags: 0 })
+        }
+        "extractBits" => {
+            check_arity(name, argc, 3, 3, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys[0..1], false, true, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "insertBits" => {
+            check_arity(name, argc, 4, 4, span)?
+            let res = require_same_shape_numeric(name, types, arg_tys[0..2], false, true, span)?
+            return .Some(BuiltinOverload { return_type: .Some(res.0), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "pack4x8snorm" | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float"
+        | "pack4xI8" | "pack4xU8" | "pack4xI8Clamp" | "pack4xU8Clamp" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_U32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "unpack4x8snorm" | "unpack4x8unorm" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_F32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Bi, scalar: SCALAR_F32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "unpack4xI8" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_I32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "unpack4xU8" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_U32 }), consensus_scalar: .Some(SCALAR_U32), barrier_flags: 0 })
+        }
+        "all" | "any" => {
+            check_arity(name, argc, 1, 1, span)?
+            let .Some(sc) = type_inner_scalar(types[arg_tys[0].index.to_u64()].inner) else {
+                fail wgsl_error(.WrongArgumentType, span, "'$name' requires bool or vec<bool>")
+            }
+            if !(sc.kind is .Bool) { fail wgsl_error(.WrongArgumentType, span, "'$name' requires bool or vec<bool>") }
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_BOOL }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "arrayLength" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_U32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "textureSample" | "textureSampleBias" | "textureSampleLevel"
+        | "textureSampleGrad" | "textureSampleBaseClampToEdge" => {
+            check_arity(name, argc, 3, 7, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { class, .. } => match class {
+                    .Depth { .. } => return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_F32 }), consensus_scalar: .None, barrier_flags: 0 })
+                    _ => return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_F32 }), consensus_scalar: .None, barrier_flags: 0 })
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "'$name' first argument must be a texture")
+            }
+        }
+        "textureSampleCompare" | "textureSampleCompareLevel" => {
+            check_arity(name, argc, 4, 6, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_F32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "textureLoad" => {
+            if argc < 1 { fail wgsl_error(.WrongArgumentCount, span, "textureLoad requires at least 2 arguments") }
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { arrayed, class, .. } => match class {
+                    .Sampled { kind, .. } => {
+                        let expected: u64 = if arrayed { 4 } else { 3 }
+                        check_arity(name, argc, expected, expected, span)?
+                        let sc = naga_ir_core.Scalar { kind, width: 4 }
+                        return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: sc }), consensus_scalar: .None, barrier_flags: 0 })
+                    }
+                    .Depth { .. } => {
+                        let expected: u64 = if arrayed { 4 } else { 3 }
+                        check_arity(name, argc, expected, expected, span)?
+                        return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_F32 }), consensus_scalar: .None, barrier_flags: 0 })
+                    }
+                    .Storage { format, .. } => {
+                        let expected: u64 = if arrayed { 3 } else { 2 }
+                        check_arity(name, argc, expected, expected, span)?
+                        let sc = storage_format_scalar(format)
+                        return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: sc }), consensus_scalar: .None, barrier_flags: 0 })
+                    }
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureLoad first argument must be a texture")
+            }
+        }
+        "textureStore" => {
+            if argc < 1 { fail wgsl_error(.WrongArgumentCount, span, "textureStore requires 3 or 4 arguments") }
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { arrayed, .. } => {
+                    let expected: u64 = if arrayed { 4 } else { 3 }
+                    check_arity(name, argc, expected, expected, span)?
+                    return .Some(BuiltinOverload { return_type: .None, consensus_scalar: .None, barrier_flags: 0 })
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureStore first argument must be a storage texture")
+            }
+        }
+        "textureGather" | "textureGatherCompare" => {
+            check_arity(name, argc, 3, 6, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_F32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "textureDimensions" => {
+            check_arity(name, argc, 1, 2, span)?
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { dim, .. } => {
+                    let ret: naga_ir_core.TypeInner = match dim {
+                        .D1 => .Scalar { scalar: SCALAR_U32 }
+                        .D2 | .Cube => .Vector { size: .Bi, scalar: SCALAR_U32 }
+                        .D3 => .Vector { size: .Tri, scalar: SCALAR_U32 }
+                    }
+                    return .Some(BuiltinOverload { return_type: .Some(ret), consensus_scalar: .None, barrier_flags: 0 })
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "textureDimensions first argument must be a texture")
+            }
+        }
+        "textureNumLayers" | "textureNumLevels" | "textureNumSamples" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_U32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "atomicLoad" => {
+            check_arity(name, argc, 1, 1, span)?
+            let inner = atomic_ptr_scalar(types, arg_tys[0], span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: inner }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "atomicStore" => {
+            check_arity(name, argc, 2, 2, span)?
+            let inner = atomic_ptr_scalar(types, arg_tys[0], span)?
+            return .Some(BuiltinOverload { return_type: .None, consensus_scalar: .Some(inner), barrier_flags: 0 })
+        }
+        "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin"
+        | "atomicAnd" | "atomicOr" | "atomicXor" | "atomicExchange" => {
+            check_arity(name, argc, 2, 2, span)?
+            let inner = atomic_ptr_scalar(types, arg_tys[0], span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: inner }), consensus_scalar: .Some(inner), barrier_flags: 0 })
+        }
+        "atomicCompareExchangeWeak" => {
+            check_arity(name, argc, 3, 3, span)?
+            let inner = atomic_ptr_scalar(types, arg_tys[0], span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: inner }), consensus_scalar: .Some(inner), barrier_flags: 0 })
+        }
+        "subgroupAll" | "subgroupAny" | "subgroupElect" => {
+            check_arity(name, argc, 0, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Scalar { scalar: SCALAR_BOOL }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "subgroupBallot" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(.Vector { size: .Quad, scalar: SCALAR_U32 }), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "subgroupAdd" | "subgroupMul" | "subgroupMin" | "subgroupMax"
+        | "subgroupAnd" | "subgroupOr" | "subgroupXor"
+        | "subgroupExclusiveAdd" | "subgroupExclusiveMul"
+        | "subgroupInclusiveAdd" | "subgroupInclusiveMul"
+        | "subgroupBroadcastFirst" => {
+            check_arity(name, argc, 1, 1, span)?
+            return .Some(BuiltinOverload { return_type: .Some(types[arg_tys[0].index.to_u64()].inner.clone()), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        "subgroupBroadcast" | "subgroupShuffle" | "subgroupShuffleXor"
+        | "subgroupShuffleUp" | "subgroupShuffleDown" => {
+            check_arity(name, argc, 2, 2, span)?
+            return .Some(BuiltinOverload { return_type: .Some(types[arg_tys[0].index.to_u64()].inner.clone()), consensus_scalar: .None, barrier_flags: 0 })
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,930 @@
+/// Ultra-fast deterministic unique identifier namer matching `naga-31.0.1/src/proc/namer.rs`.
+/// - Single-pass clean-check + FNV-1a 64-bit hash (`@overflow(wrap)`).
+/// - O(1) open-addressed power-of-2 hash table with O(k) sparse-clear (`used_slots`) — zero
+///   per-reset heap allocations and zero O(N^2) linear scans.
+/// - Inline-string suffixing (`push("_")`, `std.text.push_u64`) avoids heap allocs for <= 23B idents.
+/// - Flat 2-buffer CSR `NameTable` (`pool: Vec<str>` + `offsets: Vec<u32>`).
+namespace naga_msl
+
+@derive(Copy, Eq, Hash)
+pub enum NameKey {
+    Constant { handle: u32 }
+    GlobalVariable { handle: u32 }
+    Type { handle: u32 }
+    StructMember { ty: u32, index: u32 }
+    Function { handle: u32 }
+    FunctionArgument { fun: u32, index: u32 }
+    FunctionLocal { fun: u32, local: u32 }
+    FunctionOobLocal { fun: u32, ty: u32 }
+    EntryPoint { index: u32 }
+    EntryPointLocal { ep: u32, local: u32 }
+    EntryPointArgument { ep: u32, index: u32 }
+    EntryPointOobLocal { ep: u32, ty: u32 }
+}
+
+/// Compact 32-byte slot in the open-addressed namer hash table (power-of-2 stride).
+/// `count == 0` marks an empty slot; `count >= 1` stores `(actual_count + 1)`.
+pub struct NamerSlot {
+    pub hash: u32
+    pub count: u32
+    pub key: str
+}
+
+/// Consolidated 2-buffer CSR name table (1 `Vec<str>` + 1 `Vec<u32>`).
+pub struct NameTable {
+    pub pool: Vec<str>
+    pub offsets: Vec<u32>
+    pub type_base: u32
+    pub member_off_base: u32
+    pub member_pool_base: u32
+    pub member_count: u32
+    pub ep_base: u32
+    pub ep_arg_off_base: u32
+    pub ep_local_off_base: u32
+    pub fn_base: u32
+    pub fn_arg_off_base: u32
+    pub fn_local_off_base: u32
+    pub global_base: u32
+}
+
+pub fn new_name_table() -> NameTable {
+    NameTable {
+        pool: [],
+        offsets: [],
+        type_base: 0,
+        member_off_base: 0,
+        member_pool_base: 0,
+        member_count: 0,
+        ep_base: 0,
+        ep_arg_off_base: 0,
+        ep_local_off_base: 0,
+        fn_base: 0,
+        fn_arg_off_base: 0,
+        fn_local_off_base: 0,
+        global_base: 0,
+    }
+}
+
+@inline
+pub fn name_table_type(t: NameTable, ty_idx: u32) -> view str {
+    let slot = (t.type_base + ty_idx).to_u64()
+    if slot < t.pool.len() { t.pool[slot] } else { "unnamed" }
+}
+
+@inline
+pub fn name_table_member_slot(t: NameTable, ty_idx: u32, member_idx: u32) -> u64 {
+    let off_slot = (t.member_off_base + ty_idx).to_u64()
+    if off_slot < t.offsets.len() {
+        return t.offsets[off_slot].to_u64() + member_idx.to_u64()
+    }
+    0
+}
+
+@inline
+pub fn name_table_member(t: NameTable, ty_idx: u32, member_idx: u32) -> view str {
+    let slot = name_table_member_slot(t, ty_idx, member_idx)
+    if slot < t.pool.len() { t.pool[slot] } else { "member" }
+}
+
+@inline
+pub fn name_table_ep(t: NameTable, ep_idx: u32) -> view str {
+    let slot = (t.ep_base + ep_idx).to_u64()
+    if slot < t.pool.len() { t.pool[slot] } else { "main_" }
+}
+
+@inline
+pub fn name_table_ep_arg(t: NameTable, ep_idx: u32, arg_idx: u32) -> view str {
+    let off_slot = (t.ep_arg_off_base + ep_idx).to_u64()
+    let slot = t.offsets[off_slot].to_u64() + arg_idx.to_u64()
+    t.pool[slot]
+}
+
+@inline
+pub fn name_table_ep_local(t: NameTable, ep_idx: u32, local_idx: u32) -> view str {
+    let off_slot = (t.ep_local_off_base + ep_idx).to_u64()
+    let slot = t.offsets[off_slot].to_u64() + local_idx.to_u64()
+    t.pool[slot]
+}
+
+@inline
+pub fn name_table_fn(t: NameTable, fn_idx: u32) -> view str {
+    let slot = (t.fn_base + fn_idx).to_u64()
+    if slot < t.pool.len() { t.pool[slot] } else { "function" }
+}
+
+@inline
+pub fn name_table_fn_arg(t: NameTable, fn_idx: u32, arg_idx: u32) -> view str {
+    let off_slot = (t.fn_arg_off_base + fn_idx).to_u64()
+    let slot = t.offsets[off_slot].to_u64() + arg_idx.to_u64()
+    t.pool[slot]
+}
+
+@inline
+pub fn name_table_fn_local(t: NameTable, fn_idx: u32, local_idx: u32) -> view str {
+    let off_slot = (t.fn_local_off_base + fn_idx).to_u64()
+    let slot = t.offsets[off_slot].to_u64() + local_idx.to_u64()
+    t.pool[slot]
+}
+
+@inline
+pub fn name_table_global(t: NameTable, g_idx: u32) -> view str {
+    let slot = (t.global_base + g_idx).to_u64()
+    if slot < t.pool.len() { t.pool[slot] } else { "global" }
+}
+
+pub struct Namer {
+    /// Power-of-2 open-addressed hash table (empty until first use, grows lazily).
+    pub slots: Vec<NamerSlot>
+    /// Sparse list of occupied slot indices for O(k) `namer_clear` without zeroing whole table.
+    pub used_slots: Vec<u32>
+    /// Reusable scratch buffer for `sanitize_slow` (zero heap alloc on reused Namer).
+    pub sanitize_buf: std.text.Builder
+    pub keywords: Option<Set<str>>
+    pub use_msl_keywords: bool
+    pub use_msl_prefixes: bool
+    pub reserved_prefixes: Vec<str>
+}
+
+pub fn new_namer() -> Namer {
+    Namer {
+        slots: [],
+        used_slots: [],
+        sanitize_buf: std.text.Builder.new(),
+        keywords: .None,
+        use_msl_keywords: false,
+        use_msl_prefixes: false,
+        reserved_prefixes: [],
+    }
+}
+
+pub fn new_msl_namer() -> Namer {
+    Namer {
+        slots: [],
+        used_slots: [],
+        sanitize_buf: std.text.Builder.new(),
+        keywords: .None,
+        use_msl_keywords: true,
+        use_msl_prefixes: true,
+        reserved_prefixes: [],
+    }
+}
+
+@overflow(wrap)
+priv fn init_slots(mut slots: Vec<NamerSlot>, cap: u64) {
+    slots.reserve(cap)
+    let i: u64 = 0
+    while i < cap {
+        slots.push(NamerSlot { hash: 0u32, count: 0u32, key: "" })
+        i += 1
+    }
+}
+
+@overflow(wrap)
+pub fn new_msl_namer_with_capacity(cap: u64) -> Namer {
+    let pow2: u64 = 16
+    while pow2 < cap * 2 {
+        pow2 = pow2 * 2
+    }
+    let slots: Vec<NamerSlot> = []
+    init_slots(mut slots, pow2)
+    Namer {
+        slots: move slots,
+        used_slots: Vec.with_capacity(cap),
+        sanitize_buf: std.text.Builder.new(),
+        keywords: .None,
+        use_msl_keywords: true,
+        use_msl_prefixes: true,
+        reserved_prefixes: [],
+    }
+}
+
+/// O(k) sparse clear: resets only occupied slots, retaining table allocation.
+@inline
+@overflow(wrap)
+pub fn namer_clear(mut namer: Namer) {
+    let n_slots = namer.slots.len()
+    for idx in namer.used_slots {
+        let u = idx.to_u64()
+        if u < n_slots {
+            namer.slots[u].count = 0u32
+        }
+    }
+    namer.used_slots.clear()
+}
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_digit(b: u8) -> bool {
+    (b - 48u8) < 10u8
+}
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    ((b | 32u8) - 97u8) < 26u8 || (b - 48u8) < 10u8
+}
+
+@overflow(wrap)
+@inline
+priv fn hash_bytes_fnv32(bytes: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    for b in bytes {
+        h = (h ^ b.to_u32()) * 16777619u32
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+@cold
+priv fn has_any_reserved_prefix(namer: Namer, raw: str) -> bool {
+    if namer.use_msl_prefixes && has_msl_reserved_prefix(raw) {
+        return true
+    }
+    if namer.reserved_prefixes.len() > 0 {
+        for prefix in namer.reserved_prefixes {
+            if raw.starts_with(prefix) { return true }
+        }
+    }
+    false
+}
+
+/// Single-pass clean check + FNV-1a 32-bit hash: returns `0` if `raw` needs sanitization,
+/// otherwise returns non-zero FNV-1a 32-bit hash of `raw` (matches keyword Bloom filter).
+/// Kept as a zero-stack leaf function on the hot path (cold prefix checks are out-of-line).
+@overflow(wrap)
+@inline
+priv fn clean_check_and_hash(namer: Namer, raw: str) -> u32 {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    if len == 0 || is_ascii_digit(bytes[0]) || bytes[len - 1] == 95 {
+        return 0u32
+    }
+    let h: u32 = 2166136261u32
+    let prev_us: bool = false
+    for ch in bytes {
+        if is_ascii_alnum(ch) {
+            prev_us = false
+        } else if ch == 95 {
+            if prev_us { return 0u32 }
+            prev_us = true
+        } else {
+            return 0u32
+        }
+        h = (h ^ ch.to_u32()) * 16777619u32
+    }
+    if (namer.use_msl_prefixes && len >= 13 && (bytes[0] == 99 || bytes[0] == 110))
+        || namer.reserved_prefixes.len() > 0
+    {
+        if has_any_reserved_prefix(namer, raw) {
+            return 0u32
+        }
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+@cold
+priv fn push_hex4_lower(mut b: std.text.Builder, cp: u32) {
+    let hex_digits: [u8] = "0123456789abcdef"
+    if cp > 65535 {
+        let hi = cp >> 16
+        if hi > 15 {
+            let d = hex_digits[((hi >> 4) & 15).to_u64()]
+            if d < 128 { b.push_byte(d) }
+        }
+        let d2 = hex_digits[(hi & 15).to_u64()]
+        if d2 < 128 { b.push_byte(d2) }
+    }
+    let d0 = hex_digits[((cp >> 12) & 15).to_u64()]
+    let d1 = hex_digits[((cp >> 8) & 15).to_u64()]
+    let d2 = hex_digits[((cp >> 4) & 15).to_u64()]
+    let d3 = hex_digits[(cp & 15).to_u64()]
+    if d0 < 128 { b.push_byte(d0) }
+    if d1 < 128 { b.push_byte(d1) }
+    if d2 < 128 { b.push_byte(d2) }
+    if d3 < 128 { b.push_byte(d3) }
+}
+
+@cold
+priv fn sanitize_slow_into(mut out: std.text.Builder, raw: str, start: u64, end: u64) -> str {
+    out.clear()
+    let slice = raw[start..end]
+    for ch_val in slice.chars() {
+        let cp: u32 = ch_val
+        let mapped: u32 = match cp {
+            58u32 => 95u32
+            60u32 => 95u32
+            62u32 => 95u32
+            44u32 => 95u32
+            _ => cp
+        }
+        let out_len = out.len()
+        let had_us = out_len > 0 && out.byte(out_len - 1) == 95
+        if had_us && mapped == 95 {
+            continue
+        }
+        if mapped < 128 && (is_ascii_alnum(mapped.to_u8()) || mapped == 95) {
+            out.push_byte(mapped.to_u8())
+        } else {
+            if out_len > 0 && !had_us {
+                out.push_byte(95)
+            }
+            out.push_byte(117)
+            push_hex4_lower(mut out, mapped)
+            out.push_byte(95)
+        }
+    }
+    let fend = out.len()
+    while fend > 0 && out.byte(fend - 1) == 95 {
+        fend -= 1
+    }
+    if fend == 0 {
+        return "unnamed"
+    }
+    if fend < out.len() && out.is_char_boundary(fend) {
+        out.truncate(fend)
+    }
+    out.to_str()
+}
+
+@cold
+priv fn sanitize_slow(raw: str, start: u64, end: u64) -> str {
+    let out = std.text.Builder.with_capacity((end - start) + 8)
+    sanitize_slow_into(mut out, raw, start, end)
+}
+
+@inline
+priv fn make_prefixed_gen(base: str) -> str {
+    let s: str = "gen_"
+    s.push(base)
+    s
+}
+
+@inline
+priv fn make_suffixed_underscore(base: str) -> str {
+    let s = base.clone()
+    s.push("_")
+    s
+}
+
+@inline
+priv fn make_suffixed_count(base: str, count: u32) -> str {
+    let s = base.clone()
+    s.push("_")
+    std.text.push_u64(mut s, count.to_u64())
+    s
+}
+
+/// Sanitize a raw label into a valid identifier base matching `naga::proc::Namer::sanitize`.
+pub fn namer_sanitize(namer: Namer, raw: str) -> str {
+    if clean_check_and_hash(namer, raw) != 0u32 {
+        return raw.clone()
+    }
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let start: u64 = 0
+    while start < len && is_ascii_digit(bytes[start]) {
+        start += 1
+    }
+    let end: u64 = len
+    while end > start && bytes[end - 1] == 95 {
+        end -= 1
+    }
+
+    let fast_ok: bool = end > start
+    if fast_ok {
+        let prev_us: bool = false
+        let i: u64 = start
+        while i < end {
+            let ch = bytes[i]
+            if is_ascii_alnum(ch) {
+                prev_us = false
+            } else if ch == 95 {
+                if prev_us { fast_ok = false; break }
+                prev_us = true
+            } else {
+                fast_ok = false
+                break
+            }
+            i += 1
+        }
+    }
+
+    let base = if fast_ok {
+        if start == 0 && end == len { raw.clone() } else { raw[start..end].clone() }
+    } else {
+        sanitize_slow(raw, start, end)
+    }
+
+    if namer.use_msl_prefixes && has_msl_reserved_prefix(base) {
+        return make_prefixed_gen(base)
+    }
+    if namer.reserved_prefixes.len() > 0 {
+        for prefix in namer.reserved_prefixes {
+            if base.starts_with(prefix) { return make_prefixed_gen(base) }
+        }
+    }
+    base
+}
+
+@cold
+priv fn namer_sanitize_reuse(mut namer: Namer, raw: str) -> str {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let start: u64 = 0
+    while start < len && is_ascii_digit(bytes[start]) {
+        start += 1
+    }
+    let end: u64 = len
+    while end > start && bytes[end - 1] == 95 {
+        end -= 1
+    }
+
+    let fast_ok: bool = end > start
+    if fast_ok {
+        let prev_us: bool = false
+        let i: u64 = start
+        while i < end {
+            let ch = bytes[i]
+            if is_ascii_alnum(ch) {
+                prev_us = false
+            } else if ch == 95 {
+                if prev_us { fast_ok = false; break }
+                prev_us = true
+            } else {
+                fast_ok = false
+                break
+            }
+            i += 1
+        }
+    }
+
+    let base = if fast_ok {
+        if start == 0 && end == len { raw.clone() } else { raw[start..end].clone() }
+    } else {
+        sanitize_slow_into(mut namer.sanitize_buf, raw, start, end)
+    }
+
+    if namer.use_msl_prefixes && has_msl_reserved_prefix(base) {
+        return make_prefixed_gen(base)
+    }
+    if namer.reserved_prefixes.len() > 0 {
+        for prefix in namer.reserved_prefixes {
+            if base.starts_with(prefix) { return make_prefixed_gen(base) }
+        }
+    }
+    base
+}
+
+@cold
+@overflow(wrap)
+priv fn namer_grow(mut namer: Namer) {
+    let old_cap = namer.slots.len()
+    let new_cap: u64 = if old_cap == 0 { 16 } else { old_cap * 2 }
+    let mask = new_cap - 1
+    let new_slots: Vec<NamerSlot> = []
+    init_slots(mut new_slots, new_cap)
+    let new_used: Vec<u32> = Vec.with_capacity(namer.used_slots.len() + 8)
+    for old_idx in namer.used_slots {
+        let u = old_idx.to_u64()
+        if u < old_cap && namer.slots[u].count != 0u32 {
+            let h = namer.slots[u].hash
+            let pos = h.to_u64() & mask
+            while new_slots[pos].count != 0u32 {
+                pos = (pos + 1) & mask
+            }
+            new_slots[pos] = NamerSlot {
+                hash: h,
+                count: namer.slots[u].count,
+                key: namer.slots[u].key.clone(),
+            }
+            new_used.push(pos.to_u32())
+        }
+    }
+    namer.slots = move new_slots
+    namer.used_slots = move new_used
+}
+
+@inline
+priv fn is_keyword_for_namer(namer: Namer, base: str, h: u32) -> bool {
+    if namer.use_msl_keywords && is_reserved_keyword_hashed(base, h) {
+        return true
+    }
+    if namer.keywords is .Some(kw) {
+        if kw.contains(base) { return true }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn call_with_hashed_base(mut namer: Namer, base: str, h: u32) -> str {
+    let cap = namer.slots.len()
+    if cap == 0 || (namer.used_slots.len() + 1) * 2 >= cap {
+        namer_grow(mut namer)
+    }
+    let mask = namer.slots.len() - 1
+    let pos = h.to_u64() & mask
+    let bytes: [u8] = base
+    let blen = bytes.len()
+    while true {
+        let cnt = namer.slots[pos].count
+        if cnt == 0u32 {
+            let ends_digit = blen > 0 && is_ascii_digit(bytes[blen - 1])
+            let need_us = ends_digit || is_keyword_for_namer(namer, base, h)
+            let suffixed = if need_us { make_suffixed_underscore(base) } else { base.clone() }
+            namer.slots[pos] = NamerSlot { hash: h, count: 1u32, key: base.clone() }
+            namer.used_slots.push(pos.to_u32())
+            return suffixed
+        }
+        if namer.slots[pos].hash == h && namer.slots[pos].key.len() == blen && namer.slots[pos].key == base {
+            let next_count = cnt // stored as actual_count + 1, so `cnt` IS the next numeric suffix (1, 2, ...)
+            namer.slots[pos].count = cnt + 1u32
+            return make_suffixed_count(base, next_count)
+        }
+        pos = (pos + 1) & mask
+    }
+    base.clone()
+}
+
+/// Produce a unique, keyword-safe identifier from `label_raw`, matching `naga::proc::Namer::call`.
+pub fn namer_call(mut namer: Namer, label_raw: str) -> str {
+    let h = clean_check_and_hash(namer, label_raw)
+    if h != 0u32 {
+        return call_with_hashed_base(mut namer, label_raw, h)
+    }
+    let base = namer_sanitize_reuse(mut namer, label_raw)
+    let hb = hash_bytes_fnv32(base)
+    call_with_hashed_base(mut namer, base, hb)
+}
+
+pub const HASH_TYPE: u32 = 0x5127f14du32
+pub const HASH_MEMBER: u32 = 0x2ae5e1c3u32
+pub const HASH_PARAM: u32 = 0x4e0e3632u32
+pub const HASH_LOCAL: u32 = 0x9c436708u32
+pub const HASH_GLOBAL: u32 = 0x1dff06aeu32
+pub const HASH_FUNCTION: u32 = 0x9ed64249u32
+pub const HASH_VERTEXOUTPUT: u32 = 0x27b936eau32
+pub const HASH_FRAGMENTOUTPUT: u32 = 0x68b797acu32
+pub const HASH_COMPUTEOUTPUT: u32 = 0x56d46e6bu32
+pub const HASH_VARYINGS: u32 = 0x33192d98u32
+pub const HASH_OOB: u32 = 0x99292493u32
+pub const HASH_LOOP_INIT: u32 = 0x3557b00eu32
+pub const HASH_LOOP_BOUND: u32 = 0x3eb7f5acu32
+pub const HASH_TMP: u32 = 0x5d6b77ebu32
+
+/// Ultra-fast path for compile-time-known clean, non-keyword, non-digit-ending bases
+/// with a precomputed FNV-1a 32-bit hash (e.g. `"type"`, `"member"`, `"param"`, `"local"`, `"global"`).
+@inline
+@overflow(wrap)
+pub fn namer_call_clean_hashed(mut namer: Namer, base: str, h: u32) -> str {
+    let cap = namer.slots.len()
+    if cap == 0 || (namer.used_slots.len() + 1) * 2 >= cap {
+        namer_grow(mut namer)
+    }
+    let mask = namer.slots.len() - 1
+    let pos = h.to_u64() & mask
+    let blen = base.len()
+    while true {
+        let cnt = namer.slots[pos].count
+        if cnt == 0u32 {
+            namer.slots[pos] = NamerSlot { hash: h, count: 1u32, key: base.clone() }
+            namer.used_slots.push(pos.to_u32())
+            return base.clone()
+        }
+        if namer.slots[pos].hash == h && namer.slots[pos].key.len() == blen && namer.slots[pos].key == base {
+            namer.slots[pos].count = cnt + 1u32
+            return make_suffixed_count(base, cnt)
+        }
+        pos = (pos + 1) & mask
+    }
+    base.clone()
+}
+
+@inline
+priv fn namer_call_or_hashed(mut namer: Namer, label: Option<str>, fallback: str, fb_hash: u32) -> str {
+    match label {
+        .Some(name) => namer_call(mut namer, name)
+        .None => namer_call_clean_hashed(mut namer, fallback, fb_hash)
+    }
+}
+
+@inline
+pub fn namer_call_or(mut namer: Namer, label: Option<str>, fallback: str) -> str {
+    match label {
+        .Some(name) => namer_call(mut namer, name)
+        .None => namer_call(mut namer, fallback)
+    }
+}
+
+/// Fast 2-buffer CSR reset populating `NameTable` in exact `naga::proc::Namer::reset` order.
+@overflow(wrap)
+pub fn namer_reset_flat(
+    mut namer: Namer,
+    mut local_namer: Namer,
+    mut ep_fallbacks: Vec<u8>,
+    module: naga_ir_core.Module,
+    mut table: NameTable,
+) {
+    namer_clear(mut namer)
+    namer.use_msl_keywords = true
+    namer.use_msl_prefixes = true
+    namer.keywords = .None
+    namer.reserved_prefixes.clear()
+
+    local_namer.use_msl_keywords = true
+    local_namer.use_msl_prefixes = true
+    local_namer.keywords = .None
+    local_namer.reserved_prefixes.clear()
+
+    let n_types = module.types.len()
+    let n_eps = module.entry_points.len()
+    let n_fns = module.functions.len()
+    let n_globals = module.global_variables.len()
+
+    let total_members: u64 = 0
+    for ty in module.types {
+        if ty.inner is naga_ir_core.TypeInner.Struct { members, .. } {
+            total_members += members.len()
+        }
+    }
+    let total_ep_args: u64 = 0
+    let total_ep_locals: u64 = 0
+    let has_anon_ep_struct: bool = false
+    for ep in module.entry_points {
+        total_ep_args += ep.function.arguments.len()
+        total_ep_locals += ep.function.local_variables.len()
+        if ep.function.result is .Some(res) {
+            let ty_idx = res.ty.index.to_u64()
+            if ty_idx < n_types && module.types[ty_idx].name.is_none() && module.types[ty_idx].inner is naga_ir_core.TypeInner.Struct { .. } {
+                has_anon_ep_struct = true
+            }
+        }
+    }
+    let total_fn_args: u64 = 0
+    let total_fn_locals: u64 = 0
+    for fun in module.functions {
+        total_fn_args += fun.arguments.len()
+        total_fn_locals += fun.local_variables.len()
+    }
+
+    let total_pool = n_types + total_members + n_eps + total_ep_args + total_ep_locals + n_fns + total_fn_args + total_fn_locals + n_globals
+    let total_offs = n_types + n_eps * 2 + n_fns * 2
+
+    table.pool.clear()
+    table.pool.reserve(total_pool)
+    table.offsets.clear()
+    table.offsets.reserve(total_offs)
+
+    if has_anon_ep_struct {
+        ep_fallbacks.clear()
+        ep_fallbacks.reserve(n_types)
+        let fi: u64 = 0
+        while fi < n_types {
+            ep_fallbacks.push(0u8)
+            fi += 1
+        }
+        for ep in module.entry_points {
+            if ep.function.result is .Some(res) {
+                let ty_idx = res.ty.index.to_u64()
+                if ty_idx < n_types {
+                    let ty = module.types[ty_idx]
+                    if ty.name.is_none() && ty.inner is naga_ir_core.TypeInner.Struct { .. } {
+                        let tag: u8 = match ep.stage {
+                            naga_ir_core.ShaderStage.Vertex => 1u8
+                            naga_ir_core.ShaderStage.Fragment => 2u8
+                            naga_ir_core.ShaderStage.Compute => 3u8
+                        }
+                        ep_fallbacks[ty_idx] = tag
+                    }
+                }
+            }
+        }
+    }
+
+    table.member_off_base = 0
+    table.ep_arg_off_base = n_types.to_u32()
+    table.ep_local_off_base = (n_types + n_eps).to_u32()
+    table.fn_arg_off_base = (n_types + n_eps * 2).to_u32()
+    table.fn_local_off_base = (n_types + n_eps * 2 + n_fns).to_u32()
+    let oi: u64 = 0
+    while oi < total_offs {
+        table.offsets.push(0)
+        oi += 1
+    }
+
+    // 1. Types (global namespace)
+    table.type_base = 0
+    let ty_i: u64 = 0
+    for ty in module.types {
+        let named = match ty.name {
+            .Some(given) => namer_call(mut namer, given)
+            .None => if has_anon_ep_struct {
+                match ep_fallbacks[ty_i] {
+                    1u8 => namer_call_clean_hashed(mut namer, "VertexOutput", HASH_VERTEXOUTPUT)
+                    2u8 => namer_call_clean_hashed(mut namer, "FragmentOutput", HASH_FRAGMENTOUTPUT)
+                    3u8 => namer_call_clean_hashed(mut namer, "ComputeOutput", HASH_COMPUTEOUTPUT)
+                    _ => namer_call_clean_hashed(mut namer, "type", HASH_TYPE)
+                }
+            } else {
+                namer_call_clean_hashed(mut namer, "type", HASH_TYPE)
+            }
+        }
+        table.pool.push(move named)
+        ty_i += 1
+    }
+
+    // Struct members (isolated local namespace per struct)
+    table.member_pool_base = table.pool.len().to_u32()
+    table.member_count = total_members.to_u32()
+    let ty_j: u64 = 0
+    for ty in module.types {
+        table.offsets[ty_j] = table.pool.len().to_u32()
+        if ty.inner is naga_ir_core.TypeInner.Struct { members, .. } {
+            if members.len() > 0 {
+                namer_clear(mut local_namer)
+                for member in members {
+                    table.pool.push(namer_call_or_hashed(mut local_namer, member.name, "member", HASH_MEMBER))
+                }
+            }
+        }
+        ty_j += 1
+    }
+
+    // 2. Entry points, args, locals
+    table.ep_base = table.pool.len().to_u32()
+    let ep_start = table.pool.len()
+    let ep_i: u64 = 0
+    while ep_i < n_eps {
+        table.pool.push("")
+        ep_i += 1
+    }
+    let e_i: u64 = 0
+    for ep in module.entry_points {
+        table.pool[ep_start + e_i] = namer_call(mut namer, ep.name)
+        table.offsets[table.ep_arg_off_base.to_u64() + e_i] = table.pool.len().to_u32()
+        for arg in ep.function.arguments {
+            table.pool.push(namer_call_or_hashed(mut namer, arg.name, "param", HASH_PARAM))
+        }
+        table.offsets[table.ep_local_off_base.to_u64() + e_i] = table.pool.len().to_u32()
+        for lv in ep.function.local_variables {
+            table.pool.push(namer_call_or_hashed(mut namer, lv.name, "local", HASH_LOCAL))
+        }
+        e_i += 1
+    }
+
+    // 3. Helper functions, args, locals
+    table.fn_base = table.pool.len().to_u32()
+    let fn_start = table.pool.len()
+    let f_z: u64 = 0
+    while f_z < n_fns {
+        table.pool.push("")
+        f_z += 1
+    }
+    let f_i: u64 = 0
+    for fun in module.functions {
+        table.pool[fn_start + f_i] = namer_call_or_hashed(mut namer, fun.name, "function", HASH_FUNCTION)
+        table.offsets[table.fn_arg_off_base.to_u64() + f_i] = table.pool.len().to_u32()
+        for arg in fun.arguments {
+            table.pool.push(namer_call_or_hashed(mut namer, arg.name, "param", HASH_PARAM))
+        }
+        table.offsets[table.fn_local_off_base.to_u64() + f_i] = table.pool.len().to_u32()
+        for lv in fun.local_variables {
+            table.pool.push(namer_call_or_hashed(mut namer, lv.name, "local", HASH_LOCAL))
+        }
+        f_i += 1
+    }
+
+    // 4. Global variables
+    table.global_base = table.pool.len().to_u32()
+    for gv in module.global_variables {
+        table.pool.push(namer_call_or_hashed(mut namer, gv.name, "global", HASH_GLOBAL))
+    }
+}
+
+pub fn namer_reset_msl(
+    mut namer: Namer,
+    module: naga_ir_core.Module,
+    mut output: Map<NameKey, str>,
+) {
+    namer.use_msl_keywords = true
+    namer.use_msl_prefixes = true
+    namer_reset(mut namer, module, Set.new(), [], mut output)
+}
+
+/// Legacy Map-based `reset` populating `Map<NameKey, str>` in exact `naga::proc::Namer::reset` order.
+pub fn namer_reset(
+    mut namer: Namer,
+    module: naga_ir_core.Module,
+    move keywords: Set<str>,
+    move prefixes: Vec<str>,
+    mut output: Map<NameKey, str>,
+) {
+    namer_clear(mut namer)
+    let has_kw = keywords.len() > 0
+    namer.keywords = if has_kw { .Some(move keywords) } else { .None }
+    namer.reserved_prefixes = move prefixes
+    output.clear()
+
+    let ep_type_fallbacks: Map<u32, str> = Map.new()
+    for ep in module.entry_points {
+        if ep.function.result is .Some(res) {
+            let ty_idx = res.ty.index.to_u64()
+            if ty_idx < module.types.len() {
+                let ty = module.types[ty_idx]
+                if ty.name.is_none() && ty.inner is naga_ir_core.TypeInner.Struct { .. } {
+                    let fallback = match ep.stage {
+                        naga_ir_core.ShaderStage.Vertex => "VertexOutput"
+                        naga_ir_core.ShaderStage.Fragment => "FragmentOutput"
+                        naga_ir_core.ShaderStage.Compute => "ComputeOutput"
+                    }
+                    ep_type_fallbacks.insert(res.ty.index, fallback)
+                }
+            }
+        }
+    }
+
+    let local_kw: Option<Set<str>> = match namer.keywords {
+        .Some(k) => .Some(k.clone())
+        .None => .None
+    }
+    let local_namer = Namer {
+        slots: [],
+        used_slots: [],
+        sanitize_buf: std.text.Builder.new(),
+        keywords: move local_kw,
+        use_msl_keywords: namer.use_msl_keywords,
+        use_msl_prefixes: namer.use_msl_prefixes,
+        reserved_prefixes: namer.reserved_prefixes.clone(),
+    }
+
+    let ty_i: u64 = 0
+    while ty_i < module.types.len() {
+        let ty = module.types[ty_i]
+        let ty_idx = ty_i.to_u32()
+        let raw_label = match ty.name {
+            .Some(given) => given
+            .None => ep_type_fallbacks.lookup(ty_idx) ?? "type"
+        }
+        output.insert(NameKey.Type { handle: ty_idx }, namer_call(mut namer, raw_label))
+
+        if ty.inner is naga_ir_core.TypeInner.Struct { members, .. } {
+            namer_clear(mut local_namer)
+            let m_i: u64 = 0
+            while m_i < members.len() {
+                let member = members[m_i]
+                let mname = namer_call_or(mut local_namer, member.name, "member")
+                output.insert(NameKey.StructMember { ty: ty_idx, index: m_i.to_u32() }, mname)
+                m_i += 1
+            }
+        }
+        ty_i += 1
+    }
+
+    let ep_i: u64 = 0
+    while ep_i < module.entry_points.len() {
+        let ep = module.entry_points[ep_i]
+        let ep_idx = ep_i.to_u32()
+        output.insert(NameKey.EntryPoint { index: ep_idx }, namer_call(mut namer, ep.name))
+
+        let a_i: u64 = 0
+        while a_i < ep.function.arguments.len() {
+            let arg = ep.function.arguments[a_i]
+            output.insert(NameKey.EntryPointArgument { ep: ep_idx, index: a_i.to_u32() }, namer_call_or(mut namer, arg.name, "param"))
+            a_i += 1
+        }
+        let l_i: u64 = 0
+        while l_i < ep.function.local_variables.len() {
+            let lv = ep.function.local_variables[l_i]
+            output.insert(NameKey.EntryPointLocal { ep: ep_idx, local: l_i.to_u32() }, namer_call_or(mut namer, lv.name, "local"))
+            l_i += 1
+        }
+        ep_i += 1
+    }
+
+    let f_i: u64 = 0
+    while f_i < module.functions.len() {
+        let fun = module.functions[f_i]
+        let f_idx = f_i.to_u32()
+        output.insert(NameKey.Function { handle: f_idx }, namer_call_or(mut namer, fun.name, "function"))
+
+        let a_i: u64 = 0
+        while a_i < fun.arguments.len() {
+            let arg = fun.arguments[a_i]
+            output.insert(NameKey.FunctionArgument { fun: f_idx, index: a_i.to_u32() }, namer_call_or(mut namer, arg.name, "param"))
+            a_i += 1
+        }
+        let l_i: u64 = 0
+        while l_i < fun.local_variables.len() {
+            let lv = fun.local_variables[l_i]
+            output.insert(NameKey.FunctionLocal { fun: f_idx, local: l_i.to_u32() }, namer_call_or(mut namer, lv.name, "local"))
+            l_i += 1
+        }
+        f_i += 1
+    }
+
+    let g_i: u64 = 0
+    while g_i < module.global_variables.len() {
+        let gv = module.global_variables[g_i]
+        output.insert(NameKey.GlobalVariable { handle: g_i.to_u32() }, namer_call_or(mut namer, gv.name, "global"))
+        g_i += 1
+    }
+}

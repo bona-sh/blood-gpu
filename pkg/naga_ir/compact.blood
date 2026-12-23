@@ -1,0 +1,1231 @@
+/// Zero-clone, in-place Naga module compactor mirroring `naga::compact` (31.0.1).
+/// Uses inline-64 `HandleSet`s, identity-aware `HandleMap`s, `Arena.retain_by_map`,
+/// `UniqueArena.retain_by_map`, and in-place `mut` handle adjustment across all
+/// types, constants, overrides, expressions, statements, globals, functions, and entry points.
+namespace naga_ir
+
+/// Configuration for `compact`, mirroring `naga::compact::KeepUnused`.
+@derive(Copy, Eq, Hash)
+pub enum KeepUnused {
+    No
+    Yes
+}
+
+priv struct ModuleTracer {
+    functions_pending: HandleSet
+    functions_used: HandleSet
+    types_used: HandleSet
+    global_variables_used: HandleSet
+    constants_used: HandleSet
+    overrides_used: HandleSet
+    global_expressions_used: HandleSet
+}
+
+priv struct ModuleMap {
+    functions: HandleMap
+    types: HandleMap
+    globals: HandleMap
+    constants: HandleMap
+    overrides: HandleMap
+    global_expressions: HandleMap
+}
+
+priv fn trace_expression_inner(
+    expr: Expression,
+    module: Module,
+    mut tracer: ModuleTracer,
+    mut local_exprs_used: HandleSet,
+    is_local: bool,
+) {
+    match expr {
+        .Literal { .. }
+        | .FunctionArgument { .. }
+        | .LocalVariable { .. }
+        | .SubgroupBallotResult
+        | .RayQueryProceedResult
+        | .CallResult { .. } => {}
+        .Constant { handle } => {
+            let _ = tracer.constants_used.insert(handle)
+            let cidx = handle.index.to_u64()
+            if cidx < module.constants.data.len() {
+                let c = module.constants.data[cidx]
+                let _ = tracer.types_used.insert(c.ty)
+                let _ = tracer.global_expressions_used.insert(c.init)
+            }
+        }
+        .Override { handle } => {
+            let _ = tracer.overrides_used.insert(handle)
+            let oidx = handle.index.to_u64()
+            if oidx < module.overrides.data.len() {
+                let ov = module.overrides.data[oidx]
+                let _ = tracer.types_used.insert(ov.ty)
+                if ov.init is .Some(init) {
+                    let _ = tracer.global_expressions_used.insert(init)
+                }
+            }
+        }
+        .ZeroValue { ty }
+        | .AtomicResult { ty, .. }
+        | .WorkGroupUniformLoadResult { ty }
+        | .SubgroupOperationResult { ty } => {
+            let _ = tracer.types_used.insert(ty)
+        }
+        .GlobalVariable { handle } => {
+            let _ = tracer.global_variables_used.insert(handle)
+        }
+        .Compose { ty, components } => {
+            let _ = tracer.types_used.insert(ty)
+            if is_local {
+                for c in components { let _ = local_exprs_used.insert(c) }
+            } else {
+                for c in components { let _ = tracer.global_expressions_used.insert(c) }
+            }
+        }
+        .Access { base, index } => {
+            if is_local {
+                let _ = local_exprs_used.insert(base)
+                let _ = local_exprs_used.insert(index)
+            } else {
+                let _ = tracer.global_expressions_used.insert(base)
+                let _ = tracer.global_expressions_used.insert(index)
+            }
+        }
+        .AccessIndex { base, .. } => {
+            if is_local { let _ = local_exprs_used.insert(base) }
+            else { let _ = tracer.global_expressions_used.insert(base) }
+        }
+        .Splat { value, .. } => {
+            if is_local { let _ = local_exprs_used.insert(value) }
+            else { let _ = tracer.global_expressions_used.insert(value) }
+        }
+        .Swizzle { vector, .. } => {
+            if is_local { let _ = local_exprs_used.insert(vector) }
+            else { let _ = tracer.global_expressions_used.insert(vector) }
+        }
+        .Load { pointer } => {
+            if is_local { let _ = local_exprs_used.insert(pointer) }
+            else { let _ = tracer.global_expressions_used.insert(pointer) }
+        }
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            let _ = local_exprs_used.insert(image)
+            let _ = local_exprs_used.insert(sampler)
+            let _ = local_exprs_used.insert(coordinate)
+            if array_index is .Some(h) { let _ = local_exprs_used.insert(h) }
+            if offset is .Some(h) { let _ = local_exprs_used.insert(h) }
+            match level {
+                .Auto | .Zero => {}
+                .Exact { expr: e } | .Bias { expr: e } => { let _ = local_exprs_used.insert(e) }
+                .Gradient { x, y } => {
+                    let _ = local_exprs_used.insert(x)
+                    let _ = local_exprs_used.insert(y)
+                }
+            }
+            if depth_ref is .Some(h) { let _ = local_exprs_used.insert(h) }
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let _ = local_exprs_used.insert(image)
+            let _ = local_exprs_used.insert(coordinate)
+            if array_index is .Some(h) { let _ = local_exprs_used.insert(h) }
+            if sample is .Some(h) { let _ = local_exprs_used.insert(h) }
+            if level is .Some(h) { let _ = local_exprs_used.insert(h) }
+        }
+        .ImageQuery { image, query } => {
+            let _ = local_exprs_used.insert(image)
+            if query is .Size { level: .Some(h) } {
+                let _ = local_exprs_used.insert(h)
+            }
+        }
+        .Unary { expr: e, .. } | .Derivative { expr: e, .. } | .As { expr: e, .. } => {
+            if is_local { let _ = local_exprs_used.insert(e) }
+            else { let _ = tracer.global_expressions_used.insert(e) }
+        }
+        .Bitcast { expr: e, ty } => {
+            let _ = tracer.types_used.insert(ty)
+            if is_local { let _ = local_exprs_used.insert(e) }
+            else { let _ = tracer.global_expressions_used.insert(e) }
+        }
+        .Binary { left, right, .. } => {
+            if is_local {
+                let _ = local_exprs_used.insert(left)
+                let _ = local_exprs_used.insert(right)
+            } else {
+                let _ = tracer.global_expressions_used.insert(left)
+                let _ = tracer.global_expressions_used.insert(right)
+            }
+        }
+        .Select { condition, accept, reject } => {
+            if is_local {
+                let _ = local_exprs_used.insert(condition)
+                let _ = local_exprs_used.insert(accept)
+                let _ = local_exprs_used.insert(reject)
+            } else {
+                let _ = tracer.global_expressions_used.insert(condition)
+                let _ = tracer.global_expressions_used.insert(accept)
+                let _ = tracer.global_expressions_used.insert(reject)
+            }
+        }
+        .Relational { argument, .. } => {
+            if is_local { let _ = local_exprs_used.insert(argument) }
+            else { let _ = tracer.global_expressions_used.insert(argument) }
+        }
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            if is_local {
+                let _ = local_exprs_used.insert(arg)
+                if arg1 is .Some(h) { let _ = local_exprs_used.insert(h) }
+                if arg2 is .Some(h) { let _ = local_exprs_used.insert(h) }
+                if arg3 is .Some(h) { let _ = local_exprs_used.insert(h) }
+            } else {
+                let _ = tracer.global_expressions_used.insert(arg)
+                if arg1 is .Some(h) { let _ = tracer.global_expressions_used.insert(h) }
+                if arg2 is .Some(h) { let _ = tracer.global_expressions_used.insert(h) }
+                if arg3 is .Some(h) { let _ = tracer.global_expressions_used.insert(h) }
+            }
+        }
+        .ArrayLength { array } => { let _ = local_exprs_used.insert(array) }
+        .RayQueryVertexPositions { query, .. } | .RayQueryGetIntersection { query, .. } => {
+            let _ = local_exprs_used.insert(query)
+        }
+        .HitObjectQuery { hit_object, .. } => { let _ = local_exprs_used.insert(hit_object) }
+        .CooperativeLoad { data, .. } => {
+            let _ = local_exprs_used.insert(data.pointer)
+            let _ = local_exprs_used.insert(data.stride)
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            let _ = local_exprs_used.insert(a)
+            let _ = local_exprs_used.insert(b)
+            let _ = local_exprs_used.insert(c)
+        }
+    }
+}
+
+priv fn trace_block(
+    block: Block,
+    mut tracer: ModuleTracer,
+    mut local_exprs_used: HandleSet,
+) {
+    for stmt in block.stmts {
+        match stmt {
+            .Emit { .. }
+            | .Break
+            | .Continue
+            | .Kill
+            | .ControlBarrier { .. }
+            | .MemoryBarrier { .. } => {}
+            .Block { block: inner } => trace_block(inner, mut tracer, mut local_exprs_used)
+            .If { condition, accept, reject } => {
+                let _ = local_exprs_used.insert(condition)
+                trace_block(accept, mut tracer, mut local_exprs_used)
+                trace_block(reject, mut tracer, mut local_exprs_used)
+            }
+            .Switch { selector, cases } => {
+                let _ = local_exprs_used.insert(selector)
+                for c in cases { trace_block(c.body, mut tracer, mut local_exprs_used) }
+            }
+            .Loop { body, continuing, break_if } => {
+                if break_if is .Some(h) { let _ = local_exprs_used.insert(h) }
+                trace_block(body, mut tracer, mut local_exprs_used)
+                trace_block(continuing, mut tracer, mut local_exprs_used)
+            }
+            .Return { value } => {
+                if value is .Some(h) { let _ = local_exprs_used.insert(h) }
+            }
+            .Store { pointer, value } => {
+                let _ = local_exprs_used.insert(pointer)
+                let _ = local_exprs_used.insert(value)
+            }
+            .ImageStore { image, coordinate, array_index, value } => {
+                let _ = local_exprs_used.insert(image)
+                let _ = local_exprs_used.insert(coordinate)
+                if array_index is .Some(h) { let _ = local_exprs_used.insert(h) }
+                let _ = local_exprs_used.insert(value)
+            }
+            .Atomic { pointer, fun, value, result } => {
+                let _ = local_exprs_used.insert(pointer)
+                if fun is .Exchange { compare: .Some(cmp) } {
+                    let _ = local_exprs_used.insert(cmp)
+                }
+                let _ = local_exprs_used.insert(value)
+                if result is .Some(h) { let _ = local_exprs_used.insert(h) }
+            }
+            .ImageAtomic { image, coordinate, array_index, value, .. } => {
+                let _ = local_exprs_used.insert(image)
+                let _ = local_exprs_used.insert(coordinate)
+                if array_index is .Some(h) { let _ = local_exprs_used.insert(h) }
+                let _ = local_exprs_used.insert(value)
+            }
+            .WorkGroupUniformLoad { pointer, result } => {
+                let _ = local_exprs_used.insert(pointer)
+                let _ = local_exprs_used.insert(result)
+            }
+            .Call { function, arguments, result } => {
+                if tracer.functions_used.insert(function) {
+                    let _ = tracer.functions_pending.insert(function)
+                }
+                for a in arguments { let _ = local_exprs_used.insert(a) }
+                if result is .Some(h) { let _ = local_exprs_used.insert(h) }
+            }
+            .RayQuery { query, fun } => {
+                let _ = local_exprs_used.insert(query)
+                match fun {
+                    .Initialize { acceleration_structure, descriptor } => {
+                        let _ = local_exprs_used.insert(acceleration_structure)
+                        let _ = local_exprs_used.insert(descriptor)
+                    }
+                    .Proceed { result } => { let _ = local_exprs_used.insert(result) }
+                    .GenerateIntersection { hit_t } => { let _ = local_exprs_used.insert(hit_t) }
+                    .ConfirmIntersection | .Terminate | .Begin => {}
+                }
+            }
+            .RayPipelineFunction { fun } => match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => {
+                    let _ = local_exprs_used.insert(acceleration_structure)
+                    let _ = local_exprs_used.insert(descriptor)
+                    let _ = local_exprs_used.insert(payload)
+                }
+                .ReorderThread { hint, bits } => {
+                    let _ = local_exprs_used.insert(hint)
+                    let _ = local_exprs_used.insert(bits)
+                }
+            }
+            .HitObject { hit_object, fun } => {
+                let _ = local_exprs_used.insert(hit_object)
+                match fun {
+                    .TraceRay { acceleration_structure, descriptor, payload } => {
+                        let _ = local_exprs_used.insert(acceleration_structure)
+                        let _ = local_exprs_used.insert(descriptor)
+                        let _ = local_exprs_used.insert(payload)
+                    }
+                    .RecordMiss { descriptor } => { let _ = local_exprs_used.insert(descriptor) }
+                    .RecordFromQuery { query } => { let _ = local_exprs_used.insert(query) }
+                    .RecordEmpty => {}
+                    .ExecuteShader { payload } => { let _ = local_exprs_used.insert(payload) }
+                    .Reorder { hint } => {
+                        if hint is .Some(rh) {
+                            let _ = local_exprs_used.insert(rh.hint)
+                            let _ = local_exprs_used.insert(rh.bits)
+                        }
+                    }
+                }
+            }
+            .SubgroupBallot { result, predicate } => {
+                let _ = local_exprs_used.insert(result)
+                if predicate is .Some(h) { let _ = local_exprs_used.insert(h) }
+            }
+            .SubgroupGather { mode, argument, result } => {
+                match mode {
+                    .Broadcast { index }
+                    | .Shuffle { index }
+                    | .ShuffleDown { index }
+                    | .ShuffleUp { index }
+                    | .ShuffleXor { index }
+                    | .QuadBroadcast { index } => { let _ = local_exprs_used.insert(index) }
+                    .BroadcastFirst | .QuadSwap { .. } => {}
+                }
+                let _ = local_exprs_used.insert(argument)
+                let _ = local_exprs_used.insert(result)
+            }
+            .SubgroupCollectiveOperation { argument, result, .. }
+            | .SubgroupBallotFindBit { argument, result, .. } => {
+                let _ = local_exprs_used.insert(argument)
+                let _ = local_exprs_used.insert(result)
+            }
+            .CooperativeStore { target, data } => {
+                let _ = local_exprs_used.insert(target)
+                let _ = local_exprs_used.insert(data.pointer)
+                let _ = local_exprs_used.insert(data.stride)
+            }
+            .DebugPrintf { arguments, .. } => {
+                for a in arguments { let _ = local_exprs_used.insert(a) }
+            }
+        }
+    }
+}
+
+priv fn trace_function(func: Function, module: Module, mut tracer: ModuleTracer) -> HandleMap {
+    for arg in func.arguments {
+        let _ = tracer.types_used.insert(arg.ty)
+    }
+    if func.result is .Some(res) {
+        let _ = tracer.types_used.insert(res.ty)
+    }
+    let exprs_used = HandleSet.for_len(func.expressions.len())
+    for lv in func.local_variables.data {
+        let _ = tracer.types_used.insert(lv.ty)
+        if lv.init is .Some(init) {
+            let _ = exprs_used.insert(init)
+        }
+    }
+    if func.named_expressions.len() > 0 {
+        func.named_expressions.for_each { k, _ =>
+            let _ = exprs_used.insert(k)
+        }
+    }
+    trace_block(func.body, mut tracer, mut exprs_used)
+
+    let n = func.expressions.data.len()
+    loop (i: u64 = n) {
+        if i == 0 { break }
+        let idx = i - 1
+        if exprs_used.contains(Handle.from_u64(idx)) {
+            trace_expression_inner(func.expressions.data[idx], module, mut tracer, mut exprs_used, true)
+        }
+        continue(idx)
+    }
+    HandleMap.from_set(exprs_used)
+}
+
+priv fn trace_type(ty: Type, module: Module, mut tracer: ModuleTracer) {
+    match ty.inner {
+        .Pointer { base, .. } => { let _ = tracer.types_used.insert(base) }
+        .Array { base, size, .. } | .BindingArray { base, size } => {
+            let _ = tracer.types_used.insert(base)
+            if size is .Pending { handle } {
+                let _ = tracer.overrides_used.insert(handle)
+                let oidx = handle.index.to_u64()
+                if oidx < module.overrides.data.len() {
+                    let ov = module.overrides.data[oidx]
+                    let _ = tracer.types_used.insert(ov.ty)
+                    if ov.init is .Some(init) {
+                        let _ = tracer.global_expressions_used.insert(init)
+                    }
+                }
+            }
+        }
+        .Struct { members, .. } => {
+            for m in members { let _ = tracer.types_used.insert(m.ty) }
+        }
+        _ => {}
+    }
+}
+
+/// Tandem backward trace of `types` and `global_expressions`.
+/// Zero-allocation fast path when `module.overrides` is empty (no `ArraySize.Pending` dependencies).
+priv fn trace_types_and_global_exprs_tandem(module: Module, mut tracer: ModuleTracer) {
+    let n_types = module.types.data.len()
+    let n_gexprs = module.global_expressions.data.len()
+    let dummy_local = HandleSet.for_len(0)
+
+    if module.overrides.data.is_empty() {
+        // Fast path: global expressions may reference types, but types never reference global expressions.
+        loop (ec: u64 = n_gexprs) {
+            if ec == 0 { break }
+            let eidx = ec - 1
+            if tracer.global_expressions_used.contains(Handle.from_u64(eidx)) {
+                trace_expression_inner(
+                    module.global_expressions.data[eidx],
+                    module,
+                    mut tracer,
+                    mut dummy_local,
+                    false,
+                )
+            }
+            continue(eidx)
+        }
+        loop (ti: u64 = n_types) {
+            if ti == 0 { break }
+            let idx = ti - 1
+            if tracer.types_used.contains(Handle.from_u64(idx)) {
+                trace_type(module.types.data[idx], module, mut tracer)
+            }
+            continue(idx)
+        }
+        return
+    }
+
+    let max_dep: Vec<u32> = Vec.with_capacity(n_types)
+    let prev: u32 = HANDLE_REMOVED
+    for i in 0..n_types {
+        let cur: u32 = match module.types.data[i].inner {
+            .Array { size: .Pending { handle }, .. }
+            | .BindingArray { size: .Pending { handle }, .. } => {
+                let oidx = handle.index.to_u64()
+                if oidx < module.overrides.data.len() {
+                    match module.overrides.data[oidx].init {
+                        .Some(eh) => eh.index
+                        .None => HANDLE_REMOVED
+                    }
+                } else {
+                    HANDLE_REMOVED
+                }
+            }
+            _ => HANDLE_REMOVED
+        }
+        if cur != HANDLE_REMOVED {
+            if prev == HANDLE_REMOVED || cur > prev {
+                prev = cur
+            }
+        }
+        max_dep.push(prev)
+    }
+
+    let expr_cursor = n_gexprs
+    loop (ti: u64 = n_types) {
+        if ti == 0 { break }
+        let idx = ti - 1
+        let dep = max_dep[idx]
+        loop (ec: u64 = expr_cursor) {
+            if ec == 0 {
+                expr_cursor = 0
+                break
+            }
+            let eidx = ec - 1
+            if dep != HANDLE_REMOVED && eidx <= dep.to_u64() {
+                expr_cursor = ec
+                break
+            }
+            if tracer.global_expressions_used.contains(Handle.from_u64(eidx)) {
+                trace_expression_inner(
+                    module.global_expressions.data[eidx],
+                    module,
+                    mut tracer,
+                    mut dummy_local,
+                    false,
+                )
+            }
+            continue(eidx)
+        }
+        if tracer.types_used.contains(Handle.from_u64(idx)) {
+            trace_type(module.types.data[idx], module, mut tracer)
+        }
+        continue(idx)
+    }
+
+    loop (ec: u64 = expr_cursor) {
+        if ec == 0 { break }
+        let eidx = ec - 1
+        if tracer.global_expressions_used.contains(Handle.from_u64(eidx)) {
+            trace_expression_inner(
+                module.global_expressions.data[eidx],
+                module,
+                mut tracer,
+                mut dummy_local,
+                false,
+            )
+        }
+        continue(eidx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Clone In-Place Handle Remapping
+// ---------------------------------------------------------------------------
+
+priv fn adjust_type_in_place(mut ty: Type, map: ModuleMap) {
+    if map.types.is_identity && map.overrides.is_identity {
+        return
+    }
+    match ty.inner {
+        .Pointer { base, space } => {
+            ty.inner = .Pointer { base: map.types.adjust(base), space }
+        }
+        .Array { base, size, stride } => {
+            let new_size: ArraySize = match size {
+                .Pending { handle } => .Pending { handle: map.overrides.adjust(handle) }
+                other => other
+            }
+            ty.inner = .Array { base: map.types.adjust(base), size: new_size, stride }
+        }
+        .BindingArray { base, size } => {
+            let new_size: ArraySize = match size {
+                .Pending { handle } => .Pending { handle: map.overrides.adjust(handle) }
+                other => other
+            }
+            ty.inner = .BindingArray { base: map.types.adjust(base), size: new_size }
+        }
+        .Struct { .. } => {
+            if !map.types.is_identity {
+                let TypeInner.Struct { members, span } = std.mem.replace(
+                    mut ty.inner,
+                    .Scalar { scalar: SCALAR_BOOL },
+                ) else { return }
+                for m in mut members {
+                    m.ty = map.types.adjust(m.ty)
+                }
+                ty.inner = .Struct { members: move members, span }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn adjust_expression_in_place(mut expr: Expression, map: ModuleMap, op_map: HandleMap) {
+    match expr {
+        .Literal { .. }
+        | .FunctionArgument { .. }
+        | .LocalVariable { .. }
+        | .SubgroupBallotResult
+        | .RayQueryProceedResult => {}
+        .Constant { handle } => { expr = .Constant { handle: map.constants.adjust(handle) } }
+        .Override { handle } => { expr = .Override { handle: map.overrides.adjust(handle) } }
+        .ZeroValue { ty } => { expr = .ZeroValue { ty: map.types.adjust(ty) } }
+        .Compose { .. } => {
+            let Expression.Compose { ty, components } = std.mem.replace(
+                mut expr,
+                .SubgroupBallotResult,
+            ) else { return }
+            if !op_map.is_identity {
+                for c in mut components {
+                    c = op_map.adjust(c)
+                }
+            }
+            expr = .Compose { ty: map.types.adjust(ty), components: move components }
+        }
+        .Access { base, index } => {
+            expr = .Access { base: op_map.adjust(base), index: op_map.adjust(index) }
+        }
+        .AccessIndex { base, index } => {
+            expr = .AccessIndex { base: op_map.adjust(base), index }
+        }
+        .Splat { size, value } => {
+            expr = .Splat { size, value: op_map.adjust(value) }
+        }
+        .Swizzle { size, vector, pattern } => {
+            expr = .Swizzle { size, vector: op_map.adjust(vector), pattern }
+        }
+        .GlobalVariable { handle } => {
+            expr = .GlobalVariable { handle: map.globals.adjust(handle) }
+        }
+        .Load { pointer } => {
+            expr = .Load { pointer: op_map.adjust(pointer) }
+        }
+        .ImageSample {
+            image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge,
+        } => {
+            let new_level: SampleLevel = match level {
+                .Auto => .Auto
+                .Zero => .Zero
+                .Exact { expr: e } => .Exact { expr: op_map.adjust(e) }
+                .Bias { expr: e } => .Bias { expr: op_map.adjust(e) }
+                .Gradient { x, y } => .Gradient { x: op_map.adjust(x), y: op_map.adjust(y) }
+            }
+            expr = .ImageSample {
+                image: op_map.adjust(image),
+                sampler: op_map.adjust(sampler),
+                gather,
+                coordinate: op_map.adjust(coordinate),
+                array_index: op_map.adjust_opt(array_index),
+                offset: op_map.adjust_opt(offset),
+                level: new_level,
+                depth_ref: op_map.adjust_opt(depth_ref),
+                clamp_to_edge,
+            }
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            expr = .ImageLoad {
+                image: op_map.adjust(image),
+                coordinate: op_map.adjust(coordinate),
+                array_index: op_map.adjust_opt(array_index),
+                sample: op_map.adjust_opt(sample),
+                level: op_map.adjust_opt(level),
+            }
+        }
+        .ImageQuery { image, query } => {
+            let new_q: ImageQuery = match query {
+                .Size { level } => .Size { level: op_map.adjust_opt(level) }
+                other => other
+            }
+            expr = .ImageQuery { image: op_map.adjust(image), query: new_q }
+        }
+        .Unary { op, expr: e } => { expr = .Unary { op, expr: op_map.adjust(e) } }
+        .Binary { op, left, right } => {
+            expr = .Binary { op, left: op_map.adjust(left), right: op_map.adjust(right) }
+        }
+        .Select { condition, accept, reject } => {
+            expr = .Select {
+                condition: op_map.adjust(condition),
+                accept: op_map.adjust(accept),
+                reject: op_map.adjust(reject),
+            }
+        }
+        .Derivative { axis, ctrl, expr: e } => {
+            expr = .Derivative { axis, ctrl, expr: op_map.adjust(e) }
+        }
+        .Relational { fun, argument } => {
+            expr = .Relational { fun, argument: op_map.adjust(argument) }
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            expr = .Math {
+                fun,
+                arg: op_map.adjust(arg),
+                arg1: op_map.adjust_opt(arg1),
+                arg2: op_map.adjust_opt(arg2),
+                arg3: op_map.adjust_opt(arg3),
+            }
+        }
+        .As { expr: e, target } => { expr = .As { expr: op_map.adjust(e), target } }
+        .Bitcast { expr: e, ty } => {
+            expr = .Bitcast { expr: op_map.adjust(e), ty: map.types.adjust(ty) }
+        }
+        .CallResult { function } => {
+            expr = .CallResult { function: map.functions.adjust(function) }
+        }
+        .AtomicResult { ty, comparison } => {
+            expr = .AtomicResult { ty: map.types.adjust(ty), comparison }
+        }
+        .WorkGroupUniformLoadResult { ty } => {
+            expr = .WorkGroupUniformLoadResult { ty: map.types.adjust(ty) }
+        }
+        .SubgroupOperationResult { ty } => {
+            expr = .SubgroupOperationResult { ty: map.types.adjust(ty) }
+        }
+        .ArrayLength { array } => { expr = .ArrayLength { array: op_map.adjust(array) } }
+        .RayQueryVertexPositions { query, committed } => {
+            expr = .RayQueryVertexPositions { query: op_map.adjust(query), committed }
+        }
+        .RayQueryGetIntersection { query, committed } => {
+            expr = .RayQueryGetIntersection { query: op_map.adjust(query), committed }
+        }
+        .HitObjectQuery { hit_object, query } => {
+            expr = .HitObjectQuery { hit_object: op_map.adjust(hit_object), query }
+        }
+        .CooperativeLoad { columns, rows, role, data } => {
+            expr = .CooperativeLoad {
+                columns,
+                rows,
+                role,
+                data: CooperativeData {
+                    pointer: op_map.adjust(data.pointer),
+                    stride: op_map.adjust(data.stride),
+                    row_major: data.row_major,
+                },
+            }
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            expr = .CooperativeMultiplyAdd {
+                a: op_map.adjust(a),
+                b: op_map.adjust(b),
+                c: op_map.adjust(c),
+            }
+        }
+    }
+}
+
+priv fn adjust_block_in_place(mut block: Block, map: ModuleMap, expr_map: HandleMap) {
+    if expr_map.is_identity && map.functions.is_identity {
+        return
+    }
+    for stmt in mut block.stmts {
+        adjust_statement_in_place(mut stmt, map, expr_map)
+    }
+}
+
+priv fn adjust_statement_in_place(mut stmt: Statement, map: ModuleMap, expr_map: HandleMap) {
+    match stmt {
+        .Break | .Continue | .Kill | .ControlBarrier { .. } | .MemoryBarrier { .. } => {}
+        .Emit { range } => {
+            stmt = .Emit { range: expr_map.adjust_range(range) }
+        }
+        .Block { .. } => {
+            let Statement.Block { block } = std.mem.replace(mut stmt, .Break) else { return }
+            adjust_block_in_place(mut block, map, expr_map)
+            stmt = .Block { block: move block }
+        }
+        .If { .. } => {
+            let Statement.If { condition, accept, reject } = std.mem.replace(mut stmt, .Break) else { return }
+            adjust_block_in_place(mut accept, map, expr_map)
+            adjust_block_in_place(mut reject, map, expr_map)
+            stmt = .If {
+                condition: expr_map.adjust(condition),
+                accept: move accept,
+                reject: move reject,
+            }
+        }
+        .Switch { .. } => {
+            let Statement.Switch { selector, cases } = std.mem.replace(mut stmt, .Break) else { return }
+            for c in mut cases {
+                adjust_block_in_place(mut c.body, map, expr_map)
+            }
+            stmt = .Switch { selector: expr_map.adjust(selector), cases: move cases }
+        }
+        .Loop { .. } => {
+            let Statement.Loop { body, continuing, break_if } = std.mem.replace(mut stmt, .Break) else { return }
+            adjust_block_in_place(mut body, map, expr_map)
+            adjust_block_in_place(mut continuing, map, expr_map)
+            stmt = .Loop {
+                body: move body,
+                continuing: move continuing,
+                break_if: expr_map.adjust_opt(break_if),
+            }
+        }
+        .Return { value } => {
+            stmt = .Return { value: expr_map.adjust_opt(value) }
+        }
+        .Store { pointer, value } => {
+            stmt = .Store { pointer: expr_map.adjust(pointer), value: expr_map.adjust(value) }
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            stmt = .ImageStore {
+                image: expr_map.adjust(image),
+                coordinate: expr_map.adjust(coordinate),
+                array_index: expr_map.adjust_opt(array_index),
+                value: expr_map.adjust(value),
+            }
+        }
+        .Atomic { pointer, fun, value, result } => {
+            let new_fun: AtomicFunction = match fun {
+                .Exchange { compare } => .Exchange { compare: expr_map.adjust_opt(compare) }
+                other => other
+            }
+            stmt = .Atomic {
+                pointer: expr_map.adjust(pointer),
+                fun: new_fun,
+                value: expr_map.adjust(value),
+                result: expr_map.adjust_opt(result),
+            }
+        }
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            stmt = .ImageAtomic {
+                image: expr_map.adjust(image),
+                coordinate: expr_map.adjust(coordinate),
+                array_index: expr_map.adjust_opt(array_index),
+                fun,
+                value: expr_map.adjust(value),
+            }
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            stmt = .WorkGroupUniformLoad {
+                pointer: expr_map.adjust(pointer),
+                result: expr_map.adjust(result),
+            }
+        }
+        .Call { .. } => {
+            let Statement.Call { function, arguments, result } = std.mem.replace(mut stmt, .Break) else { return }
+            if !expr_map.is_identity {
+                for a in mut arguments {
+                    a = expr_map.adjust(a)
+                }
+            }
+            stmt = .Call {
+                function: map.functions.adjust(function),
+                arguments: move arguments,
+                result: expr_map.adjust_opt(result),
+            }
+        }
+        .RayQuery { query, fun } => {
+            let new_fun: RayQueryFunction = match fun {
+                .Initialize { acceleration_structure, descriptor } => .Initialize {
+                    acceleration_structure: expr_map.adjust(acceleration_structure),
+                    descriptor: expr_map.adjust(descriptor),
+                }
+                .Proceed { result } => .Proceed { result: expr_map.adjust(result) }
+                .GenerateIntersection { hit_t } => .GenerateIntersection { hit_t: expr_map.adjust(hit_t) }
+                other => other
+            }
+            stmt = .RayQuery { query: expr_map.adjust(query), fun: new_fun }
+        }
+        .RayPipelineFunction { fun } => {
+            let new_fun: RayPipelineFunction = match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => .TraceRay {
+                    acceleration_structure: expr_map.adjust(acceleration_structure),
+                    descriptor: expr_map.adjust(descriptor),
+                    payload: expr_map.adjust(payload),
+                }
+                .ReorderThread { hint, bits } => .ReorderThread {
+                    hint: expr_map.adjust(hint),
+                    bits: expr_map.adjust(bits),
+                }
+            }
+            stmt = .RayPipelineFunction { fun: new_fun }
+        }
+        .HitObject { hit_object, fun } => {
+            let new_fun: HitObjectFunction = match fun {
+                .TraceRay { acceleration_structure, descriptor, payload } => .TraceRay {
+                    acceleration_structure: expr_map.adjust(acceleration_structure),
+                    descriptor: expr_map.adjust(descriptor),
+                    payload: expr_map.adjust(payload),
+                }
+                .RecordMiss { descriptor } => .RecordMiss { descriptor: expr_map.adjust(descriptor) }
+                .RecordFromQuery { query } => .RecordFromQuery { query: expr_map.adjust(query) }
+                .RecordEmpty => .RecordEmpty
+                .ExecuteShader { payload } => .ExecuteShader { payload: expr_map.adjust(payload) }
+                .Reorder { hint } => {
+                    let new_hint: Option<ReorderHint> = match hint {
+                        .Some(rh) => .Some(ReorderHint {
+                            hint: expr_map.adjust(rh.hint),
+                            bits: expr_map.adjust(rh.bits),
+                        })
+                        .None => .None
+                    }
+                    .Reorder { hint: new_hint }
+                }
+            }
+            stmt = .HitObject { hit_object: expr_map.adjust(hit_object), fun: new_fun }
+        }
+        .SubgroupBallot { result, predicate } => {
+            stmt = .SubgroupBallot {
+                result: expr_map.adjust(result),
+                predicate: expr_map.adjust_opt(predicate),
+            }
+        }
+        .SubgroupGather { mode, argument, result } => {
+            let new_mode: GatherMode = match mode {
+                .Broadcast { index } => .Broadcast { index: expr_map.adjust(index) }
+                .Shuffle { index } => .Shuffle { index: expr_map.adjust(index) }
+                .ShuffleDown { index } => .ShuffleDown { index: expr_map.adjust(index) }
+                .ShuffleUp { index } => .ShuffleUp { index: expr_map.adjust(index) }
+                .ShuffleXor { index } => .ShuffleXor { index: expr_map.adjust(index) }
+                .QuadBroadcast { index } => .QuadBroadcast { index: expr_map.adjust(index) }
+                other => other
+            }
+            stmt = .SubgroupGather {
+                mode: new_mode,
+                argument: expr_map.adjust(argument),
+                result: expr_map.adjust(result),
+            }
+        }
+        .SubgroupCollectiveOperation { op, collective_op, argument, result } => {
+            stmt = .SubgroupCollectiveOperation {
+                op,
+                collective_op,
+                argument: expr_map.adjust(argument),
+                result: expr_map.adjust(result),
+            }
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            stmt = .SubgroupBallotFindBit {
+                order,
+                argument: expr_map.adjust(argument),
+                result: expr_map.adjust(result),
+            }
+        }
+        .CooperativeStore { target, data } => {
+            stmt = .CooperativeStore {
+                target: expr_map.adjust(target),
+                data: CooperativeData {
+                    pointer: expr_map.adjust(data.pointer),
+                    stride: expr_map.adjust(data.stride),
+                    row_major: data.row_major,
+                },
+            }
+        }
+        .DebugPrintf { .. } => {
+            let Statement.DebugPrintf { format, arguments } = std.mem.replace(mut stmt, .Break) else { return }
+            if !expr_map.is_identity {
+                for a in mut arguments {
+                    a = expr_map.adjust(a)
+                }
+            }
+            stmt = .DebugPrintf { format: move format, arguments: move arguments }
+        }
+    }
+}
+
+priv fn compact_function_in_place(mut func: Function, map: ModuleMap, expr_map: HandleMap) {
+    if !map.types.is_identity {
+        for arg in mut func.arguments {
+            arg.ty = map.types.adjust(arg.ty)
+        }
+        if func.result is .Some(r) {
+            func.result = .Some(FunctionResult { ty: map.types.adjust(r.ty), binding: r.binding })
+        }
+    }
+    if !map.types.is_identity || !expr_map.is_identity {
+        for lv in mut func.local_variables.data {
+            lv.ty = map.types.adjust(lv.ty)
+            lv.init = expr_map.adjust_opt(lv.init)
+        }
+    }
+
+    // In-place compaction & adjustment of function expressions (zero clones)
+    func.expressions.retain_by_map(expr_map)
+    for expr in mut func.expressions.data {
+        adjust_expression_in_place(mut expr, map, expr_map)
+    }
+
+    // Remap named_expressions only if non-empty and handles actually shifted
+    if !expr_map.is_identity && func.named_expressions.len() > 0 {
+        let new_named: Map<Handle, str> = Map.new()
+        func.named_expressions.for_each { k, v =>
+            if expr_map.try_adjust(k) is .Some(nk) {
+                new_named.insert(nk, v.clone())
+            }
+        }
+        func.named_expressions = move new_named
+    }
+
+    // In-place adjustment of all statements (zero Block/Statement/Vec clones)
+    adjust_block_in_place(mut func.body, map, expr_map)
+}
+
+/// Compact `module` in place with zero unnecessary clones/allocations, removing unused
+/// types, constants, overrides, global expressions, global variables, functions, and
+/// function expressions while densely remapping every `Handle` and `HandleRange`.
+/// Mirrors `naga::compact::compact`.
+pub fn compact(mut module: Module, keep_unused: KeepUnused) {
+    let keep_all = keep_unused == .Yes
+    let tracer = ModuleTracer {
+        functions_pending: HandleSet.for_len(module.functions.len()),
+        functions_used: HandleSet.for_len(module.functions.len()),
+        types_used: HandleSet.for_len(module.types.len()),
+        global_variables_used: HandleSet.for_len(module.global_variables.len()),
+        constants_used: HandleSet.for_len(module.constants.len()),
+        overrides_used: HandleSet.for_len(module.overrides.len()),
+        global_expressions_used: HandleSet.for_len(module.global_expressions.len()),
+    }
+
+    // 1. Trace entry points (zero-alloc stack fast path when ep_count <= 1)
+    let ep_count = module.entry_points.len()
+    let ep0_map = HandleMap {
+        orig_len: 0,
+        kept_count: 0,
+        is_identity: true,
+        w0: 0,
+        new_indices: [],
+    }
+    let ep_maps: Vec<HandleMap> = if ep_count > 1 { Vec.with_capacity(ep_count) } else { [] }
+    for ei in 0..ep_count {
+        let ep = module.entry_points[ei]
+        if ep.workgroup_size_overrides is .Some(wgs) {
+            for k in 0..3 {
+                if wgs[k] is .Some(eh) { let _ = tracer.global_expressions_used.insert(eh) }
+            }
+        }
+        if ep.task_payload is .Some(tp) { let _ = tracer.global_variables_used.insert(tp) }
+        if ep.incoming_ray_payload is .Some(rp) { let _ = tracer.global_variables_used.insert(rp) }
+        if ep.mesh_info is .Some(mi) {
+            let _ = tracer.global_variables_used.insert(mi.output_variable)
+            let _ = tracer.types_used.insert(mi.vertex_output_type)
+            let _ = tracer.types_used.insert(mi.primitive_output_type)
+            if mi.max_vertices_override is .Some(h) { let _ = tracer.global_expressions_used.insert(h) }
+            if mi.max_primitives_override is .Some(h) { let _ = tracer.global_expressions_used.insert(h) }
+        }
+        if ep.stage == .Task || ep.stage == .Mesh {
+            if module.types.get(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }) is .Some(u32_h) {
+                let _ = tracer.types_used.insert(u32_h)
+            }
+        }
+        let em = trace_function(ep.function, module, mut tracer)
+        if ep_count == 1 {
+            ep0_map = move em
+        } else {
+            ep_maps.push(move em)
+        }
+    }
+
+    // 2. Trace called functions (reverse-topological order via HandleSet.pop)
+    let fn_count = module.functions.data.len()
+    let fn_maps: Vec<Option<HandleMap>> = Vec.with_capacity(fn_count)
+    for _ in 0..fn_count { fn_maps.push(.None) }
+    if keep_all {
+        tracer.functions_used.add_all()
+        tracer.functions_pending.add_all()
+    }
+    while tracer.functions_pending.pop() is .Some(fh) {
+        let fidx = fh.index.to_u64()
+        if fidx < fn_count {
+            let fm = trace_function(module.functions.data[fidx], module, mut tracer)
+            fn_maps[fidx] = .Some(move fm)
+        }
+    }
+
+    // 3. Special types are always kept
+    if module.special_types.ray_desc is .Some(h) { let _ = tracer.types_used.insert(h) }
+    if module.special_types.ray_intersection is .Some(h) { let _ = tracer.types_used.insert(h) }
+    if module.special_types.ray_vertex_return is .Some(h) { let _ = tracer.types_used.insert(h) }
+    if module.special_types.external_texture_params is .Some(h) {
+        let _ = tracer.types_used.insert(h)
+    }
+    if module.special_types.external_texture_transfer_function is .Some(h) {
+        let _ = tracer.types_used.insert(h)
+    }
+    if module.special_types.predeclared_types.len() > 0 {
+        module.special_types.predeclared_types.for_each { _, h =>
+            let _ = tracer.types_used.insert(h)
+        }
+    }
+
+    // 4. Global variables
+    if keep_all { tracer.global_variables_used.add_all() }
+    for gi in 0..module.global_variables.data.len() {
+        if tracer.global_variables_used.contains(Handle.from_u64(gi)) {
+            let gv = module.global_variables.data[gi]
+            let _ = tracer.types_used.insert(gv.ty)
+            if gv.init is .Some(init) { let _ = tracer.global_expressions_used.insert(init) }
+        }
+    }
+
+    // 5. Concrete named constants are always kept
+    for ci in 0..module.constants.data.len() {
+        let c = module.constants.data[ci]
+        if c.name.is_some() {
+            let tidx = c.ty.index.to_u64()
+            let is_abs = tidx < module.types.data.len() && module.types.data[tidx].inner.is_abstract(module.types)
+            if !is_abs {
+                let _ = tracer.constants_used.insert(Handle.from_u64(ci))
+                let _ = tracer.types_used.insert(c.ty)
+                let _ = tracer.global_expressions_used.insert(c.init)
+            }
+        }
+    }
+
+    // 6. KeepUnused.Yes retains named overrides and named types
+    if keep_all {
+        for oi in 0..module.overrides.data.len() {
+            let ov = module.overrides.data[oi]
+            if ov.name.is_some() && tracer.overrides_used.insert(Handle.from_u64(oi)) {
+                let _ = tracer.types_used.insert(ov.ty)
+                if ov.init is .Some(init) { let _ = tracer.global_expressions_used.insert(init) }
+            }
+        }
+        for ti in 0..module.types.data.len() {
+            if module.types.data[ti].name.is_some() {
+                let _ = tracer.types_used.insert(Handle.from_u64(ti))
+            }
+        }
+    }
+
+    // 7. Tandem backward trace of types and global expressions
+    trace_types_and_global_exprs_tandem(module, mut tracer)
+
+    // 8. Build dense handle maps (zero-alloc identity fast path when all elements kept)
+    let map = ModuleMap {
+        functions: HandleMap.from_set(tracer.functions_used),
+        types: HandleMap.from_set(tracer.types_used),
+        globals: HandleMap.from_set(tracer.global_variables_used),
+        constants: HandleMap.from_set(tracer.constants_used),
+        overrides: HandleMap.from_set(tracer.overrides_used),
+        global_expressions: HandleMap.from_set(tracer.global_expressions_used),
+    }
+
+    // 9a. Compact & adjust types in place (zero Type clones, lazy spans!)
+    if !map.types.is_identity {
+        let has_spans = !module.types.spans.is_empty()
+        let write: u64 = 0
+        for read in 0..module.types.data.len() {
+            if map.types.used(Handle.from_u64(read)) {
+                if write != read {
+                    module.types.data.swap(write, read)
+                    if has_spans && read < module.types.spans.len() {
+                        module.types.spans.swap(write, read)
+                    }
+                }
+                write += 1
+            }
+        }
+        module.types.data.truncate(write)
+        if has_spans && write < module.types.spans.len() {
+            module.types.spans.truncate(write)
+        }
+    }
+    if !map.types.is_identity || !map.overrides.is_identity {
+        for ty in mut module.types.data {
+            adjust_type_in_place(mut ty, map)
+        }
+        module.types.reindex()
+    }
+
+    // 9b. Adjust SpecialTypes only if types shifted
+    if !map.types.is_identity {
+        module.special_types.ray_desc = map.types.adjust_opt(module.special_types.ray_desc)
+        module.special_types.ray_intersection = map.types.adjust_opt(module.special_types.ray_intersection)
+        module.special_types.ray_vertex_return = map.types.adjust_opt(module.special_types.ray_vertex_return)
+        module.special_types.external_texture_params = map.types.adjust_opt(
+            module.special_types.external_texture_params,
+        )
+        module.special_types.external_texture_transfer_function = map.types.adjust_opt(
+            module.special_types.external_texture_transfer_function,
+        )
+        if module.special_types.predeclared_types.len() > 0 {
+            let new_pred: Map<PredeclaredType, Handle> = Map.new()
+            module.special_types.predeclared_types.for_each { k, h =>
+                new_pred.insert(k, map.types.adjust(h))
+            }
+            module.special_types.predeclared_types = move new_pred
+        }
+    }
+
+    // 9c. Compact & adjust global_expressions in place
+    if !module.global_expressions.data.is_empty() {
+        module.global_expressions.retain_by_map(map.global_expressions)
+        for expr in mut module.global_expressions.data {
+            adjust_expression_in_place(mut expr, map, map.global_expressions)
+        }
+    }
+
+    // 9d. Compact & adjust constants in place
+    if !module.constants.data.is_empty() {
+        module.constants.retain_by_map(map.constants)
+        if !map.types.is_identity || !map.global_expressions.is_identity {
+            for c in mut module.constants.data {
+                c.ty = map.types.adjust(c.ty)
+                c.init = map.global_expressions.adjust(c.init)
+            }
+        }
+    }
+
+    // 9e. Compact & adjust overrides in place
+    if !module.overrides.data.is_empty() {
+        module.overrides.retain_by_map(map.overrides)
+        if !map.types.is_identity || !map.global_expressions.is_identity {
+            for ov in mut module.overrides.data {
+                ov.ty = map.types.adjust(ov.ty)
+                ov.init = map.global_expressions.adjust_opt(ov.init)
+            }
+        }
+    }
+
+    // 9f. Compact & adjust global_variables in place
+    if !module.global_variables.data.is_empty() {
+        module.global_variables.retain_by_map(map.globals)
+        if !map.types.is_identity || !map.global_expressions.is_identity {
+            for gv in mut module.global_variables.data {
+                gv.ty = map.types.adjust(gv.ty)
+                gv.init = map.global_expressions.adjust_opt(gv.init)
+            }
+        }
+    }
+
+    // 9g. Compact & adjust functions in place (move kept functions down without cloning!)
+    if fn_count > 0 {
+        let has_spans = !module.functions.spans.is_empty()
+        let write: u64 = 0
+        for read in 0..fn_count {
+            if fn_maps[read] is .Some(fm) {
+                if write != read {
+                    module.functions.data.swap(write, read)
+                    if has_spans && read < module.functions.spans.len() {
+                        module.functions.spans.swap(write, read)
+                    }
+                }
+                compact_function_in_place(mut module.functions.data[write], map, fm)
+                write += 1
+            }
+        }
+        module.functions.data.truncate(write)
+        if has_spans && write < module.functions.spans.len() {
+            module.functions.spans.truncate(write)
+        }
+    }
+
+    // 9h. Compact & adjust entry points in place
+    for ei in 0..ep_count {
+        if module.entry_points[ei].workgroup_size_overrides is .Some(wgs) {
+            module.entry_points[ei].workgroup_size_overrides = .Some([
+                map.global_expressions.adjust_opt(wgs[0]),
+                map.global_expressions.adjust_opt(wgs[1]),
+                map.global_expressions.adjust_opt(wgs[2]),
+            ])
+        }
+        if module.entry_points[ei].mesh_info is .Some(mi) {
+            module.entry_points[ei].mesh_info = .Some(MeshStageInfo {
+                topology: mi.topology,
+                max_vertices: mi.max_vertices,
+                max_vertices_override: map.global_expressions.adjust_opt(mi.max_vertices_override),
+                max_primitives: mi.max_primitives,
+                max_primitives_override: map.global_expressions.adjust_opt(mi.max_primitives_override),
+                vertex_output_type: map.types.adjust(mi.vertex_output_type),
+                primitive_output_type: map.types.adjust(mi.primitive_output_type),
+                output_variable: map.globals.adjust(mi.output_variable),
+            })
+        }
+        module.entry_points[ei].task_payload = map.globals.adjust_opt(module.entry_points[ei].task_payload)
+        module.entry_points[ei].incoming_ray_payload = map.globals.adjust_opt(
+            module.entry_points[ei].incoming_ray_payload,
+        )
+        if ep_count == 1 {
+            compact_function_in_place(mut module.entry_points[ei].function, map, ep0_map)
+        } else {
+            compact_function_in_place(mut module.entry_points[ei].function, map, ep_maps[ei])
+        }
+    }
+}

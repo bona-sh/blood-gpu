@@ -1,0 +1,1203 @@
+/// High-speed, zero-alloc-buffer-reusing WGSL backend mirroring `naga-31.0.1/src/back/wgsl/`.
+namespace naga_hlsl_glsl
+
+pub const WGSL_FLAG_EXPLICIT_TYPES: u32 = 1
+
+pub enum WgslError {
+    UnsupportedScalar { kind: naga_ir_core.ScalarKind, width: u8 }
+    UnsupportedBuiltIn { builtin: naga_ir_core.BuiltIn }
+    InvalidHandle { kind: str, index: u32 }
+    Custom { message: str }
+}
+
+priv fn wgsl_is_keyword(ident: str) -> bool {
+    let bytes: [u8] = ident
+    let n = bytes.len()
+    if n < 2 || n > 30 {
+        return false
+    }
+    match bytes[0] {
+        97 => ident == "alias" || ident == "array" || ident == "atomic",
+        98 => ident == "bitcast" || ident == "bool" || ident == "break",
+        99 => ident == "case" || ident == "const" || ident == "const_assert" || ident == "continue" || ident == "continuing",
+        100 => ident == "default" || ident == "diagnostic" || ident == "discard",
+        101 => ident == "else" || ident == "enable",
+        102 => ident == "f16" || ident == "f32" || ident == "f64" || ident == "false" || ident == "fn" || ident == "for" || ident == "function",
+        105 => ident == "i32" || ident == "i64" || ident == "if",
+        108 => ident == "let" || ident == "loop",
+        109 => match ident {
+            "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2" | "mat4x3" | "mat4x4" => true,
+            _ => false,
+        }
+        111 => ident == "override",
+        112 => ident == "private" || ident == "ptr",
+        114 => ident == "read" || ident == "read_write" || ident == "requires" || ident == "return",
+        115 => ident == "sampler" || ident == "sampler_comparison" || ident == "select" || ident == "storage" || ident == "storageBarrier" || ident == "struct" || ident == "switch",
+        116 => match ident {
+            "textureBarrier" | "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d"
+            | "texture_cube" | "texture_cube_array" | "texture_depth_2d"
+            | "texture_depth_2d_array" | "texture_depth_cube" | "texture_depth_cube_array"
+            | "texture_depth_multisampled_2d" | "texture_multisampled_2d"
+            | "texture_storage_1d" | "texture_storage_2d" | "texture_storage_2d_array"
+            | "texture_storage_3d" | "true" => true,
+            _ => false,
+        }
+        117 => ident == "u32" || ident == "u64" || ident == "uniform",
+        118 => ident == "var" || ident == "vec2" || ident == "vec3" || ident == "vec4",
+        119 => ident == "while" || ident == "workgroup" || ident == "workgroupBarrier" || ident == "write",
+        _ => false,
+    }
+}
+
+priv struct WgslNamer {
+    pub used: Vec<str>
+}
+
+priv fn WgslNamer.new() -> WgslNamer {
+    WgslNamer { used: Vec.with_capacity(16) }
+}
+
+priv fn WgslNamer.clear(mut namer: WgslNamer) {
+    namer.used.clear()
+}
+
+priv fn wgsl_namer_contains(used: [str], name: str) -> bool {
+    let n = name.len()
+    for i in 0..used.len() {
+        if used[i].len() == n && used[i] == name { return true }
+    }
+    false
+}
+
+@inline
+priv fn wgsl_is_reserved_fast(ident: str, flags: u8) -> bool {
+    let bytes: [u8] = ident
+    let c0 = bytes[0]
+    // Zero WGSL keywords start with uppercase A-Z!
+    if c0 < 95u8 {
+        return false
+    }
+    if c0 == 95u8 {
+        return (flags & 4u8) != 0u8 && ident.starts_with("__") || ident.starts_with("_naga")
+    }
+    // Underscore fast-rejection: only `const_assert`, `read_write`, `sampler_comparison`, `texture_*` contain '_'
+    if (flags & 2u8) != 0u8 {
+        if c0 != 99u8 && c0 != 114u8 && c0 != 115u8 && c0 != 116u8 {
+            return false
+        }
+    }
+    wgsl_is_keyword(ident)
+}
+
+priv fn WgslNamer.call(mut namer: WgslNamer, raw: str) -> str {
+    let flags = scan_ident_flags(raw)
+    if flags != 0u8 && !wgsl_is_reserved_fast(raw, flags) && !wgsl_namer_contains(namer.used, raw) {
+        namer.used.push(raw.clone())
+        return raw.clone()
+    }
+    let base = sanitize_raw_ident(raw, "unnamed")
+    let cleaned = if base.starts_with("__") || base.starts_with("_naga") {
+        "naga${base}"
+    } else {
+        base.clone()
+    }
+    let candidate = if wgsl_is_keyword(cleaned) {
+        "${cleaned}_"
+    } else {
+        cleaned.clone()
+    }
+    if !wgsl_namer_contains(namer.used, candidate) {
+        namer.used.push(candidate.clone())
+        return candidate
+    }
+    let counter: u32 = 1
+    while true {
+        let next_name = "${cleaned}_${counter}"
+        if !wgsl_is_keyword(next_name) && !wgsl_namer_contains(namer.used, next_name) {
+            namer.used.push(next_name.clone())
+            return next_name
+        }
+        counter += 1
+    }
+    candidate
+}
+
+@inline
+pub fn wgsl_scalar_str(scalar: naga_ir_core.Scalar) -> str fails { WgslError } {
+    match scalar.kind {
+        .Sint => match scalar.width {
+            4 => "i32",
+            8 => "i64",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Uint => match scalar.width {
+            4 => "u32",
+            8 => "u64",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Float => match scalar.width {
+            2 => "f16",
+            4 => "f32",
+            8 => "f64",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Bool => "bool",
+        .AbstractInt | .AbstractFloat => {
+            fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width }
+        }
+    }
+}
+
+@inline
+pub fn wgsl_builtin_str(builtin: naga_ir_core.BuiltIn) -> str {
+    match builtin {
+        .Position => "position",
+        .VertexIndex => "vertex_index",
+        .InstanceIndex => "instance_index",
+        .FrontFacing => "front_facing",
+        .FragDepth => "frag_depth",
+        .SampleIndex => "sample_index",
+        .SampleMask => "sample_mask",
+        .GlobalInvocationId => "global_invocation_id",
+        .LocalInvocationId => "local_invocation_id",
+        .LocalInvocationIndex => "local_invocation_index",
+        .WorkGroupId => "workgroup_id",
+        .NumWorkGroups => "num_workgroups",
+        .SubgroupSize => "subgroup_size",
+        .SubgroupInvocationId => "subgroup_invocation_id",
+    }
+}
+
+pub fn wgsl_storage_format_str(format: u32) -> str {
+    match format {
+        0 => "r8unorm",
+        1 => "r8snorm",
+        2 => "r8uint",
+        3 => "r8sint",
+        4 => "r16uint",
+        5 => "r16sint",
+        6 => "r16float",
+        7 => "rg8unorm",
+        8 => "rg8snorm",
+        9 => "rg8uint",
+        10 => "rg8sint",
+        11 => "r32uint",
+        12 => "r32sint",
+        13 => "r32float",
+        14 => "rg16uint",
+        15 => "rg16sint",
+        16 => "rg16float",
+        17 => "rgba8unorm",
+        18 => "rgba8snorm",
+        19 => "rgba8uint",
+        20 => "rgba8sint",
+        21 => "bgra8unorm",
+        22 => "rgb10a2uint",
+        23 => "rgb10a2unorm",
+        24 => "rg11b10ufloat",
+        25 => "r64uint",
+        26 => "rg32uint",
+        27 => "rg32sint",
+        28 => "rg32float",
+        29 => "rgba16uint",
+        30 => "rgba16sint",
+        31 => "rgba16float",
+        32 => "rgba32uint",
+        33 => "rgba32sint",
+        34 => "rgba32float",
+        35 => "r16unorm",
+        36 => "r16snorm",
+        37 => "rg16unorm",
+        38 => "rg16snorm",
+        39 => "rgba16unorm",
+        40 => "rgba16snorm",
+        _ => "rgba8unorm",
+    }
+}
+
+@inline
+priv fn wgsl_dim_str(dim: naga_ir_core.ImageDimension) -> str {
+    match dim {
+        .D1 => "1d",
+        .D2 => "2d",
+        .D3 => "3d",
+        .Cube => "cube",
+    }
+}
+
+@inline
+priv fn wgsl_storage_access_str(access: u32) -> str {
+    let load = (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
+    let store = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
+    if load && store {
+        "read_write"
+    } else if store {
+        "write"
+    } else {
+        "read"
+    }
+}
+
+/// Reusable zero-allocation WGSL emitter holding all scratch buffers across compiles.
+pub struct WgslWriter {
+    pub out: std.bytes.Bytes
+    pub namer: WgslNamer
+    pub local_namer: WgslNamer
+    pub type_names: Vec<str>
+    pub member_base: Vec<u32>
+    pub member_names: Vec<str>
+    pub global_names: Vec<str>
+    pub func_names: Vec<str>
+    pub ep_names: Vec<str>
+    pub arg_names: Vec<str>
+    pub arg_is_ptr: Vec<bool>
+    pub local_names: Vec<str>
+}
+
+pub fn WgslWriter.new() -> WgslWriter {
+    WgslWriter {
+        out: std.bytes.Bytes.with_capacity(4096),
+        namer: WgslNamer.new(),
+        local_namer: WgslNamer.new(),
+        type_names: Vec.with_capacity(32),
+        member_base: Vec.with_capacity(32),
+        member_names: Vec.with_capacity(64),
+        global_names: Vec.with_capacity(16),
+        func_names: Vec.with_capacity(16),
+        ep_names: Vec.with_capacity(8),
+        arg_names: Vec.with_capacity(16),
+        arg_is_ptr: Vec.with_capacity(16),
+        local_names: Vec.with_capacity(16),
+    }
+}
+
+priv fn WgslWriter.reset(mut w: WgslWriter, module: naga_ir_core.Module) {
+    w.out.clear()
+    w.namer.clear()
+    w.type_names.clear()
+    w.member_base.clear()
+    w.member_names.clear()
+    w.global_names.clear()
+    w.func_names.clear()
+    w.ep_names.clear()
+
+    for i in 0..module.types.len() {
+        let t = module.types[i]
+        w.member_base.push(w.member_names.len().to_u32())
+        match t.inner {
+            .Struct { members, .. } => {
+                let raw = match t.name {
+                    .Some(n) => n,
+                    .None => "type_${i}",
+                }
+                w.type_names.push(w.namer.call(raw))
+                w.local_namer.clear()
+                for mi in 0..members.len() {
+                    let m = members[mi]
+                    let mraw = match m.name {
+                        .Some(mn) => mn,
+                        .None => "member_${mi}",
+                    }
+                    w.member_names.push(w.local_namer.call(mraw))
+                }
+            }
+            _ => w.type_names.push(""),
+        }
+    }
+
+    for i in 0..module.global_variables.len() {
+        let g = module.global_variables[i]
+        let raw = match g.name {
+            .Some(n) => n,
+            .None => "global_${i}",
+        }
+        w.global_names.push(w.namer.call(raw))
+    }
+
+    for i in 0..module.functions.len() {
+        let f = module.functions[i]
+        let raw = match f.name {
+            .Some(n) => n,
+            .None => "function_${i}",
+        }
+        w.func_names.push(w.namer.call(raw))
+    }
+
+    for i in 0..module.entry_points.len() {
+        let ep = module.entry_points[i]
+        w.ep_names.push(w.namer.call(ep.name))
+    }
+}
+
+@inline
+priv fn WgslWriter.push_member_name(w: WgslWriter, mut out: std.bytes.Bytes, ty_idx: u32, mem_idx: u32) {
+    let ti = ty_idx.to_u64()
+    if ti < w.member_base.len() {
+        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
+        if pos < w.member_names.len() {
+            out.push_str(w.member_names[pos])
+            return
+        }
+    }
+    out.push_str("member_")
+    out.push_u64(mem_idx.to_u64())
+}
+
+@inline
+priv fn WgslWriter.member_name(w: WgslWriter, ty_idx: u32, mem_idx: u32) -> str {
+    let ti = ty_idx.to_u64()
+    if ti < w.member_base.len() {
+        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
+        if pos < w.member_names.len() {
+            return w.member_names[pos].clone()
+        }
+    }
+    "member_${mem_idx}"
+}
+
+priv fn wgsl_push_addr_space(mut out: std.bytes.Bytes, space: naga_ir_core.AddressSpace) {
+    match space {
+        .Function => out.push_str("function"),
+        .Private => out.push_str("private"),
+        .WorkGroup => out.push_str("workgroup"),
+        .Uniform => out.push_str("uniform"),
+        .Storage { access } => {
+            let acc = wgsl_storage_access_str(access)
+            if acc == "read" {
+                out.push_str("storage")
+            } else {
+                out.push_str("storage, ")
+                out.push_str(acc)
+            }
+        }
+        .Handle => out.push_str("handle"),
+        .PushConstant => out.push_str("push_constant"),
+    }
+}
+
+priv fn wgsl_push_type(
+    module: naga_ir_core.Module,
+    w: WgslWriter,
+    mut out: std.bytes.Bytes,
+    ty: naga_ir_core.Handle,
+) fails { WgslError } {
+    let idx = ty.index.to_u64()
+    if idx >= module.types.len() {
+        fail .InvalidHandle { kind: "Type", index: ty.index }
+    }
+    match module.types[idx].inner {
+        .Scalar { scalar } => {
+            if scalar.width == 4 {
+                match scalar.kind {
+                    .Float => { out.push_u16_le(0x3366u16); out.push_byte(50u8); return } // "f32"
+                    .Uint => { out.push_u16_le(0x3375u16); out.push_byte(50u8); return } // "u32"
+                    .Sint => { out.push_u16_le(0x3369u16); out.push_byte(50u8); return } // "i32"
+                    _ => {}
+                }
+            } else if scalar.kind == .Bool {
+                out.push_u32_le(0x6C6F6F62u32) // "bool"
+                return
+            }
+            out.push_str(wgsl_scalar_str(scalar)?)
+        }
+        .Vector { size, scalar } => {
+            if scalar.width == 4 {
+                match (size, scalar.kind) {
+                    (.Bi, .Float) => { out.push_u64_le(0x3233663C32636576u64); out.push_byte(62u8); return } // "vec2<f32>"
+                    (.Tri, .Float) => { out.push_u64_le(0x3233663C33636576u64); out.push_byte(62u8); return } // "vec3<f32>"
+                    (.Quad, .Float) => { out.push_u64_le(0x3233663C34636576u64); out.push_byte(62u8); return } // "vec4<f32>"
+                    (.Bi, .Uint) => { out.push_u64_le(0x3233753C32636576u64); out.push_byte(62u8); return } // "vec2<u32>"
+                    (.Tri, .Uint) => { out.push_u64_le(0x3233753C33636576u64); out.push_byte(62u8); return } // "vec3<u32>"
+                    (.Quad, .Uint) => { out.push_u64_le(0x3233753C34636576u64); out.push_byte(62u8); return } // "vec4<u32>"
+                    (.Bi, .Sint) => { out.push_u64_le(0x3233693C32636576u64); out.push_byte(62u8); return } // "vec2<i32>"
+                    (.Tri, .Sint) => { out.push_u64_le(0x3233693C33636576u64); out.push_byte(62u8); return } // "vec3<i32>"
+                    (.Quad, .Sint) => { out.push_u64_le(0x3233693C34636576u64); out.push_byte(62u8); return } // "vec4<i32>"
+                    _ => {}
+                }
+            }
+            out.push_str("vec")
+            out.push_str(vector_size_str(size))
+            out.push_byte(60)
+            out.push_str(wgsl_scalar_str(scalar)?)
+            out.push_byte(62)
+        }
+        .Matrix { columns, rows, scalar } => {
+            if scalar.kind == .Float && scalar.width == 4 {
+                match (columns, rows) {
+                    (.Quad, .Quad) => { out.push_str("mat4x4<f32>"); return }
+                    (.Tri, .Tri) => { out.push_str("mat3x3<f32>"); return }
+                    (.Bi, .Bi) => { out.push_str("mat2x2<f32>"); return }
+                    _ => {}
+                }
+            }
+            out.push_str("mat")
+            out.push_str(vector_size_str(columns))
+            out.push_byte(120)
+            out.push_str(vector_size_str(rows))
+            out.push_byte(60)
+            out.push_str(wgsl_scalar_str(scalar)?)
+            out.push_byte(62)
+        }
+        .Atomic { scalar } => {
+            out.push_str("atomic<")
+            out.push_str(wgsl_scalar_str(scalar)?)
+            out.push_byte(62)
+        }
+        .Pointer { base, space } => {
+            out.push_str("ptr<")
+            match space {
+                .Storage { access } => {
+                    out.push_str("storage, ")
+                    wgsl_push_type(module, w, mut out, base)?
+                    out.push_str(", ")
+                    out.push_str(wgsl_storage_access_str(access))
+                }
+                _ => {
+                    wgsl_push_addr_space(mut out, space)
+                    out.push_str(", ")
+                    wgsl_push_type(module, w, mut out, base)?
+                }
+            }
+            out.push_byte(62)
+        }
+        .ValuePointer { size, scalar, space } => {
+            out.push_str("ptr<")
+            wgsl_push_addr_space(mut out, space)
+            out.push_str(", ")
+            match size {
+                .Some(sz) => {
+                    out.push_str("vec")
+                    out.push_str(vector_size_str(sz))
+                    out.push_byte(60)
+                    out.push_str(wgsl_scalar_str(scalar)?)
+                    out.push_byte(62)
+                }
+                .None => out.push_str(wgsl_scalar_str(scalar)?),
+            }
+            out.push_byte(62)
+        }
+        .Array { base, size, .. } => {
+            out.push_str("array<")
+            wgsl_push_type(module, w, mut out, base)?
+            if size is .Some(n) {
+                out.push_str(", ")
+                out.push_u64(n.to_u64())
+            }
+            out.push_byte(62)
+        }
+        .Struct { .. } => out.push_str(w.type_names[idx]),
+        .Image { dim, arrayed, class } => {
+            let d = wgsl_dim_str(dim)
+            match class {
+                .Sampled { kind, multi } => {
+                    if multi {
+                        out.push_str("texture_multisampled_")
+                        out.push_str(d)
+                    } else {
+                        out.push_str("texture_")
+                        out.push_str(d)
+                        if arrayed { out.push_str("_array") }
+                    }
+                    match kind {
+                        .Sint => out.push_str("<i32>"),
+                        .Uint => out.push_str("<u32>"),
+                        _ => out.push_str("<f32>"),
+                    }
+                }
+                .Depth { multi } => {
+                    if multi {
+                        out.push_str("texture_depth_multisampled_")
+                        out.push_str(d)
+                    } else {
+                        out.push_str("texture_depth_")
+                        out.push_str(d)
+                        if arrayed { out.push_str("_array") }
+                    }
+                }
+                .Storage { format, access } => {
+                    out.push_str("texture_storage_")
+                    out.push_str(d)
+                    if arrayed { out.push_str("_array") }
+                    out.push_byte(60)
+                    out.push_str(wgsl_storage_format_str(format))
+                    out.push_str(", ")
+                    out.push_str(wgsl_storage_access_str(access))
+                    out.push_byte(62)
+                }
+            }
+        }
+        .Sampler { comparison } => {
+            out.push_str(if comparison { "sampler_comparison" } else { "sampler" })
+        }
+    }
+}
+
+priv fn wgsl_push_resolved_type(
+    module: naga_ir_core.Module,
+    w: WgslWriter,
+    mut out: std.bytes.Bytes,
+    rt: ResolvedType,
+) fails { WgslError } {
+    match rt {
+        .Scalar { scalar } => {
+            if scalar.width == 4 {
+                match scalar.kind {
+                    .Float => { out.push_u16_le(0x3366u16); out.push_byte(50u8); return } // "f32"
+                    .Uint => { out.push_u16_le(0x3375u16); out.push_byte(50u8); return } // "u32"
+                    .Sint => { out.push_u16_le(0x3369u16); out.push_byte(50u8); return } // "i32"
+                    _ => {}
+                }
+            } else if scalar.kind == .Bool {
+                out.push_u32_le(0x6C6F6F62u32) // "bool"
+                return
+            }
+            out.push_str(wgsl_scalar_str(scalar)?)
+        }
+        .Vector { size, scalar } => {
+            if scalar.width == 4 {
+                match (size, scalar.kind) {
+                    (.Bi, .Float) => { out.push_u64_le(0x3233663C32636576u64); out.push_byte(62u8); return } // "vec2<f32>"
+                    (.Tri, .Float) => { out.push_u64_le(0x3233663C33636576u64); out.push_byte(62u8); return } // "vec3<f32>"
+                    (.Quad, .Float) => { out.push_u64_le(0x3233663C34636576u64); out.push_byte(62u8); return } // "vec4<f32>"
+                    (.Bi, .Uint) => { out.push_u64_le(0x3233753C32636576u64); out.push_byte(62u8); return } // "vec2<u32>"
+                    (.Tri, .Uint) => { out.push_u64_le(0x3233753C33636576u64); out.push_byte(62u8); return } // "vec3<u32>"
+                    (.Quad, .Uint) => { out.push_u64_le(0x3233753C34636576u64); out.push_byte(62u8); return } // "vec4<u32>"
+                    (.Bi, .Sint) => { out.push_u64_le(0x3233693C32636576u64); out.push_byte(62u8); return } // "vec2<i32>"
+                    (.Tri, .Sint) => { out.push_u64_le(0x3233693C33636576u64); out.push_byte(62u8); return } // "vec3<i32>"
+                    (.Quad, .Sint) => { out.push_u64_le(0x3233693C34636576u64); out.push_byte(62u8); return } // "vec4<i32>"
+                    _ => {}
+                }
+            }
+            out.push_str("vec")
+            out.push_str(vector_size_str(size))
+            out.push_byte(60)
+            out.push_str(wgsl_scalar_str(scalar)?)
+            out.push_byte(62)
+        }
+        .Matrix { columns, rows, scalar } => {
+            if scalar.kind == .Float && scalar.width == 4 {
+                match (columns, rows) {
+                    (.Quad, .Quad) => { out.push_str("mat4x4<f32>"); return }
+                    (.Tri, .Tri) => { out.push_str("mat3x3<f32>"); return }
+                    (.Bi, .Bi) => { out.push_str("mat2x2<f32>"); return }
+                    _ => {}
+                }
+            }
+            out.push_str("mat")
+            out.push_str(vector_size_str(columns))
+            out.push_byte(120)
+            out.push_str(vector_size_str(rows))
+            out.push_byte(60)
+            out.push_str(wgsl_scalar_str(scalar)?)
+            out.push_byte(62)
+        }
+        .Handle { ty } => wgsl_push_type(module, w, mut out, ty)?,
+        .Unknown => out.push_str("f32"),
+    }
+}
+
+priv fn wgsl_push_binding_attr(
+    module: naga_ir_core.Module,
+    mut out: std.bytes.Bytes,
+    b: naga_ir_core.Binding,
+    ty: naga_ir_core.Handle,
+    needs_flat_check: bool,
+) {
+    match b {
+        .BuiltIn { builtin } => {
+            out.push_str("@builtin(")
+            out.push_str(wgsl_builtin_str(builtin))
+            out.push_str(") ")
+        }
+        .Location { location } => {
+            out.push_str("@location(")
+            out.push_u64(location.to_u64())
+            out.push_str(") ")
+            if needs_flat_check && is_integer_type(module, ty) {
+                out.push_str("@interpolate(flat) ")
+            }
+        }
+    }
+}
+
+priv fn wgsl_write_enables(module: naga_ir_core.Module, mut out: std.bytes.Bytes) {
+    let need_f16 = false
+    let need_f64 = false
+    let need_sg = false
+    for i in 0..module.types.len() {
+        match module.types[i].inner {
+            .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => {
+                if scalar.kind == .Float && scalar.width == 2 { need_f16 = true }
+                if scalar.kind == .Float && scalar.width == 8 { need_f64 = true }
+            }
+            _ => {}
+        }
+    }
+    for ei in 0..module.entry_points.len() {
+        let ep = module.entry_points[ei]
+        for ai in 0..ep.function.arguments.len() {
+            if ep.function.arguments[ai].binding is .Some(.BuiltIn { builtin }) {
+                if builtin == .SubgroupSize || builtin == .SubgroupInvocationId {
+                    need_sg = true
+                }
+            }
+        }
+    }
+    let any = false
+    if need_f16 { out.push_str("enable f16;\n"); any = true }
+    if need_f64 { out.push_str("enable f64;\n"); any = true }
+    if need_sg { out.push_str("enable subgroups;\n"); any = true }
+    if any { out.push_byte(10) }
+}
+
+priv fn wgsl_write_structs(module: naga_ir_core.Module, w: WgslWriter, mut out: std.bytes.Bytes) fails { WgslError } {
+    for i in 0..module.types.len() {
+        let t = module.types[i]
+        match t.inner {
+            .Struct { members, .. } => {
+                out.push_str("struct ")
+                out.push_str(w.type_names[i])
+                out.push_str(" {\n")
+                for mi in 0..members.len() {
+                    let m = members[mi]
+                    push_indent_bytes(mut out, 1)
+                    if m.binding is .Some(b) {
+                        wgsl_push_binding_attr(module, mut out, b, m.ty, false)
+                    }
+                    w.push_member_name(mut out, i.to_u32(), mi.to_u32())
+                    push_colon_sp(mut out)
+                    wgsl_push_type(module, w, mut out, m.ty)?
+                    out.push_u16_le(0x0A2Cu16) // ",\n"
+                }
+                out.push_u16_le(0x0A7Du16)
+                out.push_byte(10u8)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn wgsl_write_globals(module: naga_ir_core.Module, w: WgslWriter, mut out: std.bytes.Bytes) fails { WgslError } {
+    for i in 0..module.global_variables.len() {
+        let g = module.global_variables[i]
+        if g.binding is .Some(rb) {
+            out.push_str("@group(")
+            out.push_u64(rb.group.to_u64())
+            out.push_str(") @binding(")
+            out.push_u64(rb.binding.to_u64())
+            out.push_str(") ")
+        }
+        match g.space {
+            .Handle | .Function => out.push_str("var "),
+            _ => {
+                out.push_str("var<")
+                wgsl_push_addr_space(mut out, g.space)
+                out.push_str("> ")
+            }
+        }
+        out.push_str(w.global_names[i])
+        push_colon_sp(mut out)
+        wgsl_push_type(module, w, mut out, g.ty)?
+        push_semi_nl(mut out)
+    }
+    if module.global_variables.len() > 0 {
+        out.push_byte(10)
+    }
+}
+
+priv fn WgslWriter.prepare_func_ctx(mut w: WgslWriter, module: naga_ir_core.Module, func: naga_ir_core.Function) {
+    w.local_namer.clear()
+    w.arg_names.clear()
+    w.arg_is_ptr.clear()
+    w.local_names.clear()
+    for i in 0..func.arguments.len() {
+        let a = func.arguments[i]
+        let raw = match a.name {
+            .Some(n) => n,
+            .None => "arg_${i}",
+        }
+        w.arg_names.push(w.local_namer.call(raw))
+        let ti = a.ty.index.to_u64()
+        let is_p = ti < module.types.len() && match module.types[ti].inner {
+            .Pointer { .. } | .ValuePointer { .. } => true,
+            _ => false,
+        }
+        w.arg_is_ptr.push(is_p)
+    }
+    for i in 0..func.local_variables.len() {
+        let lv = func.local_variables[i]
+        let raw = match lv.name {
+            .Some(n) => n,
+            .None => "local_${i}",
+        }
+        w.local_names.push(w.local_namer.call(raw))
+    }
+}
+
+@inline
+priv fn wgsl_push_literal(mut out: std.bytes.Bytes, lit: naga_ir_core.Literal) {
+    match lit {
+        .F64 { v } => { push_f64_bits(mut out, v); out.push_str("lf") }
+        .F32 { v } => { push_f32_bits(mut out, v); out.push_byte(102) } // 'f'
+        .U32 { v } => { out.push_u64(v.to_u64()); out.push_byte(117) }
+        .I32 { v } => {
+            if v == -2147483648i32 {
+                out.push_str("(-2147483647i - 1i)")
+            } else {
+                out.push_i64(v.to_i64())
+                out.push_byte(105)
+            }
+        }
+        .U64 { v } => { out.push_u64(v); out.push_str("lu") }
+        .I64 { v } => { out.push_i64(v); out.push_str("li") }
+        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
+    }
+}
+
+@inline
+priv fn wgsl_is_ptr_arg(func: naga_ir_core.Function, w: WgslWriter, h: naga_ir_core.Handle) -> bool {
+    let idx = h.index.to_u64()
+    if idx >= func.expressions.len() { return false }
+    match func.expressions[idx] {
+        .FunctionArgument { index } => {
+            let ai = index.to_u64()
+            ai < w.arg_is_ptr.len() && w.arg_is_ptr[ai]
+        }
+        _ => false,
+    }
+}
+
+priv fn wgsl_write_expr(
+    module: naga_ir_core.Module,
+    w: WgslWriter,
+    func: naga_ir_core.Function,
+    mut out: std.bytes.Bytes,
+    expr_handle: naga_ir_core.Handle,
+) fails { WgslError } {
+    let idx = expr_handle.index.to_u64()
+    if idx >= func.expressions.len() {
+        fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
+    }
+    match func.expressions[idx] {
+        .Literal { value } => wgsl_push_literal(mut out, value),
+        .Constant { handle } => wgsl_write_expr(module, w, func, mut out, handle)?,
+        .ZeroValue { ty } => {
+            wgsl_push_type(module, w, mut out, ty)?
+            out.push_str("()")
+        }
+        .Compose { ty, components } => {
+            wgsl_push_type(module, w, mut out, ty)?
+            out.push_byte(40)
+            for ci in 0..components.len() {
+                if ci > 0 { push_comma_sp(mut out) }
+                wgsl_write_expr(module, w, func, mut out, components[ci])?
+            }
+            out.push_byte(41)
+        }
+        .Access { base, index } => {
+            wgsl_write_expr(module, w, func, mut out, base)?
+            out.push_byte(91)
+            wgsl_write_expr(module, w, func, mut out, index)?
+            out.push_byte(93)
+        }
+        .AccessIndex { base, index } => {
+            let base_ty = resolve_expr_type(module, func, base)
+            match base_ty {
+                .Vector { .. } => {
+                    wgsl_write_expr(module, w, func, mut out, base)?
+                    out.push_byte(46)
+                    out.push_byte(vector_component_byte(index))
+                }
+                .Handle { ty } => {
+                    let ti = ty.index.to_u64()
+                    if ti < module.types.len() && (module.types[ti].inner is .Struct { .. }) {
+                        wgsl_write_expr(module, w, func, mut out, base)?
+                        out.push_byte(46)
+                        w.push_member_name(mut out, ty.index, index)
+                    } else {
+                        wgsl_write_expr(module, w, func, mut out, base)?
+                        out.push_byte(91)
+                        out.push_u64(index.to_u64())
+                        out.push_byte(93)
+                    }
+                }
+                _ => {
+                    wgsl_write_expr(module, w, func, mut out, base)?
+                    out.push_byte(91)
+                    out.push_u64(index.to_u64())
+                    out.push_byte(93)
+                }
+            }
+        }
+        .FunctionArgument { index } => {
+            let ai = index.to_u64()
+            if ai >= w.arg_names.len() {
+                fail .InvalidHandle { kind: "FunctionArgument", index }
+            }
+            out.push_str(w.arg_names[ai])
+        }
+        .GlobalVariable { handle } => {
+            let gi = handle.index.to_u64()
+            if gi >= w.global_names.len() {
+                fail .InvalidHandle { kind: "GlobalVariable", index: handle.index }
+            }
+            out.push_str(w.global_names[gi])
+        }
+        .LocalVariable { handle } => {
+            let li = handle.index.to_u64()
+            if li >= w.local_names.len() {
+                fail .InvalidHandle { kind: "LocalVariable", index: handle.index }
+            }
+            out.push_str(w.local_names[li])
+        }
+        .Load { pointer } => {
+            if wgsl_is_ptr_arg(func, w, pointer) {
+                out.push_str("(*")
+                wgsl_write_expr(module, w, func, mut out, pointer)?
+                out.push_byte(41)
+            } else {
+                wgsl_write_expr(module, w, func, mut out, pointer)?
+            }
+        }
+        .Unary { op, expr } => {
+            out.push_byte(40)
+            match op {
+                .Negate => out.push_str("-("),
+                .LogicalNot => out.push_str("!("),
+                .BitwiseNot => out.push_str("~("),
+            }
+            wgsl_write_expr(module, w, func, mut out, expr)?
+            out.push_str("))")
+        }
+        .Binary { op, left, right } => {
+            out.push_byte(40)
+            wgsl_write_expr(module, w, func, mut out, left)?
+            push_binary_op(mut out, op)
+            wgsl_write_expr(module, w, func, mut out, right)?
+            out.push_byte(41)
+        }
+        .Select { condition, accept, reject } => {
+            out.push_str("select(")
+            wgsl_write_expr(module, w, func, mut out, reject)?
+            push_comma_sp(mut out)
+            wgsl_write_expr(module, w, func, mut out, accept)?
+            push_comma_sp(mut out)
+            wgsl_write_expr(module, w, func, mut out, condition)?
+            out.push_byte(41)
+        }
+        .As { expr, kind, convert } => {
+            let src = resolve_expr_type(module, func, expr)
+            let width: u8 = match convert {
+                .Some(cw) => cw,
+                .None => match resolved_scalar(src) {
+                    .Some(sc) => sc.width,
+                    .None => 4,
+                }
+            }
+            let dst_sc = naga_ir_core.Scalar { kind, width }
+            let dst_rt: ResolvedType = match src {
+                .Vector { size, .. } => .Vector { size, scalar: dst_sc },
+                _ => .Scalar { scalar: dst_sc },
+            }
+            match convert {
+                .Some(_) => {
+                    wgsl_push_resolved_type(module, w, mut out, dst_rt)?
+                    out.push_byte(40)
+                    wgsl_write_expr(module, w, func, mut out, expr)?
+                    out.push_byte(41)
+                }
+                .None => {
+                    out.push_str("bitcast<")
+                    wgsl_push_resolved_type(module, w, mut out, dst_rt)?
+                    out.push_str(">(")
+                    wgsl_write_expr(module, w, func, mut out, expr)?
+                    out.push_byte(41)
+                }
+            }
+        }
+        .CallResult { .. } => {
+            out.push_str("_e")
+            out.push_u64(expr_handle.index.to_u64())
+        }
+    }
+}
+
+priv fn wgsl_write_block(
+    module: naga_ir_core.Module,
+    w: WgslWriter,
+    flags: u32,
+    func: naga_ir_core.Function,
+    mut out: std.bytes.Bytes,
+    stmts: [naga_ir_core.Statement],
+    indent: u32,
+) fails { WgslError } {
+    for i in 0..stmts.len() {
+        wgsl_write_stmt(module, w, flags, func, mut out, stmts[i], indent)?
+    }
+}
+
+priv fn wgsl_write_stmt(
+    module: naga_ir_core.Module,
+    w: WgslWriter,
+    flags: u32,
+    func: naga_ir_core.Function,
+    mut out: std.bytes.Bytes,
+    stmt: naga_ir_core.Statement,
+    indent: u32,
+) fails { WgslError } {
+    match stmt {
+        .Emit { .. } => {}
+        .Block { body } => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("{\n")
+            wgsl_write_block(module, w, flags, func, mut out, body, indent + 1)?
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .If { condition, accept, reject } => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("if ")
+            wgsl_write_expr(module, w, func, mut out, condition)?
+            out.push_str(" {\n")
+            wgsl_write_block(module, w, flags, func, mut out, accept, indent + 1)?
+            if reject.len() > 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("} else {\n")
+                wgsl_write_block(module, w, flags, func, mut out, reject, indent + 1)?
+            }
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .Loop { body, continuing, break_if } => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("loop {\n")
+            wgsl_write_block(module, w, flags, func, mut out, body, indent + 1)?
+            if continuing.len() > 0 || break_if.is_some() {
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("continuing {\n")
+                wgsl_write_block(module, w, flags, func, mut out, continuing, indent + 2)?
+                if break_if is .Some(cond) {
+                    push_indent_bytes(mut out, indent + 2)
+                    out.push_str("break if ")
+                    wgsl_write_expr(module, w, func, mut out, cond)?
+                    out.push_str(";\n")
+                }
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("}\n")
+            }
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .Break => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("break;\n")
+        }
+        .Continue => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("continue;\n")
+        }
+        .Return { value } => {
+            push_indent_bytes(mut out, indent)
+            match value {
+                .Some(v) => {
+                    out.push_str("return ")
+                    wgsl_write_expr(module, w, func, mut out, v)?
+                    out.push_str(";\n")
+                }
+                .None => out.push_str("return;\n"),
+            }
+        }
+        .Kill => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("discard;\n")
+        }
+        .Barrier { flags: bflags } => {
+            if (bflags & BARRIER_STORAGE) != 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("storageBarrier();\n")
+            }
+            if (bflags & BARRIER_WORK_GROUP) != 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("workgroupBarrier();\n")
+            }
+            if (bflags & BARRIER_TEXTURE) != 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("textureBarrier();\n")
+            }
+            if (bflags & (BARRIER_STORAGE | BARRIER_WORK_GROUP | BARRIER_TEXTURE)) == 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("workgroupBarrier();\n")
+            }
+        }
+        .Store { pointer, value } => {
+            push_indent_bytes(mut out, indent)
+            if wgsl_is_ptr_arg(func, w, pointer) {
+                out.push_u16_le(0x2A28u16) // "(*"
+                wgsl_write_expr(module, w, func, mut out, pointer)?
+                out.push_byte(41)
+            } else {
+                wgsl_write_expr(module, w, func, mut out, pointer)?
+            }
+            push_eq_sp(mut out)
+            wgsl_write_expr(module, w, func, mut out, value)?
+            push_semi_nl(mut out)
+        }
+        .Call { function, arguments, result } => {
+            let fi = function.index.to_u64()
+            if fi >= w.func_names.len() {
+                fail .InvalidHandle { kind: "Function", index: function.index }
+            }
+            push_indent_bytes(mut out, indent)
+            if result is .Some(res_h) {
+                out.push_str("let _e")
+                out.push_u64(res_h.index.to_u64())
+                if (flags & WGSL_FLAG_EXPLICIT_TYPES) != 0 {
+                    push_colon_sp(mut out)
+                    wgsl_push_resolved_type(module, w, mut out, resolve_expr_type(module, func, res_h))?
+                }
+                push_eq_sp(mut out)
+            }
+            out.push_str(w.func_names[fi])
+            out.push_byte(40)
+            let callee = module.functions[fi]
+            for ai in 0..arguments.len() {
+                if ai > 0 { push_comma_sp(mut out) }
+                let wants_ptr = ai < callee.arguments.len() && {
+                    let pti = callee.arguments[ai].ty.index.to_u64()
+                    pti < module.types.len() && match module.types[pti].inner {
+                        .Pointer { .. } | .ValuePointer { .. } => true,
+                        _ => false,
+                    }
+                }
+                if wants_ptr && !wgsl_is_ptr_arg(func, w, arguments[ai]) {
+                    out.push_byte(38)
+                }
+                wgsl_write_expr(module, w, func, mut out, arguments[ai])?
+            }
+            push_rparen_semi_nl(mut out)
+        }
+    }
+}
+
+priv fn wgsl_write_function(
+    module: naga_ir_core.Module,
+    mut w: WgslWriter,
+    flags: u32,
+    func: naga_ir_core.Function,
+    fn_name: str,
+    stage_opt: Option<naga_ir_core.ShaderStage>,
+    mut out: std.bytes.Bytes,
+) fails { WgslError } {
+    w.prepare_func_ctx(module, func)
+    let is_frag_in = stage_opt is .Some(.Fragment)
+    let is_vert_out = stage_opt is .Some(.Vertex)
+
+    out.push_str("fn ")
+    out.push_str(fn_name)
+    out.push_byte(40)
+    for ai in 0..func.arguments.len() {
+        if ai > 0 { push_comma_sp(mut out) }
+        let a = func.arguments[ai]
+        if a.binding is .Some(b) {
+            wgsl_push_binding_attr(module, mut out, b, a.ty, is_frag_in)
+        }
+        out.push_str(w.arg_names[ai])
+        push_colon_sp(mut out)
+        wgsl_push_type(module, w, mut out, a.ty)?
+    }
+    out.push_byte(41)
+    if func.result is .Some(res) {
+        out.push_str(" -> ")
+        if res.binding is .Some(b) {
+            wgsl_push_binding_attr(module, mut out, b, res.ty, is_vert_out)
+        }
+        wgsl_push_type(module, w, mut out, res.ty)?
+    }
+    out.push_str(" {\n")
+
+    for li in 0..func.local_variables.len() {
+        let lv = func.local_variables[li]
+        out.push_str("    var ")
+        out.push_str(w.local_names[li])
+        push_colon_sp(mut out)
+        wgsl_push_type(module, w, mut out, lv.ty)?
+        if lv.init is .Some(init_h) {
+            push_eq_sp(mut out)
+            wgsl_write_expr(module, w, func, mut out, init_h)?
+        }
+        push_semi_nl(mut out)
+    }
+
+    wgsl_write_block(module, w, flags, func, mut out, func.body, 1)?
+    push_rbrace_nl(mut out)
+}
+
+/// Emit WGSL into a caller-supplied reusable `std.bytes.Bytes` buffer.
+pub fn WgslWriter.write_into(
+    mut w: WgslWriter,
+    module: naga_ir_core.Module,
+    flags: u32,
+    mut out: std.bytes.Bytes,
+) fails { WgslError } {
+    w.reset(module)
+    wgsl_write_enables(module, mut out)
+    wgsl_write_structs(module, w, mut out)?
+    wgsl_write_globals(module, w, mut out)?
+
+    for fi in 0..module.functions.len() {
+        let fname = w.func_names[fi].clone()
+        wgsl_write_function(module, mut w, flags, module.functions[fi], fname, .None, mut out)?
+        out.push_byte(10)
+    }
+
+    for ei in 0..module.entry_points.len() {
+        let ep = module.entry_points[ei]
+        match ep.stage {
+            .Vertex => out.push_str("@vertex\n"),
+            .Fragment => out.push_str("@fragment\n"),
+            .Compute => {
+                out.push_str("@compute @workgroup_size(")
+                out.push_u64(ep.workgroup_size_x.to_u64())
+                out.push_str(", ")
+                out.push_u64(ep.workgroup_size_y.to_u64())
+                out.push_str(", ")
+                out.push_u64(ep.workgroup_size_z.to_u64())
+                out.push_str(")\n")
+            }
+        }
+        let ep_name = w.ep_names[ei].clone()
+        wgsl_write_function(module, mut w, flags, ep.function, ep_name, .Some(ep.stage), mut out)?
+        if ei + 1 < module.entry_points.len() {
+            out.push_byte(10)
+        }
+    }
+}
+
+/// Emit WGSL reusing internal scratch buffers and returning an owned `str`.
+pub fn WgslWriter.write(mut w: WgslWriter, module: naga_ir_core.Module, flags: u32) -> str fails { WgslError } {
+    let buf = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    buf.clear()
+    let r = try w.write_into(module, flags, mut buf)
+    match r {
+        .Ok(_) => {
+            let res = buf.to_str() catch { std.Malformed { .. } => fail .Custom { message: "invalid utf-8 in WGSL output" } }
+            w.out = buf
+            res
+        }
+        .Err(e) => {
+            w.out = buf
+            fail e
+        }
+    }
+}
+
+/// One-shot convenience API: emit WGSL source code with default flags.
+pub fn write_wgsl(module: naga_ir_core.Module) -> str fails { WgslError } {
+    write_wgsl_with_flags(module, 0)?
+}
+
+/// One-shot convenience API: emit WGSL source code with explicit flags.
+pub fn write_wgsl_with_flags(module: naga_ir_core.Module, flags: u32) -> str fails { WgslError } {
+    let w = WgslWriter.new()
+    w.write(module, flags)?
+}

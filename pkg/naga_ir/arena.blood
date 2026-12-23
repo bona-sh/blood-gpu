@@ -1,0 +1,826 @@
+/// Ultra-fast arenas, zero-clone flat open-addressing `UniqueArena`, lazy span storage,
+/// inline-64 `HandleSet`, and zero-alloc popcount `HandleMap`.
+/// Mirrors `naga::arena` and `naga::compact::handle_set_map` (31.0.1).
+namespace naga_ir
+
+/// Invalid handle error mirroring `naga::arena::BadHandle`.
+@derive(Copy, Eq, Hash)
+pub struct BadHandle {
+    pub index: u32
+}
+
+/// Invalid handle range error mirroring `naga::arena::BadRangeError`.
+@derive(Copy, Eq, Hash)
+pub struct BadRangeError {
+    pub start: u32
+    pub end: u32
+}
+
+/// Compact 4-byte handle into an `Arena<T>` or `UniqueArena<T>`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Handle {
+    pub index: u32
+}
+
+@inline
+pub fn Handle.new(index: u32) -> Handle {
+    Handle { index }
+}
+
+@inline
+pub fn Handle.from_u64(index: u64) -> Handle {
+    Handle { index: index.to_u32() }
+}
+
+@inline
+pub fn Handle.index_u64(h: Handle) -> u64 {
+    h.index.to_u64()
+}
+
+/// Half-open contiguous range of handles `[start, end)` mirroring `naga::arena::Range<T>`.
+@derive(Copy, Eq, Hash)
+pub struct HandleRange {
+    pub start: u32
+    pub end: u32
+}
+
+@inline
+pub fn HandleRange.new(start: u32, end: u32) -> HandleRange {
+    HandleRange { start, end }
+}
+
+@inline
+pub fn HandleRange.empty() -> HandleRange {
+    HandleRange { start: 0, end: 0 }
+}
+
+@inline
+pub fn HandleRange.len(r: HandleRange) -> u32 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+@inline
+pub fn HandleRange.is_empty(r: HandleRange) -> bool {
+    r.start >= r.end
+}
+
+@inline
+pub fn HandleRange.contains(r: HandleRange, h: Handle) -> bool {
+    h.index >= r.start && h.index < r.end
+}
+
+// ---------------------------------------------------------------------------
+// HandleSet: Inline 64-bit fast word (ZERO heap allocations for <= 64 handles!)
+// ---------------------------------------------------------------------------
+
+/// Bitset of handles for linear-time liveness tracing in compaction.
+/// Stores bits 0..63 inline in `w0` with zero heap allocation; overflows into `extra` past 64.
+pub struct HandleSet {
+    pub len: u32
+    pub w0: u64
+    pub extra: Vec<u64>
+}
+
+@inline
+pub fn HandleSet.for_len(len: u32) -> HandleSet {
+    if len <= 64 {
+        return HandleSet { len, w0: 0, extra: [] }
+    }
+    let extra_words = ((len.to_u64() - 65) / 64) + 1
+    let extra: Vec<u64> = Vec.with_capacity(extra_words)
+    for _ in 0..extra_words {
+        extra.push(0)
+    }
+    HandleSet { len, w0: 0, extra: move extra }
+}
+
+/// Insert `h` into the set. Returns `true` if `h` was NOT previously present.
+@inline
+pub fn HandleSet.insert(mut s: HandleSet, h: Handle) -> bool {
+    if h.index >= s.len {
+        return false
+    }
+    let idx = h.index.to_u64()
+    if idx < 64 {
+        let bit = 1u64 << idx
+        if (s.w0 & bit) != 0 {
+            return false
+        }
+        s.w0 |= bit
+        return true
+    }
+    let word_i = (idx - 64) / 64
+    let bit = 1u64 << (idx & 63)
+    let prev = s.extra[word_i]
+    if (prev & bit) != 0 {
+        return false
+    }
+    s.extra[word_i] = prev | bit
+    true
+}
+
+@inline
+pub fn HandleSet.contains(s: HandleSet, h: Handle) -> bool {
+    if h.index >= s.len {
+        return false
+    }
+    let idx = h.index.to_u64()
+    if idx < 64 {
+        return (s.w0 & (1u64 << idx)) != 0
+    }
+    let word_i = (idx - 64) / 64
+    (s.extra[word_i] & (1u64 << (idx & 63))) != 0
+}
+
+pub fn HandleSet.remove(mut s: HandleSet, h: Handle) -> bool {
+    if h.index >= s.len {
+        return false
+    }
+    let idx = h.index.to_u64()
+    if idx < 64 {
+        let bit = 1u64 << idx
+        if (s.w0 & bit) == 0 {
+            return false
+        }
+        s.w0 &= ~bit
+        return true
+    }
+    let word_i = (idx - 64) / 64
+    let bit = 1u64 << (idx & 63)
+    let prev = s.extra[word_i]
+    if (prev & bit) == 0 {
+        return false
+    }
+    s.extra[word_i] = prev & ~bit
+    true
+}
+
+/// Mark every valid handle `0..len` as present.
+pub fn HandleSet.add_all(mut s: HandleSet) {
+    if s.len == 0 {
+        return
+    }
+    if s.len < 64 {
+        s.w0 = (1u64 << s.len.to_u64()) - 1
+        return
+    }
+    s.w0 = std.u64.MAX
+    if s.len == 64 {
+        return
+    }
+    let rem_bits = s.len.to_u64() - 64
+    let full = rem_bits / 64
+    for i in 0..full {
+        s.extra[i] = std.u64.MAX
+    }
+    let tail = rem_bits & 63
+    if tail > 0 {
+        s.extra[full] = (1u64 << tail) - 1
+    }
+}
+
+/// Remove and return the handle with the largest index in the set, if any.
+@inline
+pub fn HandleSet.pop(mut s: HandleSet) -> Option<Handle> {
+    let ec = s.extra.len()
+    if ec > 0 {
+        loop (i: u64 = ec) {
+            if i == 0 { break }
+            let wi = i - 1
+            let w = s.extra[wi]
+            if w != 0 {
+                let bit_idx = 63 - w.leading_zeros()
+                s.extra[wi] = w & ~(1u64 << bit_idx)
+                return .Some(Handle.from_u64((wi + 1) * 64 + bit_idx))
+            }
+            continue(wi)
+        }
+    }
+    if s.w0 != 0 {
+        let bit_idx = 63 - s.w0.leading_zeros()
+        s.w0 &= ~(1u64 << bit_idx)
+        return .Some(Handle.from_u64(bit_idx))
+    }
+    .None
+}
+
+@inline
+pub fn HandleSet.count(s: HandleSet) -> u32 {
+    let total = s.w0.popcount().to_u32()
+    for w in s.extra {
+        total += w.popcount().to_u32()
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// HandleMap: Zero-Alloc Popcount Fast Path (<= 64) + Dense u32 Table (> 64)
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_REMOVED: u32 = std.u32.MAX
+
+/// Dense old-handle -> new-handle remapping table mirroring `naga::compact::HandleMap`.
+/// - When `is_identity == true` (all items kept): zero allocation, O(1) no-op.
+/// - When `orig_len <= 64`: zero heap allocation! Uses hardware `popcount(w0 & ((1 << i) - 1))`.
+/// - When `orig_len > 64`: uses dense 4-byte `new_indices: Vec<u32>`.
+pub struct HandleMap {
+    pub orig_len: u32
+    pub kept_count: u32
+    pub is_identity: bool
+    pub w0: u64
+    pub new_indices: Vec<u32>
+}
+
+pub fn HandleMap.from_set(s: HandleSet) -> HandleMap {
+    let total = s.len
+    let kept = s.count()
+    if kept == total {
+        return HandleMap {
+            orig_len: total,
+            kept_count: kept,
+            is_identity: true,
+            w0: s.w0,
+            new_indices: [],
+        }
+    }
+    if total <= 64 {
+        return HandleMap {
+            orig_len: total,
+            kept_count: kept,
+            is_identity: false,
+            w0: s.w0,
+            new_indices: [],
+        }
+    }
+    let len = total.to_u64()
+    let new_indices: Vec<u32> = Vec.with_capacity(len)
+    let next: u32 = 0
+    let w0 = s.w0
+    for i in 0u64..64 {
+        if (w0 & (1u64 << i)) != 0 {
+            new_indices.push(next)
+            next += 1
+        } else {
+            new_indices.push(HANDLE_REMOVED)
+        }
+    }
+    for wi in 0..s.extra.len() {
+        let w = s.extra[wi]
+        let base = (wi + 1) * 64
+        let end = if base + 64 < len { base + 64 } else { len }
+        let bits = end - base
+        for b in 0..bits {
+            if (w & (1u64 << b)) != 0 {
+                new_indices.push(next)
+                next += 1
+            } else {
+                new_indices.push(HANDLE_REMOVED)
+            }
+        }
+    }
+    HandleMap {
+        orig_len: total,
+        kept_count: next,
+        is_identity: false,
+        w0,
+        new_indices: move new_indices,
+    }
+}
+
+@inline
+pub fn HandleMap.used(m: HandleMap, old: Handle) -> bool {
+    if old.index >= m.orig_len {
+        return false
+    }
+    if m.is_identity {
+        return true
+    }
+    if m.orig_len <= 64 {
+        return (m.w0 & (1u64 << old.index.to_u64())) != 0
+    }
+    m.new_indices[old.index.to_u64()] != HANDLE_REMOVED
+}
+
+@inline
+pub fn HandleMap.try_adjust(m: HandleMap, old: Handle) -> Option<Handle> {
+    if old.index >= m.orig_len {
+        return .None
+    }
+    if m.is_identity {
+        return .Some(old)
+    }
+    if m.orig_len <= 64 {
+        let idx = old.index.to_u64()
+        let bit = 1u64 << idx
+        if (m.w0 & bit) == 0 {
+            return .None
+        }
+        let ni = (m.w0 & (bit - 1)).popcount().to_u32()
+        return .Some(Handle { index: ni })
+    }
+    let ni = m.new_indices[old.index.to_u64()]
+    if ni == HANDLE_REMOVED {
+        .None
+    } else {
+        .Some(Handle { index: ni })
+    }
+}
+
+@inline
+pub fn HandleMap.adjust(m: HandleMap, old: Handle) -> Handle {
+    if m.is_identity || old.index >= m.orig_len {
+        return old
+    }
+    if m.orig_len <= 64 {
+        let idx = old.index.to_u64()
+        let bit = 1u64 << idx
+        if (m.w0 & bit) == 0 {
+            return old
+        }
+        return Handle { index: (m.w0 & (bit - 1)).popcount().to_u32() }
+    }
+    let ni = m.new_indices[old.index.to_u64()]
+    if ni == HANDLE_REMOVED { old } else { Handle { index: ni } }
+}
+
+@inline
+pub fn HandleMap.adjust_opt(m: HandleMap, old: Option<Handle>) -> Option<Handle> {
+    match old {
+        .Some(h) => .Some(m.adjust(h))
+        .None => .None
+    }
+}
+
+/// Shrink a contiguous `HandleRange` to cover only the live handles after compaction.
+/// For `orig_len <= 64`, uses O(1) bitmath with zero loops and zero memory loads!
+pub fn HandleMap.adjust_range(m: HandleMap, r: HandleRange) -> HandleRange {
+    if r.start >= r.end {
+        return HandleRange.empty()
+    }
+    if m.is_identity {
+        return r
+    }
+    if m.orig_len <= 64 {
+        let s = r.start.to_u64()
+        let e = if r.end < m.orig_len { r.end.to_u64() } else { m.orig_len.to_u64() }
+        if s >= e {
+            return HandleRange.empty()
+        }
+        let low_mask = if s == 0 { 0u64 } else { (1u64 << s) - 1 }
+        let high_mask = if e >= 64 { std.u64.MAX } else { (1u64 << e) - 1 }
+        let range_bits = m.w0 & (high_mask & ~low_mask)
+        if range_bits == 0 {
+            return HandleRange.empty()
+        }
+        let first_bit = range_bits.trailing_zeros()
+        let first_new = (m.w0 & ((1u64 << first_bit) - 1)).popcount().to_u32()
+        let count = range_bits.popcount().to_u32()
+        return HandleRange { start: first_new, end: first_new + count }
+    }
+    let end_u64 = if r.end.to_u64() < m.new_indices.len() {
+        r.end.to_u64()
+    } else {
+        m.new_indices.len()
+    }
+    let start_u64 = r.start.to_u64()
+    if start_u64 >= end_u64 {
+        return HandleRange.empty()
+    }
+    let first: u32 = HANDLE_REMOVED
+    let first_pos: u64 = end_u64
+    for i in start_u64..end_u64 {
+        let ni = m.new_indices[i]
+        if ni != HANDLE_REMOVED {
+            first = ni
+            first_pos = i
+            break
+        }
+    }
+    if first == HANDLE_REMOVED {
+        return HandleRange.empty()
+    }
+    let last = first
+    loop (j: u64 = end_u64) {
+        if j <= first_pos + 1 { break }
+        let idx = j - 1
+        let ni = m.new_indices[idx]
+        if ni != HANDLE_REMOVED {
+            last = ni
+            break
+        }
+        continue(idx)
+    }
+    HandleRange { start: first, end: last + 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Arena<T>: Indexed arena with lazy Span storage + in-place compaction
+// ---------------------------------------------------------------------------
+
+/// Indexed arena with lazy parallel `Span` tracking, mirroring `naga::Arena<T>`.
+/// When all spans are `SPAN_UNDEFINED`, `spans` remains empty (zero heap allocation).
+pub struct Arena<T> {
+    pub data: Vec<T>
+    pub spans: Vec<Span>
+}
+
+pub fn Arena.new<T>() -> Arena<T> {
+    Arena { data: [], spans: [] }
+}
+
+pub fn Arena.with_capacity<T>(cap: u64) -> Arena<T> {
+    Arena {
+        data: Vec.with_capacity(cap),
+        spans: [],
+    }
+}
+
+@inline
+pub fn Arena.len<T>(a: Arena<T>) -> u32 {
+    a.data.len().to_u32()
+}
+
+@inline
+pub fn Arena.is_empty<T>(a: Arena<T>) -> bool {
+    a.data.is_empty()
+}
+
+@cold
+priv fn push_lazy_span(mut spans: Vec<Span>, idx: u64, span: Span) {
+    let cur = spans.len()
+    if cur < idx {
+        spans.reserve(idx - cur + 1)
+        for _ in cur..idx {
+            spans.push(SPAN_UNDEFINED)
+        }
+    }
+    spans.push(span)
+}
+
+@inline
+pub fn Arena.append<T>(mut a: Arena<T>, move value: T, span: Span) -> Handle {
+    let idx = a.data.len()
+    a.data.push(move value)
+    if span.is_defined() {
+        push_lazy_span(mut a.spans, idx, span)
+    } else if !a.spans.is_empty() {
+        a.spans.push(SPAN_UNDEFINED)
+    }
+    Handle { index: idx.to_u32() }
+}
+
+pub fn Arena.get_view<T>(a: Arena<T>, h: Handle) -> Option<view T> {
+    a.data.get_view(h.index.to_u64())
+}
+
+pub fn Arena.try_get<T: std.Clone>(a: Arena<T>, h: Handle) -> T fails { BadHandle } {
+    if h.index.to_u64() >= a.data.len() {
+        fail BadHandle { index: h.index }
+    }
+    a.data[h.index.to_u64()].clone()
+}
+
+@inline
+pub fn Arena.get_span<T>(a: Arena<T>, h: Handle) -> Span {
+    let idx = h.index.to_u64()
+    if idx < a.spans.len() {
+        a.spans[idx]
+    } else {
+        SPAN_UNDEFINED
+    }
+}
+
+pub fn Arena.range_from<T>(a: Arena<T>, old_len: u32) -> HandleRange {
+    HandleRange { start: old_len, end: a.data.len().to_u32() }
+}
+
+pub fn Arena.check_contains_handle<T>(a: Arena<T>, h: Handle) fails { BadHandle } {
+    if h.index.to_u64() >= a.data.len() {
+        fail BadHandle { index: h.index }
+    }
+}
+
+pub fn Arena.check_contains_range<T>(a: Arena<T>, r: HandleRange) fails { BadRangeError } {
+    if r.start > r.end {
+        fail BadRangeError { start: r.start, end: r.end }
+    }
+    if r.start == r.end {
+        return
+    }
+    if r.end.to_u64() > a.data.len() {
+        fail BadRangeError { start: r.start, end: r.end }
+    }
+}
+
+pub fn Arena.clear<T>(mut a: Arena<T>) {
+    a.data.clear()
+    a.spans.clear()
+}
+
+pub fn Arena.fetch_or_append<T: std.Eq>(mut a: Arena<T>, move value: T, span: Span) -> Handle {
+    for i in 0..a.data.len() {
+        if a.data[i] == value {
+            return Handle.from_u64(i)
+        }
+    }
+    a.append(move value, span)
+}
+
+/// Compact `a` in place keeping only handles present in `map`, preserving order with zero clones.
+pub fn Arena.retain_by_map<T>(mut a: Arena<T>, map: HandleMap) {
+    if map.is_identity {
+        return
+    }
+    let has_spans = !a.spans.is_empty()
+    let write: u64 = 0
+    let n = a.data.len()
+    for read in 0..n {
+        if map.used(Handle.from_u64(read)) {
+            if write != read {
+                a.data.swap(write, read)
+                if has_spans && read < a.spans.len() {
+                    a.spans.swap(write, read)
+                }
+            }
+            write += 1
+        }
+    }
+    a.data.truncate(write)
+    if has_spans && write < a.spans.len() {
+        a.spans.truncate(write)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UniqueArena<T>: Zero-Clone Flat Open-Addressing + Lazy Span Storage
+// ---------------------------------------------------------------------------
+
+const UNIQUE_ARENA_LINEAR_LIMIT: u64 = 8
+
+/// Deduplicating arena with zero duplicate value storage, zero `.clone()` on insert,
+/// lazy span storage, inline small-arena fast path, and O(1) 32-bit-tagged open addressing.
+pub struct UniqueArena<T> {
+    pub data: Vec<T>
+    pub spans: Vec<Span>
+    pub buckets: Vec<u64>
+}
+
+pub fn UniqueArena.new<T>() -> UniqueArena<T> {
+    UniqueArena {
+        data: [],
+        spans: [],
+        buckets: [],
+    }
+}
+
+pub fn UniqueArena.with_capacity<T>(cap: u64) -> UniqueArena<T> {
+    UniqueArena {
+        data: Vec.with_capacity(cap),
+        spans: [],
+        buckets: [],
+    }
+}
+
+@inline
+pub fn UniqueArena.len<T>(a: UniqueArena<T>) -> u32 {
+    a.data.len().to_u32()
+}
+
+@inline
+pub fn UniqueArena.is_empty<T>(a: UniqueArena<T>) -> bool {
+    a.data.is_empty()
+}
+
+@inline
+priv fn mix_hash_u64(h: u64) -> u64 {
+    std.hash.mix64(h)
+}
+
+@inline
+priv fn pack_bucket(mixed_h: u64, idx: u32) -> u64 {
+    (mixed_h & 0xFFFF_FFFF_0000_0000u64) | (idx.to_u64() + 1)
+}
+
+@cold
+priv fn unique_arena_rebuild_buckets<T: std.Hash>(mut a: UniqueArena<T>, new_cap: u64) {
+    a.buckets.clear()
+    a.buckets.reserve(new_cap)
+    for _ in 0..new_cap {
+        a.buckets.push(0)
+    }
+    let mask = new_cap - 1
+    for i in 0..a.data.len() {
+        let mh = mix_hash_u64(a.data[i].hash())
+        let packed = pack_bucket(mh, i.to_u32())
+        loop (slot: u64 = mh & mask) {
+            if a.buckets[slot] == 0 {
+                a.buckets[slot] = packed
+                break
+            }
+            continue((slot + 1) & mask)
+        }
+    }
+}
+
+@cold
+priv fn unique_arena_push_linear<T: std.Hash>(
+    mut a: UniqueArena<T>,
+    move value: T,
+    span: Span,
+) -> Handle {
+    let n = a.data.len()
+    a.data.push(move value)
+    if span.is_defined() {
+        push_lazy_span(mut a.spans, n, span)
+    } else if !a.spans.is_empty() {
+        a.spans.push(SPAN_UNDEFINED)
+    }
+    if n + 1 > UNIQUE_ARENA_LINEAR_LIMIT {
+        unique_arena_rebuild_buckets(mut a, 32)
+    }
+    Handle { index: n.to_u32() }
+}
+
+@cold
+priv fn unique_arena_push_hashed<T: std.Hash>(
+    mut a: UniqueArena<T>,
+    move value: T,
+    span: Span,
+    tag: u64,
+    empty_slot: u64,
+) -> Handle {
+    let n = a.data.len()
+    let bcap = a.buckets.len()
+    let new_idx = n.to_u32()
+    a.data.push(move value)
+    if span.is_defined() {
+        push_lazy_span(mut a.spans, n, span)
+    } else if !a.spans.is_empty() {
+        a.spans.push(SPAN_UNDEFINED)
+    }
+    if (n + 1) * 10 >= bcap * 7 {
+        unique_arena_rebuild_buckets(mut a, bcap * 2)
+    } else {
+        a.buckets[empty_slot] = tag | (new_idx.to_u64() + 1)
+    }
+    Handle { index: new_idx }
+}
+
+/// Insert `value` with `span`, deduplicating in O(1) average time with ZERO clones of `value`.
+/// Tiny `@inline` hit fast path separated from `@cold` miss/grow paths.
+@inline(always)
+pub fn UniqueArena.insert<T: std.Eq + std.Hash>(
+    mut a: UniqueArena<T>,
+    move value: T,
+    span: Span,
+) -> Handle {
+    let bcap = a.buckets.len()
+    if bcap == 0 {
+        let items: [T] = a.data
+        for i in 0..items.len() {
+            if items[i] == value {
+                return Handle.from_u64(i)
+            }
+        }
+        return unique_arena_push_linear(mut a, move value, span)
+    }
+
+    let mh = mix_hash_u64(value.hash())
+    let tag = mh & 0xFFFF_FFFF_0000_0000u64
+    let mask = bcap - 1
+    let bs: [u64] = a.buckets
+    let items: [T] = a.data
+    let empty_slot = loop (slot: u64 = mh & mask) {
+        let entry = bs[slot]
+        if entry == 0 {
+            break slot
+        }
+        if (entry & 0xFFFF_FFFF_0000_0000u64) == tag {
+            let idx = (entry & 0xFFFF_FFFFu64) - 1
+            if items[idx] == value {
+                return Handle.from_u64(idx)
+            }
+        }
+        continue((slot + 1) & mask)
+    }
+    unique_arena_push_hashed(mut a, move value, span, tag, empty_slot)
+}
+
+/// Look up an existing element's handle in O(1) average time.
+@inline
+pub fn UniqueArena.get<T: std.Eq + std.Hash>(a: UniqueArena<T>, value: T) -> Option<Handle> {
+    let bcap = a.buckets.len()
+    if bcap == 0 {
+        for i in 0..a.data.len() {
+            if a.data[i] == value {
+                return .Some(Handle.from_u64(i))
+            }
+        }
+        return .None
+    }
+    let mh = mix_hash_u64(value.hash())
+    let tag = mh & 0xFFFF_FFFF_0000_0000u64
+    let mask = bcap - 1
+    loop (slot: u64 = mh & mask) {
+        let entry = a.buckets[slot]
+        if entry == 0 {
+            break .None
+        }
+        if (entry & 0xFFFF_FFFF_0000_0000u64) == tag {
+            let idx = (entry & 0xFFFF_FFFFu64) - 1
+            if a.data[idx] == value {
+                break .Some(Handle.from_u64(idx))
+            }
+        }
+        continue((slot + 1) & mask)
+    }
+}
+
+pub fn UniqueArena.get_view<T>(a: UniqueArena<T>, h: Handle) -> Option<view T> {
+    a.data.get_view(h.index.to_u64())
+}
+
+pub fn UniqueArena.get_handle<T: std.Clone>(a: UniqueArena<T>, h: Handle) -> T fails { BadHandle } {
+    if h.index.to_u64() >= a.data.len() {
+        fail BadHandle { index: h.index }
+    }
+    a.data[h.index.to_u64()].clone()
+}
+
+@inline
+pub fn UniqueArena.get_span<T>(a: UniqueArena<T>, h: Handle) -> Span {
+    let idx = h.index.to_u64()
+    if idx < a.spans.len() {
+        a.spans[idx]
+    } else {
+        SPAN_UNDEFINED
+    }
+}
+
+pub fn UniqueArena.check_contains_handle<T>(a: UniqueArena<T>, h: Handle) fails { BadHandle } {
+    if h.index.to_u64() >= a.data.len() {
+        fail BadHandle { index: h.index }
+    }
+}
+
+/// Replace element at `old` handle with `new_value` (zero duplicate clones).
+pub fn UniqueArena.replace<T: std.Eq + std.Hash>(
+    mut a: UniqueArena<T>,
+    old: Handle,
+    move new_value: T,
+) fails { BadHandle } {
+    let idx = old.index.to_u64()
+    if idx >= a.data.len() {
+        fail BadHandle { index: old.index }
+    }
+    a.data[idx] = move new_value
+    let bcap = a.buckets.len()
+    if bcap > 0 {
+        unique_arena_rebuild_buckets(mut a, bcap)
+    }
+}
+
+/// Rebuild the hash index after in-place element mutation (e.g. during compaction).
+pub fn UniqueArena.reindex<T: std.Hash>(mut a: UniqueArena<T>) {
+    let n = a.data.len()
+    if n <= UNIQUE_ARENA_LINEAR_LIMIT {
+        a.buckets.clear()
+        return
+    }
+    let cap: u64 = 32
+    while n * 10 >= cap * 7 {
+        cap *= 2
+    }
+    unique_arena_rebuild_buckets(mut a, cap)
+}
+
+/// Compact `a` in place keeping only handles present in `map`, with ZERO element clones.
+pub fn UniqueArena.retain_by_map<T: std.Hash>(mut a: UniqueArena<T>, map: HandleMap) {
+    if !map.is_identity {
+        let has_spans = !a.spans.is_empty()
+        let write: u64 = 0
+        let n = a.data.len()
+        for read in 0..n {
+            if map.used(Handle.from_u64(read)) {
+                if write != read {
+                    a.data.swap(write, read)
+                    if has_spans && read < a.spans.len() {
+                        a.spans.swap(write, read)
+                    }
+                }
+                write += 1
+            }
+        }
+        a.data.truncate(write)
+        if has_spans && write < a.spans.len() {
+            a.spans.truncate(write)
+        }
+    }
+    a.reindex()
+}
+
+pub fn UniqueArena.clear<T>(mut a: UniqueArena<T>) {
+    a.data.clear()
+    a.spans.clear()
+    a.buckets.clear()
+}

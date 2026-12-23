@@ -1,0 +1,340 @@
+/// Deterministic WGSL fuzzing & pathology stress tests (3,000+ fuzzed inputs).
+/// Verifies crash/panic/trap freedom, span invariants (`start <= end <= source.len()`),
+/// template disambiguation stability, numeric literal torture resilience, procedural
+/// valid shader generation, and reusable `Frontend` error recovery under adversarial inputs.
+namespace naga_wgsl
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn check_no_crash_and_valid_spans(source: str) {
+    let n = source.len().to_u32()
+    let lex = lex_program(source)
+    assert lex.tokens.len() >= 1
+    assert lex.tokens[lex.tokens.len() - 1].tag == TOK_EOF
+    for tok in lex.tokens {
+        assert tok.start <= tok.end && tok.end <= n
+    }
+    let res: Result<naga_ir_core.Module, WgslError> = try parse_str(source)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => {
+            assert err.span.start <= err.span.end && err.span.end <= n
+        }
+    }
+}
+
+priv fn check_frontend_no_crash(mut fe: Frontend, source: str) {
+    let n = source.len().to_u32()
+    let res: Result<naga_ir_core.Module, WgslError> = try frontend_parse_str(mut fe, source)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => {
+            assert err.span.start <= err.span.end && err.span.end <= n
+        }
+    }
+}
+
+test "fuzz_truncation_every_byte_prefix_complex_shader" {
+    let shader = """
+        enable f16;
+        alias V3 = vec3<f32>;
+        const K: u32 = 4u;
+        struct Data { @align(16) pos: V3, w: f32, arr: array<vec4<f32>, 4> };
+        @group(0) @binding(0) var<uniform> d: Data;
+        @group(0) @binding(1) var tex: texture_2d<f32>;
+        @group(0) @binding(2) var samp: sampler;
+
+        fn helper(p: ptr<function, f32>, v: vec4<f32>) -> f32 {
+            var acc = *p;
+            for (var i: u32 = 0u; i < K; i++) {
+                acc += dot(v.xyz, d.arr[i].xyz);
+            }
+            *p = acc;
+            return select(acc, -acc, acc < 0.0);
+        }
+
+        @fragment
+        fn fs(@builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            var x: f32 = 1.0;
+            let h = helper(&x, textureSample(tex, samp, uv));
+            switch u32(pos.x) {
+                case 0u, 1u: { return vec4<f32>(h, x, 0.0, 1.0); }
+                default: { return vec4<f32>(0.0, h, 1.0, 1.0); }
+            }
+        }
+    """
+    let fe = frontend_new()
+    let n = shader.len()
+    let i: u64 = 0
+    while i <= n {
+        check_frontend_no_crash(mut fe, shader[0..i])
+        i += 1
+    }
+    // Full shader must succeed cleanly after ~950 truncated error prefixes
+    let full = frontend_parse_str(mut fe, shader)?
+    assert full.entry_points.len() == 1
+}
+
+test "fuzz_template_disambiguation_pathology_500" {
+    let atoms: Vec<str> = [
+        "a", "b", "c", "vec3", "array", "ptr", "var", "f32", "u32", "bitcast",
+        "<", ">", "<<", ">>", "<=", ">=", "==", "=", "&&", "||",
+        "(", ")", "[", "]", "{", "}", ",", ";", ":", "1", "2u",
+        " ", ">>>", ">>=", "<<=",
+    ]
+    let rng: u64 = 0xDEADBEEFCAFE1234
+    let fe = frontend_new()
+    let iter: u64 = 0
+    while iter < 500 {
+        let len = (rng_next(mut rng) % 28) + 1
+        let b = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < len {
+            let idx = rng_next(mut rng) % atoms.len()
+            b.push_str(atoms[idx])
+            j += 1
+        }
+        let s = b.to_str()?
+        check_no_crash_and_valid_spans(s)
+        check_frontend_no_crash(mut fe, s)
+        iter += 1
+    }
+}
+
+test "fuzz_random_ascii_soup_500" {
+    let alphabet: [u8] = "abcxyz_0123456789 \t\n\r<>()[]{};:,.@+-*/%&|^~!=\"'`$#?\\"
+    let rng: u64 = 0x123456789ABCDEF1
+    let fe = frontend_new()
+    let iter: u64 = 0
+    while iter < 500 {
+        let len = (rng_next(mut rng) % 80) + 1
+        let b = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < len {
+            let idx = rng_next(mut rng) % alphabet.len()
+            b.push_byte(alphabet[idx])
+            j += 1
+        }
+        let s = b.to_str()?
+        check_frontend_no_crash(mut fe, s)
+        iter += 1
+    }
+}
+
+test "fuzz_unicode_and_comment_edge_cases_200" {
+    let pieces: Vec<str> = [
+        "fn ", "let ", "var ", "struct ", "α", "β_1", "λ", "/*", "*/", "//",
+        "\n", "\r\n", "\u{0085}", "\u{200E}", "\u{200F}", "\u{2028}", "\u{2029}",
+        "<", ">", "{", "}", "(", ")", ";", "0x1.fp+2f", "65504.0h", "\"str\"",
+    ]
+    let rng: u64 = 0x9E3779B97F4A7C15
+    let fe = frontend_new()
+    let iter: u64 = 0
+    while iter < 200 {
+        let len = (rng_next(mut rng) % 24) + 1
+        let b = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < len {
+            b.push_str(pieces[rng_next(mut rng) % pieces.len()])
+            j += 1
+        }
+        let s = b.to_str()?
+        check_no_crash_and_valid_spans(s)
+        check_frontend_no_crash(mut fe, s)
+        iter += 1
+    }
+}
+
+test "fuzz_numeric_literal_torture_400" {
+    let parts: Vec<str> = [
+        "0", "1", "9", "0x", "0X", ".", "e", "E", "p", "P", "+", "-",
+        "f", "h", "i", "u", "li", "lu", "lf", "a", "F", "0000000000",
+        "99999999999999999999", "ffff", "127", "128", "149", "1023", "1024", " ",
+    ]
+    let rng: u64 = 0xCAFEBABE1337C0DE
+    let iter: u64 = 0
+    while iter < 400 {
+        let len = (rng_next(mut rng) % 8) + 1
+        let b = std.bytes.Bytes.new()
+        b.push_str("const N = ")
+        let j: u64 = 0
+        while j < len {
+            b.push_str(parts[rng_next(mut rng) % parts.len()])
+            j += 1
+        }
+        b.push_byte(';')
+        let s = b.to_str()?
+        check_no_crash_and_valid_spans(s)
+        iter += 1
+    }
+}
+
+test "fuzz_mutate_valid_shaders_500" {
+    let seeds: Vec<str> = [
+        bench_shader_small(),
+        bench_shader_medium_compute(),
+        "struct S { a: vec3<f32>, b: u32 }; fn f(s: S) -> f32 { return dot(s.a, s.a) + f32(s.b); }",
+        "@compute @workgroup_size(8) fn cs(@builtin(global_invocation_id) g: vec3<u32>) { var x = g.x; x <<= 2u; _ = x; }",
+    ]
+    let inserts: Vec<str> = [
+        "<", ">", ">>", "<<", "/*", "*/", "//", "\"", ";", ":", "{", "}", "(", ")",
+        "var<storage, read_write>", "@location(0)", "0x1.fp+999f", "const_assert false;",
+        "break if true;", "return;", "vec3<f32>(", "++", "--", "&&", "||",
+    ]
+    let rng: u64 = 0xA5A5A5A55A5A5A5A
+    let fe = frontend_new()
+    let iter: u64 = 0
+    while iter < 500 {
+        let base = seeds[rng_next(mut rng) % seeds.len()]
+        let blen = base.len()
+        let p1 = rng_next(mut rng) % (blen + 1)
+        let p2 = rng_next(mut rng) % (blen + 1)
+        let lo = if p1 <= p2 { p1 } else { p2 }
+        let hi = if p1 <= p2 { p2 } else { p1 }
+        let mode = rng_next(mut rng) % 4
+        let b = std.bytes.Bytes.new()
+        if mode == 0 {
+            // Delete slice [lo..hi]
+            b.push_str(base[0..lo])
+            b.push_str(base[hi..blen])
+        } else if mode == 1 {
+            // Insert adversarial token at lo
+            b.push_str(base[0..lo])
+            b.push_str(inserts[rng_next(mut rng) % inserts.len()])
+            b.push_str(base[lo..blen])
+        } else if mode == 2 {
+            // Duplicate slice [lo..hi]
+            b.push_str(base[0..hi])
+            b.push_str(base[lo..hi])
+            b.push_str(base[hi..blen])
+        } else {
+            // Replace slice [lo..hi] with adversarial token
+            b.push_str(base[0..lo])
+            b.push_str(inserts[rng_next(mut rng) % inserts.len()])
+            b.push_str(base[hi..blen])
+        }
+        let mutated = b.to_str()?
+        check_frontend_no_crash(mut fe, mutated)
+        iter += 1
+    }
+}
+
+priv fn gen_valid_f32_expr(mut rng: u64, depth: u32, mut out: std.bytes.Bytes) {
+    if depth == 0 {
+        let kind = rng_next(mut rng) % 6
+        match kind {
+            0 => out.push_str("x")
+            1 => out.push_str("y")
+            2 => out.push_str("v.x")
+            3 => out.push_str("v.zyx.y")
+            4 => out.push_str("1.5")
+            _ => out.push_str("0.25f")
+        }
+        return
+    }
+    let choice = rng_next(mut rng) % 7
+    if choice <= 3 {
+        out.push_byte('(')
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        match choice {
+            0 => out.push_str(" + ")
+            1 => out.push_str(" - ")
+            2 => out.push_str(" * ")
+            _ => out.push_str(" / max(abs(")
+        }
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        if choice == 3 { out.push_str("), 0.01)") }
+        out.push_byte(')')
+    } else if choice == 4 {
+        let fns: Vec<str> = ["sin(", "cos(", "abs(", "fract(", "saturate("]
+        out.push_str(fns[rng_next(mut rng) % fns.len()])
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        out.push_byte(')')
+    } else if choice == 5 {
+        let fns2: Vec<str> = ["min(", "max(", "atan2("]
+        out.push_str(fns2[rng_next(mut rng) % fns2.len()])
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        out.push_str(", ")
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        out.push_byte(')')
+    } else {
+        out.push_str("clamp(")
+        gen_valid_f32_expr(mut rng, depth - 1, mut out)
+        out.push_str(", 0.0, 1.0)")
+    }
+}
+
+test "fuzz_generated_valid_shaders_200" {
+    let rng: u64 = 0x777788889999AAA1
+    let fe = frontend_new()
+    let iter: u64 = 0
+    while iter < 200 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("struct U { a: f32, b: f32, v: vec4<f32> };\n")
+        b.push_str("@group(0) @binding(0) var<uniform> u: U;\n")
+        b.push_str("@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n")
+        b.push_str("    let x = u.a + uv.x;\n")
+        b.push_str("    let y = u.b + uv.y;\n")
+        b.push_str("    let v = u.v;\n")
+        b.push_str("    var acc: f32 = 0.0;\n")
+        let n_stmts = (rng_next(mut rng) % 5) + 1
+        let s: u64 = 0
+        while s < n_stmts {
+            let st_kind = rng_next(mut rng) % 3
+            if st_kind == 0 {
+                b.push_str("    acc += ")
+                gen_valid_f32_expr(mut rng, 3, mut b)
+                b.push_str(";\n")
+            } else if st_kind == 1 {
+                b.push_str("    if x > y { acc -= ")
+                gen_valid_f32_expr(mut rng, 2, mut b)
+                b.push_str("; } else { acc += 0.1; }\n")
+            } else {
+                b.push_str("    for (var i: u32 = 0u; i < 4u; i++) { acc += ")
+                gen_valid_f32_expr(mut rng, 2, mut b)
+                b.push_str(" * f32(i); }\n")
+            }
+            s += 1
+        }
+        b.push_str("    return vec4<f32>(acc, x, y, 1.0);\n}\n")
+        let shader = b.to_str()?
+        let m = frontend_parse_str(mut fe, shader)?
+        assert m.entry_points.len() == 1
+        assert m.entry_points[0].stage == .Fragment
+        iter += 1
+    }
+}
+
+test "fuzz_interleaved_errors_and_valid_shaders_200" {
+    let fe = frontend_new()
+    let valid_a = bench_shader_small()
+    let valid_b = bench_shader_medium_compute()
+    let broken: Vec<str> = [
+        "fn a() { let x: i32 = 1.5; }",
+        "fn b(x: f32) { let y = x; let z = ",
+        "var<storage",
+        "struct S { a: f32, a: f32 }",
+        "diagnostic(off, a.b); diagnostic(error, a.b);",
+        "fn c() { x|x++; }",
+        "const_assert 1 == 2;",
+        "fn d() { let x = -(2u); }",
+    ]
+    let i: u64 = 0
+    while i < 100 {
+        let bad_src = broken[i % broken.len()]
+        let r: Result<naga_ir_core.Module, WgslError> = try frontend_parse_str(mut fe, bad_src)
+        assert r.is_err()
+        let ok_src = if (i & 1) == 0 { valid_a } else { valid_b }
+        let m = frontend_parse_str(mut fe, ok_src)?
+        assert m.entry_points.len() >= 1
+        i += 1
+    }
+}

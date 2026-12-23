@@ -1,0 +1,1293 @@
+/// Exhaustive unit tests for the Vulkan 1.3 HAL, VkDispatch (Dynamic Loader +
+/// MockVkDispatch), SamplerCache, DescriptorAllocator, Sync2 Barrier Batching,
+/// Dynamic Rendering, Timeline Semaphore Fences, and Swapchain Lifecycle.
+namespace wgpu_hal_vulkan
+
+test "dynamic_loader_candidates_and_missing_lib_handling" {
+    let lin = vulkan_library_candidates(.Linux)
+    assert lin.len() == 2u64 && lin[0] == "libvulkan.so.1"
+
+    let mac = vulkan_library_candidates(.MacOs)
+    assert mac.len() == 3u64 && mac[0] == "libvulkan.1.dylib" && mac[2] == "libMoltenVK.dylib"
+
+    let win = vulkan_library_candidates(.Windows)
+    assert win.len() == 1u64 && win[0] == "vulkan-1.dll"
+
+    // Opening dynamic loader without native libvulkan cleanly returns LibraryNotFound
+    let missing = try {
+        let _ = VkDispatch.dynamic_try_open(.MacOs)?
+        false
+    } catch {
+        HalDeviceError.LibraryNotFound => true
+        HalDeviceError.OutOfMemory | HalDeviceError.Lost
+        | HalDeviceError.Unexpected | HalDeviceError.InvalidState => false
+    }
+    assert missing
+
+    // Registering all required Vulkan 1.3 proc addresses makes loader ready
+    let loader = DynamicVkLoader.new(.Linux)
+    assert !loader.is_vulkan_1_3_ready()
+    loader.loaded_library = .Some("libvulkan.so.1")
+    loader.api_version = VK_API_VERSION_1_3
+    let addr: u64 = 4096u64
+    for proc_name in loader.required_core_procs.clone() {
+        loader.register_proc(proc_name, addr)
+        addr += 16u64
+    }
+    assert loader.is_vulkan_1_3_ready()
+    assert loader.lookup_proc("vkCmdPipelineBarrier2") != 0u64
+    assert loader.lookup_proc("vkCmdBeginRendering") != 0u64
+    assert loader.lookup_proc("vkQueueSubmit2") != 0u64
+}
+
+test "hal_full_frame_lifecycle_and_zero_handle_leaks" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapters = inst.enumerate_adapters()
+    assert adapters.len() == 1u64
+    let adapter = adapters[0].clone()
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+
+    // Create resources
+    let vbuf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 4096u64,
+        uses: BUFFER_USE_VERTEX | BUFFER_USE_COPY_DST,
+        transient: false,
+    })?
+    let ibuf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 1024u64,
+        uses: BUFFER_USE_INDEX | BUFFER_USE_COPY_DST,
+        transient: false,
+    })?
+    let ubuf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 512u64,
+        uses: BUFFER_USE_UNIFORM | BUFFER_USE_MAP_WRITE,
+        transient: false,
+    })?
+    assert ubuf.allocation.is_host_visible
+    assert !vbuf.allocation.is_host_visible
+
+    let tex = dev.create_texture(mut dispatch, TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 512u32, height: 512u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        uses: TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_RESOURCE,
+        view_formats: [],
+    })?
+    let view = dev.create_texture_view(mut dispatch, tex, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+    let depth_tex = dev.create_texture(mut dispatch, TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 512u32, height: 512u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Depth32Float,
+        uses: TEXTURE_USE_DEPTH_WRITE,
+        view_formats: [],
+    })?
+    let depth_view = dev.create_texture_view(mut dispatch, depth_tex, TextureViewDescriptor {
+        format: .Depth32Float,
+        dimension: .D2,
+        aspect: .DepthOnly,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+
+    let sampler = dev.create_sampler(mut dispatch, SamplerDescriptor {
+        address_mode_u: .ClampToEdge,
+        address_mode_v: .ClampToEdge,
+        address_mode_w: .ClampToEdge,
+        mag_filter: .Linear,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        compare: .None,
+        anisotropy_clamp: 1u16,
+        border_color: .None,
+    })?
+
+    let shader = dev.create_shader_module(mut dispatch, [119734787u32, 66304u32, 0u32, 16u32])?
+    let bgl = dev.create_bind_group_layout(mut dispatch, [
+        BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+            kind: .UniformBuffer { has_dynamic_offset: true },
+            count: 1u32,
+        },
+        BindGroupLayoutEntry {
+            binding: 1u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+            kind: .Sampler,
+            count: 1u32,
+        },
+    ])?
+    let bg = dev.create_bind_group(mut dispatch, bgl, [
+        BindGroupEntry {
+            binding: 0u32,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+            buffer: ubuf.raw,
+            image_view: VkImageView.null(),
+            sampler: VkSampler.null(),
+        },
+        BindGroupEntry {
+            binding: 1u32,
+            descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+            buffer: VkBuffer.null(),
+            image_view: VkImageView.null(),
+            sampler: sampler.raw,
+        },
+    ])?
+    let pl = dev.create_pipeline_layout(mut dispatch, [bgl.raw], [
+        VkPushConstantRange { stage_flags: VK_SHADER_STAGE_ALL, offset: 0u32, size: 16u32 },
+    ])?
+    let rp = dev.create_render_pipeline(mut dispatch, RenderPipelineDescriptor {
+        layout: pl.raw,
+        vertex_module: shader.raw,
+        fragment_module: .Some(shader.raw),
+        topology: .TriangleList,
+        front_face: .Ccw,
+        cull_mode: .Some(.Back),
+        polygon_mode: .Fill,
+        color_format: .Rgba8Unorm,
+        depth_stencil_format: .Some(.Depth32Float),
+        sample_count: 1u32,
+        view_mask: 0u32,
+    })?
+    let cp = dev.create_compute_pipeline(mut dispatch, ComputePipelineDescriptor {
+        layout: pl.raw,
+        module: shader.raw,
+    })?
+    let qs = dev.create_query_set(mut dispatch, VK_QUERY_TYPE_TIMESTAMP, 4u32)?
+    let fence = dev.create_fence(mut dispatch)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+
+    // Record a full Vulkan 1.3 frame (Sync2 barriers + Dynamic Rendering + Compute + Timestamps)
+    enc.begin_encoding(mut dispatch)?
+    enc.reset_queries(mut dispatch, qs, 0u32, 4u32)
+    enc.write_timestamp(mut dispatch, qs, 0u32)
+    let emitted_t = enc.transition_textures(mut dispatch, [
+        TextureBarrierDesc {
+            image: tex.raw,
+            format: .Rgba8Unorm,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_UNINITIALIZED,
+            to_uses: TEXTURE_USE_COLOR_TARGET,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        },
+        TextureBarrierDesc {
+            image: depth_tex.raw,
+            format: .Depth32Float,
+            aspect: .DepthOnly,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_UNINITIALIZED,
+            to_uses: TEXTURE_USE_DEPTH_WRITE,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        },
+    ])
+    assert emitted_t == 2u32
+
+    enc.begin_render_pass(mut dispatch, RenderPassDesc {
+        extent: VkExtent2D { width: 512u32, height: 512u32 },
+        color_attachments: [
+            ColorAttachmentDesc {
+                view,
+                resolve_target: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_value: wgpu_types_core.Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 },
+            },
+        ],
+        depth_stencil_attachment: .Some(DepthStencilAttachmentDesc {
+            view: depth_view,
+            depth_load_op: .Clear,
+            depth_store_op: .Store,
+            depth_clear_value: 1.0,
+            depth_read_only: false,
+            stencil_load_op: .Load,
+            stencil_store_op: .Discard,
+            stencil_clear_value: 0u32,
+            stencil_read_only: true,
+        }),
+        view_mask: 0u32,
+        layer_count: 1u32,
+    })
+    assert enc.in_render_pass
+    enc.set_render_pipeline(mut dispatch, rp)
+    enc.set_bind_group(mut dispatch, 0u32, bg, [256u32])
+    enc.set_immediates(mut dispatch, 0u32, 4u32)
+    enc.set_vertex_buffer(mut dispatch, 0u32, vbuf.raw, 0u64)
+    enc.set_index_buffer(mut dispatch, ibuf.raw, 0u64, .Uint16)
+    enc.set_stencil_reference(mut dispatch, 1u32)
+    enc.set_blend_constants(mut dispatch)
+    enc.draw(mut dispatch, 0u32, 3u32, 0u32, 1u32)
+    enc.draw_indexed(mut dispatch, 0u32, 6u32, 0i32, 0u32, 2u32)
+    enc.end_render_pass(mut dispatch)
+    assert !enc.in_render_pass
+
+    enc.begin_compute_pass()
+    enc.set_compute_pipeline(mut dispatch, cp)
+    enc.set_bind_group(mut dispatch, 0u32, bg, [0u32])
+    enc.dispatch_workgroups(mut dispatch, 8u32, 8u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.write_timestamp(mut dispatch, qs, 1u32)
+    let cmd = enc.end_encoding(mut dispatch)?
+
+    // Submit with timeline semaphore fence value = 1
+    queue.submit(mut dispatch, [cmd], [], mut fence, 1u64)?
+    assert fence.get_latest(dispatch)? == 1u64
+    assert fence.wait(mut dispatch, 1u64)?
+    assert queue.submitted_count == 1u64
+
+    enc.reset_all(mut dispatch, [cmd])
+    queue.wait_for_idle(mut dispatch)?
+    dev.wait_idle(mut dispatch)?
+
+    // Destroy every resource and assert ZERO leaks in both allocator and Vulkan handles
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    fence.destroy(mut dispatch)
+    dev.destroy_query_set(mut dispatch, qs)
+    dev.destroy_compute_pipeline(mut dispatch, cp)
+    dev.destroy_render_pipeline(mut dispatch, rp)
+    dev.destroy_pipeline_layout(mut dispatch, pl)
+    dev.destroy_bind_group(mut dispatch, bg)
+    dev.destroy_bind_group_layout(mut dispatch, bgl)
+    dev.destroy_shader_module(mut dispatch, shader)
+    dev.destroy_sampler(mut dispatch, sampler)
+    dev.destroy_texture_view(mut dispatch, depth_view)
+    dev.destroy_texture(mut dispatch, depth_tex)?
+    dev.destroy_texture_view(mut dispatch, view)
+    dev.destroy_texture(mut dispatch, tex)?
+    dev.destroy_buffer(mut dispatch, ubuf)?
+    dev.destroy_buffer(mut dispatch, ibuf)?
+    dev.destroy_buffer(mut dispatch, vbuf)?
+
+    let rep = dev.allocator_report()
+    assert rep.live_allocations == 0u64 && rep.total_allocated_bytes == 0u64
+
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "sampler_cache_dedup_refcount_and_capacity" {
+    let dispatch = VkDispatch.mock_new()
+    let cache = SamplerCache.new(2u32)
+
+    let info_a = VkSamplerCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        mag_filter: VK_FILTER_LINEAR,
+        min_filter: VK_FILTER_LINEAR,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: VK_FALSE,
+        max_anisotropy: 1.0,
+        compare_enable: VK_FALSE,
+        compare_op: VK_COMPARE_OP_NEVER,
+        min_lod: 0.0,
+        max_lod: 32.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: VK_FALSE,
+    }
+    let info_b = VkSamplerCreateInfo { mag_filter: VK_FILTER_NEAREST, ..info_a }
+    let info_c = VkSamplerCreateInfo { min_filter: VK_FILTER_NEAREST, ..info_a }
+
+    let s1 = cache.create_sampler(mut dispatch, info_a)?
+    let s2 = cache.create_sampler(mut dispatch, info_a)?
+    assert s1 == s2
+    assert dispatch.mock.counters.samplers == 1i64
+
+    let s3 = cache.create_sampler(mut dispatch, info_b)?
+    assert s3 != s1
+    assert dispatch.mock.counters.samplers == 2i64
+
+    // Capacity is 2 -> creating a 3rd unique sampler fails OutOfMemory
+    let oom = try {
+        let _ = cache.create_sampler(mut dispatch, info_c)?
+        false
+    } catch {
+        HalDeviceError.OutOfMemory => true
+        HalDeviceError.Lost | HalDeviceError.Unexpected
+        | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => false
+    }
+    assert oom
+
+    // Dropping one ref of s1 keeps it alive; dropping second ref destroys it
+    cache.destroy_sampler(mut dispatch, info_a, s1)
+    assert dispatch.mock.counters.samplers == 2i64
+    cache.destroy_sampler(mut dispatch, info_a, s2)
+    assert dispatch.mock.counters.samplers == 1i64
+    cache.destroy_sampler(mut dispatch, info_b, s3)
+    assert dispatch.mock.counters.samplers == 0i64
+}
+
+test "descriptor_allocator_growth_and_mali_fragmentation_recovery" {
+    let dispatch = VkDispatch.mock_new()
+    let da = DescriptorAllocator.new(1000u32)
+
+    let layout = dispatch.create_descriptor_set_layout(2u32)?
+    let counts = DescriptorCounts {
+        uniform_buffer: 1u32,
+        sampled_image: 1u32,
+        ..DescriptorCounts.zero()
+    }
+    let key = DescriptorBucketKey { counts, update_after_bind: false }
+    let bidx = da.register_layout(mut dispatch, layout, key)?
+    assert bidx == 0u32
+    assert dispatch.mock.counters.descriptor_pools == 1i64
+
+    // Allocate 70 sets -> exceeds POOL_MIN_SETS (64), triggers bounded doubling pool growth
+    let sets: Vec<AllocatedDescriptorSet> = []
+    for _i in 0u32..70u32 {
+        sets.push(da.allocate(mut dispatch, layout, key)?)
+    }
+    assert dispatch.mock.counters.descriptor_pools == 2i64
+    assert dispatch.mock.counters.descriptor_sets == 70i64
+
+    // Inject VK_ERROR_FRAGMENTED_POOL (Mali driver behavior) -> allocator retires fragmented pool and spawns recovery pool!
+    dispatch.mock.inject_fragmented_pool_once = true
+    let recovered = da.allocate(mut dispatch, layout, key)?
+    sets.push(recovered)
+    assert dispatch.mock.counters.descriptor_sets == 71i64
+    assert da.buckets[0].pools.len() >= 2u64
+
+    // Free all sets -> fragmented pool resets automatically and tail pools reclaim
+    for s in sets {
+        da.free(mut dispatch, s)
+    }
+    assert dispatch.mock.counters.descriptor_sets == 0i64
+
+    da.unregister_layout(mut dispatch, layout, key)
+    dispatch.destroy_descriptor_set_layout(layout)
+    assert dispatch.mock.counters.descriptor_pools == 0i64
+    assert dispatch.mock.counters.descriptor_set_layouts == 0i64
+}
+
+test "fence_pool_fallback_and_timeline_semaphore_tracking" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+
+    // Binary FencePool fallback (when timeline_semaphores = false)
+    let pool_fence = HalFence.create(mut dispatch, false)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+
+    enc.begin_encoding(mut dispatch)?
+    let cb1 = enc.end_encoding(mut dispatch)?
+    queue.submit(mut dispatch, [cb1], [], mut pool_fence, 1u64)?
+    assert pool_fence.get_latest(dispatch)? == 1u64
+
+    // Second submit maintains & recycles the signaled VkFence instead of leaking
+    enc.begin_encoding(mut dispatch)?
+    let cb2 = enc.end_encoding(mut dispatch)?
+    queue.submit(mut dispatch, [cb2], [], mut pool_fence, 2u64)?
+    assert pool_fence.get_latest(dispatch)? == 2u64
+    assert dispatch.mock.counters.fences == 1i64
+
+    // Third submit with timeline semaphore advances monotonically
+    let tl_fence = HalFence.create(mut dispatch, true)?
+    enc.begin_encoding(mut dispatch)?
+    let cb3 = enc.end_encoding(mut dispatch)?
+    queue.submit(mut dispatch, [cb3], [], mut tl_fence, 10u64)?
+    assert tl_fence.get_latest(dispatch)? == 10u64
+    assert tl_fence.wait(mut dispatch, 10u64)?
+    assert !tl_fence.wait(mut dispatch, 11u64)?
+
+    enc.reset_all(mut dispatch, [cb1, cb2, cb3])
+    tl_fence.destroy(mut dispatch)
+    pool_fence.destroy(mut dispatch)
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "swapchain_lifecycle_reconfigure_suboptimal_and_outdated" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let surface = inst.create_surface(mut dispatch)?
+    let caps = adapter.surface_capabilities(surface)
+    assert caps is .Some(_)
+
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+    let fence = dev.create_fence(mut dispatch)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+
+    surface.configure(dev, mut dispatch, SwapchainConfig {
+        extent: VkExtent2D { width: 1280u32, height: 720u32 },
+        format: .Bgra8UnormSrgb,
+        color_space: .Srgb,
+        present_mode: .Fifo,
+        composite_alpha: .Opaque,
+        usage: TEXTURE_USE_COLOR_TARGET,
+        maximum_frame_latency: 2u32,
+        view_formats: [.Bgra8Unorm],
+    })?
+    assert dispatch.mock.counters.swapchains == 1i64
+
+    // Frame 1: acquire -> submit -> present
+    let f1 = surface.acquire_texture(mut dispatch)?
+    assert f1.image_index == 0u32 && !f1.suboptimal
+    enc.begin_encoding(mut dispatch)?
+    let cb1 = enc.end_encoding(mut dispatch)?
+    queue.submit(mut dispatch, [cb1], [f1.clone()], mut fence, 1u64)?
+    queue.present(mut dispatch, surface, f1)?
+
+    // Frame 2: inject suboptimal acquire -> rotates to image index 1
+    dispatch.mock.inject_suboptimal_acquire_once = true
+    let f2 = surface.acquire_texture(mut dispatch)?
+    assert f2.image_index == 1u32 && f2.suboptimal
+
+    // Inject Outdated on present -> triggers surface reconfigure
+    dispatch.mock.inject_out_of_date_present_once = true
+    let outdated = try {
+        queue.present(mut dispatch, surface, f2)?
+        false
+    } catch {
+        HalSurfaceError.Outdated => true
+        HalSurfaceError.Lost | HalSurfaceError.Timeout
+        | HalSurfaceError.OutOfMemory | HalSurfaceError.DeviceLost | HalSurfaceError.Other => false
+    }
+    assert outdated
+
+    // Reconfigure at new resize dimensions (1920x1080) -> old swapchain cleanly destroyed
+    surface.configure(dev, mut dispatch, SwapchainConfig {
+        extent: VkExtent2D { width: 1920u32, height: 1080u32 },
+        format: .Bgra8UnormSrgb,
+        color_space: .Srgb,
+        present_mode: .Mailbox,
+        composite_alpha: .Opaque,
+        usage: TEXTURE_USE_COLOR_TARGET,
+        maximum_frame_latency: 2u32,
+        view_formats: [],
+    })?
+    assert dispatch.mock.counters.swapchains == 1i64
+
+    let f3 = surface.acquire_texture(mut dispatch)?
+    assert f3.texture.size.width == 1920u32 && f3.texture.size.height == 1080u32
+    queue.present(mut dispatch, surface, f3)?
+
+    enc.reset_all(mut dispatch, [cb1])
+    surface.destroy(dev, mut dispatch)
+    fence.destroy(mut dispatch)
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "workarounds_fill_buffer_align16_and_multi_draw_indirect_fallback" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+    dev.force_fill_buffer_align_16 = true
+    dev.private_caps.multi_draw_indirect = false
+
+    let buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 16384u64,
+        uses: BUFFER_USE_COPY_DST | BUFFER_USE_INDIRECT,
+        transient: false,
+    })?
+    let enc = dev.create_command_encoder(mut dispatch)?
+    enc.begin_encoding(mut dispatch)?
+    dispatch.mock.clear_records()
+
+    // Unaligned start (4) with size >= 4096 splits into 2 vkCmdFillBuffer calls (12B prefix + aligned suffix)
+    enc.clear_buffer(mut dispatch, buf.raw, 4u64, 8196u64)
+    assert dispatch.mock.records.len() == 2u64
+    assert dispatch.mock.records[0] == .CmdFillBuffer {
+        cmd: enc.active,
+        buffer: buf.raw,
+        offset: 4u64,
+        size: 12u64,
+        data: 0u32,
+    }
+    assert dispatch.mock.records[1] == .CmdFillBuffer {
+        cmd: enc.active,
+        buffer: buf.raw,
+        offset: 16u64,
+        size: 8180u64,
+        data: 0u32,
+    }
+
+    // Multi-draw-indirect disabled -> draw_indirect(count=3) expands to 3 single draws
+    dispatch.mock.clear_records()
+    enc.draw_indirect(mut dispatch, buf.raw, 64u64, 3u32)
+    assert dispatch.mock.records.len() == 3u64
+    assert dispatch.mock.records[2] == .CmdDrawIndirect {
+        cmd: enc.active,
+        buffer: buf.raw,
+        offset: 96u64,
+        draw_count: 1u32,
+    }
+
+    enc.discard_encoding()?
+    enc.reset_all(mut dispatch, [])
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    dev.destroy_buffer(mut dispatch, buf)?
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "device_lost_and_update_after_bind_budget_and_empty_bgl" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+
+    // Empty bind group layout still creates a valid Vulkan descriptor pool (poolSizeCount >= 1)
+    let empty_bgl = dev.create_bind_group_layout(mut dispatch, [])?
+    let empty_bg = dev.create_bind_group(mut dispatch, empty_bgl, [])?
+    dev.destroy_bind_group(mut dispatch, empty_bg)
+    dev.destroy_bind_group_layout(mut dispatch, empty_bgl)
+
+    // Update-after-bind descriptor budget enforcement
+    let small_da = DescriptorAllocator.new(4u32)
+    let uab_layout = dispatch.create_descriptor_set_layout(1u32)?
+    let uab_key = DescriptorBucketKey {
+        counts: DescriptorCounts { sampled_image: 3u32, ..DescriptorCounts.zero() },
+        update_after_bind: true,
+    }
+    let _ = small_da.register_layout(mut dispatch, uab_layout, uab_key)?
+    let s1 = small_da.allocate(mut dispatch, uab_layout, uab_key)?
+    let over_budget = try {
+        let _ = small_da.allocate(mut dispatch, uab_layout, uab_key)?
+        false
+    } catch {
+        HalDeviceError.OutOfMemory => true
+        HalDeviceError.Lost | HalDeviceError.Unexpected
+        | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => false
+    }
+    assert over_budget
+    small_da.free(mut dispatch, s1)
+    small_da.unregister_layout(mut dispatch, uab_layout, uab_key)
+    dispatch.destroy_descriptor_set_layout(uab_layout)
+
+    // SamplerCache passthrough mode (>= ENABLE_SAMPLER_CACHE_CUTOFF)
+    let pt_cache = SamplerCache.new(ENABLE_SAMPLER_CACHE_CUTOFF)
+    assert pt_cache.passthrough
+    let sinfo = VkSamplerCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        mag_filter: VK_FILTER_NEAREST,
+        min_filter: VK_FILTER_NEAREST,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: VK_FALSE,
+        max_anisotropy: 1.0,
+        compare_enable: VK_FALSE,
+        compare_op: VK_COMPARE_OP_NEVER,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: VK_FALSE,
+    }
+    let ps1 = pt_cache.create_sampler(mut dispatch, sinfo)?
+    let ps2 = pt_cache.create_sampler(mut dispatch, sinfo)?
+    assert ps1 != ps2
+    pt_cache.destroy_sampler(mut dispatch, sinfo, ps1)
+    pt_cache.destroy_sampler(mut dispatch, sinfo, ps2)
+
+    // Inject VK_ERROR_DEVICE_LOST and verify propagation
+    dispatch.mock.inject_device_lost = true
+    let lost_err = try {
+        let _ = dev.create_buffer(mut dispatch, BufferDescriptor {
+            size: 256u64,
+            uses: BUFFER_USE_VERTEX,
+            transient: false,
+        })?
+        false
+    } catch {
+        HalDeviceError.Lost => true
+        HalDeviceError.OutOfMemory | HalDeviceError.Unexpected
+        | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => false
+    }
+    assert lost_err
+    dispatch.mock.inject_device_lost = false
+
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "copy_commands_viewport_scissor_and_cube_texture_viewable_fixup" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+
+    let src_buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 4096u64,
+        uses: BUFFER_USE_COPY_SRC | BUFFER_USE_MAP_WRITE,
+        transient: true,
+    })?
+    let dst_buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 4096u64,
+        uses: BUFFER_USE_COPY_DST | BUFFER_USE_INDIRECT,
+        transient: false,
+    })?
+    // Copy-only cubemap texture gets VIEWABLE_IMAGE_USAGES (SAMPLED) fixup automatically
+    let cube_tex = dev.create_texture(mut dispatch, TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 64u32, height: 64u32, depth_or_array_layers: 6u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        uses: TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC,
+        view_formats: [.Rgba8UnormSrgb],
+    })?
+
+    let enc = dev.create_command_encoder(mut dispatch)?
+    enc.begin_encoding(mut dispatch)?
+    dispatch.mock.clear_records()
+
+    enc.copy_buffer_to_buffer(mut dispatch, src_buf.raw, dst_buf.raw, [
+        VkBufferCopy { src_offset: 0u64, dst_offset: 0u64, size: 1024u64 },
+    ])
+    enc.copy_buffer_to_texture(mut dispatch, src_buf.raw, cube_tex.raw, [
+        VkBufferImageCopy {
+            buffer_offset: 0u64,
+            buffer_row_length: 64u32,
+            buffer_image_height: 64u32,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: 0u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+            image_offset: VkOffset3D { x: 0i32, y: 0i32, z: 0i32 },
+            image_extent: VkExtent3D { width: 64u32, height: 64u32, depth: 1u32 },
+        },
+    ])
+    enc.copy_texture_to_buffer(mut dispatch, cube_tex.raw, dst_buf.raw, [
+        VkBufferImageCopy {
+            buffer_offset: 0u64,
+            buffer_row_length: 64u32,
+            buffer_image_height: 64u32,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: 0u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+            image_offset: VkOffset3D { x: 0i32, y: 0i32, z: 0i32 },
+            image_extent: VkExtent3D { width: 64u32, height: 64u32, depth: 1u32 },
+        },
+    ])
+    enc.set_viewport(mut dispatch, 0.0, 0.0, 800.0, 600.0, 0.0, 1.0)
+    enc.set_scissor_rect(mut dispatch, 10u32, 20u32, 400u32, 300u32)
+    enc.draw_indexed_indirect(mut dispatch, dst_buf.raw, 0u64, 4u32)
+    enc.dispatch_workgroups_indirect(mut dispatch, dst_buf.raw, 256u64)
+
+    assert dispatch.mock.records.len() == 7u64
+    assert dispatch.mock.records[0] == .CmdCopyBuffer {
+        cmd: enc.active,
+        src: src_buf.raw,
+        dst: dst_buf.raw,
+        region_count: 1u32,
+    }
+    assert dispatch.mock.records[3] == .CmdSetViewport {
+        cmd: enc.active,
+        width: 800u32,
+        height: 600u32,
+    }
+    assert dispatch.mock.records[4] == .CmdSetScissor {
+        cmd: enc.active,
+        x: 10i32,
+        y: 20i32,
+        width: 400u32,
+        height: 300u32,
+    }
+
+    let cb = enc.end_encoding(mut dispatch)?
+    enc.reset_all(mut dispatch, [cb])
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    dev.destroy_texture(mut dispatch, cube_tex)?
+    dev.destroy_buffer(mut dispatch, dst_buf)?
+    dev.destroy_buffer(mut dispatch, src_buf)?
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "semaphore_list_mixed_binary_timeline_and_wgpu10677_padding" {
+    let waits = SemaphoreList.new(.Wait)
+    let sigs = SemaphoreList.new(.Signal)
+    let s_bin1 = VkSemaphore { raw: 10u64 }
+    let s_bin2 = VkSemaphore { raw: 11u64 }
+    let s_tl = VkSemaphore { raw: 12u64 }
+
+    waits.push_wait(.Binary { raw: s_bin1 }, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+    waits.push_wait(.Binary { raw: s_bin2 }, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+    assert waits.values.is_empty()
+
+    sigs.push_signal(.Binary { raw: s_bin1 })
+    sigs.push_signal(.Timeline { raw: s_tl, value: 42u64 })
+    // Adding a timeline pads prior binary signal with !0u64
+    assert sigs.values.len() == 2u64
+    assert sigs.values[0] == std.u64.MAX && sigs.values[1] == 42u64
+
+    // Remove s_bin2 from waits
+    assert waits.remove(s_bin2)
+    assert !waits.remove(s_bin2)
+    assert waits.semaphores.len() == 1u64
+
+    // Building VkSemaphoreSubmitInfo pads BOTH wait and signal lists (wgpu#10677!)
+    let (w_infos, s_infos) = build_semaphore_submit_infos(mut waits, mut sigs)
+    assert w_infos.len() == 1u64 && w_infos[0].value == std.u64.MAX
+    assert s_infos.len() == 2u64 && s_infos[0].value == std.u64.MAX && s_infos[1].value == 42u64
+}
+
+test "present_transition_release_to_external_and_noop_barrier_elision" {
+    assert barrier_image_layout(TEXTURE_USE_PRESENT, .Bgra8Unorm, .PresentSrc) == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+    assert barrier_image_layout(TEXTURE_USE_PRESENT, .Bgra8Unorm, .ReleaseToExternal) == VK_IMAGE_LAYOUT_GENERAL
+
+    let rel = present_ownership_transfer(.ReleaseToExternal, TEXTURE_USE_COLOR_TARGET, TEXTURE_USE_PRESENT, 0u32)
+    assert rel == .Some(QueueOwnershipTransfer { src: .Explicit { index: 0u32 }, dst: .External })
+    let acq = present_ownership_transfer(.ReleaseToExternal, TEXTURE_USE_PRESENT, TEXTURE_USE_COLOR_TARGET, 0u32)
+    assert acq == .Some(QueueOwnershipTransfer { src: .External, dst: .Explicit { index: 0u32 } })
+    assert present_ownership_transfer(.PresentSrc, TEXTURE_USE_COLOR_TARGET, TEXTURE_USE_PRESENT, 0u32) is .None
+
+    let batch = Sync2BarrierBatch.new()
+    let caps = default_private_capabilities()
+    let ctx = BarrierContext { queue_flags: VK_QUEUE_GRAPHICS_BIT, support_store_op_none: true, ray_tracing: false }
+
+    // Pure read-to-same-read no-op barrier is elided
+    let emitted_noop = batch.push_texture_barrier_smart(
+        TextureBarrierDesc {
+            image: VkImage { raw: 5u64 },
+            format: .Rgba8Unorm,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_RESOURCE,
+            to_uses: TEXTURE_USE_RESOURCE,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        },
+        .PresentSrc,
+        0u32,
+        ctx,
+        caps,
+    )
+    assert !emitted_noop && batch.is_empty()
+
+    // ReleaseToExternal to PRESENT is NEVER elided and emits QUEUE_FAMILY_EXTERNAL transfer
+    let emitted_rel = batch.push_texture_barrier_smart(
+        TextureBarrierDesc {
+            image: VkImage { raw: 5u64 },
+            format: .Rgba8Unorm,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_COLOR_TARGET,
+            to_uses: TEXTURE_USE_PRESENT,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        },
+        .ReleaseToExternal,
+        0u32,
+        ctx,
+        caps,
+    )
+    assert emitted_rel && batch.image_barriers.len() == 1u64
+    assert batch.image_barriers[0].new_layout == VK_IMAGE_LAYOUT_GENERAL
+    assert batch.image_barriers[0].src_queue_family_index == 0u32
+    assert batch.image_barriers[0].dst_queue_family_index == VK_QUEUE_FAMILY_EXTERNAL
+}
+
+test "render_pass_framebuffer_and_temp_3d_view_caches" {
+    let dispatch = VkDispatch.mock_new()
+    let rp_cache = RenderPassCache.new()
+    let fb_cache = FramebufferCache.new()
+
+    let key1 = RenderPassKey {
+        colors: [.Some(ColorAttachmentKey {
+            base: AttachmentKey {
+                format: VK_FORMAT_R8G8B8A8_UNORM,
+                layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                ops: ATTACHMENT_OP_LOAD_CLEAR | ATTACHMENT_OP_STORE,
+            },
+            resolve: .None,
+        })],
+        depth_stencil: .None,
+        sample_count: 1u32,
+        multiview_mask: 0u32,
+        depth_read_only: false,
+        stencil_read_only: false,
+    }
+    let rp1 = rp_cache.get_or_create(mut dispatch, key1.clone())?
+    let rp2 = rp_cache.get_or_create(mut dispatch, move key1)?
+    assert rp1 == rp2 && rp_cache.misses == 1u64 && rp_cache.hits == 1u64
+
+    // 3D depth-slice temp view deduplication
+    let tv_key = TempTextureViewKey {
+        texture: VkImage { raw: 77u64 },
+        texture_identity: 1u64,
+        raw_format: VK_FORMAT_R8G8B8A8_UNORM,
+        mip_level: 0u32,
+        depth_slice: 3u32,
+    }
+    let (v1, id1) = fb_cache.get_or_create_temp_3d_view(mut dispatch, tv_key)?
+    let (v2, id2) = fb_cache.get_or_create_temp_3d_view(mut dispatch, tv_key)?
+    assert v1 == v2 && id1 == id2 && dispatch.mock.counters.image_views == 1i64
+
+    // Framebuffer caching with ResourceIdentity
+    let fb_key = FramebufferKey {
+        raw_pass: rp1,
+        attachment_identities: [id1],
+        extent: wgpu_types_core.Extent3d { width: 256u32, height: 256u32, depth_or_array_layers: 1u32 },
+    }
+    let fb1 = fb_cache.get_or_create_fb(mut dispatch, fb_key.clone())?
+    let fb2 = fb_cache.get_or_create_fb(mut dispatch, move fb_key)?
+    assert fb1 == fb2 && fb_cache.fb_hits == 1u64 && fb_cache.fb_misses == 1u64
+
+    fb_cache.destroy_all(mut dispatch)
+    rp_cache.destroy_all(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "ray_tracing_mesh_shading_indirect_count_pipeline_cache_and_damage_present" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let (adapter, w_nv) = VulkanAdapter.from_hardware_profile(
+        "NVIDIA RTX 4090",
+        VENDOR_NVIDIA,
+        VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+        "555.42",
+        VK_API_VERSION_1_3,
+        true,
+    )
+    assert (w_nv & WORKAROUND_FORCE_FILL_BUFFER_ALIGN_16) != 0u32
+    assert adapter.private_caps.timeline_semaphores
+
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+    let pc = dev.create_pipeline_cache(mut dispatch, 4096u64)?
+    let sizes = dev.get_acceleration_structure_build_sizes(1024u32, .BottomLevel)
+    assert sizes.acceleration_structure_size >= 256u64 && sizes.build_scratch_size >= 256u64
+
+    let blas = dev.create_acceleration_structure(mut dispatch, AccelerationStructureDescriptor {
+        size: sizes.acceleration_structure_size,
+        format: .BottomLevel,
+        allow_compaction: true,
+    })?
+    let blas_compact = dev.create_acceleration_structure(mut dispatch, AccelerationStructureDescriptor {
+        size: sizes.acceleration_structure_size,
+        format: .BottomLevel,
+        allow_compaction: false,
+    })?
+    let pl = dev.create_pipeline_layout(mut dispatch, [], [])?
+    let rt_pipe = dev.create_ray_tracing_pipeline(mut dispatch, pl.raw, 4u32)?
+    let ind_buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: 1024u64,
+        uses: BUFFER_USE_INDIRECT | BUFFER_USE_STORAGE_READ_WRITE,
+        transient: false,
+    })?
+    let qs = dev.create_query_set(mut dispatch, VK_QUERY_TYPE_OCCLUSION, 2u32)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+
+    enc.begin_encoding(mut dispatch)?
+    enc.begin_debug_marker(mut dispatch)
+    enc.insert_debug_marker(mut dispatch)
+    enc.write_pass_begin_timestamp(mut dispatch, qs, 0u32)
+    enc.begin_query(mut dispatch, qs, 0u32)
+    enc.build_acceleration_structures(mut dispatch, 1u32)
+    let as_bar = enc.place_acceleration_structure_barrier(
+        mut dispatch,
+        ACCEL_USE_BUILD_OUTPUT,
+        ACCEL_USE_SHADER_INPUT,
+        RayTracingFeatures { ray_query: true, ray_tracing_pipelines: true },
+    )
+    assert as_bar == 1u32
+    enc.read_acceleration_structure_compact_size(mut dispatch, blas, ind_buf.raw)
+    enc.copy_acceleration_structure(mut dispatch, blas.raw, blas_compact.raw, .Compact)
+    enc.begin_ray_tracing_pass()
+    enc.set_ray_tracing_pipeline(mut dispatch, rt_pipe)
+    enc.trace_rays(mut dispatch, 1920u32, 1080u32, 1u32)
+    enc.trace_rays_indirect(mut dispatch, dev.get_buffer_device_address(ind_buf))
+    enc.draw_mesh_tasks(mut dispatch, 16u32, 1u32, 1u32)
+    enc.draw_mesh_tasks_indirect(mut dispatch, ind_buf.raw, 4u32)
+    enc.draw_mesh_tasks_indirect_count(mut dispatch, ind_buf.raw, ind_buf.raw, 8u32)
+    enc.draw_indirect_count(mut dispatch, ind_buf.raw, ind_buf.raw, 16u32)
+    enc.draw_indexed_indirect_count(mut dispatch, ind_buf.raw, ind_buf.raw, 16u32)
+    enc.end_query(mut dispatch, qs, 0u32)
+    enc.end_debug_marker(mut dispatch)
+    let cb = enc.end_encoding(mut dispatch)?
+
+    // Present with incremental damage rects
+    let surface = inst.create_surface(mut dispatch)?
+    surface.configure(dev, mut dispatch, SwapchainConfig {
+        extent: VkExtent2D { width: 800u32, height: 600u32 },
+        format: .Bgra8UnormSrgb,
+        color_space: .Srgb,
+        present_mode: .Fifo,
+        composite_alpha: .Opaque,
+        usage: TEXTURE_USE_COLOR_TARGET,
+        maximum_frame_latency: 2u32,
+        view_formats: [],
+    })?
+    let acq = surface.acquire_texture(mut dispatch)?
+    queue.present_with_damage(mut dispatch, surface, acq, [
+        DamageRect { x: 0u32, y: 0u32, w: 400u32, h: 300u32 },
+        DamageRect { x: 400u32, y: 300u32, w: 400u32, h: 300u32 },
+    ])?
+
+    enc.reset_all(mut dispatch, [cb])
+    surface.destroy(dev, mut dispatch)
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    dev.destroy_query_set(mut dispatch, qs)
+    dev.destroy_buffer(mut dispatch, ind_buf)?
+    dev.destroy_ray_tracing_pipeline(mut dispatch, rt_pipe)
+    dev.destroy_pipeline_layout(mut dispatch, pl)
+    dev.destroy_acceleration_structure(mut dispatch, move blas_compact)?
+    dev.destroy_acceleration_structure(mut dispatch, move blas)?
+    dev.destroy_pipeline_cache(mut dispatch, pc)
+    assert dev.allocator_report().live_allocations == 0u64
+
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "fast_command_stream_redundant_bind_elimination" {
+    let s = FastCommandStream.with_capacity(64u64)
+    let p0 = VkPipeline { raw: 1u64 }
+    let p1 = VkPipeline { raw: 2u64 }
+    let d0 = VkDescriptorSet { raw: 5u64 }
+    let v0 = VkBuffer { raw: 9u64 }
+
+    for i in 0u32..16u32 {
+        s.bind_pipeline(p0)
+        s.bind_set0(d0, 0u32)
+        s.bind_vertex_buffer0(v0, 0u64)
+        s.draw_indexed(36u32, i)
+    }
+    // 16 packets x 3 binds = 48 binds -> only 3 emitted, 45 elided!
+    assert s.elided_binds == 45u64
+    assert s.encoded_cmds == 19u64
+
+    s.bind_pipeline(p1)
+    assert s.encoded_cmds == 20u64
+    s.reset()
+    assert s.len() == 0u64 && s.encoded_cmds == 0u64
+}
+
+test "memory_budget_threshold_oom_and_mapped_memory_range_alignment" {
+    let alloc = GpuMemoryAllocator.new(
+        default_allocator_config(),
+        move default_desktop_memory_properties(),
+    )
+    alloc.budget_thresholds = MemoryBudgetThresholds {
+        for_resource_creation: .Some(50u8),
+        for_device_loss: .None,
+    }
+    // Heap 0 budget is 8 GiB -> 50% threshold is 4 GiB. Requesting 5 GiB triggers OOM!
+    let oom = try {
+        let _ = alloc.allocate(AllocationRequest {
+            size: 5368709120u64,
+            alignment: 4096u64,
+            memory_type_bits: 31u32,
+            location: .GpuOnly,
+            pool: .General,
+            granularity: .Linear,
+            dedicated: true,
+        })?
+        false
+    } catch {
+        AllocError.OutOfMemory => true
+        AllocError.NoCompatibleMemoryType | AllocError.InvalidAlignment
+        | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => false
+    }
+    assert oom
+
+    // Non-coherent atom mask alignment (64B atom -> mask = 63)
+    let sub = alloc.allocate(AllocationRequest {
+        size: 1024u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .CpuToGpu,
+        pool: .General,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    let rng = make_mapped_memory_range(sub, 13u64, 150u64, 63u64)
+    assert (rng.offset & 63u64) == 0u64
+    assert (rng.size & 63u64) == 0u64
+    assert rng.size >= 137u64
+    alloc.free(sub)?
+}
+
+test "sync2_barrier_batch_lossless_materialization_and_swar_heterogeneous" {
+    let dispatch = VkDispatch.mock_new()
+    let batch = Sync2BarrierBatch.new()
+    let cmd = VkCommandBuffer { raw: 77u64 }
+    let caps = default_private_capabilities()
+    let ctx = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        support_store_op_none: true,
+        ray_tracing: false,
+    }
+
+    // 1. Build 16 buffer barriers where #10 has a distinct storage-write -> indirect transition
+    //    (verifies 4-wide SWAR breaks out and merges EVERY heterogeneous transition accurately!)
+    let bdescs: Vec<BufferBarrierDesc> = []
+    for i in 0u64..16u64 {
+        let from_u = if i == 10u64 { BUFFER_USE_STORAGE_READ_WRITE } else { BUFFER_USE_COPY_DST }
+        let to_u = if i == 10u64 { BUFFER_USE_INDIRECT } else { BUFFER_USE_VERTEX | BUFFER_USE_UNIFORM }
+        bdescs.push(BufferBarrierDesc {
+            buffer: VkBuffer { raw: i + 1u64 },
+            from_uses: from_u,
+            to_uses: to_u,
+            offset: 0u64,
+            size: VK_WHOLE_SIZE,
+        })
+    }
+    batch.push_buffer_barriers(bdescs, ctx.queue_flags, false)
+    assert batch.has_mem_barrier && batch.merged_buffer_count == 16u32
+
+    // 2. Push 8 uniform color->resource image barriers + 1 depth mip-2 barrier + 1 ownership transfer
+    let imgs: Vec<VkImage> = []
+    for i in 0u64..8u64 {
+        imgs.push(VkImage { raw: 500u64 + i })
+    }
+    batch.push_texture_barriers_uniform(
+        imgs,
+        TEXTURE_USE_COLOR_TARGET,
+        TEXTURE_USE_RESOURCE,
+        .Rgba8Unorm,
+        .All,
+        ctx,
+        caps,
+    )
+    batch.push_texture_barrier(
+        TextureBarrierDesc {
+            image: VkImage { raw: 900u64 },
+            format: .Depth24PlusStencil8,
+            aspect: .DepthOnly,
+            base_mip_level: 2u32,
+            mip_level_count: .None,
+            base_array_layer: 1u32,
+            array_layer_count: .Some(3u32),
+            from_uses: TEXTURE_USE_DEPTH_WRITE,
+            to_uses: TEXTURE_USE_DEPTH_READ,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        },
+        ctx,
+        caps,
+    )
+    batch.push_texture_barrier(
+        TextureBarrierDesc {
+            image: VkImage { raw: 999u64 },
+            format: .Bgra8Unorm,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_COLOR_TARGET,
+            to_uses: TEXTURE_USE_PRESENT,
+            src_queue_family: 0u32,
+            dst_queue_family: VK_QUEUE_FAMILY_EXTERNAL,
+        },
+        ctx,
+        caps,
+    )
+
+    // Materialize to full @repr(C) Vulkan 1.3 structs and verify 100% lossless round-trip!
+    let mem_out: Vec<VkMemoryBarrier2> = []
+    let img_out: Vec<VkImageMemoryBarrier2> = []
+    batch.materialize_barriers(mut mem_out, mut img_out)
+
+    assert mem_out.len() == 1u64
+    // Must include BOTH copy/vertex-uniform AND storage/indirect bits!
+    assert (mem_out[0].src_stage_mask & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) != 0u64
+    assert (mem_out[0].dst_stage_mask & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0u64
+    assert (mem_out[0].dst_access_mask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0u64
+    assert (mem_out[0].dst_access_mask & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) != 0u64
+
+    assert img_out.len() == 10u64
+    // Check uniform packed images [0..8)
+    assert img_out[0].image.raw == 500u64
+    assert img_out[7].image.raw == 507u64
+    assert img_out[0].old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    assert img_out[0].new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    assert img_out[0].subresource_range.aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT
+    assert img_out[0].subresource_range.level_count == 1u32
+    // Check depth mip-2 remaining-mips packed image [8]
+    assert img_out[8].image.raw == 900u64
+    assert img_out[8].subresource_range.aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT
+    assert img_out[8].subresource_range.base_mip_level == 2u32
+    assert img_out[8].subresource_range.level_count == VK_REMAINING_MIP_LEVELS
+    assert img_out[8].subresource_range.base_array_layer == 1u32
+    assert img_out[8].subresource_range.layer_count == 3u32
+    // Check external ownership transfer fallback image [9]
+    assert img_out[9].image.raw == 999u64
+    assert img_out[9].src_queue_family_index == 0u32
+    assert img_out[9].dst_queue_family_index == VK_QUEUE_FAMILY_EXTERNAL
+
+    let total = batch.flush(mut dispatch, cmd)
+    assert total == 26u32
+    assert batch.is_empty()
+}
+
+test "fast_command_stream_batch_packets_matches_incremental_bit_for_bit" {
+    let s_inc = FastCommandStream.with_capacity(512u64)
+    let s_bat = FastCommandStream.with_capacity(512u64)
+    let p0 = VkPipeline { raw: 10u64 }
+    let p1 = VkPipeline { raw: 11u64 }
+    let d0 = VkDescriptorSet { raw: 20u64 }
+    let v0 = VkBuffer { raw: 30u64 }
+    let packets: Vec<PackedDrawPacket> = []
+
+    for i in 0u32..64u32 {
+        let pipe = if (i & 7u32) == 0u32 { p1 } else { p0 }
+        let dyn_off = (i & 3u32) * 256u32
+        s_inc.bind_pipeline(pipe)
+        s_inc.bind_set0(d0, dyn_off)
+        s_inc.bind_vertex_buffer0(v0, 0u64)
+        s_inc.draw_indexed(36u32, i)
+        packets.push(PackedDrawPacket {
+            pipeline: pipe,
+            set0: d0,
+            vbuf0: v0,
+            dyn_offset: dyn_off,
+            index_count: 36u32,
+            first_instance: i,
+            vbuf0_offset: 0u32,
+        })
+    }
+
+    s_bat.encode_draw_packets(packets)
+    assert s_bat.encoded_cmds == s_inc.encoded_cmds
+    assert s_bat.elided_binds == s_inc.elided_binds
+    assert s_bat.words.len() == s_inc.words.len()
+    for i in 0u64..s_inc.words.len() {
+        assert s_bat.words[i] == s_inc.words[i]
+    }
+}
+
+test "vulkan_1_3_dynamic_rendering_depth_resolve_and_pipeline_stats_queries" {
+    let dispatch = VkDispatch.mock_new()
+    let inst = VulkanInstance.create(mut dispatch)?
+    let (adapter, _w) = VulkanAdapter.from_hardware_profile(
+        "NVIDIA GeForce RTX 4090",
+        VENDOR_NVIDIA,
+        VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+        "555.42",
+        inst.api_version,
+        true,
+    )
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+    assert dev.private_caps.dynamic_rendering && dev.private_caps.synchronization2
+    assert dev.private_caps.timeline_semaphores && dev.private_caps.multi_draw_indirect
+
+    let qp = dev.create_query_set(mut dispatch, VK_QUERY_TYPE_PIPELINE_STATISTICS, 8u32)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+    enc.begin_encoding(mut dispatch)?
+    enc.reset_queries(mut dispatch, qp, 0u32, 8u32)
+    enc.begin_query(mut dispatch, qp, 0u32)
+
+    // Verify Vulkan 1.3 VkRenderingInfo with MSAA color resolve + depth-stencil attachment
+    let color_att = VkRenderingAttachmentInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        image_view: VkImageView { raw: 11u64 },
+        image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        resolve_mode: VK_RESOLVE_MODE_AVERAGE_BIT,
+        resolve_image_view: VkImageView { raw: 12u64 },
+        resolve_image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        clear_color: VkClearColorFloat { r: 0.1, g: 0.2, b: 0.3, a: 1.0 },
+        clear_depth: 1.0,
+        clear_stencil: 0u32,
+    }
+    assert color_att.resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT
+    assert color_att.resolve_image_view.raw == 12u64
+
+    let rinfo = VkRenderingInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        render_area: VkRect2D {
+            offset: VkOffset2D { x: 0i32, y: 0i32 },
+            extent: VkExtent2D { width: 1920u32, height: 1080u32 },
+        },
+        layer_count: 1u32,
+        view_mask: 0u32,
+        color_attachment_count: 1u32,
+        p_color_attachments: 1u64,
+        p_depth_attachment: 1u64,
+        p_stencil_attachment: 0u64,
+    }
+    dispatch.cmd_begin_rendering(enc.active, rinfo)
+    enc.set_viewport(mut dispatch, 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0)
+    enc.set_scissor_rect(mut dispatch, 0u32, 0u32, 1920u32, 1080u32)
+    enc.draw(mut dispatch, 0u32, 3u32, 0u32, 1u32)
+    dispatch.cmd_end_rendering(enc.active)
+    enc.end_query(mut dispatch, qp, 0u32)
+
+    let cb = enc.end_encoding(mut dispatch)?
+    let fence = HalFence.create(mut dispatch, true)?
+    queue.submit(mut dispatch, [cb], [], mut fence, 1u64)?
+    assert fence.get_latest(dispatch)? == 1u64
+
+    enc.reset_all(mut dispatch, [cb])
+    dev.destroy_query_set(mut dispatch, qp)
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    fence.destroy(mut dispatch)
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}

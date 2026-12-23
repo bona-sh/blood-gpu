@@ -1,0 +1,1426 @@
+/// End-to-end lowering, type resolution, constant folding, swizzle expansion,
+/// real-world shader (vertex, fragment, compute, PBR, raymarch, storage/texture/atomic),
+/// and negative semantic error tests.
+namespace naga_wgsl
+
+priv fn expect_lower_err(source: str, expected: ErrorKind) {
+    let res: Result<naga_ir_core.Module, WgslError> = try parse_str(source)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == expected
+    }
+}
+
+test "lower_vertex_and_fragment_pipeline" {
+    let src = """
+        struct Camera {
+            view_proj: mat4x4<f32>,
+            eye_pos: vec3<f32>,
+            time: f32,
+        };
+
+        struct VertexInput {
+            @location(0) position: vec3<f32>,
+            @location(1) normal: vec3<f32>,
+            @location(2) uv: vec2<f32>,
+        };
+
+        struct VertexOutput {
+            @builtin(position) clip_pos: vec4<f32>,
+            @location(0) world_normal: vec3<f32>,
+            @location(1) uv: vec2<f32>,
+        };
+
+        @group(0) @binding(0) var<uniform> camera: Camera;
+
+        @vertex
+        fn vs_main(in: VertexInput) -> VertexOutput {
+            var out: VertexOutput;
+            out.clip_pos = camera.view_proj * vec4<f32>(in.position, 1.0);
+            out.world_normal = normalize(in.normal);
+            out.uv = in.uv;
+            return out;
+        }
+
+        @fragment
+        fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+            let n = normalize(in.world_normal);
+            let light_dir = normalize(vec3<f32>(0.5, 1.0, 0.3));
+            let ndotl = max(dot(n, light_dir), 0.0);
+            let color = vec3<f32>(0.1, 0.2, 0.3) + vec3<f32>(0.9, 0.85, 0.8) * ndotl;
+            return vec4<f32>(color, 1.0);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 2
+    assert m.entry_points[0].name == "vs_main"
+    assert m.entry_points[0].stage == .Vertex
+    assert m.entry_points[1].name == "fs_main"
+    assert m.entry_points[1].stage == .Fragment
+    assert m.global_variables.len() == 1
+    assert m.global_variables[0].space == .Uniform
+    assert m.global_variables[0].binding == .Some(naga_ir_core.ResourceBinding { group: 0, binding: 0 })
+}
+
+test "lower_compute_shader_with_workgroup_barriers_and_atomics" {
+    let src = """
+        const WG_SIZE: u32 = 64u;
+
+        struct Params {
+            count: u32,
+            scale: f32,
+        };
+
+        struct Stats {
+            counter: atomic<u32>,
+            max_val: atomic<u32>,
+        };
+
+        @group(0) @binding(0) var<uniform> params: Params;
+        @group(0) @binding(1) var<storage, read> input_data: array<f32>;
+        @group(0) @binding(2) var<storage, read_write> output_data: array<f32>;
+        @group(0) @binding(3) var<storage, read_write> stats: Stats;
+
+        var<workgroup> shared_tile: array<f32, 64>;
+
+        @compute @workgroup_size(WG_SIZE, 1, 1)
+        fn cs_reduce(
+            @builtin(global_invocation_id) gid: vec3<u32>,
+            @builtin(local_invocation_id) lid: vec3<u32>,
+        ) {
+            let idx = gid.x;
+            let len = arrayLength(&input_data);
+            var v: f32 = 0.0;
+            if idx < len && idx < params.count {
+                v = input_data[idx] * params.scale;
+                let prev = atomicAdd(&stats.counter, 1u);
+                let bits = bitcast<u32>(v);
+                _ = atomicMax(&stats.max_val, bits);
+                _ = prev;
+            }
+            shared_tile[lid.x] = v;
+            workgroupBarrier();
+
+            var stride: u32 = WG_SIZE >> 1u;
+            while stride > 0u {
+                if lid.x < stride {
+                    shared_tile[lid.x] += shared_tile[lid.x + stride];
+                }
+                workgroupBarrier();
+                stride >>= 1u;
+            }
+
+            if lid.x == 0u && idx < arrayLength(&output_data) {
+                output_data[gid.x / WG_SIZE] = shared_tile[0];
+            }
+            storageBarrier();
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].stage == .Compute
+    assert m.entry_points[0].workgroup_size_x == 64
+    assert m.entry_points[0].workgroup_size_y == 1
+    assert m.entry_points[0].workgroup_size_z == 1
+    assert m.global_variables.len() == 5
+}
+
+test "lower_pbr_cook_torrance_shader" {
+    let src = """
+        const PI: f32 = 3.14159265359;
+
+        struct MaterialUniform {
+            base_color: vec4<f32>,
+            metallic: f32,
+            roughness: f32,
+            ao: f32,
+            _pad: f32,
+        };
+
+        struct Light {
+            position: vec3<f32>,
+            intensity: f32,
+            color: vec3<f32>,
+            radius: f32,
+        };
+
+        struct SceneUniforms {
+            camera_pos: vec3<f32>,
+            light_count: u32,
+            lights: array<Light, 4>,
+        };
+
+        struct FragIn {
+            @location(0) world_pos: vec3<f32>,
+            @location(1) world_normal: vec3<f32>,
+            @location(2) uv: vec2<f32>,
+        };
+
+        @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+        @group(1) @binding(0) var<uniform> mat: MaterialUniform;
+        @group(1) @binding(1) var albedo_tex: texture_2d<f32>;
+        @group(1) @binding(2) var mr_tex: texture_2d<f32>;
+        @group(1) @binding(3) var linear_sampler: sampler;
+
+        fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
+            let a = roughness * roughness;
+            let a2 = a * a;
+            let ndoth = max(dot(n, h), 0.0);
+            let ndoth2 = ndoth * ndoth;
+            let denom = ndoth2 * (a2 - 1.0) + 1.0;
+            return a2 / max(PI * denom * denom, 0.00001);
+        }
+
+        fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
+            let r = roughness + 1.0;
+            let k = (r * r) / 8.0;
+            return ndotv / max(ndotv * (1.0 - k) + k, 0.00001);
+        }
+
+        fn geometry_smith(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
+            let ndotv = max(dot(n, v), 0.0);
+            let ndotl = max(dot(n, l), 0.0);
+            return geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+        }
+
+        fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+            return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+        }
+
+        @fragment
+        fn fs_pbr(in: FragIn) -> @location(0) vec4<f32> {
+            let tex_albedo = textureSample(albedo_tex, linear_sampler, in.uv);
+            let tex_mr = textureSample(mr_tex, linear_sampler, in.uv);
+            let albedo = tex_albedo.rgb * mat.base_color.rgb;
+            let metallic = clamp(tex_mr.b * mat.metallic, 0.0, 1.0);
+            let roughness = clamp(tex_mr.g * mat.roughness, 0.04, 1.0);
+
+            let n = normalize(in.world_normal);
+            let v = normalize(scene.camera_pos - in.world_pos);
+            let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+            var lo = vec3<f32>(0.0, 0.0, 0.0);
+            for (var i: u32 = 0u; i < scene.light_count; i++) {
+                let light = scene.lights[i];
+                let to_light = light.position - in.world_pos;
+                let dist = length(to_light);
+                let l = to_light / max(dist, 0.0001);
+                let h = normalize(v + l);
+                let atten = light.intensity / max(dist * dist, 0.01);
+                let radiance = light.color * atten;
+
+                let ndf = distribution_ggx(n, h, roughness);
+                let g = geometry_smith(n, v, l, roughness);
+                let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+
+                let ndotl = max(dot(n, l), 0.0);
+                let ndotv = max(dot(n, v), 0.0);
+                let spec = (ndf * g * f) / max(4.0 * ndotv * ndotl, 0.0001);
+                let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+                lo += (kd * albedo / PI + spec) * radiance * ndotl;
+            }
+
+            let ambient = vec3<f32>(0.03) * albedo * mat.ao;
+            var color = ambient + lo;
+            // Reinhard tone mapping + gamma
+            color = color / (color + vec3<f32>(1.0));
+            color = pow(color, vec3<f32>(1.0 / 2.2));
+            return vec4<f32>(color, tex_albedo.a * mat.base_color.a);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].name == "fs_pbr"
+    assert m.global_variables.len() == 5
+    // 4 user helper functions + interned builtin stubs
+    assert m.functions.len() >= 4
+}
+
+test "lower_raymarch_sdf_shader" {
+    let src = """
+        struct Uniforms {
+            resolution: vec2<f32>,
+            time: f32,
+            mode: u32,
+        };
+        @group(0) @binding(0) var<uniform> u: Uniforms;
+
+        fn sd_sphere(p: vec3<f32>, r: f32) -> f32 {
+            return length(p) - r;
+        }
+
+        fn sd_box(p: vec3<f32>, b: vec3<f32>) -> f32 {
+            let q = abs(p) - b;
+            return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+        }
+
+        fn map_scene(p: vec3<f32>) -> f32 {
+            let d1 = sd_sphere(p - vec3<f32>(sin(u.time), 0.0, 0.0), 0.5);
+            let d2 = sd_box(p + vec3<f32>(0.5, 0.0, 0.0), vec3<f32>(0.4));
+            return select(min(d1, d2), max(d1, -d2), u.mode == 1u);
+        }
+
+        @fragment
+        fn fs_raymarch(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
+            let uv = (frag_coord.xy * 2.0 - u.resolution) / u.resolution.y;
+            let ro = vec3<f32>(0.0, 0.0, -3.0);
+            let rd = normalize(vec3<f32>(uv, 1.5));
+
+            var t: f32 = 0.0;
+            var hit: bool = false;
+            var step: i32 = 0;
+            loop {
+                let p = ro + rd * t;
+                let d = map_scene(p);
+                if d < 0.001 {
+                    hit = true;
+                    break;
+                }
+                t += d;
+                if t > 50.0 {
+                    break;
+                }
+                continuing {
+                    step += 1;
+                    break if step >= 64;
+                }
+            }
+
+            if !hit {
+                discard;
+            }
+            let shade = smoothstep(50.0, 0.0, t);
+            return vec4<f32>(vec3<f32>(shade), 1.0);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].name == "fs_raymarch"
+}
+
+test "lower_textures_storage_and_depth" {
+    let src = """
+        @group(0) @binding(0) var tex_2d: texture_2d<f32>;
+        @group(0) @binding(1) var tex_3d: texture_3d<u32>;
+        @group(0) @binding(2) var tex_cube: texture_cube<f32>;
+        @group(0) @binding(3) var tex_depth: texture_depth_2d;
+        @group(0) @binding(4) var tex_ms: texture_multisampled_2d<f32>;
+        @group(0) @binding(5) var tex_storage: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(6) var samp: sampler;
+        @group(0) @binding(7) var samp_cmp: sampler_comparison;
+
+        @compute @workgroup_size(8, 8)
+        fn cs_tex(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let dims2 = textureDimensions(tex_2d);
+            let dims3 = textureDimensions(tex_3d);
+            let samples = textureNumSamples(tex_ms);
+            let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / vec2<f32>(f32(dims2.x), f32(dims2.y));
+            let c1 = textureSampleLevel(tex_2d, samp, uv, 0.0);
+            let c2 = textureSampleLevel(tex_cube, samp, vec3<f32>(uv, 1.0), 0.0);
+            let cmp = textureSampleCompareLevel(tex_depth, samp_cmp, uv, 0.5);
+            let raw3 = textureLoad(tex_3d, vec3<i32>(0, 0, 0), 0);
+            let out_col = c1 * 0.5 + c2 * 0.5 * cmp + vec4<f32>(f32(raw3.x + samples + dims3.z));
+            textureStore(tex_storage, vec2<i32>(i32(gid.x), i32(gid.y)), out_col);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.global_variables.len() == 8
+    assert m.entry_points.len() == 1
+}
+
+test "lower_swizzle_expansion_and_struct_layout" {
+    let src = """
+        struct Aligned {
+            @size(16) x: vec2<i32>,
+            @align(16) y: f32,
+            @size(32) @align(128) z: vec3<f32>,
+        };
+
+        fn swizzle_test(v: vec4<f32>) -> vec3<f32> {
+            let single = v.w;
+            let rev = v.zyx;
+            let col = v.bgr;
+            return rev + col + vec3<f32>(single);
+        }
+    """
+    let m = parse_str(src)?
+    // Verify struct layout: x @ 0 (size 16), y @ 16 (align 16, size 4), z @ 128 (align 128, size 32) => span = round_up(160, 128) = 256
+    let found_struct = false
+    for ty in m.types {
+        if ty.name is .Some(n) && n == "Aligned" {
+            found_struct = true
+            match ty.inner {
+                .Struct { members, span } => {
+                    assert members.len() == 3
+                    assert members[0].offset == 0
+                    assert members[1].offset == 16
+                    assert members[2].offset == 128
+                    assert span == 256
+                }
+                _ => assert false
+            }
+        }
+    }
+    assert found_struct
+
+    // Verify swizzle expansion emitted Compose for multi-component swizzles and AccessIndex for single component
+    let compose_count: u32 = 0
+    let access_idx_count: u32 = 0
+    for expr in m.functions[0].expressions {
+        match expr {
+            .Compose { .. } => compose_count += 1
+            .AccessIndex { .. } => access_idx_count += 1
+            _ => {}
+        }
+    }
+    // rev (v.zyx) + col (v.bgr) + vec3<f32>(single) => 3 Compose expressions
+    assert compose_count == 3
+    // v.w + 3 components of v.zyx + 3 components of v.bgr => 7 AccessIndex expressions
+    assert access_idx_count == 7
+}
+
+test "lower_forward_references_const_folding_and_coercion" {
+    let src = """
+        // Forward references: entry point uses helper, helper uses struct and const defined later!
+        fn caller() -> f32 {
+            let s = Pair(1, 2.5);
+            return compute_sum(s) + DOUBLE_BASE;
+        }
+
+        fn compute_sum(p: Pair) -> f32 {
+            return f32(p.a) + p.b;
+        }
+
+        struct Pair {
+            a: i32,
+            b: f32,
+        };
+
+        const DOUBLE_BASE: f32 = BASE * 2.0 + abs(-3.0);
+        const BASE = 5;
+        const_assert DOUBLE_BASE == 13.0;
+        const_assert max(3, 7) == 7 && min(3, 7) == 3;
+        const_assert clamp(15, 0, 10) == 10;
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 2
+}
+
+test "lower_enable_f16_and_pointers" {
+    let src = """
+        enable f16;
+
+        fn add_in_place(p: ptr<function, f16>, delta: f16) {
+            *p = *p + delta;
+        }
+
+        fn test_f16() -> vec4h {
+            var x: f16 = 1.5h;
+            add_in_place(&x, 2.5h);
+            return vec4h(x, 0.0h, 1.0h, 2.0h);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 2
+}
+
+test "lower_negative_type_and_semantic_errors" {
+    // Unknown type
+    expect_lower_err("const a: x32 = 2;", .UnknownType)
+
+    // Abstract float cannot coerce to i32
+    expect_lower_err("fn foo() { let c: i32 = 2.0; }", .AutoConversionFailed)
+    expect_lower_err("fn main() { let x: vec2<i32> = vec2<i32>(0.0, 0.0); }", .AutoConversionFailed)
+    expect_lower_err("fn foo(bar: i32) {} fn main() { foo(0.0); }", .AutoConversionFailed)
+
+    // Concrete type mismatch (no implicit i32 <-> f32)
+    expect_lower_err("fn f() { let a: i32 = 1i; let b: f32 = a; }", .TypeMismatch)
+    expect_lower_err("fn f() { let a: i32 = 1i; let b: f32 = 1.0f; let c = a + b; }", .TypeMismatch)
+
+    // Non-bool if condition
+    expect_lower_err("fn f() { if 1i {} }", .TypeMismatch)
+
+    // Invalid return types
+    expect_lower_err("fn f() { return 1; }", .InvalidReturnType)
+    expect_lower_err("fn f() -> i32 { return; }", .InvalidReturnType)
+
+    // Swizzle errors: mixing sets, out-of-bounds, >4 components
+    expect_lower_err("fn f(v: vec4<f32>) -> vec2<f32> { return v.xr; }", .InvalidSwizzle)
+    expect_lower_err("fn f(v: vec2<f32>) -> f32 { return v.z; }", .InvalidSwizzle)
+    expect_lower_err("fn f(v: vec4<f32>) -> vec4<f32> { return v.xyzwx; }", .InvalidSwizzle)
+
+    // Immutable assignment target
+    expect_lower_err("fn f() { let x = 1; x = 2; }", .InvalidAssignmentTarget)
+
+    // const_assert failure (module and local)
+    expect_lower_err("const_assert 1 + 1 == 3;", .ConstAssertFailed)
+    expect_lower_err("fn f() { const_assert false; }", .ConstAssertFailed)
+
+    // Cyclic & self-recursive declarations
+    expect_lower_err("alias A = B; alias B = A;", .CyclicDeclaration)
+    expect_lower_err("const X = X + 1;", .RecursiveDeclaration)
+
+    // Redefinition of global
+    expect_lower_err("const X = 1; const X = 2;", .Redefinition)
+
+    // Invalid struct layout attributes
+    expect_lower_err("struct S { @align(3) x: f32 }", .InvalidLayoutAttribute)
+    expect_lower_err("struct S { @align(2) x: f32 }", .InvalidLayoutAttribute)
+    expect_lower_err("struct S { @size(2) x: f32 }", .InvalidLayoutAttribute)
+
+    // Missing enable extension
+    expect_lower_err("const x: f16 = 1.0h;", .EnableExtensionNotEnabled)
+    expect_lower_err("fn f(x: f16) -> f16 { return x; }", .EnableExtensionNotEnabled)
+
+    // Unknown identifier, member, function
+    expect_lower_err("fn f() -> i32 { return nope; }", .UnknownIdent)
+    expect_lower_err("struct S { a: i32 } fn f(s: S) -> i32 { return s.b; }", .UnknownMember)
+    expect_lower_err("fn f() { missing_fn(); }", .UnknownFunction)
+
+    // Diagnostic formatting check
+    let bad_src = "fn f() {\n    let x: i32 = 2.5;\n}\n"
+    let r: Result<naga_ir_core.Module, WgslError> = try parse_str(bad_src)
+    match r {
+        .Ok(_) => assert false
+        .Err(err) => {
+            let formatted = format_error(bad_src, err)
+            assert formatted.contains("wgsl:2:")
+            assert formatted.contains("error:")
+            assert formatted.contains("^")
+        }
+    }
+}
+
+test "lower_matrix_math_and_constructors" {
+    let src = """
+        fn mat_ops(v: vec3<f32>, v4: vec4<f32>) -> vec4<f32> {
+            let m3 = mat3x3<f32>(
+                1.0, 0.0, 0.0,
+                0.0, 2.0, 0.0,
+                0.0, 0.0, 3.0,
+            );
+            let mt = transpose(m3);
+            let det = determinant(mt);
+            let c0 = mt[0];
+            let s01 = mt[0][1];
+            let mv = mt * v;
+            let vm = v * mt;
+            let scaled = m3 * det;
+            let m4 = mat4x4<f32>(
+                vec4<f32>(1.0, 0.0, 0.0, 0.0),
+                vec4<f32>(0.0, 1.0, 0.0, 0.0),
+                vec4<f32>(0.0, 0.0, 1.0, 0.0),
+                vec4<f32>(0.0, 0.0, 0.0, 1.0),
+            );
+            let prod = m4 * m4;
+            let res = prod * v4;
+            return res + vec4<f32>(mv + vm + c0 + scaled[1], s01);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+}
+
+test "lower_bit_pack_derivative_relational_subgroup_builtins" {
+    let src = """
+        @fragment
+        fn fs_builtins(
+            @location(0) uv: vec2<f32>,
+            @location(1) @interpolate(flat) bits: u32,
+            @location(2) @interpolate(flat) mask: vec2<u32>,
+        ) -> @location(0) vec4<f32> {
+            let lz = countLeadingZeros(bits);
+            let tz = countTrailingZeros(bits);
+            let ones = countOneBits(bits);
+            let rev = reverseBits(bits);
+            let ext = extractBits(bits, 4u, 8u);
+            let ins = insertBits(bits, ext, 8u, 8u);
+            let flb = firstLeadingBit(bits);
+            let ftb = firstTrailingBit(bits);
+            let packed = pack4x8unorm(vec4<f32>(uv, 0.5, 1.0));
+            let unpacked = unpack4x8unorm(packed ^ ins ^ rev ^ lz ^ tz ^ ones ^ flb ^ ftb);
+            let p2 = pack2x16float(uv);
+            let u2 = unpack2x16float(p2);
+            let dx = dpdx(uv);
+            let dy = dpdyFine(uv);
+            let fw = fwidthCoarse(uv);
+            let cond = vec2<bool>(mask.x > 0u, mask.y > 0u);
+            let any_c = any(cond);
+            let all_c = all(cond);
+            let chosen = select(dx + dy, fw + u2, any_c && !all_c);
+            let sg_sum = subgroupAdd(chosen.x);
+            let sg_shuf = subgroupShuffle(sg_sum, 0u);
+            return unpacked + vec4<f32>(chosen, sg_shuf, 1.0);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].stage == .Fragment
+}
+
+test "lower_switch_and_constant_folding_verification" {
+    let src = """
+        fn fold_check() -> i32 {
+            // Must fold entirely to a single literal 42 at compile time
+            return (10 + 5) * 3 - 3;
+        }
+
+        fn switch_check(k: u32) -> i32 {
+            var out: i32 = 0;
+            switch k {
+                case 0u, 1u: {
+                    out = 10;
+                    break;
+                }
+                case 2u {
+                    out = 20;
+                }
+                default: {
+                    out = -1;
+                }
+            }
+            return out;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 2
+    // Verify fold_check folded `(10 + 5) * 3 - 3` into Literal(I32(42)) with no runtime Binary ops!
+    let has_binary = false
+    let has_42 = false
+    for e in m.functions[0].expressions {
+        match e {
+            .Binary { .. } => { has_binary = true }
+            .Literal { value: .I32 { v } } => {
+                if v == 42 { has_42 = true }
+            }
+            _ => {}
+        }
+    }
+    assert !has_binary
+    assert has_42
+}
+
+test "lower_extensions_and_overrides_and_push_constant" {
+    let src = """
+        enable dual_source_blending, clip_distances, wgpu_f64;
+
+        @id(0) override GAIN: f32 = 2.0;
+        @id(1) override FLAG = true;
+        var<push_constant> pc_scale: f32;
+        var<private> priv_acc: f32 = 0.0;
+
+        struct DualOut {
+            @location(0) @blend_src(0) color0: vec4<f32>,
+            @location(0) @blend_src(1) color1: vec4<f32>,
+        };
+
+        @fragment
+        fn fs_dual() -> DualOut {
+            let d: f64 = 1.25lf;
+            priv_acc += pc_scale * GAIN;
+            let v = select(0.0, priv_acc + f32(d), FLAG);
+            return DualOut(vec4<f32>(v), vec4<f32>(1.0 - v));
+        }
+    """
+    let m = parse_str(src)?
+    assert m.global_variables.len() == 2
+    assert m.global_variables[0].space == .PushConstant
+    assert m.global_variables[1].space == .Private
+    assert m.entry_points.len() == 1
+}
+
+test "lower_extra_negative_semantic_errors" {
+    // Non-square matrix determinant
+    expect_lower_err("fn f(m: mat2x3<f32>) -> f32 { return determinant(m); }", .WrongArgumentType)
+    // cross on vec2 instead of vec3
+    expect_lower_err("fn f(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { return cross(a, b); }", .WrongArgumentType)
+    // normalize on scalar
+    expect_lower_err("fn f(x: f32) -> f32 { return normalize(x); }", .WrongArgumentType)
+    // Zero-size array
+    expect_lower_err("alias Bad = array<f32, 0>;", .InvalidArraySize)
+    // Wrong arg count to user function
+    expect_lower_err("fn g(a: f32, b: f32) -> f32 { return a + b; } fn f() -> f32 { return g(1.0); }", .WrongArgumentCount)
+    // Switch selector must be i32 or u32
+    expect_lower_err("fn f(x: f32) { switch x { default: {} } }", .TypeMismatch)
+    // @blend_src without enable dual_source_blending
+    expect_lower_err("struct Out { @location(0) @blend_src(0) c: vec4<f32> }", .EnableExtensionNotEnabled)
+    // Atomic builtin on non-atomic pointer
+    expect_lower_err("var<workgroup> x: u32; fn f() { _ = atomicAdd(&x, 1u); }", .WrongArgumentType)
+    // Matrix dimension mismatch
+    expect_lower_err("fn f(a: mat2x3<f32>, b: mat4x4<f32>) { _ = a * b; }", .TypeMismatch)
+}
+
+test "lower_shadowing_predeclared_types_naga_parity" {
+    // Parameter shadowing predeclared `f32`
+    let m1 = parse_str("fn test(f32: vec2f) -> vec2f { return f32; }")?
+    assert m1.functions.len() == 1
+
+    // Alias shadowing predeclared `vec2f`
+    let m2 = parse_str("alias vec2f = vec2u; fn f() -> vec2f { return vec2f(1u, 2u); }")?
+    assert m2.functions.len() == 1
+
+    // Struct shadowing predeclared `vec2f` and `i32`
+    let m3 = parse_str("struct vec2f { a: u32, b: u32 }; fn f() -> vec2f { return vec2f(1u, 2u); }")?
+    assert m3.functions.len() == 1
+
+    let m4 = parse_str("struct i32 { v: f32 }; fn f(x: i32) -> f32 { return x.v; }")?
+    assert m4.functions.len() == 1
+
+    // Local let shadowing a builtin function name (still usable as value!)
+    let m5 = parse_str("fn f(x: f32) -> f32 { let sin = x * 2.0; return sin + 1.0; }")?
+    assert m5.functions.len() == 1
+}
+
+test "lower_enumerant_shadowing_rejected_naga_parity" {
+    expect_lower_err("fn storage() {} @group(0) @binding(0) var<storage> s: u32;", .EnumerantShadowed)
+    expect_lower_err("const uniform = 1; @group(0) @binding(0) var<uniform> u: f32;", .EnumerantShadowed)
+    expect_lower_err("alias read_write = u32; @group(0) @binding(0) var<storage, read_write> s: array<u32>;", .EnumerantShadowed)
+    expect_lower_err("const function = 1; fn f(p: ptr<function, f32>) {}", .EnumerantShadowed)
+}
+
+test "lower_unused_and_unexpected_template_args_naga_parity" {
+    expect_lower_err("fn g() {} fn f() { g<f32>(); }", .UnusedTemplateArgs)
+    expect_lower_err("struct S { a: f32 }; fn f() -> S<f32> { return S(1.0); }", .UnusedTemplateArgs)
+    expect_lower_err("alias MyF = f32; const x: MyF<u32> = 1.0;", .UnusedTemplateArgs)
+    expect_lower_err("fn f() -> vec4<f32> { return vec4<f32>; }", .UnexpectedTemplate)
+    expect_lower_err("fn f() { let x = f32<u32>(1.0); }", .UnusedTemplateArgs)
+    expect_lower_err("fn f() { let x = select<f32>(1.0, 2.0, true); }", .UnusedTemplateArgs)
+    expect_lower_err("fn f(x: f32) -> f32 { return sin<f32>(x); }", .UnusedTemplateArgs)
+    expect_lower_err("fn f() -> vec3<f32, u32> { return vec3<f32>(0.0); }", .UnusedTemplateArgs)
+}
+
+test "lower_texture_load_and_store_exact_arities_naga_parity" {
+    let ok = """
+        @group(0) @binding(0) var t1d: texture_1d<f32>;
+        @group(0) @binding(1) var t2d: texture_2d<f32>;
+        @group(0) @binding(2) var t2da: texture_2d_array<f32>;
+        @group(0) @binding(3) var t3d: texture_3d<i32>;
+        @group(0) @binding(4) var tms: texture_multisampled_2d<u32>;
+        @group(0) @binding(5) var td2d: texture_depth_2d;
+        @group(0) @binding(6) var td2da: texture_depth_2d_array;
+        @group(0) @binding(7) var tdms: texture_depth_multisampled_2d;
+        @group(0) @binding(8) var st2d: texture_storage_2d<rgba8unorm, read_write>;
+        @group(0) @binding(9) var st2da: texture_storage_2d_array<rgba8unorm, read_write>;
+
+        @compute @workgroup_size(1)
+        fn cs() {
+            let a = textureLoad(t1d, 0, 0);
+            let b = textureLoad(t2d, vec2<i32>(0, 0), 0);
+            let c = textureLoad(t2da, vec2<i32>(0, 0), 0, 0);
+            let d = textureLoad(t3d, vec3<i32>(0, 0, 0), 0);
+            let e = textureLoad(tms, vec2<i32>(0, 0), 0);
+            let f = textureLoad(td2d, vec2<i32>(0, 0), 0);
+            let g = textureLoad(td2da, vec2<i32>(0, 0), 0, 0);
+            let h = textureLoad(tdms, vec2<i32>(0, 0), 0);
+            let i = textureLoad(st2d, vec2<i32>(0, 0));
+            let j = textureLoad(st2da, vec2<i32>(0, 0), 0);
+            textureStore(st2d, vec2<i32>(0, 0), a + b + c + i + j + vec4<f32>(f + g + h, f32(d.x), f32(e.x), 1.0));
+            textureStore(st2da, vec2<i32>(0, 0), 0, a);
+        }
+    """
+    let m = parse_str(ok)?
+    assert m.global_variables.len() == 10
+
+    // Wrong arities rejected (exact Naga 31.0.1 parity)
+    expect_lower_err("@group(0) @binding(0) var t: texture_2d<f32>; fn f() { _ = textureLoad(t, vec2<i32>(0)); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_2d<f32>; fn f() { _ = textureLoad(t, vec2<i32>(0), 0, 0); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_2d_array<f32>; fn f() { _ = textureLoad(t, vec2<i32>(0), 0); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, read>; fn f() { _ = textureLoad(t, vec2<i32>(0), 0); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_storage_2d_array<rgba8unorm, read>; fn f() { _ = textureLoad(t, vec2<i32>(0)); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, write>; fn f() { textureStore(t, vec2<i32>(0), 0, vec4<f32>(0.0)); }", .WrongArgumentCount)
+    expect_lower_err("@group(0) @binding(0) var t: texture_storage_2d_array<rgba8unorm, write>; fn f() { textureStore(t, vec2<i32>(0), vec4<f32>(0.0)); }", .WrongArgumentCount)
+}
+
+test "lower_mixed_scalar_vector_ops_and_comparisons" {
+    let src = """
+        fn mixed(v: vec3<f32>, u: vec4<u32>) -> bool {
+            let a = all(1.0 < v);
+            let b = any(v >= 0.0);
+            let c = all(v == 2.0);
+            let d = all(1.0 != v);
+            let v1 = v + 1.0;
+            let v2 = 2.0 * v1 - 0.5;
+            let v3 = 1.0 / max(v2, vec3<f32>(0.01));
+            let u1 = (u + 4u) * 2u;
+            return a && b && c && d && all(v3 > 0.0) && all(u1 > 0u);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+}
+
+test "lower_unary_and_bitwise_negative_tests_naga_parity" {
+    // Unary `-` rejects u32, bool, and matrices
+    expect_lower_err("fn f() { let x = -(2u); }", .InvalidOperator)
+    expect_lower_err("fn f(u: u32) { let x = -u; }", .InvalidOperator)
+    expect_lower_err("fn f() { let x = -true; }", .InvalidOperator)
+    expect_lower_err("fn f() { let x = -mat2x2f(); }", .InvalidOperator)
+
+    // Unary `!` rejects non-bool
+    expect_lower_err("fn f() { let x = !1; }", .InvalidOperator)
+    expect_lower_err("fn f(a: f32) { let x = !a; }", .InvalidOperator)
+
+    // Unary `~` rejects float & bool
+    expect_lower_err("fn f() { let x = ~(1.0f); }", .InvalidOperator)
+    expect_lower_err("fn f(a: f32) { let x = ~a; }", .InvalidOperator)
+    expect_lower_err("fn f(b: bool) { let x = ~b; }", .InvalidOperator)
+
+    // Bitwise `&`, `|`, `^` reject floats
+    expect_lower_err("fn f(a: f32, b: f32) { let x = a & b; }", .InvalidOperator)
+    expect_lower_err("fn f(a: f32, b: f32) { let x = a | b; }", .InvalidOperator)
+    expect_lower_err("fn f(a: f32, b: f32) { let x = a ^ b; }", .InvalidOperator)
+
+    // Shift rejects float LHS or signed/float RHS
+    expect_lower_err("fn f(a: f32) { let x = a << 1u; }", .TypeMismatch)
+    expect_lower_err("fn f(a: i32, b: i32) { let x = a << b; }", .TypeMismatch)
+    expect_lower_err("fn f(a: u32, b: f32) { let x = a >> b; }", .TypeMismatch)
+
+    // Logical `&&` / `||` reject integers
+    expect_lower_err("fn f(a: i32) { let x = a && true; }", .TypeMismatch)
+    expect_lower_err("fn f(a: u32) { let x = false || a; }", .TypeMismatch)
+}
+
+test "lower_abstract_numeric_coercion_matrix" {
+    let src = """
+        enable f16, wgpu_f64;
+
+        const MIN_I32: i32 = -2147483648;
+        const COERCE_U32: u32 = 123;
+        const COERCE_F32: f32 = 42;
+        const COERCE_F16: f16 = 7;
+        const COERCE_F64: f64 = 99;
+        const COERCE_I64: i64 = 1000000;
+        const COERCE_U64: u64 = 2000000;
+        const MIX_AF: f32 = 1 + 2.5;
+        const MIX_AF16: f16 = 3 + 0.5;
+        const MIX_AF64: f64 = 4 + 0.25;
+        const_assert MIX_AF == 3.5;
+
+        fn runtime_coercion() -> f32 {
+            let vi = vec3(1, 2, 3);
+            let vf: vec3<f32> = vec3(1, 2, 3) + 0.5;
+            let vu: vec3<u32> = vec3(1, 2, 3) + 4u;
+            let arr_i = array(1, 2, 3);
+            let arr_f = array(1, 2.5, 3);
+            let neg_min: i32 = -2147483648;
+            return vf.x + f32(vi.y) + f32(vu.z) + f32(arr_i[0]) + arr_f[1] + f32(neg_min - MIN_I32);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+
+    // AbstractFloat cannot convert to i32 / u32 / bool
+    expect_lower_err("const X: i32 = 1.5;", .TypeMismatch)
+    expect_lower_err("const X: u32 = 1.5;", .TypeMismatch)
+    expect_lower_err("fn f() { let x: u32 = 1.0; }", .AutoConversionFailed)
+    expect_lower_err("fn f() { let x: bool = 1; }", .AutoConversionFailed)
+}
+
+test "lower_chained_swizzles_and_const_swizzles" {
+    let src = """
+        const V = vec4(10, 20, 30, 40);
+        const SW = V.wzyx;
+        const_assert SW.x == 40 && SW.y == 30 && SW.z == 20 && SW.w == 10;
+        const_assert V.xyz.rgbr.aaaa.wz.g == 10;
+
+        fn chain(v: vec4<f32>) -> f32 {
+            let a = v.xyz.rgbr.aaaa.wz.g;
+            var mv = v;
+            mv.x = 1.0;
+            (mv)[1] += 2.0;
+            (mv.z) -= 3.0;
+            return a + mv.x + mv.y + mv.z + mv.w;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 1
+}
+
+test "lower_array_length_both_pointer_and_ref_forms" {
+    let src = """
+        struct Buf { data: array<f32> };
+        @group(0) @binding(0) var<storage, read> buf: Buf;
+        @group(0) @binding(1) var<storage, read> raw_arr: array<u32>;
+
+        fn lengths() -> u32 {
+            let a = arrayLength(&buf.data);
+            let b = arrayLength(buf.data);
+            let c = arrayLength(&raw_arr);
+            let d = arrayLength(raw_arr);
+            return a + b + c + d;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+}
+
+test "lower_partial_and_zero_constructors_and_conversions" {
+    let src = """
+        enable f16;
+        struct Pair { a: i32, b: f32 };
+
+        fn ctors() -> vec4<f32> {
+            let z0 = i32();
+            let z1 = u32();
+            let z2 = f32();
+            let z3 = bool();
+            let z4 = vec3<f32>();
+            let z5 = mat4x4<f32>();
+            let z6 = Pair();
+            let z7 = array<f32, 4>();
+            let pv2 = vec2();
+            let pv3 = vec3(1.0);
+            let pv4 = vec4(vec2(1, 2), vec2(3.0, 4.0));
+            let pv4b = vec4(1.0, vec2(2.0, 3.0), 4.0);
+            let pm2 = mat2x2(1.0, 2.0, 3.0, 4.0);
+            let pm32 = mat3x2(vec2(1.0), vec2(2.0), vec2(3.0));
+            let cv = vec3<f32>(vec3<i32>(1, 2, 3));
+            let cm = mat2x2<f32>(mat2x2<f16>(1.0h, 0.0h, 0.0h, 1.0h));
+            _ = z0 + i32(z1) + i32(z3) + z6.a;
+            _ = f32(pv2.x) + z7[0] + pm32[0].x + cm[0].x;
+            return z5 * (pv4 + pv4b + vec4<f32>(z4 + pv3 + cv, z2 + pm2[1].y));
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+
+    // Invalid constructor sizes & arities
+    expect_lower_err("fn f() { let v = vec3<f32>(vec2<f32>(1.0, 2.0)); }", .InvalidConstructor)
+    expect_lower_err("fn f() { let v = vec3<f32>(1.0, 2.0); }", .InvalidConstructor)
+    expect_lower_err("fn f() { let v = vec3<f32>(1.0, 2.0, 3.0, 4.0); }", .InvalidConstructor)
+    expect_lower_err("fn f() { let s = f32(1.0, 2.0); }", .WrongArgumentCount)
+    expect_lower_err("struct S { a: f32, b: f32 }; fn f() { let s = S(1.0); }", .InvalidConstructor)
+    expect_lower_err("fn f() { let a = array<f32, 3>(1.0, 2.0); }", .InvalidConstructor)
+}
+
+test "lower_all_math_trig_exp_geom_builtins" {
+    let src = """
+        fn all_math(x: f32, y: f32, v: vec3<f32>, w: vec3<f32>, p: u32) -> f32 {
+            var acc = sin(x) + cos(x) + tan(x) + asin(x) + acos(x) + atan(x) + atan2(y, x);
+            acc += sinh(x) + cosh(x) + tanh(x) + asinh(x) + acosh(x) + atanh(x);
+            acc += exp(x) + exp2(x) + log(x) + log2(x) + pow(x, y) + sqrt(x) + inverseSqrt(x);
+            acc += ceil(x) + floor(x) + fract(x) + round(x) + trunc(x) + saturate(x);
+            acc += degrees(x) + radians(x) + quantizeToF16(x);
+            acc += abs(x) + sign(x) + min(x, y) + max(x, y) + clamp(x, 0.0, 1.0);
+            acc += fma(x, y, 1.0) + mix(x, y, 0.5) + step(0.5, x) + smoothstep(0.0, 1.0, x) + ldexp(x, 2);
+            let mv = mix(v, w, 0.25);
+            let r1 = reflect(v, w);
+            let r2 = refract(v, w, 1.5);
+            let ff = faceForward(v, w, mv);
+            let cr = cross(r1, r2);
+            acc += length(ff) + distance(v, cr) + dot(normalize(v), w);
+            let d4i = dot4I8Packed(p, p);
+            let d4u = dot4U8Packed(p, p);
+            return acc + f32(d4i) + f32(d4u);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+}
+
+test "lower_all_atomic_and_barrier_and_subgroup_builtins" {
+    let src = """
+        enable subgroups;
+        struct Atomics { a: atomic<u32>, b: atomic<i32> };
+        @group(0) @binding(0) var<storage, read_write> st: Atomics;
+        var<workgroup> wg_val: u32;
+
+        @compute @workgroup_size(32)
+        fn cs_all(@builtin(local_invocation_index) idx: u32) {
+            wg_val = idx;
+            workgroupBarrier();
+            let loaded_wg = workgroupUniformLoad(&wg_val);
+            let a0 = atomicLoad(&st.a);
+            atomicStore(&st.a, loaded_wg);
+            let a1 = atomicAdd(&st.a, 1u);
+            let a2 = atomicSub(&st.a, 1u);
+            let a3 = atomicMax(&st.a, a1);
+            let a4 = atomicMin(&st.a, a2);
+            let a5 = atomicAnd(&st.a, a3);
+            let a6 = atomicOr(&st.a, a4);
+            let a7 = atomicXor(&st.a, a5);
+            let a8 = atomicExchange(&st.a, a6 ^ a7);
+            let a9 = atomicCompareExchangeWeak(&st.a, a0, a8);
+            let b0 = atomicAdd(&st.b, 1i);
+            storageBarrier();
+            textureBarrier();
+            subgroupBarrier();
+
+            let el = subgroupElect();
+            let sa = subgroupAll(el);
+            let sy = subgroupAny(sa);
+            let sb = subgroupBallot(sy);
+            let s1 = subgroupAdd(a9) + subgroupMul(a9) + subgroupMin(a9) + subgroupMax(a9);
+            let s2 = subgroupAnd(s1) | subgroupOr(s1) ^ subgroupXor(s1);
+            let s3 = subgroupExclusiveAdd(s2) + subgroupExclusiveMul(s2);
+            let s4 = subgroupInclusiveAdd(s3) + subgroupInclusiveMul(s3);
+            let s5 = subgroupBroadcastFirst(s4) + subgroupBroadcast(s4, 0u);
+            let s6 = subgroupShuffle(s5, 1u) + subgroupShuffleXor(s5, 1u) + subgroupShuffleUp(s5, 1u) + subgroupShuffleDown(s5, 1u);
+            let q0 = quadBroadcast(s6, 0u) + quadSwapX(s6) + quadSwapY(s6) + quadSwapDiagonal(s6);
+            atomicStore(&st.a, q0 + sb.x + u32(b0));
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.global_variables.len() == 2
+}
+
+test "lower_all_pack_unpack_builtins_and_bitcast" {
+    let src = """
+        fn pack_all(v4: vec4<f32>, v2: vec2<f32>, i4: vec4<i32>, u4: vec4<u32>) -> vec4<f32> {
+            let p0 = pack4x8snorm(v4) ^ pack4x8unorm(v4);
+            let p1 = pack2x16snorm(v2) ^ pack2x16unorm(v2) ^ pack2x16float(v2);
+            let p2 = pack4xI8(i4) ^ pack4xU8(u4) ^ pack4xI8Clamp(i4) ^ pack4xU8Clamp(u4);
+            let u0 = unpack4x8snorm(p0) + unpack4x8unorm(p1);
+            let u1 = unpack2x16snorm(p1) + unpack2x16unorm(p2) + unpack2x16float(p0);
+            let ui = unpack4xI8(p2);
+            let uu = unpack4xU8(p2);
+            let bc1 = bitcast<f32>(p0);
+            let bc2 = bitcast<vec2<i32>>(v2);
+            let bc3 = bitcast<vec4<u32>>(ui);
+            return u0 + vec4<f32>(u1, bc1, f32(bc2.x + i32(bc3.y + uu.z)));
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+
+    expect_lower_err("fn f(x: f32) -> u32 { return bitcast(x); }", .MissingTemplateArg)
+    expect_lower_err("fn f(x: f32) -> u32 { return bitcast<u32>(x, x); }", .WrongArgumentCount)
+}
+
+test "lower_const_folding_division_by_zero_and_math" {
+    let ok = """
+        const A = abs(-42);
+        const B = min(10, 20) + max(3, 9) + clamp(100, 0, 50);
+        const C = sqrt(16.0) + floor(3.7) + ceil(2.1) + trunc(-4.9);
+        const D = pow(2.0, 5.0) + mix(0.0, 10.0, 0.25);
+        const E = dot(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0));
+        const F = length(vec2(3.0, 4.0));
+        const G = cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+        const_assert A == 42;
+        const_assert B == 69;
+        const_assert C == 6.0;
+        const_assert D == 34.5;
+        const_assert E == 32.0;
+        const_assert F == 5.0;
+        const_assert G.z == 1.0;
+    """
+    let m = parse_str(ok)?
+    assert m.entry_points.len() == 0
+
+    // Division & modulo by zero in const expressions rejected
+    expect_lower_err("const X = 10 / 0;", .ConstEvalFailed)
+    expect_lower_err("const X = 10 % 0;", .ConstEvalFailed)
+    expect_lower_err("const X = 10u / 0u;", .ConstEvalFailed)
+    expect_lower_err("const X = 10u % 0u;", .ConstEvalFailed)
+}
+
+test "lower_struct_layout_nested_matrices_and_arrays" {
+    let src = """
+        struct Inner {
+            a: f32,
+            b: vec3<f32>,
+        };
+        struct Outer {
+            m3: mat3x3<f32>,
+            m23: mat2x3<f32>,
+            m42: mat4x2<f32>,
+            arr: array<vec3<f32>, 4>,
+            inner: Inner,
+            tail: u32,
+        };
+        @group(0) @binding(0) var<uniform> u: Outer;
+    """
+    let m = parse_str(src)?
+    let found_inner = false
+    let found_outer = false
+    for ty in m.types {
+        if ty.name is .Some(n) && n == "Inner" {
+            found_inner = true
+            match ty.inner {
+                .Struct { members, span } => {
+                    // a @ 0 (4B), b @ 16 (align 16, 12B) => end 28 => span round_up(28, 16) = 32
+                    assert members[0].offset == 0
+                    assert members[1].offset == 16
+                    assert span == 32
+                }
+                _ => assert false
+            }
+        }
+        if ty.name is .Some(n) && n == "Outer" {
+            found_outer = true
+            match ty.inner {
+                .Struct { members, span } => {
+                    // m3: 48B @ 0 (align 16)
+                    // m23: 32B @ 48 (align 16)
+                    // m42: 32B @ 80 (align 8)
+                    // arr: array<vec3<f32>, 4> stride 16, 64B @ 112 (align 16)
+                    // inner: 32B @ 176 (align 16)
+                    // tail: 4B @ 208 (align 4) => span round_up(212, 16) = 224
+                    assert members[0].offset == 0
+                    assert members[1].offset == 48
+                    assert members[2].offset == 80
+                    assert members[3].offset == 112
+                    assert members[4].offset == 176
+                    assert members[5].offset == 208
+                    assert span == 224
+                }
+                _ => assert false
+            }
+        }
+    }
+    assert found_inner && found_outer
+}
+
+test "lower_complex_deferred_gbuffer_and_prefix_sum_shaders" {
+    let gbuf = """
+        struct Camera { view: mat4x4<f32>, proj: mat4x4<f32>, inv_vp: mat4x4<f32> };
+        struct Mesh { model: mat4x4<f32>, normal_mat: mat3x3<f32> };
+        @group(0) @binding(0) var<uniform> cam: Camera;
+        @group(1) @binding(0) var<uniform> mesh: Mesh;
+        @group(2) @binding(0) var t_alb: texture_2d<f32>;
+        @group(2) @binding(1) var t_nrm: texture_2d<f32>;
+        @group(2) @binding(2) var t_orm: texture_2d<f32>;
+        @group(2) @binding(3) var s_lin: sampler;
+
+        struct VsIn {
+            @location(0) pos: vec3<f32>,
+            @location(1) nrm: vec3<f32>,
+            @location(2) tan: vec4<f32>,
+            @location(3) uv: vec2<f32>,
+        };
+        struct VsOut {
+            @builtin(position) clip: vec4<f32>,
+            @location(0) wpos: vec3<f32>,
+            @location(1) wnrm: vec3<f32>,
+            @location(2) wtan: vec3<f32>,
+            @location(3) wbitan: vec3<f32>,
+            @location(4) uv: vec2<f32>,
+        };
+        struct GBufferOut {
+            @location(0) rt_albedo: vec4<f32>,
+            @location(1) rt_normal_oct: vec2<f32>,
+            @location(2) rt_orm: vec4<f32>,
+            @location(3) rt_world_pos: vec4<f32>,
+        };
+
+        fn oct_encode(n_in: vec3<f32>) -> vec2<f32> {
+            let n = n_in / (abs(n_in.x) + abs(n_in.y) + abs(n_in.z));
+            let wrap = (vec2<f32>(1.0) - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+            return select(wrap, n.xy, n.z >= 0.0) * 0.5 + vec2<f32>(0.5);
+        }
+
+        @vertex
+        fn vs_gbuf(in: VsIn) -> VsOut {
+            var o: VsOut;
+            let wp = mesh.model * vec4<f32>(in.pos, 1.0);
+            o.clip = cam.proj * cam.view * wp;
+            o.wpos = wp.xyz;
+            o.wnrm = normalize(mesh.normal_mat * in.nrm);
+            o.wtan = normalize(mesh.normal_mat * in.tan.xyz);
+            o.wbitan = cross(o.wnrm, o.wtan) * in.tan.w;
+            o.uv = in.uv;
+            return o;
+        }
+
+        @fragment
+        fn fs_gbuf(in: VsOut) -> GBufferOut {
+            let alb = textureSample(t_alb, s_lin, in.uv);
+            if alb.a < 0.5 { discard; }
+            let tn = textureSample(t_nrm, s_lin, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+            let tbn = mat3x3<f32>(normalize(in.wtan), normalize(in.wbitan), normalize(in.wnrm));
+            let n = normalize(tbn * tn);
+            let orm = textureSample(t_orm, s_lin, in.uv);
+            var out: GBufferOut;
+            out.rt_albedo = alb;
+            out.rt_normal_oct = oct_encode(n);
+            out.rt_orm = orm;
+            out.rt_world_pos = vec4<f32>(in.wpos, 1.0);
+            return out;
+        }
+    """
+    let mg = parse_str(gbuf)?
+    assert mg.entry_points.len() == 2
+    assert mg.global_variables.len() == 6
+
+    // Blelloch workgroup prefix-sum compute shader
+    let prefix = """
+        const N: u32 = 256u;
+        @group(0) @binding(0) var<storage, read> src: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+        var<workgroup> temp: array<u32, 256>;
+
+        @compute @workgroup_size(128, 1, 1)
+        fn cs_scan(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+            let tid = lid.x;
+            let base = wid.x * N;
+            temp[2u * tid] = src[base + 2u * tid];
+            temp[2u * tid + 1u] = src[base + 2u * tid + 1u];
+
+            var offset: u32 = 1u;
+            for (var d: u32 = N >> 1u; d > 0u; d >>= 1u) {
+                workgroupBarrier();
+                if tid < d {
+                    let ai = offset * (2u * tid + 1u) - 1u;
+                    let bi = offset * (2u * tid + 2u) - 1u;
+                    temp[bi] += temp[ai];
+                }
+                offset <<= 1u;
+            }
+            if tid == 0u { temp[N - 1u] = 0u; }
+            for (var d: u32 = 1u; d < N; d <<= 1u) {
+                offset >>= 1u;
+                workgroupBarrier();
+                if tid < d {
+                    let ai = offset * (2u * tid + 1u) - 1u;
+                    let bi = offset * (2u * tid + 2u) - 1u;
+                    let t = temp[ai];
+                    temp[ai] = temp[bi];
+                    temp[bi] += t;
+                }
+            }
+            workgroupBarrier();
+            dst[base + 2u * tid] = temp[2u * tid];
+            dst[base + 2u * tid + 1u] = temp[2u * tid + 1u];
+        }
+    """
+    let mp = parse_str(prefix)?
+    assert mp.entry_points.len() == 1
+    assert mp.entry_points[0].workgroup_size_x == 128
+}
+
+test "lower_frontend_reuse_equivalence_and_error_recovery" {
+    let fe = frontend_new()
+    let s1 = bench_shader_small()
+    let s2 = bench_shader_medium_compute()
+    let s3 = bench_shader_large_pbr()
+
+    let m1a = parse_str(s1)?
+    let m1b = frontend_parse_str(mut fe, s1)?
+    assert m1a.types.len() == m1b.types.len() && m1a.entry_points.len() == m1b.entry_points.len()
+
+    // Trigger a mid-function parse error with active local scopes!
+    let bad: Result<naga_ir_core.Module, WgslError> = try frontend_parse_str(mut fe, "fn broken(a: f32) { let b = a; let c = ; }")
+    assert bad.is_err()
+
+    // Trigger a lowering error (type mismatch)
+    let bad2: Result<naga_ir_core.Module, WgslError> = try frontend_parse_str(mut fe, "fn bad_ty() { let x: i32 = 2.5; }")
+    assert bad2.is_err()
+
+    // Frontend must recover 100% cleanly for subsequent valid shaders!
+    let m2a = parse_str(s2)?
+    let m2b = frontend_parse_str(mut fe, s2)?
+    assert m2a.types.len() == m2b.types.len() && m2a.entry_points.len() == m2b.entry_points.len()
+
+    let m3a = parse_str(s3)?
+    let m3b = frontend_parse_str(mut fe, s3)?
+    assert m3a.types.len() == m3b.types.len() && m3a.functions.len() == m3b.functions.len() && m3a.entry_points.len() == m3b.entry_points.len()
+}
+
+test "lower_pointer_parameters_across_address_spaces" {
+    let src = """
+        struct Node { val: f32, arr: array<f32, 4> };
+        var<private> g_priv: Node;
+        var<workgroup> g_wg: f32;
+        @group(0) @binding(0) var<storage, read_write> g_stor: Node;
+
+        fn bump_fn(p: ptr<function, Node>) {
+            (*p).val += 1.0;
+            (*p).arr[2] = (*p).val;
+        }
+        fn bump_priv(p: ptr<private, Node>) {
+            (*p).val += 2.0;
+        }
+        fn bump_wg(p: ptr<workgroup, f32>) {
+            *p = *p + 3.0;
+        }
+        fn bump_stor(p: ptr<storage, Node, read_write>) {
+            (*p).arr[0] = (*p).val;
+        }
+
+        @compute @workgroup_size(1)
+        fn cs() {
+            var local_n: Node;
+            bump_fn(&local_n);
+            bump_priv(&g_priv);
+            bump_wg(&g_wg);
+            bump_stor(&g_stor);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 1
+    assert m.functions.len() >= 4
+}
+
+test "lower_override_workgroup_size_and_early_depth_test" {
+    let src = """
+        @id(0) override WG_X: u32 = 8u;
+        @id(1) override WG_Y: u32 = 4u;
+
+        @compute @workgroup_size(WG_X, WG_Y, 1)
+        fn cs_ov() {}
+
+        @fragment @early_depth_test(force)
+        fn fs_force() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+        @fragment @early_depth_test(greater_equal)
+        fn fs_ge() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+        @fragment @early_depth_test(less_equal)
+        fn fs_le() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+        @fragment @early_depth_test(unchanged)
+        fn fs_unch() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+    """
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 5
+    assert m.entry_points[0].workgroup_size_x == 8
+    assert m.entry_points[0].workgroup_size_y == 4
+    expect_lower_err("@fragment @early_depth_test(bogus) fn fs() {}", .UnknownConservativeDepth)
+}
+
+test "lower_all_30_short_vec_and_mat_type_aliases" {
+    let src = """
+        enable f16;
+        fn short_types() -> f32 {
+            let v2i: vec2i = vec2i(1i, 2i);
+            let v3i: vec3i = vec3i(1i, 2i, 3i);
+            let v4i: vec4i = vec4i(1i, 2i, 3i, 4i);
+            let v2u: vec2u = vec2u(1u, 2u);
+            let v3u: vec3u = vec3u(1u, 2u, 3u);
+            let v4u: vec4u = vec4u(1u, 2u, 3u, 4u);
+            let v2f: vec2f = vec2f(1.0, 2.0);
+            let v3f: vec3f = vec3f(1.0, 2.0, 3.0);
+            let v4f: vec4f = vec4f(1.0, 2.0, 3.0, 4.0);
+            let v2h: vec2h = vec2h(1.0h, 2.0h);
+            let v3h: vec3h = vec3h(1.0h, 2.0h, 3.0h);
+            let v4h: vec4h = vec4h(1.0h, 2.0h, 3.0h, 4.0h);
+            let m22f = mat2x2f(); let m23f = mat2x3f(); let m24f = mat2x4f();
+            let m32f = mat3x2f(); let m33f = mat3x3f(); let m34f = mat3x4f();
+            let m42f = mat4x2f(); let m43f = mat4x3f(); let m44f = mat4x4f();
+            let m22h = mat2x2h(); let m23h = mat2x3h(); let m24h = mat2x4h();
+            let m32h = mat3x2h(); let m33h = mat3x3h(); let m34h = mat3x4h();
+            let m42h = mat4x2h(); let m43h = mat4x3h(); let m44h = mat4x4h();
+            _ = v2i.x + v3i.y + v4i.z;
+            _ = v2u.x + v3u.y + v4u.z;
+            _ = m22h[0].x + m23h[0].x + m24h[0].x + m32h[0].x + m33h[0].x + m34h[0].x + m42h[0].x + m43h[0].x + m44h[0].x + v2h.x + v3h.y + v4h.z;
+            return v2f.x + v3f.y + v4f.z + m22f[0].x + m23f[0].x + m24f[0].x + m32f[0].x + m33f[0].x + m34f[0].x + m42f[0].x + m43f[0].x + m44f[0].x;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 1
+}
+
+test "lower_texture_cube_array_gather_bias_grad_external" {
+    let src = """
+        @group(0) @binding(0) var t_ca: texture_cube_array<f32>;
+        @group(0) @binding(1) var t_dc: texture_depth_cube;
+        @group(0) @binding(2) var t_dca: texture_depth_cube_array;
+        @group(0) @binding(3) var t_ext: texture_external;
+        @group(0) @binding(4) var t_2d: texture_2d<f32>;
+        @group(0) @binding(5) var s_lin: sampler;
+        @group(0) @binding(6) var s_cmp: sampler_comparison;
+
+        @fragment
+        fn fs(@location(0) uv: vec2<f32>, @location(1) dir: vec3<f32>) -> @location(0) vec4<f32> {
+            let nl = textureNumLayers(t_ca);
+            let lv = textureNumLevels(t_2d);
+            let a = textureSample(t_ca, s_lin, dir, 0);
+            let b = textureSampleBias(t_2d, s_lin, uv, -0.5);
+            let c = textureSampleGrad(t_2d, s_lin, uv, dpdx(uv), dpdy(uv));
+            let d = textureSampleCompare(t_dc, s_cmp, dir, 0.5);
+            let e = textureSampleCompare(t_dca, s_cmp, dir, 0, 0.5);
+            let f = textureSampleBaseClampToEdge(t_ext, s_lin, uv);
+            let g = textureGather(0, t_2d, s_lin, uv);
+            let h = textureGatherCompare(t_dc, s_cmp, dir, 0.5);
+            return a + b + c + f + g + h + vec4<f32>(d, e, f32(nl), f32(lv));
+        }
+    """
+    let m = parse_str(src)?
+    assert m.global_variables.len() == 7
+    assert m.entry_points.len() == 1
+}
+
+test "lower_non_square_matrix_algebra" {
+    let src = """
+        fn non_sq(m23: mat2x3<f32>, m32: mat3x2<f32>, m24: mat2x4<f32>, v2: vec2<f32>, v3: vec3<f32>) -> vec4<f32> {
+            let r3: vec3<f32> = m23 * v2;
+            let r2: vec2<f32> = v3 * m23;
+            let sq3: mat3x3<f32> = m23 * m32;
+            let sq2: mat2x2<f32> = m32 * m23;
+            let t42: mat4x2<f32> = transpose(m24);
+            let sum23: mat2x3<f32> = m23 + m23 - m23;
+            let scaled: mat2x3<f32> = 2.0 * sum23 * 0.5;
+            let v4: vec4<f32> = v2 * t42;
+            return v4 + vec4<f32>(sq3 * r3 + scaled * (sq2 * r2), 1.0);
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+}
+
+test "lower_negative_builtin_argument_type_errors_exhaustive" {
+    expect_lower_err("fn f() { _ = dot(1.0, 2.0); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = all(1i); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = any(vec2<f32>(1.0)); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = transpose(1.0); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = countLeadingZeros(1.0f); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = sin(1u); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = abs(true); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = max(1i, 1u); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = mix(1.0, 2.0, true); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = select(1.0, 2.0, 1i); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = textureSample(1.0, 2.0, 3.0); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = textureDimensions(1.0); }", .WrongArgumentType)
+    expect_lower_err("fn f() { _ = workgroupUniformLoad(1u); }", .WrongArgumentType)
+    expect_lower_err("fn f() { workgroupBarrier(1u); }", .WrongArgumentCount)
+    expect_lower_err("fn f() { _ = sin(1.0, 2.0); }", .WrongArgumentCount)
+}
+
+test "lower_continuing_nested_control_flow_and_large_switch" {
+    let src = """
+        fn big_control(n: i32) -> i32 {
+            var acc = 0;
+            var i = 0;
+            loop {
+                switch i % 10 {
+                    case 0: { acc += 1; }
+                    case 1, 2: { acc += 2; }
+                    case 3: { acc += 3; }
+                    case 4: { acc += 4; }
+                    case 5: { acc += 5; }
+                    case 6: { acc += 6; }
+                    case 7: { acc += 7; }
+                    case 8: { acc += 8; }
+                    default: { acc += 9; }
+                }
+                continuing {
+                    if acc > 50 { i += 2; } else { i += 1; }
+                    break if i >= n;
+                }
+            }
+            if acc == 0 { return 0; }
+            else if acc < 10 { return 1; }
+            else if acc < 20 { return 2; }
+            else if acc < 30 { return 3; }
+            else if acc < 40 { return 4; }
+            else if acc < 50 { return 5; }
+            else { return acc; }
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 1
+}
+
+test "lower_benchmark_shaders_stateless_vs_frontend_parity" {
+    let fe = frontend_new()
+    let shaders: Vec<str> = [bench_shader_small(), bench_shader_medium_compute(), bench_shader_large_pbr()]
+    for s in shaders {
+        let m1 = parse_str(s)?
+        let m2 = frontend_parse_str(mut fe, s)?
+        assert m1.types.len() == m2.types.len()
+        assert m1.global_variables.len() == m2.global_variables.len()
+        assert m1.functions.len() == m2.functions.len()
+        assert m1.entry_points.len() == m2.entry_points.len()
+    }
+}

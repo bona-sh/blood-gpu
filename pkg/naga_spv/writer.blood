@@ -1,0 +1,3524 @@
+/// High-performance SPIR-V 1.0–1.6 binary backend mirroring naga 31.0.1 `src/back/spv/`.
+/// Features zero-allocation reusable `SpvEncoder`, flat word emission (zero per-instruction
+/// or per-block heap allocations), direct-indexed type/constant deduplication,
+/// bounds checking (`Restrict` / `ReadZeroSkipWrite`), coordinate space adjustment,
+/// frag depth clamping, workgroup zero-initialization, and force loop bounding.
+namespace naga_spv
+
+// ============================================================================
+// Public Options & Error Types
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum BoundsCheckPolicy {
+    Unchecked
+    Restrict
+    ReadZeroSkipWrite
+}
+
+@derive(Copy, Eq)
+pub struct WriteOptions {
+    pub lang_version_major: u8 = 1
+    pub lang_version_minor: u8 = 3
+    pub emit_debug_names: bool = true
+    pub adjust_coordinate_space: bool = false
+    pub clamp_frag_depth: bool = false
+    pub zero_initialize_workgroup_memory: bool = false
+    pub force_loop_bounding: bool = false
+    pub bounds_check_policy: BoundsCheckPolicy = .Unchecked
+    pub use_vulkan_memory_model: bool = false
+}
+
+pub fn default_write_options() -> WriteOptions {
+    WriteOptions {}
+}
+
+pub enum WriteError {
+    UnsupportedVersion { major: u8, minor: u8 }
+    InvalidHandle { kind: str, index: u32 }
+    UnsupportedType { detail: str }
+    UnsupportedExpression { detail: str }
+    UnsupportedStatement { detail: str }
+    InvalidControlFlow { detail: str }
+    TypeInferenceFailed { expr_index: u32 }
+}
+
+// ============================================================================
+// Internal Flat Cache Entries (All Copy, Zero Heap Allocs on Reuse)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct VecCacheEntry {
+    elem_ty: u32
+    count: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct MatCacheEntry {
+    col_ty: u32
+    cols: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct PtrCacheEntry {
+    storage_class: u32
+    pointee_ty: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct ArrCacheEntry {
+    elem_ty: u32
+    len_id: u32
+    stride: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct RtArrCacheEntry {
+    elem_ty: u32
+    stride: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct ImgCacheEntry {
+    sampled_ty: u32
+    dim: u32
+    flags: u32
+    format: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct Const32Entry {
+    ty_id: u32
+    bits: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct Const64Entry {
+    ty_id: u32
+    lo: u32
+    hi: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct ConstNullEntry {
+    ty_id: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct FnTypeHeader {
+    ret_ty: u32
+    param_start: u32
+    param_len: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv struct GlobalVarInfo {
+    var_id: u32
+    is_wrapped: bool
+    inner_ptr_ty_id: u32
+    expr_info: u64
+}
+
+@derive(Copy, Eq)
+priv struct OutputVarInfo {
+    var_id: u32
+    value_ty_id: u32
+    is_frag_depth: bool
+    is_position: bool
+}
+
+@derive(Copy, Eq)
+priv struct LoopTargets {
+    break_id: u32
+    continuing_id: u32
+}
+
+// ============================================================================
+// Packed 64-bit Expression / Type Metadata: (meta_u32 << 32) | spv_type_id
+// Eliminates separate type-inference pass, ResolvedType enum, and cache lookups!
+// ============================================================================
+// meta_u32 bit layout:
+//   bits  0..2 : kind (0=Other, 1=Scalar, 2=Vector, 3=Matrix, 4=Ptr, 5=ValPtr, 6=Atomic, 7=Void)
+//   bits  3..4 : scalar_kind (0=Sint, 1=Uint, 2=Float, 3=Bool)
+//   bits  5..6 : width_code (0=1B, 1=2B, 2=4B, 3=8B)
+//   bits  7..8 : vec_or_rows (0=none, 1=Bi(2), 2=Tri(3), 3=Quad(4))
+//   bits  9..10: mat_cols (0=none, 1=Bi(2), 2=Tri(3), 3=Quad(4))
+//   bit  11    : META_PTR_ATOMIC (1 if Ptr points to Atomic)
+//   bits 12..14: space_code (0=Fn, 1=Priv, 2=WG, 3=Unif, 4=Storage, 5=Handle, 6=Push)
+//   bits 16..31: module type index (base_ty for Ptr, or self_ty for Other; 0xFFFF if none)
+
+priv const META_OTHER: u32 = 0
+priv const META_SCALAR: u32 = 1
+priv const META_VECTOR: u32 = 2
+priv const META_MATRIX: u32 = 3
+priv const META_PTR: u32 = 4
+priv const META_VAL_PTR: u32 = 5
+priv const META_ATOMIC: u32 = 6
+priv const META_VOID: u32 = 7
+priv const META_PTR_ATOMIC: u32 = 1 << 11
+
+@overflow(wrap)
+@inline
+priv fn pack_expr_info(meta: u32, spv_ty_id: u32) -> u64 {
+    (meta.to_u64() << 32) | spv_ty_id.to_u64()
+}
+
+@inline
+priv fn scalar_kind_code(k: naga_ir_core.ScalarKind) -> u32 {
+    match k {
+        .Sint | .AbstractInt => 0,
+        .Uint => 1,
+        .Float | .AbstractFloat => 2,
+        .Bool => 3,
+    }
+}
+
+@inline
+priv fn scalar_width_code(w: u8) -> u32 {
+    match w {
+        1 => 0,
+        2 => 1,
+        4 | 0 => 2,
+        8 => 3,
+        _ => 2,
+    }
+}
+
+@inline
+priv fn vec_size_code(sz: naga_ir_core.VectorSize) -> u32 {
+    match sz {
+        .Bi => 1,
+        .Tri => 2,
+        .Quad => 3,
+    }
+}
+
+@inline
+priv fn code_to_vec_size(c: u32) -> naga_ir_core.VectorSize {
+    match c {
+        1 => .Bi,
+        2 => .Tri,
+        _ => .Quad,
+    }
+}
+
+@inline
+priv fn code_to_scalar(sc_code: u32, w_code: u32) -> naga_ir_core.Scalar {
+    let kind: naga_ir_core.ScalarKind = match sc_code {
+        0 => .Sint,
+        1 => .Uint,
+        2 => .Float,
+        _ => .Bool,
+    }
+    let width: u8 = match w_code {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    }
+    naga_ir_core.Scalar { kind, width }
+}
+
+@inline
+priv fn space_to_code(space: naga_ir_core.AddressSpace) -> u32 {
+    match space {
+        .Function => 0,
+        .Private => 1,
+        .WorkGroup => 2,
+        .Uniform => 3,
+        .Storage { .. } => 4,
+        .Handle => 5,
+        .PushConstant => 6,
+    }
+}
+
+@inline
+priv fn space_code_to_spv(code: u32) -> u32 {
+    match code {
+        0 => STORAGE_CLASS_FUNCTION,
+        1 => STORAGE_CLASS_PRIVATE,
+        2 => STORAGE_CLASS_WORKGROUP,
+        3 => STORAGE_CLASS_UNIFORM,
+        4 => STORAGE_CLASS_STORAGE_BUFFER,
+        5 => STORAGE_CLASS_UNIFORM_CONSTANT,
+        _ => STORAGE_CLASS_PUSH_CONSTANT,
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_scalar_meta(s: naga_ir_core.Scalar) -> u32 {
+    META_SCALAR | (scalar_kind_code(s.kind) << 3) | (scalar_width_code(s.width) << 5) | (0xFFFF << 16)
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_vec_meta(sz: naga_ir_core.VectorSize, s: naga_ir_core.Scalar) -> u32 {
+    META_VECTOR | (scalar_kind_code(s.kind) << 3) | (scalar_width_code(s.width) << 5) | (vec_size_code(sz) << 7) | (0xFFFF << 16)
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_mat_meta(cols: naga_ir_core.VectorSize, rows: naga_ir_core.VectorSize, s: naga_ir_core.Scalar) -> u32 {
+    META_MATRIX | (scalar_kind_code(s.kind) << 3) | (scalar_width_code(s.width) << 5) | (vec_size_code(rows) << 7) | (vec_size_code(cols) << 9) | (0xFFFF << 16)
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_ptr_meta(base_ty: u32, space_code: u32, is_atomic: bool) -> u32 {
+    META_PTR | (if is_atomic { META_PTR_ATOMIC } else { 0 }) | (space_code << 12) | (base_ty << 16)
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_val_ptr_meta(vec_code: u32, sc_code: u32, w_code: u32, space_code: u32) -> u32 {
+    META_VAL_PTR | (sc_code << 3) | (w_code << 5) | (vec_code << 7) | (space_code << 12) | (0xFFFF << 16)
+}
+
+priv struct WordSink {
+    buf: [u32; 256]
+    bp: u64
+    overflow: Vec<u32>
+}
+
+priv fn WordSink.new(cap: u64) -> WordSink {
+    WordSink { buf: [0; 256], bp: 0, overflow: Vec.with_capacity<u32>(cap) }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.clear(mut s: WordSink) {
+    s.bp = 0
+    if !s.overflow.is_empty() { s.overflow.clear() }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.total_len(s: WordSink) -> u64 {
+    s.overflow.len() + s.bp
+}
+
+@cold
+priv fn WordSink.flush(mut s: WordSink) {
+    let bp = s.bp
+    if bp > 0 {
+        let used = s.overflow.len()
+        s.overflow.items.reserve(bp)
+        s.overflow.items.copy_from_slice(used, s.buf[0..bp], 0, bp)
+        s.bp = 0
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.push(mut s: WordSink, w: u32) {
+    if s.bp > 254 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = w
+    s.bp = bp + 1
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.emit1(mut s: WordSink, op: u32, a: u32) {
+    if s.bp > 253 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = pack_opcode(2, op)
+    s.buf[bp + 1] = a
+    s.bp = bp + 2
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.emit2(mut s: WordSink, op: u32, a: u32, b: u32) {
+    if s.bp > 252 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = pack_opcode(3, op)
+    s.buf[bp + 1] = a
+    s.buf[bp + 2] = b
+    s.bp = bp + 3
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.emit3(mut s: WordSink, op: u32, a: u32, b: u32, c: u32) {
+    if s.bp > 251 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = pack_opcode(4, op)
+    s.buf[bp + 1] = a
+    s.buf[bp + 2] = b
+    s.buf[bp + 3] = c
+    s.bp = bp + 4
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.emit4(mut s: WordSink, op: u32, a: u32, b: u32, c: u32, d: u32) {
+    if s.bp > 250 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = pack_opcode(5, op)
+    s.buf[bp + 1] = a
+    s.buf[bp + 2] = b
+    s.buf[bp + 3] = c
+    s.buf[bp + 4] = d
+    s.bp = bp + 5
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.emit5(mut s: WordSink, op: u32, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    if s.bp > 249 { s.flush() }
+    let bp = s.bp
+    s.buf[bp] = pack_opcode(6, op)
+    s.buf[bp + 1] = a
+    s.buf[bp + 2] = b
+    s.buf[bp + 3] = c
+    s.buf[bp + 4] = d
+    s.buf[bp + 5] = e
+    s.bp = bp + 6
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn WordSink.write_into(s: WordSink, mut out: Vec<u32>) {
+    if !s.overflow.is_empty() {
+        out.append_copy(s.overflow)
+    }
+    if s.bp > 0 {
+        let u = out.len()
+        out.items.copy_from_slice(u, s.buf[0..s.bp], 0, s.bp)
+    }
+}
+
+@overflow(wrap)
+priv fn WordSink.push_string(mut s: WordSink, text: str) {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1]
+        let b2 = bytes[i + 2]
+        let b3 = bytes[i + 3]
+        let c0: u32 = if b0 == 0 { '?' } else { b0.to_u32() }
+        let c1: u32 = if b1 == 0 { '?' } else { b1.to_u32() }
+        let c2: u32 = if b2 == 0 { '?' } else { b2.to_u32() }
+        let c3: u32 = if b3 == 0 { '?' } else { b3.to_u32() }
+        s.push(c0 | (c1 << 8) | (c2 << 16) | (c3 << 24))
+        i += 4
+    }
+    if i == n {
+        s.push(0)
+    } else {
+        let w: u32 = 0
+        let sh: u32 = 0
+        while i < n {
+            let b = bytes[i]
+            let c: u32 = if b == 0 { '?' } else { b.to_u32() }
+            w |= c << sh
+            sh += 8
+            i += 1
+        }
+        s.push(w)
+    }
+}
+
+// ============================================================================
+// Reusable Zero-Alloc SPIR-V Binary Encoder
+// ============================================================================
+
+pub struct SpvEncoder {
+    priv opts: WriteOptions
+    priv next_id: u32
+    priv gl450_id: u32
+    priv void_ty_id: u32
+
+    // Logical layout sections (Spec §2.4 exact order; caps/ext_inst/mem_model emitted straight to out!)
+    priv cap_mask: u64
+    priv cap_extra: Vec<u32>
+    priv extensions: Vec<u32>
+    priv ext_storage_buf_emitted: bool
+    priv entry_points: Vec<u32>
+    priv execution_modes: Vec<u32>
+    priv debugs: WordSink
+    priv annotations: WordSink
+    priv declarations: WordSink
+    priv function_definitions: Vec<u32>
+
+    // Flat deduplication caches (reused across encode calls with 0 heap allocs!)
+    priv scalar_ids: [u32; 32]
+    priv bool_vec_ids: [u32; 5]
+    priv vec_cache: Vec<VecCacheEntry>
+    priv mat_cache: Vec<MatCacheEntry>
+    priv ptr_cache: Vec<PtrCacheEntry>
+    priv arr_cache: Vec<ArrCacheEntry>
+    priv rt_arr_cache: Vec<RtArrCacheEntry>
+    priv img_cache: Vec<ImgCacheEntry>
+    priv sampler_ty_id: u32
+    priv fn_type_headers: Vec<FnTypeHeader>
+    priv fn_type_params: Vec<u32>
+
+    priv bool_true_id: u32
+    priv bool_false_id: u32
+    priv const_u32_small: [u32; 16]
+    priv const32_cache: Vec<Const32Entry>
+    priv const64_cache: Vec<Const64Entry>
+    priv const_null_cache: Vec<ConstNullEntry>
+
+    // Module-level flat tables (bitmasks for <= 64 types, Vec fallback for > 64)
+    priv type_info: Vec<u64>
+    priv block_dec_mask: u64
+    priv non_buf_struct_mask: u64
+    priv block_decorated_flags: Vec<u8>
+    priv non_buffer_struct_flags: Vec<u8>
+    priv global_vars: Vec<GlobalVarInfo>
+    priv function_ids: Vec<u32>
+
+    // Per-function reusable flat word & scratch buffers (batched directly into fn_batch -> function_definitions!)
+    priv fn_batch: [u32; 256]
+    priv fn_bp: u64
+    priv fn_local_vars: Vec<u32>
+    priv fn_splice_tmp: Vec<u32>
+    priv fn_expr_ids: Vec<u32>
+    priv fn_expr_info: Vec<u64>
+    priv fn_param_ids: Vec<u32>
+    priv fn_param_tys: Vec<u32>
+    priv fn_local_ids: Vec<u32>
+    priv fn_local_info: Vec<u64>
+    priv fn_output_vars: Vec<OutputVarInfo>
+    priv fn_iface_ids: Vec<u32>
+    priv fn_scratch_ids: Vec<u32>
+    priv fn_is_entry_point: bool
+    priv fn_result_is_struct: bool
+}
+
+/// Create a reusable SPIR-V encoder with pre-warmed internal buffers.
+pub fn SpvEncoder.new(opts: WriteOptions) -> SpvEncoder {
+    SpvEncoder {
+        opts,
+        next_id: 2,
+        gl450_id: 1,
+        void_ty_id: 2,
+        cap_mask: 1u64 << 1, // CAP_SHADER
+        cap_extra: Vec.with_capacity<u32>(4),
+        extensions: Vec.with_capacity<u32>(16),
+        ext_storage_buf_emitted: false,
+        entry_points: Vec.with_capacity<u32>(32),
+        execution_modes: Vec.with_capacity<u32>(16),
+        debugs: WordSink.new(0),
+        annotations: WordSink.new(0),
+        declarations: WordSink.new(0),
+        function_definitions: Vec.with_capacity<u32>(1024),
+        scalar_ids: [0; 32],
+        bool_vec_ids: [0; 5],
+        vec_cache: Vec.with_capacity<VecCacheEntry>(16),
+        mat_cache: Vec.with_capacity<MatCacheEntry>(8),
+        ptr_cache: Vec.with_capacity<PtrCacheEntry>(32),
+        arr_cache: Vec.with_capacity<ArrCacheEntry>(16),
+        rt_arr_cache: Vec.with_capacity<RtArrCacheEntry>(8),
+        img_cache: Vec.with_capacity<ImgCacheEntry>(8),
+        sampler_ty_id: 0,
+        fn_type_headers: Vec.with_capacity<FnTypeHeader>(16),
+        fn_type_params: Vec.with_capacity<u32>(32),
+        bool_true_id: 0,
+        bool_false_id: 0,
+        const_u32_small: [0; 16],
+        const32_cache: Vec.with_capacity<Const32Entry>(32),
+        const64_cache: Vec.with_capacity<Const64Entry>(8),
+        const_null_cache: Vec.with_capacity<ConstNullEntry>(16),
+        type_info: Vec.with_capacity<u64>(64),
+        block_dec_mask: 0,
+        non_buf_struct_mask: 0,
+        block_decorated_flags: Vec.new<u8>(),
+        non_buffer_struct_flags: Vec.new<u8>(),
+        global_vars: Vec.with_capacity<GlobalVarInfo>(32),
+        function_ids: Vec.with_capacity<u32>(16),
+        fn_batch: [0; 256],
+        fn_bp: 0,
+        fn_local_vars: Vec.with_capacity<u32>(32),
+        fn_splice_tmp: Vec.with_capacity<u32>(64),
+        fn_expr_ids: Vec.with_capacity<u32>(128),
+        fn_expr_info: Vec.with_capacity<u64>(128),
+        fn_param_ids: Vec.with_capacity<u32>(16),
+        fn_param_tys: Vec.with_capacity<u32>(16),
+        fn_local_ids: Vec.with_capacity<u32>(16),
+        fn_local_info: Vec.with_capacity<u64>(16),
+        fn_output_vars: Vec.with_capacity<OutputVarInfo>(8),
+        fn_iface_ids: Vec.with_capacity<u32>(32),
+        fn_scratch_ids: Vec.with_capacity<u32>(32),
+        fn_is_entry_point: false,
+        fn_result_is_struct: false,
+    }
+}
+
+/// Update encoder options without discarding allocated capacity.
+pub fn SpvEncoder.set_options(mut w: SpvEncoder, opts: WriteOptions) {
+    w.opts = opts
+}
+
+priv fn SpvEncoder.reset(mut w: SpvEncoder) {
+    w.next_id = 2
+    w.gl450_id = 1
+    w.void_ty_id = 2
+    w.cap_mask = 1u64 << 1 // CAP_SHADER
+    w.cap_extra.clear()
+    w.extensions.clear()
+    w.ext_storage_buf_emitted = false
+    w.entry_points.clear()
+    w.execution_modes.clear()
+    w.debugs.clear()
+    w.annotations.clear()
+    w.declarations.clear()
+    w.function_definitions.clear()
+    w.fn_bp = 0
+
+    w.scalar_ids = [0; 32]
+    w.bool_vec_ids = [0; 5]
+    w.vec_cache.clear()
+    w.mat_cache.clear()
+    w.ptr_cache.clear()
+    w.arr_cache.clear()
+    w.rt_arr_cache.clear()
+    w.img_cache.clear()
+    w.sampler_ty_id = 0
+    w.fn_type_headers.clear()
+    w.fn_type_params.clear()
+
+    w.bool_true_id = 0
+    w.bool_false_id = 0
+    w.const_u32_small = [0; 16]
+    w.const32_cache.clear()
+    w.const64_cache.clear()
+    w.const_null_cache.clear()
+
+    w.block_dec_mask = 0
+    w.non_buf_struct_mask = 0
+    w.global_vars.clear()
+    w.function_ids.clear()
+}
+
+// ============================================================================
+// Zero-Alloc Inline Word Emission Helpers (Direct Into function_definitions!)
+// ============================================================================
+
+@inline
+priv fn emit0(mut sink: Vec<u32>, op: u32) {
+    sink.push(pack_opcode(1, op))
+}
+
+@inline
+priv fn emit1(mut sink: Vec<u32>, op: u32, a: u32) {
+    sink.push(pack_opcode(2, op))
+    sink.push(a)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn emit2(mut sink: Vec<u32>, op: u32, a: u32, b: u32) {
+    let used = sink.len()
+    let buf: [u32; 3] = [pack_opcode(3, op), a, b]
+    sink.items.reserve(3)
+    sink.items.copy_from_slice(used, buf[0..3], 0, 3)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn emit3(mut sink: Vec<u32>, op: u32, a: u32, b: u32, c: u32) {
+    let used = sink.len()
+    let buf: [u32; 4] = [pack_opcode(4, op), a, b, c]
+    sink.items.reserve(4)
+    sink.items.copy_from_slice(used, buf[0..4], 0, 4)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn emit4(mut sink: Vec<u32>, op: u32, a: u32, b: u32, c: u32, d: u32) {
+    let used = sink.len()
+    let buf: [u32; 5] = [pack_opcode(5, op), a, b, c, d]
+    sink.items.reserve(5)
+    sink.items.copy_from_slice(used, buf[0..5], 0, 5)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn emit5(mut sink: Vec<u32>, op: u32, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    let used = sink.len()
+    let buf: [u32; 6] = [pack_opcode(6, op), a, b, c, d, e]
+    sink.items.reserve(6)
+    sink.items.copy_from_slice(used, buf[0..6], 0, 6)
+}
+
+@cold
+priv fn SpvEncoder.flush_fn_batch(mut w: SpvEncoder) {
+    let bp = w.fn_bp
+    if bp > 0 {
+        let used = w.function_definitions.len()
+        w.function_definitions.items.reserve(bp)
+        w.function_definitions.items.copy_from_slice(used, w.fn_batch[0..bp], 0, bp)
+        w.fn_bp = 0
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur0(mut w: SpvEncoder, op: u32) {
+    if w.fn_bp > 254 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(1, op)
+    w.fn_bp = bp + 1
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur1(mut w: SpvEncoder, op: u32, a: u32) {
+    if w.fn_bp > 253 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(2, op)
+    w.fn_batch[bp + 1] = a
+    w.fn_bp = bp + 2
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur2(mut w: SpvEncoder, op: u32, a: u32, b: u32) {
+    if w.fn_bp > 252 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(3, op)
+    w.fn_batch[bp + 1] = a
+    w.fn_batch[bp + 2] = b
+    w.fn_bp = bp + 3
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur3(mut w: SpvEncoder, op: u32, a: u32, b: u32, c: u32) {
+    if w.fn_bp > 251 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(4, op)
+    w.fn_batch[bp + 1] = a
+    w.fn_batch[bp + 2] = b
+    w.fn_batch[bp + 3] = c
+    w.fn_bp = bp + 4
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur4(mut w: SpvEncoder, op: u32, a: u32, b: u32, c: u32, d: u32) {
+    if w.fn_bp > 250 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(5, op)
+    w.fn_batch[bp + 1] = a
+    w.fn_batch[bp + 2] = b
+    w.fn_batch[bp + 3] = c
+    w.fn_batch[bp + 4] = d
+    w.fn_bp = bp + 5
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur5(mut w: SpvEncoder, op: u32, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    if w.fn_bp > 249 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = pack_opcode(6, op)
+    w.fn_batch[bp + 1] = a
+    w.fn_batch[bp + 2] = b
+    w.fn_batch[bp + 3] = c
+    w.fn_batch[bp + 4] = d
+    w.fn_batch[bp + 5] = e
+    w.fn_bp = bp + 6
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.emit_cur_word(mut w: SpvEncoder, word: u32) {
+    if w.fn_bp > 254 { w.flush_fn_batch() }
+    let bp = w.fn_bp
+    w.fn_batch[bp] = word
+    w.fn_bp = bp + 1
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvEncoder.start_block(mut w: SpvEncoder, label_id: u32) {
+    w.emit_cur1(OP_LABEL, label_id)
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.alloc_id(mut w: SpvEncoder) -> u32 {
+    w.next_id += 1
+    w.next_id
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.require_cap(mut w: SpvEncoder, cap: u32) {
+    if cap < 64 {
+        w.cap_mask |= 1u64 << cap.to_u64()
+    } else {
+        for existing in w.cap_extra {
+            if existing == cap { return }
+        }
+        w.cap_extra.push(cap)
+    }
+}
+
+priv fn SpvEncoder.emit_extension(mut w: SpvEncoder, name: str) {
+    let wc: u32 = 1 + string_word_len(name).to_u32()
+    w.extensions.push(pack_opcode(wc, OP_EXTENSION))
+    push_string_words(mut w.extensions, name)
+}
+
+@overflow(wrap)
+@inline
+priv fn pack_short_str_word(bytes: [u8], off: u64, n: u64) -> u32 {
+    let w: u32 = 0
+    if off < n {
+        let b0 = bytes[off]
+        w = if b0 == 0 { '?' } else { b0.to_u32() }
+    }
+    if off + 1 < n {
+        let b1 = bytes[off + 1]
+        w |= (if b1 == 0 { '?' } else { b1.to_u32() }) << 8
+    }
+    if off + 2 < n {
+        let b2 = bytes[off + 2]
+        w |= (if b2 == 0 { '?' } else { b2.to_u32() }) << 16
+    }
+    if off + 3 < n {
+        let b3 = bytes[off + 3]
+        w |= (if b3 == 0 { '?' } else { b3.to_u32() }) << 24
+    }
+    w
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_name(mut w: SpvEncoder, target: u32, name: str) {
+    if !w.opts.emit_debug_names || name.is_empty() {
+        return
+    }
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n <= 3 {
+        w.debugs.emit2(OP_NAME, target, pack_short_str_word(bytes, 0, n))
+        return
+    }
+    if n <= 7 {
+        w.debugs.emit3(OP_NAME, target, pack_short_str_word(bytes, 0, n), pack_short_str_word(bytes, 4, n))
+        return
+    }
+    if n <= 11 {
+        w.debugs.emit4(OP_NAME, target, pack_short_str_word(bytes, 0, n), pack_short_str_word(bytes, 4, n), pack_short_str_word(bytes, 8, n))
+        return
+    }
+    if n <= 15 {
+        w.debugs.emit5(OP_NAME, target, pack_short_str_word(bytes, 0, n), pack_short_str_word(bytes, 4, n), pack_short_str_word(bytes, 8, n), pack_short_str_word(bytes, 12, n))
+        return
+    }
+    let wc: u32 = 2 + ((n >> 2) + 1).to_u32()
+    w.debugs.push(pack_opcode(wc, OP_NAME))
+    w.debugs.push(target)
+    w.debugs.push_string(name)
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_member_name(mut w: SpvEncoder, target: u32, member: u32, name: str) {
+    if !w.opts.emit_debug_names || name.is_empty() {
+        return
+    }
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n <= 3 {
+        w.debugs.emit3(OP_MEMBER_NAME, target, member, pack_short_str_word(bytes, 0, n))
+        return
+    }
+    if n <= 7 {
+        w.debugs.emit4(OP_MEMBER_NAME, target, member, pack_short_str_word(bytes, 0, n), pack_short_str_word(bytes, 4, n))
+        return
+    }
+    if n <= 11 {
+        w.debugs.emit5(OP_MEMBER_NAME, target, member, pack_short_str_word(bytes, 0, n), pack_short_str_word(bytes, 4, n), pack_short_str_word(bytes, 8, n))
+        return
+    }
+    let wc: u32 = 3 + ((n >> 2) + 1).to_u32()
+    w.debugs.push(pack_opcode(wc, OP_MEMBER_NAME))
+    w.debugs.push(target)
+    w.debugs.push(member)
+    w.debugs.push_string(name)
+}
+
+@inline(always)
+priv fn SpvEncoder.decorate0(mut w: SpvEncoder, target: u32, dec: u32) {
+    w.annotations.emit2(OP_DECORATE, target, dec)
+}
+
+@inline(always)
+priv fn SpvEncoder.decorate1(mut w: SpvEncoder, target: u32, dec: u32, arg: u32) {
+    w.annotations.emit3(OP_DECORATE, target, dec, arg)
+}
+
+@inline(always)
+priv fn SpvEncoder.member_decorate0(mut w: SpvEncoder, target: u32, member: u32, dec: u32) {
+    w.annotations.emit3(OP_MEMBER_DECORATE, target, member, dec)
+}
+
+@inline(always)
+priv fn SpvEncoder.member_decorate1(mut w: SpvEncoder, target: u32, member: u32, dec: u32, arg: u32) {
+    w.annotations.emit4(OP_MEMBER_DECORATE, target, member, dec, arg)
+}
+
+// ============================================================================
+// Mapping Helpers
+// ============================================================================
+
+@inline
+priv fn vec_size_count(sz: naga_ir_core.VectorSize) -> u32 {
+    match sz {
+        .Bi => 2,
+        .Tri => 3,
+        .Quad => 4,
+    }
+}
+
+@inline
+priv fn scalar_slot_idx(s: naga_ir_core.Scalar) -> u64 {
+    let k: u64 = match s.kind {
+        .Sint | .AbstractInt => 0,
+        .Uint => 1,
+        .Float | .AbstractFloat => 2,
+        .Bool => 3,
+    }
+    let w: u64 = match s.width {
+        1 => 0,
+        2 => 1,
+        4 | 0 => 2,
+        8 => 3,
+        _ => 2,
+    }
+    (k << 2) | w
+}
+
+@inline
+priv fn map_address_space(space: naga_ir_core.AddressSpace) -> u32 {
+    match space {
+        .Function => STORAGE_CLASS_FUNCTION,
+        .Private => STORAGE_CLASS_PRIVATE,
+        .WorkGroup => STORAGE_CLASS_WORKGROUP,
+        .Uniform => STORAGE_CLASS_UNIFORM,
+        .Storage { .. } => STORAGE_CLASS_STORAGE_BUFFER,
+        .Handle => STORAGE_CLASS_UNIFORM_CONSTANT,
+        .PushConstant => STORAGE_CLASS_PUSH_CONSTANT,
+    }
+}
+
+@inline
+priv fn map_builtin_to_spv(bi: naga_ir_core.BuiltIn, stage: naga_ir_core.ShaderStage, is_input: bool) -> u32 {
+    match bi {
+        .Position => {
+            if stage is .Fragment && is_input { BUILTIN_FRAG_COORD } else { BUILTIN_POSITION }
+        }
+        .VertexIndex => BUILTIN_VERTEX_INDEX,
+        .InstanceIndex => BUILTIN_INSTANCE_INDEX,
+        .FrontFacing => BUILTIN_FRONT_FACING,
+        .FragDepth => BUILTIN_FRAG_DEPTH,
+        .SampleIndex => BUILTIN_SAMPLE_ID,
+        .SampleMask => BUILTIN_SAMPLE_MASK,
+        .GlobalInvocationId => BUILTIN_GLOBAL_INVOCATION_ID,
+        .LocalInvocationId => BUILTIN_LOCAL_INVOCATION_ID,
+        .LocalInvocationIndex => BUILTIN_LOCAL_INVOCATION_INDEX,
+        .WorkGroupId => BUILTIN_WORKGROUP_ID,
+        .NumWorkGroups => BUILTIN_NUM_WORKGROUPS,
+        .SubgroupSize => BUILTIN_SUBGROUP_SIZE,
+        .SubgroupInvocationId => BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
+    }
+}
+
+@inline
+priv fn map_image_dim(dim: naga_ir_core.ImageDimension) -> u32 {
+    match dim {
+        .D1 => DIM_1D,
+        .D2 => DIM_2D,
+        .D3 => DIM_3D,
+        .Cube => DIM_CUBE,
+    }
+}
+
+@inline
+priv fn scalar_byte_size(s: naga_ir_core.Scalar) -> u32 {
+    if s.width == 0 { 4 } else { s.width.to_u32() }
+}
+
+// ============================================================================
+// Direct-Indexed Type & Constant Deduplication
+// ============================================================================
+
+@overflow(wrap)
+priv fn SpvEncoder.get_scalar_type(mut w: SpvEncoder, s: naga_ir_core.Scalar) -> u32 {
+    let slot = scalar_slot_idx(s)
+    let existing = w.scalar_ids[slot]
+    if existing != 0 {
+        return existing
+    }
+    let id = w.alloc_id()
+    w.scalar_ids[slot] = id
+    let bits: u32 = if s.width == 0 { 32 } else { s.width.to_u32() * 8 }
+    match s.kind {
+        .Bool => w.declarations.emit1(OP_TYPE_BOOL, id)
+        .Sint | .AbstractInt => {
+            if bits == 8 { w.require_cap(CAP_INT8) }
+            if bits == 16 { w.require_cap(CAP_INT16) }
+            if bits == 64 { w.require_cap(CAP_INT64) }
+            w.declarations.emit3(OP_TYPE_INT, id, bits, 1)
+        }
+        .Uint => {
+            if bits == 8 { w.require_cap(CAP_INT8) }
+            if bits == 16 { w.require_cap(CAP_INT16) }
+            if bits == 64 { w.require_cap(CAP_INT64) }
+            w.declarations.emit3(OP_TYPE_INT, id, bits, 0)
+        }
+        .Float | .AbstractFloat => {
+            if bits == 16 { w.require_cap(CAP_FLOAT16) }
+            if bits == 64 { w.require_cap(CAP_FLOAT64) }
+            w.declarations.emit2(OP_TYPE_FLOAT, id, bits)
+        }
+    }
+    id
+}
+
+@inline
+priv fn SpvEncoder.get_bool_type(mut w: SpvEncoder) -> u32 {
+    w.get_scalar_type(naga_ir_core.Scalar { kind: .Bool, width: 1 })
+}
+
+@inline
+priv fn SpvEncoder.get_u32_type(mut w: SpvEncoder) -> u32 {
+    w.get_scalar_type(naga_ir_core.Scalar { kind: .Uint, width: 4 })
+}
+
+@inline
+priv fn SpvEncoder.get_i32_type(mut w: SpvEncoder) -> u32 {
+    w.get_scalar_type(naga_ir_core.Scalar { kind: .Sint, width: 4 })
+}
+
+@inline
+priv fn SpvEncoder.get_f32_type(mut w: SpvEncoder) -> u32 {
+    w.get_scalar_type(naga_ir_core.Scalar { kind: .Float, width: 4 })
+}
+
+@inline
+priv fn SpvEncoder.get_bool_vector_type(mut w: SpvEncoder, cnt: u32) -> u32 {
+    let cached = w.bool_vec_ids[cnt.to_u64()]
+    if cached != 0 { return cached }
+    let id = w.get_vector_type(code_to_vec_size(cnt - 1), naga_ir_core.Scalar { kind: .Bool, width: 1 })
+    w.bool_vec_ids[cnt.to_u64()] = id
+    id
+}
+
+@inline
+priv fn SpvEncoder.get_scalar_type_from_codes(mut w: SpvEncoder, sc_code: u32, w_code: u32) -> u32 {
+    let slot = ((sc_code << 2) | w_code).to_u64()
+    let existing = w.scalar_ids[slot]
+    if existing != 0 { return existing }
+    w.get_scalar_type(code_to_scalar(sc_code, w_code))
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_vector_type(mut w: SpvEncoder, sz: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar) -> u32 {
+    let elem_ty = w.get_scalar_type(scalar)
+    let count = vec_size_count(sz)
+    for e in w.vec_cache {
+        if e.elem_ty == elem_ty && e.count == count {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.vec_cache.push(VecCacheEntry { elem_ty, count, id })
+    w.declarations.emit3(OP_TYPE_VECTOR, id, elem_ty, count)
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_matrix_type(
+    mut w: SpvEncoder,
+    cols: naga_ir_core.VectorSize,
+    rows: naga_ir_core.VectorSize,
+    scalar: naga_ir_core.Scalar,
+) -> u32 {
+    w.require_cap(CAP_MATRIX)
+    let col_ty = w.get_vector_type(rows, scalar)
+    let col_count = vec_size_count(cols)
+    for e in w.mat_cache {
+        if e.col_ty == col_ty && e.cols == col_count {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.mat_cache.push(MatCacheEntry { col_ty, cols: col_count, id })
+    w.declarations.emit3(OP_TYPE_MATRIX, id, col_ty, col_count)
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_pointer_type(mut w: SpvEncoder, storage_class: u32, pointee_ty: u32) -> u32 {
+    for e in w.ptr_cache {
+        if e.storage_class == storage_class && e.pointee_ty == pointee_ty {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.ptr_cache.push(PtrCacheEntry { storage_class, pointee_ty, id })
+    w.declarations.emit3(OP_TYPE_POINTER, id, storage_class, pointee_ty)
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_function_type_from_fn_params(mut w: SpvEncoder, ret_ty: u32) -> u32 {
+    let plen = w.fn_param_tys.len().to_u32()
+    for hdr in w.fn_type_headers {
+        if hdr.ret_ty == ret_ty && hdr.param_len == plen {
+            let same = true
+            let i: u64 = 0
+            let base = hdr.param_start.to_u64()
+            while i < w.fn_param_tys.len() {
+                if w.fn_type_params[base + i] != w.fn_param_tys[i] {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+            if same {
+                return hdr.id
+            }
+        }
+    }
+    let id = w.alloc_id()
+    let pstart = w.fn_type_params.len().to_u32()
+    let wc: u32 = 3 + plen
+    w.declarations.push(pack_opcode(wc, OP_TYPE_FUNCTION))
+    w.declarations.push(id)
+    w.declarations.push(ret_ty)
+    for pt in w.fn_param_tys {
+        w.declarations.push(pt)
+        w.fn_type_params.push(pt)
+    }
+    w.fn_type_headers.push(FnTypeHeader { ret_ty, param_start: pstart, param_len: plen, id })
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_function_type(mut w: SpvEncoder, ret_ty: u32, param_tys: [u32]) -> u32 {
+    let plen = param_tys.len().to_u32()
+    for hdr in w.fn_type_headers {
+        if hdr.ret_ty == ret_ty && hdr.param_len == plen {
+            let same = true
+            let i: u64 = 0
+            let base = hdr.param_start.to_u64()
+            while i < param_tys.len() {
+                if w.fn_type_params[base + i] != param_tys[i] {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+            if same {
+                return hdr.id
+            }
+        }
+    }
+    let id = w.alloc_id()
+    let pstart = w.fn_type_params.len().to_u32()
+    let wc: u32 = 3 + plen
+    w.declarations.push(pack_opcode(wc, OP_TYPE_FUNCTION))
+    w.declarations.push(id)
+    w.declarations.push(ret_ty)
+    for pt in param_tys {
+        w.declarations.push(pt)
+        w.fn_type_params.push(pt)
+    }
+    w.fn_type_headers.push(FnTypeHeader { ret_ty, param_start: pstart, param_len: plen, id })
+    id
+}
+
+priv fn SpvEncoder.get_sampler_type(mut w: SpvEncoder) -> u32 {
+    if w.sampler_ty_id != 0 {
+        return w.sampler_ty_id
+    }
+    let id = w.alloc_id()
+    w.sampler_ty_id = id
+    w.declarations.emit1(OP_TYPE_SAMPLER, id)
+    id
+}
+
+priv fn SpvEncoder.get_const_bool(mut w: SpvEncoder, v: bool) -> u32 {
+    if v {
+        if w.bool_true_id != 0 { return w.bool_true_id }
+        let bty = w.get_bool_type()
+        let id = w.alloc_id()
+        w.bool_true_id = id
+        w.declarations.emit2(OP_CONSTANT_TRUE, bty, id)
+        id
+    } else {
+        if w.bool_false_id != 0 { return w.bool_false_id }
+        let bty = w.get_bool_type()
+        let id = w.alloc_id()
+        w.bool_false_id = id
+        w.declarations.emit2(OP_CONSTANT_FALSE, bty, id)
+        id
+    }
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_const_u32(mut w: SpvEncoder, val: u32) -> u32 {
+    if val < 16 {
+        let cached = w.const_u32_small[val.to_u64()]
+        if cached != 0 {
+            return cached
+        }
+        let ty_id = w.get_u32_type()
+        let id = w.alloc_id()
+        w.const_u32_small[val.to_u64()] = id
+        w.declarations.emit3(OP_CONSTANT, ty_id, id, val)
+        return id
+    }
+    let ty_id = w.get_u32_type()
+    for e in w.const32_cache {
+        if e.ty_id == ty_id && e.bits == val {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.const32_cache.push(Const32Entry { ty_id, bits: val, id })
+    w.declarations.emit3(OP_CONSTANT, ty_id, id, val)
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_const_i32(mut w: SpvEncoder, val: i32) -> u32 {
+    let ty_id = w.get_i32_type()
+    let bits = val.to_u32()
+    for e in w.const32_cache {
+        if e.ty_id == ty_id && e.bits == bits {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.const32_cache.push(Const32Entry { ty_id, bits, id })
+    w.declarations.emit3(OP_CONSTANT, ty_id, id, bits)
+    id
+}
+
+priv fn SpvEncoder.get_const_f32_bits(mut w: SpvEncoder, bits: u32) -> u32 {
+    let ty_id = w.get_f32_type()
+    for e in w.const32_cache {
+        if e.ty_id == ty_id && e.bits == bits {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.const32_cache.push(Const32Entry { ty_id, bits, id })
+    w.declarations.emit3(OP_CONSTANT, ty_id, id, bits)
+    id
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.get_const_64(mut w: SpvEncoder, ty_id: u32, bits: u64) -> u32 {
+    let lo = (bits & 0xFFFF_FFFF).to_u32()
+    let hi = ((bits >> 32) & 0xFFFF_FFFF).to_u32()
+    for e in w.const64_cache {
+        if e.ty_id == ty_id && e.lo == lo && e.hi == hi {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.const64_cache.push(Const64Entry { ty_id, lo, hi, id })
+    w.declarations.emit4(OP_CONSTANT, ty_id, id, lo, hi)
+    id
+}
+
+priv fn SpvEncoder.get_const_null(mut w: SpvEncoder, ty_id: u32) -> u32 {
+    for e in w.const_null_cache {
+        if e.ty_id == ty_id {
+            return e.id
+        }
+    }
+    let id = w.alloc_id()
+    w.const_null_cache.push(ConstNullEntry { ty_id, id })
+    w.declarations.emit2(OP_CONSTANT_NULL, ty_id, id)
+    id
+}
+
+priv fn SpvEncoder.get_const_literal(mut w: SpvEncoder, lit: naga_ir_core.Literal) -> u32 {
+    match lit {
+        .Bool { v } => w.get_const_bool(v),
+        .U32 { v } => w.get_const_u32(v),
+        .I32 { v } => w.get_const_i32(v),
+        .F32 { v } => w.get_const_f32_bits(v),
+        .U64 { v } => {
+            let ty_id = w.get_scalar_type(naga_ir_core.Scalar { kind: .Uint, width: 8 })
+            w.get_const_64(ty_id, v)
+        }
+        .I64 { v } => {
+            let ty_id = w.get_scalar_type(naga_ir_core.Scalar { kind: .Sint, width: 8 })
+            w.get_const_64(ty_id, v.to_u64())
+        }
+        .F64 { v } => {
+            let ty_id = w.get_scalar_type(naga_ir_core.Scalar { kind: .Float, width: 8 })
+            w.get_const_64(ty_id, v)
+        }
+    }
+}
+
+/// Emit a GLSL.std.450 extended instruction (`OpExtInst`) into the current function block.
+priv fn SpvEncoder.emit_glsl_ext2(mut w: SpvEncoder, result_ty: u32, glsl_op: u32, a: u32, b: u32) -> u32 {
+    let rid = w.alloc_id()
+    w.emit_cur_word(pack_opcode(7, OP_EXT_INST))
+    w.emit_cur_word(result_ty)
+    w.emit_cur_word(rid)
+    w.emit_cur_word(w.gl450_id)
+    w.emit_cur_word(glsl_op)
+    w.emit_cur_word(a)
+    w.emit_cur_word(b)
+    rid
+}
+
+priv fn SpvEncoder.emit_glsl_ext3(mut w: SpvEncoder, result_ty: u32, glsl_op: u32, a: u32, b: u32, c: u32) -> u32 {
+    let rid = w.alloc_id()
+    w.emit_cur_word(pack_opcode(8, OP_EXT_INST))
+    w.emit_cur_word(result_ty)
+    w.emit_cur_word(rid)
+    w.emit_cur_word(w.gl450_id)
+    w.emit_cur_word(glsl_op)
+    w.emit_cur_word(a)
+    w.emit_cur_word(b)
+    w.emit_cur_word(c)
+    rid
+}
+
+// ============================================================================
+// Module Type Emission
+// ============================================================================
+
+@overflow(wrap)
+priv fn SpvEncoder.get_module_type_id(mut w: SpvEncoder, m: naga_ir_core.Module, ty_idx: u32) -> u32 fails { WriteError } {
+    if ty_idx.to_u64() >= m.types.len() {
+        fail .InvalidHandle { kind: "Type", index: ty_idx }
+    }
+    let existing = (w.type_info[ty_idx.to_u64()] & 0xFFFF_FFFF).to_u32()
+    if existing != 0 {
+        return existing
+    }
+    let ty = m.types[ty_idx.to_u64()]
+    let id = match ty.inner {
+        .Scalar { scalar } => w.get_scalar_type(scalar),
+        .Vector { size, scalar } => w.get_vector_type(size, scalar),
+        .Matrix { columns, rows, scalar } => w.get_matrix_type(columns, rows, scalar),
+        .Atomic { scalar } => {
+            if scalar.width == 8 { w.require_cap(CAP_INT64_ATOMICS) }
+            w.get_scalar_type(scalar)
+        }
+        .Pointer { base, space } => {
+            let base_id = w.get_module_type_id(m, base.index)?
+            w.get_pointer_type(map_address_space(space), base_id)
+        }
+        .ValuePointer { size, scalar, space } => {
+            let inner_id = match size {
+                .Some(sz) => w.get_vector_type(sz, scalar),
+                .None => w.get_scalar_type(scalar),
+            }
+            w.get_pointer_type(map_address_space(space), inner_id)
+        }
+        .Array { base, size, stride } => {
+            let elem_ty = w.get_module_type_id(m, base.index)?
+            match size {
+                .Some(count) => {
+                    let len_id = w.get_const_u32(count)
+                    let found: u32 = 0
+                    for e in w.arr_cache {
+                        if e.elem_ty == elem_ty && e.len_id == len_id && e.stride == stride {
+                            found = e.id
+                            break
+                        }
+                    }
+                    if found != 0 {
+                        found
+                    } else {
+                        let aid = w.alloc_id()
+                        w.arr_cache.push(ArrCacheEntry { elem_ty, len_id, stride, id: aid })
+                        w.declarations.emit3(OP_TYPE_ARRAY, aid, elem_ty, len_id)
+                        if stride > 0 {
+                            w.decorate1(aid, DEC_ARRAY_STRIDE, stride)
+                        }
+                        aid
+                    }
+                }
+                .None => {
+                    let found: u32 = 0
+                    for e in w.rt_arr_cache {
+                        if e.elem_ty == elem_ty && e.stride == stride {
+                            found = e.id
+                            break
+                        }
+                    }
+                    if found != 0 {
+                        found
+                    } else {
+                        let aid = w.alloc_id()
+                        w.rt_arr_cache.push(RtArrCacheEntry { elem_ty, stride, id: aid })
+                        w.declarations.emit2(OP_TYPE_RUNTIME_ARRAY, aid, elem_ty)
+                        if stride > 0 {
+                            w.decorate1(aid, DEC_ARRAY_STRIDE, stride)
+                        }
+                        aid
+                    }
+                }
+            }
+        }
+        .Struct { members, .. } => {
+            let base_scratch = w.fn_scratch_ids.len()
+            for mem in members {
+                let mid = w.get_module_type_id(m, mem.ty.index)?
+                w.fn_scratch_ids.push(mid)
+            }
+            let sid = w.alloc_id()
+            let mcount = (w.fn_scratch_ids.len() - base_scratch).to_u32()
+            w.declarations.push(pack_opcode(2 + mcount, OP_TYPE_STRUCT))
+            w.declarations.push(sid)
+            let k = base_scratch
+            while k < w.fn_scratch_ids.len() {
+                w.declarations.push(w.fn_scratch_ids[k])
+                k += 1
+            }
+            w.fn_scratch_ids.truncate(base_scratch)
+
+            if ty.name is .Some(sname) {
+                w.emit_name(sid, sname)
+            }
+            let mi: u32 = 0
+            for mem in members {
+                if mem.name is .Some(mname) {
+                    w.emit_member_name(sid, mi, mname)
+                }
+                w.member_decorate1(sid, mi, DEC_OFFSET, mem.offset)
+                if mem.ty.index.to_u64() < m.types.len() {
+                    if m.types[mem.ty.index.to_u64()].inner is .Matrix { rows, scalar, .. } {
+                        w.member_decorate0(sid, mi, DEC_COL_MAJOR)
+                        let rcount = vec_size_count(rows)
+                        let col_stride = (if rcount == 3 { 4 } else { rcount }) * scalar_byte_size(scalar)
+                        w.member_decorate1(sid, mi, DEC_MATRIX_STRIDE, col_stride)
+                    }
+                }
+                mi += 1
+            }
+            sid
+        }
+        .Image { dim, arrayed, class } => {
+            let spv_dim = map_image_dim(dim)
+            if dim is .D1 {
+                w.require_cap(CAP_SAMPLED_1D)
+                w.require_cap(CAP_IMAGE_1D)
+            }
+            if dim is .Cube && arrayed {
+                w.require_cap(CAP_SAMPLED_CUBE_ARRAY)
+                w.require_cap(CAP_IMAGE_CUBE_ARRAY)
+            }
+            let sampled_ty: u32 = 0
+            let depth: u32 = 0
+            let ms: u32 = 0
+            let sampled: u32 = 1
+            let format: u32 = IMG_FMT_UNKNOWN
+            match class {
+                .Sampled { kind, multi } => {
+                    sampled_ty = w.get_scalar_type(naga_ir_core.Scalar { kind, width: 4 })
+                    ms = if multi { 1 } else { 0 }
+                    sampled = 1
+                }
+                .Depth { multi } => {
+                    sampled_ty = w.get_f32_type()
+                    depth = 1
+                    ms = if multi { 1 } else { 0 }
+                    sampled = 1
+                }
+                .Storage { format: fmt, .. } => {
+                    sampled_ty = w.get_f32_type()
+                    depth = 0
+                    ms = 0
+                    sampled = 2
+                    format = fmt
+                    if fmt != IMG_FMT_UNKNOWN {
+                        w.require_cap(CAP_STORAGE_IMAGE_EXTENDED_FORMATS)
+                    }
+                }
+            }
+            let arr_w: u32 = if arrayed { 1 } else { 0 }
+            let flags = depth | (arr_w << 1) | (ms << 2) | (sampled << 3)
+            let found: u32 = 0
+            for e in w.img_cache {
+                if e.sampled_ty == sampled_ty && e.dim == spv_dim && e.flags == flags && e.format == format {
+                    found = e.id
+                    break
+                }
+            }
+            if found != 0 {
+                found
+            } else {
+                let iid = w.alloc_id()
+                w.img_cache.push(ImgCacheEntry { sampled_ty, dim: spv_dim, flags, format, id: iid })
+                w.declarations.push(pack_opcode(9, OP_TYPE_IMAGE))
+                w.declarations.push(iid)
+                w.declarations.push(sampled_ty)
+                w.declarations.push(spv_dim)
+                w.declarations.push(depth)
+                w.declarations.push(arr_w)
+                w.declarations.push(ms)
+                w.declarations.push(sampled)
+                w.declarations.push(format)
+                iid
+            }
+        }
+        .Sampler { .. } => w.get_sampler_type(),
+    }
+    let meta: u32 = match ty.inner {
+        .Scalar { scalar } => pack_scalar_meta(scalar),
+        .Vector { size, scalar } => pack_vec_meta(size, scalar),
+        .Matrix { columns, rows, scalar } => pack_mat_meta(columns, rows, scalar),
+        .Atomic { scalar } => META_ATOMIC | (scalar_kind_code(scalar.kind) << 3) | (scalar_width_code(scalar.width) << 5) | (ty_idx << 16),
+        .Pointer { base, space } => {
+            let is_at = base.index.to_u64() < m.types.len() && m.types[base.index.to_u64()].inner is .Atomic { .. }
+            pack_ptr_meta(base.index, space_to_code(space), is_at)
+        }
+        .ValuePointer { size, scalar, space } => {
+            let vc: u32 = match size { .Some(sz) => vec_size_code(sz), .None => 0 }
+            pack_val_ptr_meta(vc, scalar_kind_code(scalar.kind), scalar_width_code(scalar.width), space_to_code(space))
+        }
+        _ => META_OTHER | (ty_idx << 16),
+    }
+    w.type_info[ty_idx.to_u64()] = pack_expr_info(meta, id)
+    id
+}
+
+// ============================================================================
+// Struct Wrapping & Global Variables
+// ============================================================================
+
+@inline
+priv fn is_buffer_space(space: naga_ir_core.AddressSpace) -> bool {
+    match space {
+        .Uniform | .Storage { .. } | .PushConstant => true,
+        _ => false,
+    }
+}
+
+priv fn struct_has_runtime_array(m: naga_ir_core.Module, ty_idx: u32) -> bool {
+    if ty_idx.to_u64() >= m.types.len() { return false }
+    match m.types[ty_idx.to_u64()].inner {
+        .Struct { members, .. } => {
+            if members.is_empty() { return false }
+            let last_ty = members[members.len() - 1].ty.index
+            if last_ty.to_u64() < m.types.len() {
+                m.types[last_ty.to_u64()].inner is .Array { size: .None, .. }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.mark_non_buf_type(mut w: SpvEncoder, idx: u64, nty: u64) {
+    if idx < nty {
+        if idx < 64 {
+            w.non_buf_struct_mask |= 1u64 << idx
+        } else {
+            w.non_buffer_struct_flags[idx] = 1
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.is_non_buf_type(w: SpvEncoder, idx: u64) -> bool {
+    if idx < 64 {
+        ((w.non_buf_struct_mask >> idx) & 1) != 0
+    } else {
+        w.non_buffer_struct_flags[idx] != 0
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.is_block_decorated(w: SpvEncoder, idx: u64) -> bool {
+    if idx < 64 {
+        ((w.block_dec_mask >> idx) & 1) != 0
+    } else {
+        w.block_decorated_flags[idx] != 0
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvEncoder.set_block_decorated(mut w: SpvEncoder, idx: u64) {
+    if idx < 64 {
+        w.block_dec_mask |= 1u64 << idx
+    } else {
+        w.block_decorated_flags[idx] = 1
+    }
+}
+
+@overflow(wrap)
+priv fn mark_non_buffer_uses(mut w: SpvEncoder, m: naga_ir_core.Module) {
+    let nty = m.types.len()
+    for gv in m.global_variables {
+        if !is_buffer_space(gv.space) {
+            w.mark_non_buf_type(gv.ty.index.to_u64(), nty)
+        }
+    }
+    for f in m.functions {
+        for arg in f.arguments { w.mark_non_buf_type(arg.ty.index.to_u64(), nty) }
+        if f.result is .Some(res) { w.mark_non_buf_type(res.ty.index.to_u64(), nty) }
+        for lv in f.local_variables { w.mark_non_buf_type(lv.ty.index.to_u64(), nty) }
+    }
+    for ep in m.entry_points {
+        for arg in ep.function.arguments { w.mark_non_buf_type(arg.ty.index.to_u64(), nty) }
+        if ep.function.result is .Some(res) { w.mark_non_buf_type(res.ty.index.to_u64(), nty) }
+        for lv in ep.function.local_variables { w.mark_non_buf_type(lv.ty.index.to_u64(), nty) }
+    }
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.write_global_variable(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    gv: naga_ir_core.GlobalVariable,
+) -> GlobalVarInfo fails { WriteError } {
+    if gv.ty.index.to_u64() >= m.types.len() {
+        fail .InvalidHandle { kind: "Type", index: gv.ty.index }
+    }
+    let class = map_address_space(gv.space)
+    let inner_ty_id = w.get_module_type_id(m, gv.ty.index)?
+    let inner_ptr_ty_id = w.get_pointer_type(class, inner_ty_id)
+
+    let needs_wrap = false
+    if is_buffer_space(gv.space) {
+        if m.types[gv.ty.index.to_u64()].inner is .Struct { .. } {
+            if struct_has_runtime_array(m, gv.ty.index) || !w.is_non_buf_type(gv.ty.index.to_u64()) {
+                needs_wrap = false
+                if !w.is_block_decorated(gv.ty.index.to_u64()) {
+                    w.set_block_decorated(gv.ty.index.to_u64())
+                    w.decorate0(inner_ty_id, DEC_BLOCK)
+                }
+            } else {
+                needs_wrap = true
+            }
+        } else {
+            needs_wrap = true
+        }
+    }
+
+    let var_ptr_ty_id = if needs_wrap {
+        let wrap_ty_id = w.alloc_id()
+        w.declarations.emit2(OP_TYPE_STRUCT, wrap_ty_id, inner_ty_id)
+        w.decorate0(wrap_ty_id, DEC_BLOCK)
+        w.member_decorate1(wrap_ty_id, 0, DEC_OFFSET, 0)
+        if m.types[gv.ty.index.to_u64()].inner is .Matrix { rows, scalar, .. } {
+            w.member_decorate0(wrap_ty_id, 0, DEC_COL_MAJOR)
+            let rcount = vec_size_count(rows)
+            let col_stride = (if rcount == 3 { 4 } else { rcount }) * scalar_byte_size(scalar)
+            w.member_decorate1(wrap_ty_id, 0, DEC_MATRIX_STRIDE, col_stride)
+        }
+        w.get_pointer_type(class, wrap_ty_id)
+    } else {
+        inner_ptr_ty_id
+    }
+
+    let var_id = w.alloc_id()
+    w.declarations.emit3(OP_VARIABLE, var_ptr_ty_id, var_id, class)
+
+    if gv.name is .Some(gname) {
+        w.emit_name(var_id, gname)
+    }
+    if gv.binding is .Some(rb) {
+        w.decorate1(var_id, DEC_DESCRIPTOR_SET, rb.group)
+        w.decorate1(var_id, DEC_BINDING, rb.binding)
+    }
+    match gv.space {
+        .Storage { access } => {
+            if (access & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                w.decorate0(var_id, DEC_NON_READABLE)
+            }
+            if (access & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+                w.decorate0(var_id, DEC_NON_WRITABLE)
+            }
+        }
+        _ => {
+            if m.types[gv.ty.index.to_u64()].inner is .Image { class: .Storage { access, .. }, .. } {
+                if (access & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                    w.decorate0(var_id, DEC_NON_READABLE)
+                }
+                if (access & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+                    w.decorate0(var_id, DEC_NON_WRITABLE)
+                }
+            }
+        }
+    }
+
+    let g_expr_info: u64 = if gv.space is .Handle {
+        w.type_info[gv.ty.index.to_u64()]
+    } else {
+        let is_at = m.types[gv.ty.index.to_u64()].inner is .Atomic { .. }
+        pack_expr_info(pack_ptr_meta(gv.ty.index, space_to_code(gv.space), is_at), inner_ptr_ty_id)
+    }
+    GlobalVarInfo { var_id, is_wrapped: needs_wrap, inner_ptr_ty_id, expr_info: g_expr_info }
+}
+
+// ============================================================================
+// Packed-Meta Helpers (Zero Inference Pass, Zero Cache Lookups on Hot Path!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn meta_fixed_bound(m: naga_ir_core.Module, meta: u32) -> Option<u32> {
+    let kind = meta & 7
+    if kind == META_PTR {
+        let base = meta >> 16
+        if base.to_u64() >= m.types.len() { return .None }
+        match m.types[base.to_u64()].inner {
+            .Array { size: .Some(n), .. } => .Some(n),
+            .Vector { size, .. } => .Some(vec_size_count(size)),
+            .Matrix { columns, .. } => .Some(vec_size_count(columns)),
+            _ => .None,
+        }
+    } else if kind == META_VAL_PTR {
+        let vc = (meta >> 7) & 3
+        if vc > 0 { .Some(vc + 1) } else { .None }
+    } else if kind == META_VECTOR {
+        let vc = (meta >> 7) & 3
+        if vc > 0 { .Some(vc + 1) } else { .None }
+    } else if kind == META_MATRIX {
+        let mc = (meta >> 9) & 3
+        if mc > 0 { .Some(mc + 1) } else { .None }
+    } else if kind == META_OTHER {
+        let ty = meta >> 16
+        if ty.to_u64() < m.types.len() {
+            if m.types[ty.to_u64()].inner is .Array { size: .Some(n), .. } {
+                return .Some(n)
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.access_result_info(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    base_meta: u32,
+    const_index: Option<u32>,
+) -> u64 {
+    let bkind = base_meta & 7
+    if bkind == META_PTR {
+        let base_ty = base_meta >> 16
+        let scode = (base_meta >> 12) & 7
+        let spv_sc = space_code_to_spv(scode)
+        if base_ty.to_u64() >= m.types.len() { return pack_expr_info(META_VOID, w.void_ty_id) }
+        match m.types[base_ty.to_u64()].inner {
+            .Array { base: elem, .. } => {
+                let ei = w.type_info[elem.index.to_u64()]
+                let elem_spv = (ei & 0xFFFF_FFFF).to_u32()
+                let is_at = ((ei >> 32).to_u32() & 7) == META_ATOMIC
+                let pty = w.get_pointer_type(spv_sc, elem_spv)
+                pack_expr_info(pack_ptr_meta(elem.index, scode, is_at), pty)
+            }
+            .Struct { members, .. } => {
+                if const_index is .Some(mi) && mi.to_u64() < members.len() {
+                    let elem_idx = members[mi.to_u64()].ty.index
+                    let ei = w.type_info[elem_idx.to_u64()]
+                    let elem_spv = (ei & 0xFFFF_FFFF).to_u32()
+                    let is_at = ((ei >> 32).to_u32() & 7) == META_ATOMIC
+                    let pty = w.get_pointer_type(spv_sc, elem_spv)
+                    pack_expr_info(pack_ptr_meta(elem_idx, scode, is_at), pty)
+                } else {
+                    pack_expr_info(META_VOID, w.void_ty_id)
+                }
+            }
+            .Vector { scalar, .. } => {
+                let sc_id = w.get_scalar_type(scalar)
+                let pty = w.get_pointer_type(spv_sc, sc_id)
+                pack_expr_info(pack_val_ptr_meta(0, scalar_kind_code(scalar.kind), scalar_width_code(scalar.width), scode), pty)
+            }
+            .Matrix { rows, scalar, .. } => {
+                let v_id = w.get_vector_type(rows, scalar)
+                let pty = w.get_pointer_type(spv_sc, v_id)
+                pack_expr_info(pack_val_ptr_meta(vec_size_code(rows), scalar_kind_code(scalar.kind), scalar_width_code(scalar.width), scode), pty)
+            }
+            _ => pack_expr_info(META_VOID, w.void_ty_id),
+        }
+    } else if bkind == META_VAL_PTR {
+        let vc = (base_meta >> 7) & 3
+        if vc > 0 {
+            let sc_c = (base_meta >> 3) & 3
+            let w_c = (base_meta >> 5) & 3
+            let scode = (base_meta >> 12) & 7
+            let sc_id = w.get_scalar_type_from_codes(sc_c, w_c)
+            let pty = w.get_pointer_type(space_code_to_spv(scode), sc_id)
+            pack_expr_info(pack_val_ptr_meta(0, sc_c, w_c, scode), pty)
+        } else {
+            pack_expr_info(META_VOID, w.void_ty_id)
+        }
+    } else if bkind == META_VECTOR {
+        let sc_c = (base_meta >> 3) & 3
+        let w_c = (base_meta >> 5) & 3
+        let sc_id = w.get_scalar_type_from_codes(sc_c, w_c)
+        let meta = META_SCALAR | (sc_c << 3) | (w_c << 5) | (0xFFFF << 16)
+        pack_expr_info(meta, sc_id)
+    } else if bkind == META_MATRIX {
+        let sc_c = (base_meta >> 3) & 3
+        let w_c = (base_meta >> 5) & 3
+        let rows_c = (base_meta >> 7) & 3
+        let v_id = w.get_vector_type(code_to_vec_size(rows_c), code_to_scalar(sc_c, w_c))
+        let meta = META_VECTOR | (sc_c << 3) | (w_c << 5) | (rows_c << 7) | (0xFFFF << 16)
+        pack_expr_info(meta, v_id)
+    } else if bkind == META_OTHER {
+        let ty_idx = base_meta >> 16
+        if ty_idx.to_u64() >= m.types.len() { return pack_expr_info(META_VOID, w.void_ty_id) }
+        match m.types[ty_idx.to_u64()].inner {
+            .Array { base: elem, .. } => w.type_info[elem.index.to_u64()],
+            .Struct { members, .. } => {
+                if const_index is .Some(mi) && mi.to_u64() < members.len() {
+                    w.type_info[members[mi.to_u64()].ty.index.to_u64()]
+                } else {
+                    pack_expr_info(META_VOID, w.void_ty_id)
+                }
+            }
+            _ => pack_expr_info(META_VOID, w.void_ty_id),
+        }
+    } else {
+        pack_expr_info(META_VOID, w.void_ty_id)
+    }
+}
+
+// ============================================================================
+// Single-Pass Expression & Statement Flat Emission (Zero Heap Allocations)
+// ============================================================================
+
+priv fn SpvEncoder.emit_binding_decorations(
+    mut w: SpvEncoder,
+    var_id: u32,
+    ty_idx: u32,
+    m: naga_ir_core.Module,
+    binding: naga_ir_core.Binding,
+    stage: naga_ir_core.ShaderStage,
+    is_input: bool,
+) {
+    match binding {
+        .BuiltIn { builtin } => {
+            let spv_bi = map_builtin_to_spv(builtin, stage, is_input)
+            if builtin is .SubgroupSize | .SubgroupInvocationId {
+                w.require_cap(CAP_GROUP_NON_UNIFORM)
+            }
+            w.decorate1(var_id, DEC_BUILT_IN, spv_bi)
+        }
+        .Location { location } => {
+            w.decorate1(var_id, DEC_LOCATION, location)
+            if (stage is .Fragment && is_input) || (stage is .Vertex && !is_input) {
+                let meta = (w.type_info[ty_idx.to_u64()] >> 32).to_u32()
+                let kind = meta & 7
+                let sc_c = (meta >> 3) & 3
+                if (kind == META_SCALAR || kind == META_VECTOR) && (sc_c == 0 || sc_c == 1) {
+                    w.decorate0(var_id, DEC_FLAT)
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn SpvEncoder.get_expr_id(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    expr_idx: u32,
+) -> u32 fails { WriteError } {
+    let idx = expr_idx.to_u64()
+    if idx < f.expressions.len() {
+        let cached = w.fn_expr_ids[idx]
+        if cached != 0 { return cached }
+    }
+    w.emit_expression(m, f, expr_idx)?
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_expression(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    expr_idx: u32,
+) -> u32 fails { WriteError } {
+    let idx_u64 = expr_idx.to_u64()
+    if idx_u64 >= f.expressions.len() {
+        fail .InvalidHandle { kind: "Expression", index: expr_idx }
+    }
+    let cached = w.fn_expr_ids[idx_u64]
+    if cached != 0 {
+        return cached
+    }
+
+    let res_info: u64 = 0
+    let id: u32 = match f.expressions[idx_u64] {
+        .Binary { op, left, right } => {
+            let lid = w.get_expr_id(m, f, left.index)?
+            let rid = w.get_expr_id(m, f, right.index)?
+            let linfo = w.fn_expr_info[left.index.to_u64()]
+            let rinfo = w.fn_expr_info[right.index.to_u64()]
+            let lmeta = (linfo >> 32).to_u32()
+            let rmeta = (rinfo >> 32).to_u32()
+            let lkind = lmeta & 7
+            let rkind = rmeta & 7
+            let lsc_c = (lmeta >> 3) & 3
+
+            let op_l = lid
+            let op_r = rid
+            let spv_op: u32 = match op {
+                .Add => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 2 { OP_F_ADD } else { OP_I_ADD }
+                }
+                .Subtract => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 2 { OP_F_SUB } else { OP_I_SUB }
+                }
+                .Multiply => {
+                    if lkind == META_VECTOR && rkind == META_VECTOR {
+                        res_info = linfo
+                        if lsc_c == 2 { OP_F_MUL } else { OP_I_MUL }
+                    } else if lkind == META_SCALAR && rkind == META_SCALAR {
+                        res_info = linfo
+                        if lsc_c == 2 { OP_F_MUL } else { OP_I_MUL }
+                    } else if lkind == META_MATRIX && rkind == META_VECTOR {
+                        let lrows = (lmeta >> 7) & 3
+                        let rvec = (rmeta >> 7) & 3
+                        if lrows == rvec {
+                            res_info = rinfo
+                        } else {
+                            let lw_c = (lmeta >> 5) & 3
+                            let vid = w.get_vector_type(code_to_vec_size(lrows), code_to_scalar(lsc_c, lw_c))
+                            res_info = pack_expr_info(META_VECTOR | (lsc_c << 3) | (lw_c << 5) | (lrows << 7) | (0xFFFF << 16), vid)
+                        }
+                        OP_MATRIX_TIMES_VECTOR
+                    } else if lkind == META_MATRIX && rkind == META_MATRIX {
+                        let lcols = (lmeta >> 9) & 3
+                        let rcols = (rmeta >> 9) & 3
+                        if lcols == rcols {
+                            res_info = linfo
+                        } else {
+                            let lrows = (lmeta >> 7) & 3
+                            let lw_c = (lmeta >> 5) & 3
+                            let mid = w.get_matrix_type(code_to_vec_size(rcols), code_to_vec_size(lrows), code_to_scalar(lsc_c, lw_c))
+                            res_info = pack_expr_info(META_MATRIX | (lsc_c << 3) | (lw_c << 5) | (lrows << 7) | (rcols << 9) | (0xFFFF << 16), mid)
+                        }
+                        OP_MATRIX_TIMES_MATRIX
+                    } else if lkind == META_VECTOR && rkind == META_MATRIX {
+                        let rcols = (rmeta >> 9) & 3
+                        let lvec = (lmeta >> 7) & 3
+                        if rcols == lvec {
+                            res_info = linfo
+                        } else {
+                            let rw_c = (rmeta >> 5) & 3
+                            let rsc_c = (rmeta >> 3) & 3
+                            let vid = w.get_vector_type(code_to_vec_size(rcols), code_to_scalar(rsc_c, rw_c))
+                            res_info = pack_expr_info(META_VECTOR | (rsc_c << 3) | (rw_c << 5) | (rcols << 7) | (0xFFFF << 16), vid)
+                        }
+                        OP_VECTOR_TIMES_MATRIX
+                    } else if lkind == META_MATRIX {
+                        res_info = linfo
+                        OP_MATRIX_TIMES_SCALAR
+                    } else if rkind == META_MATRIX {
+                        res_info = rinfo
+                        op_l = rid
+                        op_r = lid
+                        OP_MATRIX_TIMES_SCALAR
+                    } else if lkind == META_VECTOR && rkind == META_SCALAR && lsc_c == 2 {
+                        res_info = linfo
+                        OP_VECTOR_TIMES_SCALAR
+                    } else if lkind == META_SCALAR && rkind == META_VECTOR && lsc_c == 2 {
+                        res_info = rinfo
+                        op_l = rid
+                        op_r = lid
+                        OP_VECTOR_TIMES_SCALAR
+                    } else {
+                        res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                        if lsc_c == 2 { OP_F_MUL } else { OP_I_MUL }
+                    }
+                }
+                .Divide => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 2 { OP_F_DIV } else if lsc_c == 0 { OP_S_DIV } else { OP_U_DIV }
+                }
+                .Modulo => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 2 { OP_F_REM } else if lsc_c == 0 { OP_S_REM } else { OP_U_MOD }
+                }
+                .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => {
+                    if lkind == META_VECTOR {
+                        let vc = (lmeta >> 7) & 3
+                        let bvid = w.get_bool_vector_type(vc + 1)
+                        res_info = pack_expr_info(META_VECTOR | (3 << 3) | (vc << 7) | (0xFFFF << 16), bvid)
+                    } else {
+                        let bty = w.get_bool_type()
+                        res_info = pack_expr_info(META_SCALAR | (3 << 3) | (0xFFFF << 16), bty)
+                    }
+                    match op {
+                        .Equal => if lsc_c == 2 { OP_F_ORD_EQUAL } else if lsc_c == 3 { OP_LOGICAL_EQUAL } else { OP_I_EQUAL },
+                        .NotEqual => if lsc_c == 2 { OP_F_ORD_NOT_EQUAL } else if lsc_c == 3 { OP_LOGICAL_NOT_EQUAL } else { OP_I_NOT_EQUAL },
+                        .Less => if lsc_c == 2 { OP_F_ORD_LESS_THAN } else if lsc_c == 0 { OP_S_LESS_THAN } else { OP_U_LESS_THAN },
+                        .LessEqual => if lsc_c == 2 { OP_F_ORD_LESS_THAN_EQUAL } else if lsc_c == 0 { OP_S_LESS_THAN_EQUAL } else { OP_U_LESS_THAN_EQUAL },
+                        .Greater => if lsc_c == 2 { OP_F_ORD_GREATER_THAN } else if lsc_c == 0 { OP_S_GREATER_THAN } else { OP_U_GREATER_THAN },
+                        _ => if lsc_c == 2 { OP_F_ORD_GREATER_THAN_EQUAL } else if lsc_c == 0 { OP_S_GREATER_THAN_EQUAL } else { OP_U_GREATER_THAN_EQUAL },
+                    }
+                }
+                .And => { res_info = linfo; OP_BITWISE_AND }
+                .ExclusiveOr => { res_info = linfo; OP_BITWISE_XOR }
+                .InclusiveOr => { res_info = linfo; OP_BITWISE_OR }
+                .LogicalAnd => { res_info = linfo; OP_LOGICAL_AND }
+                .LogicalOr => { res_info = linfo; OP_LOGICAL_OR }
+                .ShiftLeft => { res_info = linfo; OP_SHIFT_LEFT_LOGICAL }
+                .ShiftRight => {
+                    res_info = linfo
+                    if lsc_c == 0 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL }
+                }
+            }
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+            let res_id = w.alloc_id()
+            w.emit_cur4(spv_op, res_ty_id, res_id, op_l, op_r)
+            res_id
+        }
+        .Load { pointer } => {
+            let ptr_id = w.get_expr_id(m, f, pointer.index)?
+            let pinfo = w.fn_expr_info[pointer.index.to_u64()]
+            let pmeta = (pinfo >> 32).to_u32()
+            let pkind = pmeta & 7
+            let is_atomic = (pmeta & META_PTR_ATOMIC) != 0
+
+            if pkind == META_PTR {
+                let base_ty = pmeta >> 16
+                let binfo = w.type_info[base_ty.to_u64()]
+                if is_atomic {
+                    let bmeta = (binfo >> 32).to_u32()
+                    let sc_meta = (bmeta & 0xFFFF_FFF8) | META_SCALAR
+                    res_info = pack_expr_info(sc_meta, (binfo & 0xFFFF_FFFF).to_u32())
+                } else {
+                    res_info = binfo
+                }
+            } else if pkind == META_VAL_PTR {
+                let vc = (pmeta >> 7) & 3
+                let sc_c = (pmeta >> 3) & 3
+                let w_c = (pmeta >> 5) & 3
+                if vc > 0 {
+                    let vid = w.get_vector_type(code_to_vec_size(vc), code_to_scalar(sc_c, w_c))
+                    res_info = pack_expr_info(META_VECTOR | (sc_c << 3) | (w_c << 5) | (vc << 7) | (0xFFFF << 16), vid)
+                } else {
+                    let sid = w.get_scalar_type_from_codes(sc_c, w_c)
+                    res_info = pack_expr_info(META_SCALAR | (sc_c << 3) | (w_c << 5) | (0xFFFF << 16), sid)
+                }
+            } else {
+                res_info = pinfo
+            }
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+
+            // ReadZeroSkipWrite bounds check for dynamic array Access loads
+            if w.opts.bounds_check_policy is .ReadZeroSkipWrite {
+                if f.expressions[pointer.index.to_u64()] is .Access { base: abase, index: aidx } {
+                    let base_id = w.get_expr_id(m, f, abase.index)?
+                    let idx_id = w.get_expr_id(m, f, aidx.index)?
+                    let abase_meta = (w.fn_expr_info[abase.index.to_u64()] >> 32).to_u32()
+                    if meta_fixed_bound(m, abase_meta) is .Some(bound_len) {
+                        let bound_const = w.get_const_u32(bound_len)
+                        let bool_ty = w.get_bool_type()
+                        let in_bounds = w.alloc_id()
+                        w.emit_cur4(OP_U_LESS_THAN, bool_ty, in_bounds, idx_id, bound_const)
+                        let safe_idx = if bound_len > 0 {
+                            let max_id = w.get_const_u32(bound_len - 1)
+                            let u32_ty = w.get_u32_type()
+                            w.emit_glsl_ext2(u32_ty, GLSL_U_MIN, idx_id, max_id)
+                        } else {
+                            w.get_const_u32(0)
+                        }
+                        let ptr_ty_id = (pinfo & 0xFFFF_FFFF).to_u32()
+                        let ac_id = w.alloc_id()
+                        w.emit_cur4(OP_ACCESS_CHAIN, ptr_ty_id, ac_id, base_id, safe_idx)
+                        let loaded_id = w.alloc_id()
+                        w.emit_cur3(OP_LOAD, res_ty_id, loaded_id, ac_id)
+                        let zero_id = w.get_const_null(res_ty_id)
+                        let sel_id = w.alloc_id()
+                        let rmeta = (res_info >> 32).to_u32()
+                        let actual_cond = if (rmeta & 7) == META_VECTOR {
+                            let cnt = ((rmeta >> 7) & 3) + 1
+                            let bvec_ty = w.get_bool_vector_type(cnt)
+                            let splat_id = w.alloc_id()
+                            w.emit_cur_word(pack_opcode(3 + cnt, OP_COMPOSITE_CONSTRUCT))
+                            w.emit_cur_word(bvec_ty)
+                            w.emit_cur_word(splat_id)
+                            let k: u32 = 0
+                            while k < cnt {
+                                w.emit_cur_word(in_bounds)
+                                k += 1
+                            }
+                            splat_id
+                        } else {
+                            in_bounds
+                        }
+                        w.emit_cur5(OP_SELECT, res_ty_id, sel_id, actual_cond, loaded_id, zero_id)
+                        w.fn_expr_ids[idx_u64] = sel_id
+                        w.fn_expr_info[idx_u64] = res_info
+                        return sel_id
+                    }
+                }
+            }
+
+            let res_id = w.alloc_id()
+            if is_atomic {
+                let scode = (pmeta >> 12) & 7
+                let scope = if scode == 2 { SCOPE_WORKGROUP } else { SCOPE_DEVICE }
+                let scope_id = w.get_const_u32(scope)
+                let sem_id = w.get_const_u32(MEM_SEM_RELAXED)
+                w.emit_cur5(OP_ATOMIC_LOAD, res_ty_id, res_id, ptr_id, scope_id, sem_id)
+            } else {
+                w.emit_cur3(OP_LOAD, res_ty_id, res_id, ptr_id)
+            }
+            res_id
+        }
+        .AccessIndex { base, index } => {
+            let base_id = w.get_expr_id(m, f, base.index)?
+            let bmeta = (w.fn_expr_info[base.index.to_u64()] >> 32).to_u32()
+            res_info = w.access_result_info(m, bmeta, .Some(index))
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+            let res_id = w.alloc_id()
+            let bkind = bmeta & 7
+            if bkind == META_PTR || bkind == META_VAL_PTR {
+                let idx_const = w.get_const_u32(index)
+                w.emit_cur4(OP_ACCESS_CHAIN, res_ty_id, res_id, base_id, idx_const)
+            } else {
+                w.emit_cur4(OP_COMPOSITE_EXTRACT, res_ty_id, res_id, base_id, index)
+            }
+            res_id
+        }
+        .Access { base, index } => {
+            let base_id = w.get_expr_id(m, f, base.index)?
+            let raw_idx_id = w.get_expr_id(m, f, index.index)?
+            let binfo = w.fn_expr_info[base.index.to_u64()]
+            let bmeta = (binfo >> 32).to_u32()
+            res_info = w.access_result_info(m, bmeta, .None)
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+
+            let idx_id = raw_idx_id
+            if w.opts.bounds_check_policy is .Restrict {
+                if meta_fixed_bound(m, bmeta) is .Some(bound_len) && bound_len > 0 {
+                    let max_idx_id = w.get_const_u32(bound_len - 1)
+                    let u32_ty = w.get_u32_type()
+                    idx_id = w.emit_glsl_ext2(u32_ty, GLSL_U_MIN, raw_idx_id, max_idx_id)
+                }
+            }
+
+            let res_id = w.alloc_id()
+            let bkind = bmeta & 7
+            if bkind == META_PTR || bkind == META_VAL_PTR {
+                w.emit_cur4(OP_ACCESS_CHAIN, res_ty_id, res_id, base_id, idx_id)
+            } else if bkind == META_VECTOR {
+                w.emit_cur4(OP_VECTOR_EXTRACT_DYNAMIC, res_ty_id, res_id, base_id, idx_id)
+            } else {
+                let base_ty_id = (binfo & 0xFFFF_FFFF).to_u32()
+                let ptr_ty_id = w.get_pointer_type(STORAGE_CLASS_FUNCTION, base_ty_id)
+                let spill_var_id = w.alloc_id()
+                emit3(mut w.fn_local_vars, OP_VARIABLE, ptr_ty_id, spill_var_id, STORAGE_CLASS_FUNCTION)
+                w.emit_cur2(OP_STORE, spill_var_id, base_id)
+                let elem_ptr_ty = w.get_pointer_type(STORAGE_CLASS_FUNCTION, res_ty_id)
+                let ac_id = w.alloc_id()
+                w.emit_cur4(OP_ACCESS_CHAIN, elem_ptr_ty, ac_id, spill_var_id, idx_id)
+                w.emit_cur3(OP_LOAD, res_ty_id, res_id, ac_id)
+            }
+            res_id
+        }
+        .Select { condition, accept, reject } => {
+            let cond_id = w.get_expr_id(m, f, condition.index)?
+            let acc_id = w.get_expr_id(m, f, accept.index)?
+            let rej_id = w.get_expr_id(m, f, reject.index)?
+            res_info = w.fn_expr_info[accept.index.to_u64()]
+            let rmeta = (res_info >> 32).to_u32()
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+            let cmeta = (w.fn_expr_info[condition.index.to_u64()] >> 32).to_u32()
+            let actual_cond_id = if (rmeta & 7) == META_VECTOR && (cmeta & 7) != META_VECTOR {
+                let cnt = ((rmeta >> 7) & 3) + 1
+                let bvec_ty = w.get_bool_vector_type(cnt)
+                let splat_id = w.alloc_id()
+                w.emit_cur_word(pack_opcode(3 + cnt, OP_COMPOSITE_CONSTRUCT))
+                w.emit_cur_word(bvec_ty)
+                w.emit_cur_word(splat_id)
+                let k: u32 = 0
+                while k < cnt {
+                    w.emit_cur_word(cond_id)
+                    k += 1
+                }
+                splat_id
+            } else {
+                cond_id
+            }
+            let res_id = w.alloc_id()
+            w.emit_cur5(OP_SELECT, res_ty_id, res_id, actual_cond_id, acc_id, rej_id)
+            res_id
+        }
+        .FunctionArgument { index } => {
+            if index.to_u64() >= w.fn_param_ids.len() {
+                fail .InvalidHandle { kind: "FunctionArgument", index }
+            }
+            res_info = w.type_info[f.arguments[index.to_u64()].ty.index.to_u64()]
+            w.fn_param_ids[index.to_u64()]
+        }
+        .GlobalVariable { handle } => {
+            if handle.index.to_u64() >= w.global_vars.len() {
+                fail .InvalidHandle { kind: "GlobalVariable", index: handle.index }
+            }
+            let ginfo = w.global_vars[handle.index.to_u64()]
+            res_info = ginfo.expr_info
+            if ginfo.is_wrapped {
+                let zero_id = w.get_const_u32(0)
+                let res_id = w.alloc_id()
+                w.emit_cur4(OP_ACCESS_CHAIN, ginfo.inner_ptr_ty_id, res_id, ginfo.var_id, zero_id)
+                res_id
+            } else {
+                ginfo.var_id
+            }
+        }
+        .LocalVariable { handle } => {
+            if handle.index.to_u64() >= w.fn_local_ids.len() {
+                fail .InvalidHandle { kind: "LocalVariable", index: handle.index }
+            }
+            res_info = w.fn_local_info[handle.index.to_u64()]
+            w.fn_local_ids[handle.index.to_u64()]
+        }
+        .Literal { value } => match value {
+            .F32 { v } => {
+                let ty = w.get_f32_type()
+                res_info = pack_expr_info(META_SCALAR | (2 << 3) | (2 << 5) | (0xFFFF << 16), ty)
+                w.get_const_f32_bits(v)
+            }
+            .U32 { v } => {
+                let ty = w.get_u32_type()
+                res_info = pack_expr_info(META_SCALAR | (1 << 3) | (2 << 5) | (0xFFFF << 16), ty)
+                w.get_const_u32(v)
+            }
+            .I32 { v } => {
+                let ty = w.get_i32_type()
+                res_info = pack_expr_info(META_SCALAR | (0 << 3) | (2 << 5) | (0xFFFF << 16), ty)
+                w.get_const_i32(v)
+            }
+            .Bool { v } => {
+                let ty = w.get_bool_type()
+                res_info = pack_expr_info(META_SCALAR | (3 << 3) | (0xFFFF << 16), ty)
+                w.get_const_bool(v)
+            }
+            .U64 { v } => {
+                let ty = w.get_scalar_type(naga_ir_core.Scalar { kind: .Uint, width: 8 })
+                res_info = pack_expr_info(META_SCALAR | (1 << 3) | (3 << 5) | (0xFFFF << 16), ty)
+                w.get_const_64(ty, v)
+            }
+            .I64 { v } => {
+                let ty = w.get_scalar_type(naga_ir_core.Scalar { kind: .Sint, width: 8 })
+                res_info = pack_expr_info(META_SCALAR | (0 << 3) | (3 << 5) | (0xFFFF << 16), ty)
+                w.get_const_64(ty, v.to_u64())
+            }
+            .F64 { v } => {
+                let ty = w.get_scalar_type(naga_ir_core.Scalar { kind: .Float, width: 8 })
+                res_info = pack_expr_info(META_SCALAR | (2 << 3) | (3 << 5) | (0xFFFF << 16), ty)
+                w.get_const_64(ty, v)
+            }
+        },
+        .Constant { handle } => {
+            let cid = w.get_expr_id(m, f, handle.index)?
+            res_info = w.fn_expr_info[handle.index.to_u64()]
+            cid
+        }
+        .ZeroValue { ty } => {
+            let tinfo = w.type_info[ty.index.to_u64()]
+            res_info = tinfo
+            w.get_const_null((tinfo & 0xFFFF_FFFF).to_u32())
+        }
+        .Compose { ty, components } => {
+            let tinfo = w.type_info[ty.index.to_u64()]
+            res_info = tinfo
+            let ty_id = (tinfo & 0xFFFF_FFFF).to_u32()
+            let base_sc = w.fn_scratch_ids.len()
+            for c in components {
+                let cid = w.get_expr_id(m, f, c.index)?
+                w.fn_scratch_ids.push(cid)
+            }
+            let res_id = w.alloc_id()
+            let ncomp = (w.fn_scratch_ids.len() - base_sc).to_u32()
+            w.emit_cur_word(pack_opcode(3 + ncomp, OP_COMPOSITE_CONSTRUCT))
+            w.emit_cur_word(ty_id)
+            w.emit_cur_word(res_id)
+            let k = base_sc
+            while k < w.fn_scratch_ids.len() {
+                w.emit_cur_word(w.fn_scratch_ids[k])
+                k += 1
+            }
+            w.fn_scratch_ids.truncate(base_sc)
+            res_id
+        }
+        .Unary { op, expr } => {
+            let val_id = w.get_expr_id(m, f, expr.index)?
+            res_info = w.fn_expr_info[expr.index.to_u64()]
+            let rmeta = (res_info >> 32).to_u32()
+            let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+            let sc_c = (rmeta >> 3) & 3
+            let spv_op = match op {
+                .Negate => if sc_c == 2 { OP_F_NEGATE } else { OP_S_NEGATE },
+                .LogicalNot => OP_LOGICAL_NOT,
+                .BitwiseNot => OP_NOT,
+            }
+            let res_id = w.alloc_id()
+            w.emit_cur3(spv_op, res_ty_id, res_id, val_id)
+            res_id
+        }
+        .As { expr, kind, convert } => {
+            let val_id = w.get_expr_id(m, f, expr.index)?
+            let sinfo = w.fn_expr_info[expr.index.to_u64()]
+            let smeta = (sinfo >> 32).to_u32()
+            let skind = smeta & 7
+            let src_sc_c = (smeta >> 3) & 3
+            let src_w_c = (smeta >> 5) & 3
+            let src_w: u8 = match src_w_c { 0 => 1, 1 => 2, 2 => 4, _ => 8 }
+            let dst_w = convert ?? src_w
+            let dst_sc = naga_ir_core.Scalar { kind, width: dst_w }
+            let dst_sc_c = scalar_kind_code(kind)
+            let dst_w_c = scalar_width_code(dst_w)
+
+            let res_ty_id: u32 = if skind == META_VECTOR {
+                let vc = (smeta >> 7) & 3
+                let vid = w.get_vector_type(code_to_vec_size(vc), dst_sc)
+                res_info = pack_expr_info(META_VECTOR | (dst_sc_c << 3) | (dst_w_c << 5) | (vc << 7) | (0xFFFF << 16), vid)
+                vid
+            } else if skind == META_MATRIX {
+                let rc = (smeta >> 7) & 3
+                let cc = (smeta >> 9) & 3
+                let mid = w.get_matrix_type(code_to_vec_size(cc), code_to_vec_size(rc), dst_sc)
+                res_info = pack_expr_info(META_MATRIX | (dst_sc_c << 3) | (dst_w_c << 5) | (rc << 7) | (cc << 9) | (0xFFFF << 16), mid)
+                mid
+            } else {
+                let sid = w.get_scalar_type(dst_sc)
+                res_info = pack_expr_info(META_SCALAR | (dst_sc_c << 3) | (dst_w_c << 5) | (0xFFFF << 16), sid)
+                sid
+            }
+
+            let spv_op = match convert {
+                .None => OP_BITCAST,
+                .Some(dw) => if src_sc_c == 2 {
+                    match kind {
+                        .Sint | .AbstractInt => OP_CONVERT_F_TO_S,
+                        .Uint => OP_CONVERT_F_TO_U,
+                        .Float | .AbstractFloat => if dw == src_w { OP_COPY_OBJECT } else { OP_F_CONVERT },
+                        .Bool => OP_F_ORD_NOT_EQUAL,
+                    }
+                } else if src_sc_c == 0 {
+                    match kind {
+                        .Float | .AbstractFloat => OP_CONVERT_S_TO_F,
+                        .Sint | .AbstractInt => if dw == src_w { OP_COPY_OBJECT } else { OP_S_CONVERT },
+                        .Uint => if dw == src_w { OP_BITCAST } else { OP_S_CONVERT },
+                        .Bool => OP_I_NOT_EQUAL,
+                    }
+                } else if src_sc_c == 1 {
+                    match kind {
+                        .Float | .AbstractFloat => OP_CONVERT_U_TO_F,
+                        .Uint => if dw == src_w { OP_COPY_OBJECT } else { OP_U_CONVERT },
+                        .Sint | .AbstractInt => if dw == src_w { OP_BITCAST } else { OP_U_CONVERT },
+                        .Bool => OP_I_NOT_EQUAL,
+                    }
+                } else {
+                    OP_BITCAST
+                },
+            }
+            if spv_op == OP_COPY_OBJECT {
+                val_id
+            } else if spv_op == OP_F_ORD_NOT_EQUAL || spv_op == OP_I_NOT_EQUAL {
+                let src_ty_id = (sinfo & 0xFFFF_FFFF).to_u32()
+                let zero_id = w.get_const_null(src_ty_id)
+                let res_id = w.alloc_id()
+                w.emit_cur4(spv_op, res_ty_id, res_id, val_id, zero_id)
+                res_id
+            } else {
+                let res_id = w.alloc_id()
+                w.emit_cur3(spv_op, res_ty_id, res_id, val_id)
+                res_id
+            }
+        }
+        .CallResult { .. } => {
+            fail .UnsupportedExpression { detail: "CallResult referenced before Statement.Call" }
+        }
+    }
+
+    w.fn_expr_ids[idx_u64] = id
+    w.fn_expr_info[idx_u64] = res_info
+    id
+}
+
+priv fn SpvEncoder.emit_barrier(mut w: SpvEncoder, flags: u32) {
+    let mem_scope = if (flags & BARRIER_STORAGE) != 0 {
+        SCOPE_DEVICE
+    } else if (flags & BARRIER_SUB_GROUP) != 0 {
+        SCOPE_SUBGROUP
+    } else {
+        SCOPE_WORKGROUP
+    }
+    let sem: u32 = MEM_SEM_ACQUIRE_RELEASE
+    if (flags & BARRIER_STORAGE) != 0 { sem |= MEM_SEM_UNIFORM_MEMORY }
+    if (flags & BARRIER_WORK_GROUP) != 0 { sem |= MEM_SEM_WORKGROUP_MEMORY }
+    if (flags & BARRIER_SUB_GROUP) != 0 { sem |= MEM_SEM_SUBGROUP_MEMORY }
+    if (flags & BARRIER_TEXTURE) != 0 { sem |= MEM_SEM_IMAGE_MEMORY }
+    let exec_scope = if (flags & BARRIER_SUB_GROUP) != 0 { SCOPE_SUBGROUP } else { SCOPE_WORKGROUP }
+    let exec_scope_id = w.get_const_u32(exec_scope)
+    let mem_scope_id = w.get_const_u32(mem_scope)
+    let sem_id = w.get_const_u32(sem)
+    w.emit_cur3(OP_CONTROL_BARRIER, exec_scope_id, mem_scope_id, sem_id)
+}
+
+priv fn SpvEncoder.emit_entry_point_return(mut w: SpvEncoder, value_id: u32) {
+    let nout = w.fn_output_vars.len()
+    let i: u64 = 0
+    while i < nout {
+        let out_var = w.fn_output_vars[i]
+        let store_val_id = if w.fn_result_is_struct {
+            let ext_id = w.alloc_id()
+            w.emit_cur4(OP_COMPOSITE_EXTRACT, out_var.value_ty_id, ext_id, value_id, i.to_u32())
+            ext_id
+        } else {
+            value_id
+        }
+
+        // Optional naga 31.0.1 coordinate space Y-flip & Z-remap on BuiltIn.Position
+        let final_val_id = store_val_id
+        if out_var.is_position && w.opts.adjust_coordinate_space {
+            let f32_ty = w.get_f32_type()
+            let x_id = w.alloc_id()
+            let y_id = w.alloc_id()
+            let z_id = w.alloc_id()
+            let w_id = w.alloc_id()
+            w.emit_cur4(OP_COMPOSITE_EXTRACT, f32_ty, x_id, store_val_id, 0)
+            w.emit_cur4(OP_COMPOSITE_EXTRACT, f32_ty, y_id, store_val_id, 1)
+            w.emit_cur4(OP_COMPOSITE_EXTRACT, f32_ty, z_id, store_val_id, 2)
+            w.emit_cur4(OP_COMPOSITE_EXTRACT, f32_ty, w_id, store_val_id, 3)
+            let neg_y = w.alloc_id()
+            w.emit_cur3(OP_F_NEGATE, f32_ty, neg_y, y_id)
+            let half_id = w.get_const_f32_bits(0x3F00_0000) // 0.5f32
+            let z_plus_w = w.alloc_id()
+            w.emit_cur4(OP_F_ADD, f32_ty, z_plus_w, z_id, w_id)
+            let new_z = w.alloc_id()
+            w.emit_cur4(OP_F_MUL, f32_ty, new_z, z_plus_w, half_id)
+            let new_pos = w.alloc_id()
+            w.emit_cur_word(pack_opcode(7, OP_COMPOSITE_CONSTRUCT))
+            w.emit_cur_word(out_var.value_ty_id)
+            w.emit_cur_word(new_pos)
+            w.emit_cur_word(x_id)
+            w.emit_cur_word(neg_y)
+            w.emit_cur_word(new_z)
+            w.emit_cur_word(w_id)
+            final_val_id = new_pos
+        } else if out_var.is_frag_depth && w.opts.clamp_frag_depth {
+            let zero_f = w.get_const_f32_bits(0x0000_0000)
+            let one_f = w.get_const_f32_bits(0x3F80_0000)
+            final_val_id = w.emit_glsl_ext3(out_var.value_ty_id, GLSL_F_CLAMP, store_val_id, zero_f, one_f)
+        }
+
+        w.emit_cur2(OP_STORE, out_var.var_id, final_val_id)
+        i += 1
+    }
+}
+
+/// Non-recursive batched linear loop operating on disjoint fixed-length slices.
+/// Appends directly into `SpvEncoder.fn_batch[0..256]` (5 raw stores/instruction)
+/// and only flushes to `out_defs` when `bp > 250`!
+@overflow(wrap)
+priv fn emit_range_slices(
+    exprs: [naga_ir_core.Expression],
+    args: [naga_ir_core.FunctionArgument],
+    type_info: [u64],
+    global_vars: [GlobalVarInfo],
+    param_ids: [u32],
+    local_ids: [u32],
+    local_info: [u64],
+    scalar_ids: [u32],
+    const_u32_small: [u32],
+    start: u64,
+    eend: u64,
+    is_unchecked: bool,
+    init_next_id: u32,
+    init_bp: u64,
+    mut expr_ids: [u32],
+    mut expr_info: [u64],
+    mut batch: [u32],
+    mut out_defs: Vec<u32>,
+) -> (u64, u32, u64) {
+    let lim = expr_ids.len()
+    if expr_info.len() < lim || exprs.len() < eend || lim < eend || batch.len() < 256 {
+        return (start, init_next_id, init_bp)
+    }
+    let ei = start
+    let next_id = init_next_id
+    let bp = init_bp
+
+    while ei < eend {
+        if expr_ids[ei] != 0 {
+            ei += 1
+            continue
+        }
+        match exprs[ei] {
+            .Binary { op, left, right } => {
+                let li = left.index.to_u64()
+                let ri = right.index.to_u64()
+                if li < lim && ri < lim {
+                    let lid = expr_ids[li]
+                    let rid = expr_ids[ri]
+                    if lid != 0 && rid != 0 {
+                        let linfo = expr_info[li]
+                        let rinfo = expr_info[ri]
+                        let lmeta = (linfo >> 32).to_u32()
+                        let rmeta = (rinfo >> 32).to_u32()
+                        let lkind = lmeta & 7
+                        let rkind = rmeta & 7
+                        let lsc_c = (lmeta >> 3) & 3
+                        let fast_ok = true
+                        let res_info: u64 = linfo
+                        let op_l = lid
+                        let op_r = rid
+                        let spv_op: u32 = match op {
+                            .Add => {
+                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
+                                if lsc_c == 2 { OP_F_ADD } else { OP_I_ADD }
+                            }
+                            .Subtract => {
+                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
+                                if lsc_c == 2 { OP_F_SUB } else { OP_I_SUB }
+                            }
+                            .Multiply => {
+                                let pair = (lkind << 3) | rkind
+                                match pair {
+                                    18 | 9 => if lsc_c == 2 { OP_F_MUL } else { OP_I_MUL },
+                                    26 => {
+                                        if ((lmeta >> 7) & 3) == ((rmeta >> 7) & 3) {
+                                            res_info = rinfo
+                                            OP_MATRIX_TIMES_VECTOR
+                                        } else { fast_ok = false; 0 }
+                                    }
+                                    27 => {
+                                        if ((lmeta >> 9) & 3) == ((rmeta >> 9) & 3) {
+                                            OP_MATRIX_TIMES_MATRIX
+                                        } else { fast_ok = false; 0 }
+                                    }
+                                    19 => {
+                                        if ((lmeta >> 7) & 3) == ((rmeta >> 9) & 3) {
+                                            OP_VECTOR_TIMES_MATRIX
+                                        } else { fast_ok = false; 0 }
+                                    }
+                                    25 => OP_MATRIX_TIMES_SCALAR,
+                                    11 => { res_info = rinfo; op_l = rid; op_r = lid; OP_MATRIX_TIMES_SCALAR }
+                                    17 => if lsc_c == 2 { OP_VECTOR_TIMES_SCALAR } else { OP_I_MUL },
+                                    10 => {
+                                        res_info = rinfo
+                                        if lsc_c == 2 { op_l = rid; op_r = lid; OP_VECTOR_TIMES_SCALAR } else { OP_I_MUL }
+                                    }
+                                    _ => { fast_ok = false; 0 }
+                                }
+                            }
+                            .Divide => {
+                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
+                                if lsc_c == 2 { OP_F_DIV } else if lsc_c == 0 { OP_S_DIV } else { OP_U_DIV }
+                            }
+                            .And => OP_BITWISE_AND,
+                            .ExclusiveOr => OP_BITWISE_XOR,
+                            .InclusiveOr => OP_BITWISE_OR,
+                            .ShiftLeft => OP_SHIFT_LEFT_LOGICAL,
+                            .ShiftRight => if lsc_c == 0 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL },
+                            .GreaterEqual | .Less | .Equal | .NotEqual | .LessEqual | .Greater => {
+                                let bty = scalar_ids[12]
+                                if lkind == META_SCALAR && bty != 0 {
+                                    res_info = pack_expr_info(META_SCALAR | (3 << 3) | (0xFFFF << 16), bty)
+                                    match op {
+                                        .Equal => if lsc_c == 2 { OP_F_ORD_EQUAL } else if lsc_c == 3 { OP_LOGICAL_EQUAL } else { OP_I_EQUAL },
+                                        .NotEqual => if lsc_c == 2 { OP_F_ORD_NOT_EQUAL } else if lsc_c == 3 { OP_LOGICAL_NOT_EQUAL } else { OP_I_NOT_EQUAL },
+                                        .Less => if lsc_c == 2 { OP_F_ORD_LESS_THAN } else if lsc_c == 0 { OP_S_LESS_THAN } else { OP_U_LESS_THAN },
+                                        .LessEqual => if lsc_c == 2 { OP_F_ORD_LESS_THAN_EQUAL } else if lsc_c == 0 { OP_S_LESS_THAN_EQUAL } else { OP_U_LESS_THAN_EQUAL },
+                                        .Greater => if lsc_c == 2 { OP_F_ORD_GREATER_THAN } else if lsc_c == 0 { OP_S_GREATER_THAN } else { OP_U_GREATER_THAN },
+                                        _ => if lsc_c == 2 { OP_F_ORD_GREATER_THAN_EQUAL } else if lsc_c == 0 { OP_S_GREATER_THAN_EQUAL } else { OP_U_GREATER_THAN_EQUAL },
+                                    }
+                                } else {
+                                    fast_ok = false
+                                    0
+                                }
+                            }
+                            _ => { fast_ok = false; 0 }
+                        }
+                        if fast_ok {
+                            if bp > 250 {
+                                let used = out_defs.len()
+                                out_defs.items.reserve(bp)
+                                out_defs.items.copy_from_slice(used, batch[0..bp], 0, bp)
+                                bp = 0
+                            }
+                            next_id += 1
+                            batch[bp] = pack_opcode(5, spv_op)
+                            batch[bp + 1] = (res_info & 0xFFFF_FFFF).to_u32()
+                            batch[bp + 2] = next_id
+                            batch[bp + 3] = op_l
+                            batch[bp + 4] = op_r
+                            bp += 5
+                            expr_ids[ei] = next_id
+                            expr_info[ei] = res_info
+                            ei += 1
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            .FunctionArgument { index } => {
+                let ai = index.to_u64()
+                if ai < param_ids.len() {
+                    expr_ids[ei] = param_ids[ai]
+                    expr_info[ei] = type_info[args[ai].ty.index.to_u64()]
+                    ei += 1
+                    continue
+                }
+                break
+            }
+            .Load { pointer } => {
+                let pi = pointer.index.to_u64()
+                if is_unchecked && pi < lim {
+                    let ptr_id = expr_ids[pi]
+                    if ptr_id != 0 {
+                        let pmeta = (expr_info[pi] >> 32).to_u32()
+                        if (pmeta & 7) == META_PTR && (pmeta & META_PTR_ATOMIC) == 0 {
+                            let res_info = type_info[(pmeta >> 16).to_u64()]
+                            if bp > 251 {
+                                let used = out_defs.len()
+                                out_defs.items.reserve(bp)
+                                out_defs.items.copy_from_slice(used, batch[0..bp], 0, bp)
+                                bp = 0
+                            }
+                            next_id += 1
+                            batch[bp] = pack_opcode(4, OP_LOAD)
+                            batch[bp + 1] = (res_info & 0xFFFF_FFFF).to_u32()
+                            batch[bp + 2] = next_id
+                            batch[bp + 3] = ptr_id
+                            bp += 4
+                            expr_ids[ei] = next_id
+                            expr_info[ei] = res_info
+                            ei += 1
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            .AccessIndex { base, index } => {
+                let bi = base.index.to_u64()
+                if bi < lim {
+                    let base_id = expr_ids[bi]
+                    if base_id != 0 {
+                        let bmeta = (expr_info[bi] >> 32).to_u32()
+                        if (bmeta & 7) == META_VECTOR {
+                            let sc_c = (bmeta >> 3) & 3
+                            let w_c = (bmeta >> 5) & 3
+                            let sc_id = scalar_ids[((sc_c << 2) | w_c).to_u64()]
+                            if sc_id != 0 {
+                                if bp > 250 {
+                                    let used = out_defs.len()
+                                    out_defs.items.reserve(bp)
+                                    out_defs.items.copy_from_slice(used, batch[0..bp], 0, bp)
+                                    bp = 0
+                                }
+                                next_id += 1
+                                batch[bp] = pack_opcode(5, OP_COMPOSITE_EXTRACT)
+                                batch[bp + 1] = sc_id
+                                batch[bp + 2] = next_id
+                                batch[bp + 3] = base_id
+                                batch[bp + 4] = index
+                                bp += 5
+                                expr_ids[ei] = next_id
+                                expr_info[ei] = pack_expr_info(META_SCALAR | (sc_c << 3) | (w_c << 5) | (0xFFFF << 16), sc_id)
+                                ei += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                break
+            }
+            .GlobalVariable { handle } => {
+                let gi = handle.index.to_u64()
+                if gi < global_vars.len() {
+                    let ginfo = global_vars[gi]
+                    if !ginfo.is_wrapped {
+                        expr_ids[ei] = ginfo.var_id
+                        expr_info[ei] = ginfo.expr_info
+                        ei += 1
+                        continue
+                    }
+                }
+                break
+            }
+            .LocalVariable { handle } => {
+                let li = handle.index.to_u64()
+                if li < local_ids.len() {
+                    expr_ids[ei] = local_ids[li]
+                    expr_info[ei] = local_info[li]
+                    ei += 1
+                    continue
+                }
+                break
+            }
+            .Literal { value } => match value {
+                .U32 { v } => {
+                    if v < 16 {
+                        let cid = const_u32_small[v.to_u64()]
+                        if cid != 0 {
+                            expr_ids[ei] = cid
+                            expr_info[ei] = pack_expr_info(META_SCALAR | (1 << 3) | (2 << 5) | (0xFFFF << 16), scalar_ids[6])
+                            ei += 1
+                            continue
+                        }
+                    }
+                    break
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    (ei, next_id, bp)
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_range_fast(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    start: u32,
+    end: u32,
+) fails { WriteError } {
+    let nexprs = f.expressions.len()
+    let ei = start.to_u64()
+    let eend = end.to_u64()
+    if eend > nexprs {
+        fail .InvalidHandle { kind: "Expression", index: end }
+    }
+    let is_unchecked = w.opts.bounds_check_policy is .Unchecked
+
+    while ei < eend {
+        if eend - ei >= 5 {
+            let (next_ei, new_next_id, new_bp) = emit_range_slices(
+                f.expressions.view_of(),
+                f.arguments.view_of(),
+                w.type_info.view_of(),
+                w.global_vars.view_of(),
+                w.fn_param_ids.view_of(),
+                w.fn_local_ids.view_of(),
+                w.fn_local_info.view_of(),
+                w.scalar_ids[0..32],
+                w.const_u32_small[0..16],
+                ei,
+                eend,
+                is_unchecked,
+                w.next_id,
+                w.fn_bp,
+                mut w.fn_expr_ids.items.slice_mut(0, nexprs),
+                mut w.fn_expr_info.items.slice_mut(0, nexprs),
+                mut w.fn_batch[0..256],
+                mut w.function_definitions,
+            )
+            w.next_id = new_next_id
+            w.fn_bp = new_bp
+            ei = next_ei
+        }
+        if ei < eend {
+            let _ = w.emit_expression(m, f, ei.to_u32())?
+            ei += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_statements(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    stmts: [naga_ir_core.Statement],
+    loop_targets: LoopTargets,
+) -> bool fails { WriteError } {
+    for stmt in stmts {
+        match stmt {
+            .Emit { start, end } => {
+                w.emit_range_fast(m, f, start, end)?
+            }
+            .Block { body } => {
+                if w.emit_statements(m, f, body.view_of(), loop_targets)? {
+                    return true
+                }
+            }
+            .If { condition, accept, reject } => {
+                if !accept.is_empty() || !reject.is_empty() {
+                    let cond_id = w.emit_expression(m, f, condition.index)?
+                    let merge_id = w.alloc_id()
+                    let accept_id: u32 = if accept.is_empty() { merge_id } else { w.alloc_id() }
+                    let reject_id: u32 = if reject.is_empty() { merge_id } else { w.alloc_id() }
+
+                    w.emit_cur2(OP_SELECTION_MERGE, merge_id, SEL_CTRL_NONE)
+                    w.emit_cur3(OP_BRANCH_CONDITIONAL, cond_id, accept_id, reject_id)
+
+                    if !accept.is_empty() {
+                        w.start_block(accept_id)
+                        let aterm = w.emit_statements(m, f, accept.view_of(), loop_targets)?
+                        if !aterm {
+                            w.emit_cur1(OP_BRANCH, merge_id)
+                        }
+                    }
+                    if !reject.is_empty() {
+                        w.start_block(reject_id)
+                        let rterm = w.emit_statements(m, f, reject.view_of(), loop_targets)?
+                        if !rterm {
+                            w.emit_cur1(OP_BRANCH, merge_id)
+                        }
+                    }
+                    w.start_block(merge_id)
+                }
+            }
+            .Loop { body, continuing, break_if } => {
+                // Optional force_loop_bounding counter (naga 31.0.1 parity)
+                let bound_var_id: u32 = 0
+                if w.opts.force_loop_bounding {
+                    let u32_ty = w.get_u32_type()
+                    let ptr_ty = w.get_pointer_type(STORAGE_CLASS_FUNCTION, u32_ty)
+                    bound_var_id = w.alloc_id()
+                    emit3(mut w.fn_local_vars, OP_VARIABLE, ptr_ty, bound_var_id, STORAGE_CLASS_FUNCTION)
+                    let max_iters = w.get_const_u32(0xFFFF_FFFF)
+                    w.emit_cur2(OP_STORE, bound_var_id, max_iters)
+                }
+
+                let header_id = w.alloc_id()
+                w.emit_cur1(OP_BRANCH, header_id)
+
+                let merge_id = w.alloc_id()
+                let body_id = w.alloc_id()
+                let cont_id = w.alloc_id()
+
+                w.start_block(header_id)
+                if w.opts.force_loop_bounding {
+                    let u32_ty = w.get_u32_type()
+                    let bool_ty = w.get_bool_type()
+                    let cur_cnt = w.alloc_id()
+                    w.emit_cur3(OP_LOAD, u32_ty, cur_cnt, bound_var_id)
+                    let zero_c = w.get_const_u32(0)
+                    let one_c = w.get_const_u32(1)
+                    let is_zero = w.alloc_id()
+                    w.emit_cur4(OP_I_EQUAL, bool_ty, is_zero, cur_cnt, zero_c)
+                    let dec_cnt = w.alloc_id()
+                    w.emit_cur4(OP_I_SUB, u32_ty, dec_cnt, cur_cnt, one_c)
+                    w.emit_cur2(OP_STORE, bound_var_id, dec_cnt)
+                    w.emit_cur3(OP_LOOP_MERGE, merge_id, cont_id, LOOP_CTRL_NONE)
+                    w.emit_cur3(OP_BRANCH_CONDITIONAL, is_zero, merge_id, body_id)
+                } else {
+                    w.emit_cur3(OP_LOOP_MERGE, merge_id, cont_id, LOOP_CTRL_NONE)
+                    w.emit_cur1(OP_BRANCH, body_id)
+                }
+
+                w.start_block(body_id)
+                let inner_targets = LoopTargets { break_id: merge_id, continuing_id: cont_id }
+                let bterm = w.emit_statements(m, f, body.view_of(), inner_targets)?
+                if !bterm {
+                    w.emit_cur1(OP_BRANCH, cont_id)
+                }
+
+                w.start_block(cont_id)
+                let cont_targets = LoopTargets { break_id: merge_id, continuing_id: 0 }
+                let cterm = w.emit_statements(m, f, continuing.view_of(), cont_targets)?
+                if !cterm {
+                    match break_if {
+                        .Some(cond_h) => {
+                            let cond_id = w.emit_expression(m, f, cond_h.index)?
+                            w.emit_cur3(OP_BRANCH_CONDITIONAL, cond_id, merge_id, header_id)
+                        }
+                        .None => w.emit_cur1(OP_BRANCH, header_id),
+                    }
+                }
+
+                w.start_block(merge_id)
+            }
+            .Break => {
+                if loop_targets.break_id == 0 {
+                    fail .InvalidControlFlow { detail: "Break outside loop" }
+                }
+                w.emit_cur1(OP_BRANCH, loop_targets.break_id)
+                return true
+            }
+            .Continue => {
+                if loop_targets.continuing_id == 0 {
+                    fail .InvalidControlFlow { detail: "Continue outside loop body" }
+                }
+                w.emit_cur1(OP_BRANCH, loop_targets.continuing_id)
+                return true
+            }
+            .Return { value } => {
+                match value {
+                    .Some(vh) => {
+                        let val_id = w.emit_expression(m, f, vh.index)?
+                        if w.fn_is_entry_point {
+                            w.emit_entry_point_return(val_id)
+                            w.emit_cur0(OP_RETURN)
+                        } else {
+                            w.emit_cur1(OP_RETURN_VALUE, val_id)
+                        }
+                    }
+                    .None => w.emit_cur0(OP_RETURN),
+                }
+                return true
+            }
+            .Kill => {
+                w.emit_cur0(OP_KILL)
+                return true
+            }
+            .Barrier { flags } => w.emit_barrier(flags)
+            .Store { pointer, value } => {
+                let val_id = w.get_expr_id(m, f, value.index)?
+                let ptr_id = w.get_expr_id(m, f, pointer.index)?
+                let pinfo = w.fn_expr_info[pointer.index.to_u64()]
+                let pmeta = (pinfo >> 32).to_u32()
+
+                // ReadZeroSkipWrite bounds-checked store guard
+                if w.opts.bounds_check_policy is .ReadZeroSkipWrite {
+                    if f.expressions[pointer.index.to_u64()] is .Access { base: abase, index: aidx } {
+                        let base_id = w.get_expr_id(m, f, abase.index)?
+                        let idx_id = w.get_expr_id(m, f, aidx.index)?
+                        let abase_meta = (w.fn_expr_info[abase.index.to_u64()] >> 32).to_u32()
+                        if meta_fixed_bound(m, abase_meta) is .Some(bound_len) {
+                            let bound_const = w.get_const_u32(bound_len)
+                            let bool_ty = w.get_bool_type()
+                            let in_bounds = w.alloc_id()
+                            w.emit_cur4(OP_U_LESS_THAN, bool_ty, in_bounds, idx_id, bound_const)
+                            let store_lbl = w.alloc_id()
+                            let merge_lbl = w.alloc_id()
+                            w.emit_cur2(OP_SELECTION_MERGE, merge_lbl, SEL_CTRL_NONE)
+                            w.emit_cur3(OP_BRANCH_CONDITIONAL, in_bounds, store_lbl, merge_lbl)
+                            w.start_block(store_lbl)
+                            let ptr_ty_id = (pinfo & 0xFFFF_FFFF).to_u32()
+                            let ac_id = w.alloc_id()
+                            w.emit_cur4(OP_ACCESS_CHAIN, ptr_ty_id, ac_id, base_id, idx_id)
+                            w.emit_cur2(OP_STORE, ac_id, val_id)
+                            w.emit_cur1(OP_BRANCH, merge_lbl)
+                            w.start_block(merge_lbl)
+                            continue
+                        }
+                    }
+                }
+
+                if (pmeta & META_PTR_ATOMIC) != 0 {
+                    let scode = (pmeta >> 12) & 7
+                    let scope = if scode == 2 { SCOPE_WORKGROUP } else { SCOPE_DEVICE }
+                    let scope_id = w.get_const_u32(scope)
+                    let sem_id = w.get_const_u32(MEM_SEM_RELAXED)
+                    w.emit_cur4(OP_ATOMIC_STORE, ptr_id, scope_id, sem_id, val_id)
+                } else {
+                    w.emit_cur2(OP_STORE, ptr_id, val_id)
+                }
+            }
+            .Call { function, arguments, result } => {
+                if function.index.to_u64() >= w.function_ids.len() {
+                    fail .InvalidHandle { kind: "Function", index: function.index }
+                }
+                let callee_id = w.function_ids[function.index.to_u64()]
+                let base_sc = w.fn_scratch_ids.len()
+                for ah in arguments {
+                    let aid = w.get_expr_id(m, f, ah.index)?
+                    w.fn_scratch_ids.push(aid)
+                }
+                let ret_info: u64 = match m.functions[function.index.to_u64()].result {
+                    .Some(res) => w.type_info[res.ty.index.to_u64()],
+                    .None => pack_expr_info(META_VOID, w.void_ty_id),
+                }
+                let ret_ty_id = (ret_info & 0xFFFF_FFFF).to_u32()
+                let call_res_id = w.alloc_id()
+                let nargs = (w.fn_scratch_ids.len() - base_sc).to_u32()
+                w.emit_cur_word(pack_opcode(4 + nargs, OP_FUNCTION_CALL))
+                w.emit_cur_word(ret_ty_id)
+                w.emit_cur_word(call_res_id)
+                w.emit_cur_word(callee_id)
+                let k = base_sc
+                while k < w.fn_scratch_ids.len() {
+                    w.emit_cur_word(w.fn_scratch_ids[k])
+                    k += 1
+                }
+                w.fn_scratch_ids.truncate(base_sc)
+                if result is .Some(rh) {
+                    if rh.index.to_u64() >= f.expressions.len() {
+                        fail .InvalidHandle { kind: "Expression", index: rh.index }
+                    }
+                    w.fn_expr_ids[rh.index.to_u64()] = call_res_id
+                    w.fn_expr_info[rh.index.to_u64()] = ret_info
+                }
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Function & Entry Point Emission
+// ============================================================================
+
+priv fn SpvEncoder.emit_workgroup_zero_init(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    local_inv_idx_id: Option<u32>,
+) fails { WriteError } {
+    let has_wg = for gv in m.global_variables {
+        if gv.space is .WorkGroup { break true }
+    } else {
+        false
+    }
+    if !has_wg { return }
+
+    let lii_id = match local_inv_idx_id {
+        .Some(id) => id,
+        .None => {
+            let u32_ty = w.get_u32_type()
+            let ptr_ty = w.get_pointer_type(STORAGE_CLASS_INPUT, u32_ty)
+            let var_id = w.alloc_id()
+            w.declarations.emit3(OP_VARIABLE, ptr_ty, var_id, STORAGE_CLASS_INPUT)
+            w.decorate1(var_id, DEC_BUILT_IN, BUILTIN_LOCAL_INVOCATION_INDEX)
+            w.fn_iface_ids.push(var_id)
+            let lid = w.alloc_id()
+            w.emit_cur3(OP_LOAD, u32_ty, lid, var_id)
+            lid
+        }
+    }
+
+    let zero_u = w.get_const_u32(0)
+    let bool_ty = w.get_bool_type()
+    let is_zero = w.alloc_id()
+    w.emit_cur4(OP_I_EQUAL, bool_ty, is_zero, lii_id, zero_u)
+    let init_lbl = w.alloc_id()
+    let merge_lbl = w.alloc_id()
+    w.emit_cur2(OP_SELECTION_MERGE, merge_lbl, SEL_CTRL_NONE)
+    w.emit_cur3(OP_BRANCH_CONDITIONAL, is_zero, init_lbl, merge_lbl)
+
+    w.start_block(init_lbl)
+    let gi: u64 = 0
+    while gi < m.global_variables.len() {
+        if m.global_variables[gi].space is .WorkGroup {
+            let var_id = w.global_vars[gi].var_id
+            let ty_id = w.get_module_type_id(m, m.global_variables[gi].ty.index)?
+            let null_id = w.get_const_null(ty_id)
+            w.emit_cur2(OP_STORE, var_id, null_id)
+        }
+        gi += 1
+    }
+    w.emit_cur1(OP_BRANCH, merge_lbl)
+
+    w.start_block(merge_lbl)
+    w.emit_barrier(BARRIER_WORK_GROUP)
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.emit_local_var_decls(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+) fails { WriteError } {
+    for lv in f.local_variables {
+        let lv_ty_id = w.get_module_type_id(m, lv.ty.index)?
+        let lv_ptr_ty_id = w.get_pointer_type(STORAGE_CLASS_FUNCTION, lv_ty_id)
+        let lv_id = w.alloc_id()
+        let is_at = m.types[lv.ty.index.to_u64()].inner is .Atomic { .. }
+        w.fn_local_ids.push(lv_id)
+        w.fn_local_info.push(pack_expr_info(pack_ptr_meta(lv.ty.index, 0, is_at), lv_ptr_ty_id))
+        if lv.name is .Some(lname) {
+            w.emit_name(lv_id, lname)
+        }
+        w.emit_cur3(OP_VARIABLE, lv_ptr_ty_id, lv_id, STORAGE_CLASS_FUNCTION)
+    }
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.finish_function_direct(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    ret_ty_id: u32,
+    spill_insert_pos: u64,
+) fails { WriteError } {
+    let li: u64 = 0
+    for lv in f.local_variables {
+        if lv.init is .Some(init_h) {
+            let init_id = w.get_expr_id(m, f, init_h.index)?
+            w.emit_cur2(OP_STORE, w.fn_local_ids[li], init_id)
+        }
+        li += 1
+    }
+
+    let term = w.emit_statements(m, f, f.body.view_of(), LoopTargets { break_id: 0, continuing_id: 0 })?
+    if !term {
+        if ret_ty_id == w.void_ty_id {
+            w.emit_cur0(OP_RETURN)
+        } else {
+            w.emit_cur0(OP_UNREACHABLE)
+        }
+    }
+
+    // Rare spill / force_loop_bounding splice: flush batch first, then splice at spill_insert_pos
+    if !w.fn_local_vars.is_empty() {
+        w.flush_fn_batch()
+        let cur_len = w.function_definitions.len()
+        w.fn_splice_tmp.clear()
+        let k = spill_insert_pos
+        while k < cur_len {
+            w.fn_splice_tmp.push(w.function_definitions[k])
+            k += 1
+        }
+        w.function_definitions.truncate(spill_insert_pos)
+        w.function_definitions.append_copy(w.fn_local_vars)
+        w.function_definitions.append_copy(w.fn_splice_tmp)
+    }
+    w.emit_cur0(OP_FUNCTION_END)
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.reset_fn_scratch(mut w: SpvEncoder, nexprs: u64, is_entry: bool) {
+    w.fn_local_vars.clear()
+    if w.fn_expr_ids.len() < nexprs {
+        while w.fn_expr_ids.len() < nexprs {
+            w.fn_expr_ids.push(0)
+            w.fn_expr_info.push(0)
+        }
+    }
+    let ei: u64 = 0
+    while ei < nexprs {
+        w.fn_expr_ids[ei] = 0
+        ei += 1
+    }
+    w.fn_param_ids.clear()
+    w.fn_param_tys.clear()
+    w.fn_local_ids.clear()
+    w.fn_local_info.clear()
+    w.fn_output_vars.clear()
+    w.fn_iface_ids.clear()
+    w.fn_is_entry_point = is_entry
+    w.fn_result_is_struct = false
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.write_helper_function(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    f: naga_ir_core.Function,
+    fn_id: u32,
+) fails { WriteError } {
+    if f.name is .Some(fname) {
+        w.emit_name(fn_id, fname)
+    }
+    let ret_ty_id = match f.result {
+        .Some(res) => w.get_module_type_id(m, res.ty.index)?,
+        .None => w.void_ty_id,
+    }
+    w.reset_fn_scratch(f.expressions.len(), false)
+    for arg in f.arguments {
+        let pty = w.get_module_type_id(m, arg.ty.index)?
+        let pid = w.alloc_id()
+        if arg.name is .Some(aname) {
+            w.emit_name(pid, aname)
+        }
+        w.fn_param_tys.push(pty)
+        w.fn_param_ids.push(pid)
+    }
+    let fn_ty_id = w.get_function_type_from_fn_params(ret_ty_id)
+    let entry_label = w.alloc_id()
+
+    // Emit directly into fn_batch (ZERO intermediate buffer copies for small/medium shaders!)
+    w.emit_cur4(OP_FUNCTION, ret_ty_id, fn_id, FN_CTRL_NONE, fn_ty_id)
+    let pi: u64 = 0
+    while pi < w.fn_param_tys.len() {
+        w.emit_cur2(OP_FUNCTION_PARAMETER, w.fn_param_tys[pi], w.fn_param_ids[pi])
+        pi += 1
+    }
+    w.emit_cur1(OP_LABEL, entry_label)
+    w.emit_local_var_decls(m, f)?
+    let spill_pos = w.function_definitions.len() + w.fn_bp
+    w.finish_function_direct(m, f, ret_ty_id, spill_pos)?
+}
+
+@overflow(wrap)
+priv fn SpvEncoder.write_entry_point(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    ep: naga_ir_core.EntryPoint,
+) fails { WriteError } {
+    let fn_id = w.alloc_id()
+    w.emit_name(fn_id, ep.name)
+    let fn_ty_id = w.get_function_type(w.void_ty_id, [])
+
+    w.reset_fn_scratch(ep.function.expressions.len(), true)
+    let entry_label = w.alloc_id()
+
+    // Emit function header + entry OpLabel + local OpVariables directly into fn_batch!
+    w.emit_cur4(OP_FUNCTION, w.void_ty_id, fn_id, FN_CTRL_NONE, fn_ty_id)
+    w.emit_cur1(OP_LABEL, entry_label)
+    w.emit_local_var_decls(m, ep.function)?
+    let spill_pos = w.function_definitions.len() + w.fn_bp
+
+    let local_inv_idx_id: Option<u32> = .None
+    for arg in ep.function.arguments {
+        if arg.ty.index.to_u64() >= m.types.len() {
+            fail .InvalidHandle { kind: "Type", index: arg.ty.index }
+        }
+        match arg.binding {
+            .Some(b) => {
+                let val_ty_id = w.get_module_type_id(m, arg.ty.index)?
+                let ptr_ty_id = w.get_pointer_type(STORAGE_CLASS_INPUT, val_ty_id)
+                let var_id = w.alloc_id()
+                w.declarations.emit3(OP_VARIABLE, ptr_ty_id, var_id, STORAGE_CLASS_INPUT)
+                if arg.name is .Some(aname) {
+                    w.emit_name(var_id, aname)
+                }
+                w.emit_binding_decorations(var_id, arg.ty.index, m, b, ep.stage, true)
+                w.fn_iface_ids.push(var_id)
+                let load_id = w.alloc_id()
+                w.emit_cur3(OP_LOAD, val_ty_id, load_id, var_id)
+                if b is .BuiltIn { builtin: .LocalInvocationIndex } {
+                    local_inv_idx_id = .Some(load_id)
+                }
+                w.fn_param_ids.push(load_id)
+            }
+            .None => match m.types[arg.ty.index.to_u64()].inner {
+                .Struct { members, .. } => {
+                    let struct_ty_id = w.get_module_type_id(m, arg.ty.index)?
+                    let base_sc = w.fn_scratch_ids.len()
+                    for mem in members {
+                        let mty_id = w.get_module_type_id(m, mem.ty.index)?
+                        let mptr_id = w.get_pointer_type(STORAGE_CLASS_INPUT, mty_id)
+                        let mvar_id = w.alloc_id()
+                        w.declarations.emit3(OP_VARIABLE, mptr_id, mvar_id, STORAGE_CLASS_INPUT)
+                        if mem.name is .Some(mname) {
+                            w.emit_name(mvar_id, mname)
+                        }
+                        if mem.binding is .Some(mb) {
+                            w.emit_binding_decorations(mvar_id, mem.ty.index, m, mb, ep.stage, true)
+                        }
+                        w.fn_iface_ids.push(mvar_id)
+                        let mload_id = w.alloc_id()
+                        w.emit_cur3(OP_LOAD, mty_id, mload_id, mvar_id)
+                        w.fn_scratch_ids.push(mload_id)
+                    }
+                    let comp_id = w.alloc_id()
+                    let nm = (w.fn_scratch_ids.len() - base_sc).to_u32()
+                    w.emit_cur_word(pack_opcode(3 + nm, OP_COMPOSITE_CONSTRUCT))
+                    w.emit_cur_word(struct_ty_id)
+                    w.emit_cur_word(comp_id)
+                    let k = base_sc
+                    while k < w.fn_scratch_ids.len() {
+                        w.emit_cur_word(w.fn_scratch_ids[k])
+                        k += 1
+                    }
+                    w.fn_scratch_ids.truncate(base_sc)
+                    w.fn_param_ids.push(comp_id)
+                }
+                _ => {
+                    let val_ty_id = w.get_module_type_id(m, arg.ty.index)?
+                    w.fn_param_ids.push(w.get_const_null(val_ty_id))
+                }
+            },
+        }
+    }
+
+    let writes_frag_depth = false
+    if ep.function.result is .Some(res) {
+        if res.ty.index.to_u64() >= m.types.len() {
+            fail .InvalidHandle { kind: "Type", index: res.ty.index }
+        }
+        match res.binding {
+            .Some(b) => {
+                let val_ty_id = w.get_module_type_id(m, res.ty.index)?
+                let ptr_ty_id = w.get_pointer_type(STORAGE_CLASS_OUTPUT, val_ty_id)
+                let var_id = w.alloc_id()
+                w.declarations.emit3(OP_VARIABLE, ptr_ty_id, var_id, STORAGE_CLASS_OUTPUT)
+                w.emit_binding_decorations(var_id, res.ty.index, m, b, ep.stage, false)
+                w.fn_iface_ids.push(var_id)
+                let is_fd = b is .BuiltIn { builtin: .FragDepth }
+                let is_pos = b is .BuiltIn { builtin: .Position }
+                if is_fd { writes_frag_depth = true }
+                w.fn_output_vars.push(OutputVarInfo { var_id, value_ty_id: val_ty_id, is_frag_depth: is_fd, is_position: is_pos })
+            }
+            .None => {
+                if m.types[res.ty.index.to_u64()].inner is .Struct { members, .. } {
+                    w.fn_result_is_struct = true
+                    for mem in members {
+                        let mty_id = w.get_module_type_id(m, mem.ty.index)?
+                        let mptr_id = w.get_pointer_type(STORAGE_CLASS_OUTPUT, mty_id)
+                        let mvar_id = w.alloc_id()
+                        w.declarations.emit3(OP_VARIABLE, mptr_id, mvar_id, STORAGE_CLASS_OUTPUT)
+                        if mem.name is .Some(mname) {
+                            w.emit_name(mvar_id, mname)
+                        }
+                        let is_fd = false
+                        let is_pos = false
+                        if mem.binding is .Some(mb) {
+                            w.emit_binding_decorations(mvar_id, mem.ty.index, m, mb, ep.stage, false)
+                            if mb is .BuiltIn { builtin: .FragDepth } {
+                                is_fd = true
+                                writes_frag_depth = true
+                            }
+                            if mb is .BuiltIn { builtin: .Position } { is_pos = true }
+                        }
+                        w.fn_iface_ids.push(mvar_id)
+                        w.fn_output_vars.push(OutputVarInfo { var_id: mvar_id, value_ty_id: mty_id, is_frag_depth: is_fd, is_position: is_pos })
+                    }
+                }
+            }
+        }
+    }
+
+    if ep.stage is .Compute && w.opts.zero_initialize_workgroup_memory {
+        w.emit_workgroup_zero_init(m, local_inv_idx_id)?
+    }
+
+    w.finish_function_direct(m, ep.function, w.void_ty_id, spill_pos)?
+
+    if w.opts.lang_version_major > 1 || w.opts.lang_version_minor >= 4 {
+        for ginfo in w.global_vars {
+            w.fn_iface_ids.push(ginfo.var_id)
+        }
+    }
+
+    let exec_model = match ep.stage {
+        .Vertex => EXEC_MODEL_VERTEX,
+        .Fragment => {
+            emit2(mut w.execution_modes, OP_EXECUTION_MODE, fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+            if writes_frag_depth {
+                emit2(mut w.execution_modes, OP_EXECUTION_MODE, fn_id, EXEC_MODE_DEPTH_REPLACING)
+            }
+            EXEC_MODEL_FRAGMENT
+        }
+        .Compute => {
+            let wx = if ep.workgroup_size_x == 0 { 1 } else { ep.workgroup_size_x }
+            let wy = if ep.workgroup_size_y == 0 { 1 } else { ep.workgroup_size_y }
+            let wz = if ep.workgroup_size_z == 0 { 1 } else { ep.workgroup_size_z }
+            emit5(mut w.execution_modes, OP_EXECUTION_MODE, fn_id, EXEC_MODE_LOCAL_SIZE, wx, wy, wz)
+            EXEC_MODEL_GL_COMPUTE
+        }
+    }
+
+    let ep_wc: u32 = 3 + string_word_len(ep.name).to_u32() + w.fn_iface_ids.len().to_u32()
+    w.entry_points.push(pack_opcode(ep_wc, OP_ENTRY_POINT))
+    w.entry_points.push(exec_model)
+    w.entry_points.push(fn_id)
+    push_string_words(mut w.entry_points, ep.name)
+    w.entry_points.append_copy(w.fn_iface_ids)
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Encode `m` into an existing reusable output buffer `out` (zero steady-state heap allocations!).
+@overflow(wrap)
+pub fn SpvEncoder.encode_into(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    mut out: Vec<u32>,
+) fails { WriteError } {
+    if w.opts.lang_version_major != 1 || w.opts.lang_version_minor > 6 {
+        fail .UnsupportedVersion { major: w.opts.lang_version_major, minor: w.opts.lang_version_minor }
+    }
+
+    w.reset()
+    out.clear()
+
+    let nty = m.types.len()
+    if w.type_info.len() < nty {
+        w.type_info.reserve(nty - w.type_info.len())
+        while w.type_info.len() < nty { w.type_info.push(0) }
+    }
+    let zti: u64 = 0
+    while zti < nty { w.type_info[zti] = 0; zti += 1 }
+    if nty > 64 {
+        w.block_decorated_flags.clear()
+        w.non_buffer_struct_flags.clear()
+        for _ in 0..nty {
+            w.block_decorated_flags.push(0)
+            w.non_buffer_struct_flags.push(0)
+        }
+    }
+    mark_non_buffer_uses(mut w, m)
+
+    let spv_ver = make_version(w.opts.lang_version_major, w.opts.lang_version_minor)
+    if spv_ver < VERSION_1_3 {
+        for gv in m.global_variables {
+            if gv.space is .Storage { .. } {
+                if !w.ext_storage_buf_emitted {
+                    w.ext_storage_buf_emitted = true
+                    w.emit_extension("SPV_KHR_storage_buffer_storage_class")
+                }
+                break
+            }
+        }
+    }
+    if w.opts.use_vulkan_memory_model {
+        w.require_cap(CAP_VULKAN_MEMORY_MODEL)
+        if spv_ver < VERSION_1_5 {
+            w.emit_extension("SPV_KHR_vulkan_memory_model")
+        }
+    }
+
+    // Section 11 base: OpTypeVoid
+    w.declarations.emit1(OP_TYPE_VOID, w.void_ty_id)
+
+    let ti: u32 = 0
+    while ti.to_u64() < nty {
+        let _ = w.get_module_type_id(m, ti)?
+        ti += 1
+    }
+
+    for gv in m.global_variables {
+        let ginfo = w.write_global_variable(m, gv)?
+        w.global_vars.push(ginfo)
+    }
+
+    for _ in 0..m.functions.len() {
+        w.function_ids.push(w.alloc_id())
+    }
+
+    let fi: u64 = 0
+    while fi < m.functions.len() {
+        w.write_helper_function(m, m.functions[fi], w.function_ids[fi])?
+        fi += 1
+    }
+
+    for ep in m.entry_points {
+        w.write_entry_point(m, ep)?
+    }
+
+    if m.entry_points.is_empty() {
+        w.require_cap(CAP_LINKAGE)
+    }
+
+    // Count capabilities + reserve final output buffer ONCE
+    let cap_words: u64 = w.cap_extra.len() * 2
+    let cm_cnt = w.cap_mask
+    while cm_cnt != 0 {
+        if (cm_cnt & 1) != 0 { cap_words += 2 }
+        cm_cnt >>= 1
+    }
+    let total_words: u64 = 5
+        + cap_words
+        + w.extensions.len()
+        + 6 // OpExtInstImport "GLSL.std.450"
+        + 3 // OpMemoryModel
+        + w.entry_points.len()
+        + w.execution_modes.len()
+        + w.debugs.total_len()
+        + w.annotations.total_len()
+        + w.declarations.total_len()
+        + w.function_definitions.len()
+        + w.fn_bp
+
+    out.reserve(total_words)
+    let hdr5: [u32; 5] = [MAGIC_NUMBER, spv_ver, GENERATOR_NAGA, w.next_id + 1, 0]
+    out.items.copy_from_slice(0, hdr5[0..5], 0, 5)
+
+    // Section 1: Capabilities emitted directly into `out`
+    let cm = w.cap_mask
+    let bit: u32 = 0
+    while cm != 0 {
+        if (cm & 1) != 0 {
+            let u = out.len()
+            let cw2: [u32; 2] = [pack_opcode(2, OP_CAPABILITY), bit]
+            out.items.copy_from_slice(u, cw2[0..2], 0, 2)
+        }
+        cm >>= 1
+        bit += 1
+    }
+    if !w.cap_extra.is_empty() {
+        w.cap_extra.sort()
+        for c in w.cap_extra {
+            let u = out.len()
+            let cw2: [u32; 2] = [pack_opcode(2, OP_CAPABILITY), c]
+            out.items.copy_from_slice(u, cw2[0..2], 0, 2)
+        }
+    }
+
+    // Section 2..4: Extensions, ExtInstImport "GLSL.std.450", MemoryModel directly into `out`
+    if !w.extensions.is_empty() { out.append_copy(w.extensions) }
+    let mem_model = if w.opts.use_vulkan_memory_model { MEM_MODEL_VULKAN } else { MEM_MODEL_GLSL450 }
+    let u9 = out.len()
+    let fixed9: [u32; 9] = [
+        pack_opcode(6, OP_EXT_INST_IMPORT), w.gl450_id, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0,
+        pack_opcode(3, OP_MEMORY_MODEL), ADDR_MODEL_LOGICAL, mem_model,
+    ]
+    out.items.copy_from_slice(u9, fixed9[0..9], 0, 9)
+
+    // Sections 5..12
+    out.append_copy(w.entry_points)
+    out.append_copy(w.execution_modes)
+    w.debugs.write_into(mut out)
+    w.annotations.write_into(mut out)
+    w.declarations.write_into(mut out)
+    if !w.function_definitions.is_empty() {
+        out.append_copy(w.function_definitions)
+    }
+    if w.fn_bp > 0 {
+        let u = out.len()
+        out.items.copy_from_slice(u, w.fn_batch[0..w.fn_bp], 0, w.fn_bp)
+        w.fn_bp = 0
+    }
+}
+
+/// Encode `m` using a reusable `SpvEncoder`, returning a fresh `Vec<u32>`.
+pub fn SpvEncoder.encode(mut w: SpvEncoder, m: naga_ir_core.Module) -> Vec<u32> fails { WriteError } {
+    let out = Vec.with_capacity<u32>(512)
+    w.encode_into(m, mut out)?
+    out
+}
+
+/// Encode a `naga_ir_core.Module` into a SPIR-V 1.3 binary word stream (`Vec<u32>`).
+pub fn write_module(m: naga_ir_core.Module) -> Vec<u32> fails { WriteError } {
+    write_module_with_options(m, default_write_options())?
+}
+
+/// Encode a `naga_ir_core.Module` into a SPIR-V binary word stream with explicit options.
+pub fn write_module_with_options(
+    m: naga_ir_core.Module,
+    opts: WriteOptions,
+) -> Vec<u32> fails { WriteError } {
+    let enc = SpvEncoder.new(opts)
+    enc.encode(m)?
+}
+
+/// Encode a `naga_ir_core.Module` directly to little-endian SPIR-V bytes (`Vec<u8>`).
+@overflow(wrap)
+pub fn write_module_bytes(m: naga_ir_core.Module) -> Vec<u8> fails { WriteError } {
+    let words = write_module(m)?
+    let out = Vec.with_capacity<u8>(words.len() * 4)
+    for w in words {
+        out.push((w & 0xFF).to_u8())
+        out.push(((w >> 8) & 0xFF).to_u8())
+        out.push(((w >> 16) & 0xFF).to_u8())
+        out.push(((w >> 24) & 0xFF).to_u8())
+    }
+    out
+}

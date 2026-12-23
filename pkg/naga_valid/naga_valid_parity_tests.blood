@@ -1,0 +1,2028 @@
+/// Exhaustive Naga 31.0.1 parity tests:
+/// - Inter-stage pipeline interface compatibility (`validate_pipeline_interface`)
+/// - Complex uniformity & control-flow propagation (locals, globals, loops, calls, break/continue/return/kill)
+/// - Every `Capabilities` flag and every `ValidationFlags` bit
+/// - High-scale boundary paths (>64 expressions, >64 globals, >64 locations) & `@budget` zero-alloc proofs.
+namespace naga_valid
+
+priv fn ph(i: u32) -> naga_ir_core.Handle {
+    naga_ir_core.Handle { index: i }
+}
+
+priv fn p_scalar(kind: naga_ir_core.ScalarKind, width: u8) -> naga_ir_core.Type {
+    naga_ir_core.Type { name: .None, inner: .Scalar { scalar: naga_ir_core.Scalar { kind, width } } }
+}
+
+priv fn p_vec(size: naga_ir_core.VectorSize, kind: naga_ir_core.ScalarKind, width: u8) -> naga_ir_core.Type {
+    naga_ir_core.Type { name: .None, inner: .Vector { size, scalar: naga_ir_core.Scalar { kind, width } } }
+}
+
+priv fn p_f32() -> naga_ir_core.Type { p_scalar(.Float, 4) }
+priv fn p_u32() -> naga_ir_core.Type { p_scalar(.Uint, 4) }
+priv fn p_i32() -> naga_ir_core.Type { p_scalar(.Sint, 4) }
+priv fn p_bool() -> naga_ir_core.Type { p_scalar(.Bool, 1) }
+priv fn p_vec2f() -> naga_ir_core.Type { p_vec(.Bi, .Float, 4) }
+priv fn p_vec3f() -> naga_ir_core.Type { p_vec(.Tri, .Float, 4) }
+priv fn p_vec4f() -> naga_ir_core.Type { p_vec(.Quad, .Float, 4) }
+priv fn p_vec3u() -> naga_ir_core.Type { p_vec(.Tri, .Uint, 4) }
+priv fn p_vec4u() -> naga_ir_core.Type { p_vec(.Quad, .Uint, 4) }
+priv fn p_vec4i() -> naga_ir_core.Type { p_vec(.Quad, .Sint, 4) }
+
+priv fn make_compute_ep(name: str, move fun: naga_ir_core.Function) -> naga_ir_core.EntryPoint {
+    naga_ir_core.EntryPoint {
+        name: name.clone(),
+        stage: .Compute,
+        workgroup_size_x: 1,
+        workgroup_size_y: 1,
+        workgroup_size_z: 1,
+        function: move fun,
+    }
+}
+
+priv fn make_vs_ep(name: str, move fun: naga_ir_core.Function) -> naga_ir_core.EntryPoint {
+    naga_ir_core.EntryPoint {
+        name: name.clone(),
+        stage: .Vertex,
+        workgroup_size_x: 0,
+        workgroup_size_y: 0,
+        workgroup_size_z: 0,
+        function: move fun,
+    }
+}
+
+priv fn make_fs_ep(name: str, move fun: naga_ir_core.Function) -> naga_ir_core.EntryPoint {
+    naga_ir_core.EntryPoint {
+        name: name.clone(),
+        stage: .Fragment,
+        workgroup_size_x: 0,
+        workgroup_size_y: 0,
+        workgroup_size_z: 0,
+        function: move fun,
+    }
+}
+
+priv fn p_val(m: naga_ir_core.Module) -> Result<ModuleInfo, ValidationError> {
+    let v = Validator.default()
+    v.validate(m)
+}
+
+priv fn p_val_caps(m: naga_ir_core.Module, caps: u64) -> Result<ModuleInfo, ValidationError> {
+    let v = Validator.new(ValidationFlags.all(), Capabilities.from_bits(caps))
+    v.validate(m)
+}
+
+priv fn p_val_flags(m: naga_ir_core.Module, flags: u8) -> Result<ModuleInfo, ValidationError> {
+    let v = Validator.new(ValidationFlags.from_bits(flags), Capabilities.default())
+    v.validate(m)
+}
+
+/// Helper: builds a minimal VS+FS module where VS outputs a struct with Position + custom location members,
+/// and FS takes custom argument bindings.
+priv fn build_pipeline_module(
+    move vs_out_members: Vec<naga_ir_core.StructMember>,
+    vs_out_span: u32,
+    move fs_args: Vec<naga_ir_core.FunctionArgument>,
+    move extra_types: Vec<naga_ir_core.Type>,
+) -> naga_ir_core.Module {
+    // Base types: 0=f32, 1=vec2f, 2=vec3f, 3=vec4f, 4=u32, 5=i32, 6=vec4u, 7=vec4i, 8=bool
+    let types: Vec<naga_ir_core.Type> = [
+        p_f32(), p_vec2f(), p_vec3f(), p_vec4f(),
+        p_u32(), p_i32(), p_vec4u(), p_vec4i(), p_bool(),
+    ]
+    for et in move extra_types {
+        types.push(move et)
+    }
+    let vs_struct_idx = types.len().to_u32()
+    types.push(naga_ir_core.Type {
+        name: .Some("VsOut"),
+        inner: .Struct { members: move vs_out_members, span: vs_out_span },
+    })
+
+    let vs_fn = naga_ir_core.Function {
+        name: .Some("vs"),
+        arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(vs_struct_idx), binding: .None }),
+        local_variables: [],
+        expressions: [.ZeroValue { ty: ph(vs_struct_idx) }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    let fs_fn = naga_ir_core.Function {
+        name: .Some("fs"),
+        arguments: move fs_args,
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(3), binding: .Some(.Location { location: 0 }) }),
+        local_variables: [],
+        expressions: [.ZeroValue { ty: ph(3) }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    naga_ir_core.Module {
+        types,
+        global_variables: [],
+        functions: [],
+        entry_points: [make_vs_ep("vs", move vs_fn), make_fs_ep("fs", move fs_fn)],
+    }
+}
+
+// ===========================================================================
+// PART 1: Inter-stage pipeline interface compatibility (18 tests)
+// ===========================================================================
+
+test "pipeline_interface_valid_multi_location_struct_to_bare_args" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }), offset: 16 },
+            naga_ir_core.StructMember { name: .Some("norm"), ty: ph(2), binding: .Some(.Location { location: 1 }), offset: 32 },
+            naga_ir_core.StructMember { name: .Some("id"), ty: ph(4), binding: .Some(.Location { location: 2 }), offset: 48 },
+        ],
+        64,
+        [
+            naga_ir_core.FunctionArgument { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }) },
+            naga_ir_core.FunctionArgument { name: .Some("norm"), ty: ph(2), binding: .Some(.Location { location: 1 }) },
+            naga_ir_core.FunctionArgument { name: .Some("id"), ty: ph(4), binding: .Some(.Location { location: 2 }) },
+        ],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_valid_struct_to_struct_inputs" {
+    let fs_in = naga_ir_core.Type {
+        name: .Some("FsIn"),
+        inner: .Struct {
+            members: [
+                naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+                naga_ir_core.StructMember { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }), offset: 16 },
+                naga_ir_core.StructMember { name: .Some("col"), ty: ph(3), binding: .Some(.Location { location: 3 }), offset: 32 },
+            ],
+            span: 48,
+        },
+    }
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }), offset: 16 },
+            naga_ir_core.StructMember { name: .Some("col"), ty: ph(3), binding: .Some(.Location { location: 3 }), offset: 32 },
+        ],
+        48,
+        [naga_ir_core.FunctionArgument { name: .Some("inp"), ty: ph(9), binding: .None }],
+        [move fs_in],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_valid_fragment_reads_subset_of_vertex_outputs" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("a"), ty: ph(0), binding: .Some(.Location { location: 0 }), offset: 16 },
+            naga_ir_core.StructMember { name: .Some("b"), ty: ph(3), binding: .Some(.Location { location: 1 }), offset: 32 },
+        ],
+        48,
+        [naga_ir_core.FunctionArgument { name: .Some("b"), ty: ph(3), binding: .Some(.Location { location: 1 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_valid_fragment_builtins_only" {
+    let m = build_pipeline_module(
+        [naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 }],
+        16,
+        [
+            naga_ir_core.FunctionArgument { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }) },
+            naga_ir_core.FunctionArgument { name: .Some("ff"), ty: ph(8), binding: .Some(.BuiltIn { builtin: .FrontFacing }) },
+            naga_ir_core.FunctionArgument { name: .Some("si"), ty: ph(4), binding: .Some(.BuiltIn { builtin: .SampleIndex }) },
+        ],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_missing_vertex_output_location_bare" {
+    let m = build_pipeline_module(
+        [naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 }],
+        16,
+        [naga_ir_core.FunctionArgument { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 2 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.MissingVertexOutputLocation { location: 2 })
+}
+
+test "pipeline_interface_missing_vertex_output_location_in_fs_struct" {
+    let fs_in = naga_ir_core.Type {
+        name: .Some("FsIn"),
+        inner: .Struct {
+            members: [
+                naga_ir_core.StructMember { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }), offset: 0 },
+                naga_ir_core.StructMember { name: .Some("extra"), ty: ph(0), binding: .Some(.Location { location: 5 }), offset: 8 },
+            ],
+            span: 16,
+        },
+    }
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("uv"), ty: ph(1), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("inp"), ty: ph(9), binding: .None }],
+        [move fs_in],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.MissingVertexOutputLocation { location: 5 })
+}
+
+test "pipeline_interface_scalar_kind_mismatch_f32_vs_u32" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(0), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(4), binding: .Some(.Location { location: 0 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 0, vertex_ty: naga_ir_core.Handle { index: 0 }, fragment_ty: naga_ir_core.Handle { index: 4 } })
+}
+
+test "pipeline_interface_scalar_kind_mismatch_i32_vs_u32" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(5), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(4), binding: .Some(.Location { location: 0 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 0, vertex_ty: naga_ir_core.Handle { index: 5 }, fragment_ty: naga_ir_core.Handle { index: 4 } })
+}
+
+test "pipeline_interface_vector_size_mismatch_vec3_vs_vec4" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(2), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(3), binding: .Some(.Location { location: 0 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 0, vertex_ty: naga_ir_core.Handle { index: 2 }, fragment_ty: naga_ir_core.Handle { index: 3 } })
+}
+
+test "pipeline_interface_vector_scalar_kind_mismatch_vec4f_vs_vec4i" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(3), binding: .Some(.Location { location: 1 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(7), binding: .Some(.Location { location: 1 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 1, vertex_ty: naga_ir_core.Handle { index: 3 }, fragment_ty: naga_ir_core.Handle { index: 7 } })
+}
+
+test "pipeline_interface_scalar_vs_vector_mismatch" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(0), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(1), binding: .Some(.Location { location: 0 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 0, vertex_ty: naga_ir_core.Handle { index: 0 }, fragment_ty: naga_ir_core.Handle { index: 1 } })
+}
+
+test "pipeline_interface_scalar_width_mismatch_f32_vs_f16" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(0), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(9), binding: .Some(.Location { location: 0 }) }],
+        [p_scalar(.Float, 2)],
+    )
+    assert p_val_caps(m, CAP_SHADER_FLOAT16).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.LocationTypeMismatch { location: 0, vertex_ty: naga_ir_core.Handle { index: 0 }, fragment_ty: naga_ir_core.Handle { index: 9 } })
+}
+
+test "pipeline_interface_valid_f16_vec2_match" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("v"), ty: ph(9), binding: .Some(.Location { location: 0 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("v"), ty: ph(9), binding: .Some(.Location { location: 0 }) }],
+        [p_vec(.Bi, .Float, 2)],
+    )
+    assert p_val_caps(m, CAP_SHADER_FLOAT16).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_wrong_stage_swapped_indices" {
+    let m = build_pipeline_module(
+        [naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 }],
+        16,
+        [],
+        [],
+    )
+    assert validate_pipeline_interface(m, 1, 0) is .Err(.WrongStage { expected: .Vertex, actual: .Fragment })
+    assert validate_pipeline_interface(m, 0, 0) is .Err(.WrongStage { expected: .Fragment, actual: .Vertex })
+}
+
+test "pipeline_interface_wrong_stage_compute" {
+    let m = build_pipeline_module(
+        [naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 }],
+        16,
+        [],
+        [],
+    )
+    m.entry_points.push(make_compute_ep("cs", empty_fn("cs")))
+    assert validate_pipeline_interface(m, 2, 1) is .Err(.WrongStage { expected: .Vertex, actual: .Compute })
+    assert validate_pipeline_interface(m, 0, 2) is .Err(.WrongStage { expected: .Fragment, actual: .Compute })
+}
+
+test "pipeline_interface_out_of_bounds_indices" {
+    let m = build_pipeline_module(
+        [naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 }],
+        16,
+        [],
+        [],
+    )
+    assert validate_pipeline_interface(m, 5, 1) is .Err(.InvalidEntryPointIndex { index: 5 })
+    assert validate_pipeline_interface(m, 0, 99) is .Err(.InvalidEntryPointIndex { index: 99 })
+}
+
+test "pipeline_interface_high_location_number_65_match" {
+    let m = build_pipeline_module(
+        [
+            naga_ir_core.StructMember { name: .Some("pos"), ty: ph(3), binding: .Some(.BuiltIn { builtin: .Position }), offset: 0 },
+            naga_ir_core.StructMember { name: .Some("hi"), ty: ph(3), binding: .Some(.Location { location: 65 }), offset: 16 },
+        ],
+        32,
+        [naga_ir_core.FunctionArgument { name: .Some("hi"), ty: ph(3), binding: .Some(.Location { location: 65 }) }],
+        [],
+    )
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1).is_ok()
+}
+
+test "pipeline_interface_vertex_bare_position_output_rejects_fs_location" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_vec4f())
+    let vs = naga_ir_core.Function {
+        name: .Some("vs"),
+        arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .Some(.BuiltIn { builtin: .Position }) }),
+        local_variables: [],
+        expressions: [.ZeroValue { ty: ph(0) }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    let fs = naga_ir_core.Function {
+        name: .Some("fs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(0), binding: .Some(.Location { location: 0 }) }],
+        result: .None,
+        local_variables: [],
+        expressions: [],
+        body: [],
+    }
+    m.entry_points.push(make_vs_ep("vs", move vs))
+    m.entry_points.push(make_fs_ep("fs", move fs))
+    assert p_val(m).is_ok()
+    assert validate_pipeline_interface(m, 0, 1) is .Err(.MissingVertexOutputLocation { location: 0 })
+}
+
+// ===========================================================================
+// PART 2: Complex uniformity & control-flow propagation (42 tests)
+// ===========================================================================
+
+/// Builds a compute module with standard types & globals for uniformity testing:
+/// Types: 0=u32, 1=vec3<u32>, 2=bool, 3=array<u32, 4> (stride 16)
+/// Globals:
+///   0: Uniform u32 @ (0,0)
+///   1: Storage(LOAD) u32 @ (0,1)
+///   2: Storage(LOAD|STORE) u32 @ (0,2)
+///   3: WorkGroup array<u32, 4>
+///   4: Private u32
+///   5: PushConstant u32 (only added when include_pc == true)
+priv fn build_uniformity_base(include_pc: bool) -> naga_ir_core.Module {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_u32())                                                       // 0
+    m.types.push(p_vec3u())                                                     // 1
+    m.types.push(p_bool())                                                      // 2
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Array { base: ph(0), size: .Some(4), stride: 16 } }) // 3
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("g_uni"), space: .Uniform,
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 0 }), ty: ph(0), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("g_ro"), space: .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD },
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 1 }), ty: ph(0), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("g_rw"), space: .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE },
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 2 }), ty: ph(0), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("g_wg"), space: .WorkGroup, binding: .None, ty: ph(3), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("g_priv"), space: .Private, binding: .None, ty: ph(0), init: .None,
+    })
+    if include_pc {
+        m.global_variables.push(naga_ir_core.GlobalVariable {
+            name: .Some("g_pc"), space: .PushConstant, binding: .None, ty: ph(0), init: .None,
+        })
+    }
+    m
+}
+
+test "uniformity_literal_bool_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [.Literal { value: .Bool { v: true } }],
+        body: [.If { condition: ph(0), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] }],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_workgroup_id_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("wgid"), ty: ph(1), binding: .Some(.BuiltIn { builtin: .WorkGroupId }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .AccessIndex { base: ph(0), index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_num_workgroups_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("nwg"), ty: ph(1), binding: .Some(.BuiltIn { builtin: .NumWorkGroups }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .AccessIndex { base: ph(0), index: 1 },
+            .Literal { value: .U32 { v: 1 } },
+            .Binary { op: .Greater, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_uniform_global_load_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(0) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .NotEqual, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_readonly_storage_load_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(1) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_push_constant_load_if_barrier_allowed" {
+    let m = build_uniformity_base(true)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(5) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 1 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val_caps(m, CAP_IMMEDIATES).is_ok()
+}
+
+test "uniformity_workgroup_uniform_index_if_barrier_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(3) },
+            .AccessIndex { base: ph(0), index: 0 },
+            .Load { pointer: ph(1) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(2), right: ph(3) },
+        ],
+        body: [
+            .Emit { start: 1, end: 3 },
+            .Emit { start: 4, end: 5 },
+            .If { condition: ph(4), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_workgroup_non_uniform_index_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(3) },
+            .FunctionArgument { index: 0 },
+            .Access { base: ph(0), index: ph(1) },
+            .Load { pointer: ph(2) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(3), right: ph(4) },
+        ],
+        body: [
+            .Emit { start: 2, end: 4 },
+            .Emit { start: 5, end: 6 },
+            .If { condition: ph(5), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { disruptor: .Expression { .. }, .. } }, .. })
+}
+
+test "uniformity_rw_storage_load_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(2) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_private_global_load_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(4) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_local_var_load_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None,
+        local_variables: [naga_ir_core.LocalVariable { name: .Some("flag"), ty: ph(2), init: .Some(ph(0)) }],
+        expressions: [
+            .Literal { value: .Bool { v: true } },
+            .LocalVariable { handle: ph(0) },
+            .Load { pointer: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_global_invocation_id_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("gid"), ty: ph(1), binding: .Some(.BuiltIn { builtin: .GlobalInvocationId }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .AccessIndex { base: ph(0), index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [], reject: [.Barrier { flags: BARRIER_WORK_GROUP }] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_local_invocation_id_if_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(1), binding: .Some(.BuiltIn { builtin: .LocalInvocationId }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .AccessIndex { base: ph(0), index: 2 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_non_uniform_propagates_through_select_accept_reject_cond" {
+    // Non-uniform in reject arm makes Select non-uniform!
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .Bool { v: true } },   // 0: uniform cond
+            .Literal { value: .U32 { v: 1 } },       // 1: uniform accept
+            .FunctionArgument { index: 0 },          // 2: non-uniform reject
+            .Select { condition: ph(0), accept: ph(1), reject: ph(2) }, // 3: non-uniform!
+            .Binary { op: .Equal, left: ph(3), right: ph(1) }, // 4: bool
+        ],
+        body: [
+            .Emit { start: 3, end: 5 },
+            .If { condition: ph(4), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_non_uniform_propagates_through_compose_as_unary" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .U32 { v: 0 } },       // 0
+            .FunctionArgument { index: 0 },          // 1 (non-uniform)
+            .Compose { ty: ph(1), components: [ph(0), ph(1), ph(0)] }, // 2: vec3<u32>
+            .AccessIndex { base: ph(2), index: 0 },  // 3: u32 (still non-uniform via Compose!)
+            .As { expr: ph(3), kind: .Bool, convert: .Some(1) }, // 4: bool
+            .Unary { op: .LogicalNot, expr: ph(4) }, // 5: bool
+        ],
+        body: [
+            .Emit { start: 2, end: 6 },
+            .If { condition: ph(5), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_call_returning_uniform_allows_barrier_in_if" {
+    let m = build_uniformity_base(false)
+    // Helper 0 returns uniform load of g_uni == 0
+    let h0 = naga_ir_core.Function {
+        name: .Some("is_enabled"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(2), binding: .None }),
+        local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(0) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .Return { value: .Some(ph(3)) },
+        ],
+    }
+    m.functions.push(move h0)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [.CallResult { function: ph(0) }],
+        body: [
+            .Call { function: ph(0), arguments: [], result: .Some(ph(0)) },
+            .If { condition: ph(0), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_call_returning_non_uniform_rejects_barrier_in_if" {
+    let m = build_uniformity_base(false)
+    // Helper 0 returns load of g_priv == 0 (non-uniform!)
+    let h0 = naga_ir_core.Function {
+        name: .Some("priv_flag"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(2), binding: .None }),
+        local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(4) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .Return { value: .Some(ph(3)) },
+        ],
+    }
+    m.functions.push(move h0)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [.CallResult { function: ph(0) }],
+        body: [
+            .Call { function: ph(0), arguments: [], result: .Some(ph(0)) },
+            .If { condition: ph(0), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_3hop_call_chain_barrier_rejected_in_non_uniform_if" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("leaf_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Barrier { flags: BARRIER_WORK_GROUP }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("mid_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(0), arguments: [], result: .None }],
+    }
+    let f2 = naga_ir_core.Function {
+        name: .Some("top_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(1), arguments: [], result: .None }],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    m.functions.push(move f2)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Call { function: ph(2), arguments: [], result: .None }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_3hop_call_chain_barrier_allowed_in_uniform_if" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("leaf_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Barrier { flags: BARRIER_WORK_GROUP }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("mid_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(0), arguments: [], result: .None }],
+    }
+    let f2 = naga_ir_core.Function {
+        name: .Some("top_sync"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(1), arguments: [], result: .None }],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    m.functions.push(move f2)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(0) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Call { function: ph(2), arguments: [], result: .None }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    let info = match p_val(m) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+    assert info.get_function(ph(2)).uniformity.requirements.contains(UR_WORK_GROUP_BARRIER)
+}
+
+test "uniformity_loop_break_in_non_uniform_if_disrupts_rest_of_body" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [
+                    .If { condition: ph(2), accept: [.Break], reject: [] },
+                    .Barrier { flags: BARRIER_WORK_GROUP },
+                ],
+                continuing: [],
+                break_if: .None,
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { disruptor: .Break, .. } }, .. })
+}
+
+test "uniformity_loop_break_in_non_uniform_if_disrupts_continuing" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [.If { condition: ph(2), accept: [.Break], reject: [] }],
+                continuing: [.Barrier { flags: BARRIER_WORK_GROUP }],
+                break_if: .None,
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { disruptor: .Break, .. } }, .. })
+}
+
+test "uniformity_loop_break_does_not_leak_after_loop" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [.If { condition: ph(2), accept: [.Break], reject: [] }],
+                continuing: [],
+                break_if: .None,
+            },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_loop_continue_in_non_uniform_if_disrupts_body_but_reconverges_in_continuing" {
+    let m1 = build_uniformity_base(false)
+    let cs1 = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [
+                    .If { condition: ph(2), accept: [.Continue], reject: [] },
+                    .Barrier { flags: BARRIER_WORK_GROUP },
+                ],
+                continuing: [],
+                break_if: .None,
+            },
+        ],
+    }
+    m1.entry_points.push(make_compute_ep("cs", move cs1))
+    assert p_val(m1) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { disruptor: .Continue, .. } }, .. })
+
+    let m2 = build_uniformity_base(false)
+    let cs2 = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [.If { condition: ph(2), accept: [.Continue], reject: [] }],
+                continuing: [.Barrier { flags: BARRIER_WORK_GROUP }],
+                break_if: .None,
+            },
+        ],
+    }
+    m2.entry_points.push(make_compute_ep("cs", move cs2))
+    assert p_val(m2).is_ok()
+}
+
+test "uniformity_return_in_non_uniform_if_inside_loop_leaks_after_loop" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Loop {
+                body: [.If { condition: ph(2), accept: [.Return { value: .None }], reject: [] }],
+                continuing: [],
+                break_if: .None,
+            },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { disruptor: .Return, .. } }, .. })
+}
+
+test "uniformity_return_in_uniform_if_allows_barrier_after" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(0) },
+            .Load { pointer: ph(0) },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Emit { start: 3, end: 4 },
+            .If { condition: ph(3), accept: [.Return { value: .None }], reject: [] },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_kill_non_uniform_sets_may_kill_and_propagates_across_calls" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("maybe_discard"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(2), binding: .None }],
+        result: .None, local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [.If { condition: ph(0), accept: [.Kill], reject: [] }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("wrapper"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(2), binding: .None }],
+        result: .None, local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [.Call { function: ph(0), arguments: [ph(0)], result: .None }],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    let info = match p_val(m) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+    assert info.get_function(ph(0)).may_kill
+    assert info.get_function(ph(1)).may_kill
+    assert info.get_function(ph(1)).available_stages.bits == STAGE_FRAGMENT
+}
+
+test "uniformity_kill_top_level_uniform_does_not_set_may_kill" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("always_discard"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Kill],
+    }
+    m.functions.push(move f0)
+    let info = match p_val(m) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+    assert !info.get_function(ph(0)).may_kill
+    assert info.get_function(ph(0)).available_stages.bits == STAGE_FRAGMENT
+}
+
+test "uniformity_nested_if_uniform_outer_non_uniform_inner_rejects_barrier" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .Bool { v: true } },
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 3, end: 4 },
+            .If {
+                condition: ph(0),
+                accept: [.If { condition: ph(3), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] }],
+                reject: [],
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_nested_if_non_uniform_outer_uniform_inner_rejects_barrier" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .Bool { v: true } },
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(1), right: ph(2) },
+        ],
+        body: [
+            .Emit { start: 3, end: 4 },
+            .If {
+                condition: ph(3),
+                accept: [.If { condition: ph(0), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] }],
+                reject: [],
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_block_inside_non_uniform_if_propagates_disruptor" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If {
+                condition: ph(2),
+                accept: [.Block { body: [.Block { body: [.Barrier { flags: BARRIER_WORK_GROUP }] }] }],
+                reject: [],
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_loop_inside_non_uniform_if_rejects_barrier" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If {
+                condition: ph(2),
+                accept: [.Loop { body: [.Barrier { flags: BARRIER_WORK_GROUP }, .Break], continuing: [], break_if: .None }],
+                reject: [],
+            },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_non_uniform_return_in_if_reconverges_when_no_exit" {
+    // Non-uniform `If` that only stores (no return/break/continue/kill) reconverges cleanly before Barrier!
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+            .GlobalVariable { handle: ph(2) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Store { pointer: ph(3), value: ph(1) }], reject: [] },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_call_helper_returning_non_uniform_across_2_hops" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("f0"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("x"), ty: ph(0), binding: .None }],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("f1"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("x"), ty: ph(0), binding: .None }],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }, .CallResult { function: ph(0) }],
+        body: [
+            .Call { function: ph(0), arguments: [ph(0)], result: .Some(ph(1)) },
+            .Return { value: .Some(ph(1)) },
+        ],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .U32 { v: 5 } },
+            .CallResult { function: ph(1) },
+            .Binary { op: .Equal, left: ph(1), right: ph(0) },
+        ],
+        body: [
+            .Call { function: ph(1), arguments: [ph(0)], result: .Some(ph(1)) },
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_call_helper_returning_uniform_literal_across_2_hops" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("f0"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [],
+        expressions: [.Literal { value: .U32 { v: 7 } }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("f1"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [],
+        expressions: [.CallResult { function: ph(0) }],
+        body: [
+            .Call { function: ph(0), arguments: [], result: .Some(ph(0)) },
+            .Return { value: .Some(ph(0)) },
+        ],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .U32 { v: 7 } },
+            .CallResult { function: ph(1) },
+            .Binary { op: .Equal, left: ph(1), right: ph(0) },
+        ],
+        body: [
+            .Call { function: ph(1), arguments: [], result: .Some(ph(1)) },
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_disabled_flag_allows_barrier_in_non_uniform_if" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Barrier { flags: BARRIER_WORK_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val_flags(m, VAL_ALL & ~VAL_CONTROL_FLOW_UNIFORMITY).is_ok()
+}
+
+test "uniformity_kill_then_barrier_in_regular_function_rejected" {
+    let m = build_uniformity_base(false)
+    // Helper with non-uniform Kill followed by Barrier -> NonUniformControlFlow(.Discard)!
+    let f = naga_ir_core.Function {
+        name: .Some("bad_mix"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(2), binding: .None }],
+        result: .None, local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [
+            .If { condition: ph(0), accept: [.Kill], reject: [] },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.functions.push(move f)
+    assert p_val(m) is .Err(.Function { source: .NonUniformControlFlow { disruptor: .Discard, .. }, .. })
+}
+
+test "uniformity_called_helper_may_kill_then_barrier_rejected" {
+    let m = build_uniformity_base(false)
+    let f0 = naga_ir_core.Function {
+        name: .Some("k"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(2), binding: .None }],
+        result: .None, local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [.If { condition: ph(0), accept: [.Kill], reject: [] }],
+    }
+    let f1 = naga_ir_core.Function {
+        name: .Some("caller"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("c"), ty: ph(2), binding: .None }],
+        result: .None, local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [
+            .Call { function: ph(0), arguments: [ph(0)], result: .None },
+            .Barrier { flags: BARRIER_WORK_GROUP },
+        ],
+    }
+    m.functions.push(move f0)
+    m.functions.push(move f1)
+    assert p_val(m) is .Err(.Function { source: .NonUniformControlFlow { disruptor: .Discard, .. }, .. })
+}
+
+test "uniformity_subgroup_barrier_in_non_uniform_if_rejected" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("lid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .LocalInvocationIndex }) }],
+        result: .None, local_variables: [],
+        expressions: [
+            .FunctionArgument { index: 0 },
+            .Literal { value: .U32 { v: 0 } },
+            .Binary { op: .Equal, left: ph(0), right: ph(1) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .If { condition: ph(2), accept: [.Barrier { flags: BARRIER_SUB_GROUP }], reject: [] },
+        ],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val_caps(m, CAP_SUBGROUP | CAP_SUBGROUP_BARRIER) is .Err(.EntryPoint { source: .Function { source: .NonUniformControlFlow { .. } }, .. })
+}
+
+test "uniformity_storage_barrier_in_uniform_flow_allowed" {
+    let m = build_uniformity_base(false)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [],
+        body: [.Barrier { flags: BARRIER_STORAGE | BARRIER_WORK_GROUP | BARRIER_TEXTURE }],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m).is_ok()
+}
+
+test "uniformity_barrier_in_vertex_or_fragment_ep_forbidden_stage" {
+    let m1 = naga_ir_core.empty_module()
+    m1.types.push(p_vec4f())
+    let vs = naga_ir_core.Function {
+        name: .Some("vs"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .Some(.BuiltIn { builtin: .Position }) }),
+        local_variables: [], expressions: [.ZeroValue { ty: ph(0) }],
+        body: [.Barrier { flags: BARRIER_WORK_GROUP }, .Return { value: .Some(ph(0)) }],
+    }
+    m1.entry_points.push(make_vs_ep("vs", move vs))
+    assert p_val(m1) is .Err(.EntryPoint { source: .ForbiddenStageOperations, .. })
+
+    let m2 = naga_ir_core.empty_module()
+    let fs = naga_ir_core.Function {
+        name: .Some("fs"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Barrier { flags: BARRIER_WORK_GROUP }],
+    }
+    m2.entry_points.push(make_fs_ep("fs", move fs))
+    assert p_val(m2) is .Err(.EntryPoint { source: .ForbiddenStageOperations, .. })
+}
+
+test "uniformity_kill_in_vertex_or_compute_ep_forbidden_stage" {
+    let m1 = naga_ir_core.empty_module()
+    m1.types.push(p_vec4f())
+    let vs = naga_ir_core.Function {
+        name: .Some("vs"), arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .Some(.BuiltIn { builtin: .Position }) }),
+        local_variables: [], expressions: [.ZeroValue { ty: ph(0) }],
+        body: [.Kill, .Return { value: .Some(ph(0)) }],
+    }
+    m1.entry_points.push(make_vs_ep("vs", move vs))
+    assert p_val(m1) is .Err(.EntryPoint { source: .ForbiddenStageOperations, .. })
+
+    let m2 = naga_ir_core.empty_module()
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Kill],
+    }
+    m2.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m2) is .Err(.EntryPoint { source: .ForbiddenStageOperations, .. })
+}
+
+test "uniformity_transitive_kill_in_compute_ep_forbidden_stage" {
+    let m = naga_ir_core.empty_module()
+    let f0 = naga_ir_core.Function {
+        name: .Some("d"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Kill],
+    }
+    m.functions.push(move f0)
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(0), arguments: [], result: .None }],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val(m) is .Err(.EntryPoint { source: .ForbiddenStageOperations, .. })
+}
+
+// ===========================================================================
+// PART 3: Exhaustive Capabilities & ValidationFlags tests (30 tests)
+// ===========================================================================
+
+test "cap_float64_scalar_vec_mat_literal_and_as" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_scalar(.Float, 8))
+    m.types.push(p_vec(.Quad, .Float, 8))
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: naga_ir_core.Scalar { kind: .Float, width: 8 } } })
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .WidthError { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_FLOAT64).is_ok()
+
+    // F64 literal in function
+    let m2 = naga_ir_core.empty_module()
+    m2.functions.push(naga_ir_core.Function {
+        name: .Some("f"), arguments: [], result: .None, local_variables: [],
+        expressions: [.Literal { value: .F64 { v: 0x3FF0_0000_0000_0000 } }],
+        body: [],
+    })
+    assert p_val_caps(m2, CAP_NONE) is .Err(.Function { source: .Expression { source: .Literal { source: .Width { source: .MissingCapability { .. } } }, .. }, .. })
+    assert p_val_caps(m2, CAP_FLOAT64).is_ok()
+}
+
+test "cap_float16_scalar_vec_mat_and_as" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_scalar(.Float, 2))
+    m.types.push(p_vec(.Tri, .Float, 2))
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Bi, scalar: naga_ir_core.Scalar { kind: .Float, width: 2 } } })
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .WidthError { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SHADER_FLOAT16).is_ok()
+
+    // As convert to f16
+    let m2 = naga_ir_core.empty_module()
+    m2.functions.push(naga_ir_core.Function {
+        name: .Some("f"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .Literal { value: .F32 { v: 0x3F80_0000 } },
+            .As { expr: ph(0), kind: .Float, convert: .Some(2) },
+        ],
+        body: [.Emit { start: 1, end: 2 }],
+    })
+    assert p_val_caps(m2, CAP_NONE) is .Err(.Function { source: .Expression { source: .InvalidCastArgument, .. }, .. })
+    assert p_val_caps(m2, CAP_SHADER_FLOAT16).is_ok()
+}
+
+test "cap_int64_scalar_vec_and_literals" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_scalar(.Sint, 8))
+    m.types.push(p_scalar(.Uint, 8))
+    m.types.push(p_vec(.Bi, .Uint, 8))
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .WidthError { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SHADER_INT64).is_ok()
+
+    let m2 = naga_ir_core.empty_module()
+    m2.functions.push(naga_ir_core.Function {
+        name: .Some("f"), arguments: [], result: .None, local_variables: [],
+        expressions: [.Literal { value: .U64 { v: 42 } }, .Literal { value: .I64 { v: -7 } }],
+        body: [],
+    })
+    assert p_val_caps(m2, CAP_NONE) is .Err(.Function { source: .Expression { source: .Literal { .. }, .. }, .. })
+    assert p_val_caps(m2, CAP_SHADER_INT64).is_ok()
+}
+
+test "cap_int16_scalar_vec_and_push_constant_rejection" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_scalar(.Sint, 2))
+    m.types.push(p_scalar(.Uint, 2))
+    m.types.push(p_vec(.Quad, .Uint, 2))
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .WidthError { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SHADER_INT16).is_ok()
+
+    // i16/u16 NOT allowed in PushConstant even with both capabilities!
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("pc16"), space: .PushConstant, binding: .None, ty: ph(0), init: .None,
+    })
+    assert p_val_caps(m, CAP_SHADER_INT16 | CAP_IMMEDIATES) is .Err(.GlobalVariable { source: .InvalidImmediateType { source: .InvalidScalar { .. } }, .. })
+
+    let m2 = naga_ir_core.empty_module()
+    m2.types.push(p_scalar(.Uint, 2))
+    m2.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("pcu16"), space: .PushConstant, binding: .None, ty: ph(0), init: .None,
+    })
+    assert p_val_caps(m2, CAP_SHADER_INT16 | CAP_IMMEDIATES) is .Err(.GlobalVariable { source: .InvalidImmediateType { source: .InvalidScalar { .. } }, .. })
+}
+
+test "cap_int64_atomic_min_max_and_all_ops" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Atomic { scalar: naga_ir_core.Scalar { kind: .Uint, width: 8 } } })
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Atomic { scalar: naga_ir_core.Scalar { kind: .Sint, width: 8 } } })
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .MissingCapability { .. }, .. })
+    assert p_val_caps(m, CAP_SHADER_INT64_ATOMIC_MIN_MAX).is_ok()
+    assert p_val_caps(m, CAP_SHADER_INT64_ATOMIC_ALL_OPS).is_ok()
+}
+
+test "cap_float32_atomic" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(naga_ir_core.Type { name: .None, inner: .Atomic { scalar: naga_ir_core.Scalar { kind: .Float, width: 4 } } })
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .MissingCapability { .. }, .. })
+    assert p_val_caps(m, CAP_SHADER_FLOAT32_ATOMIC).is_ok()
+}
+
+test "cap_cube_array_textures" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(naga_ir_core.Type {
+        name: .None,
+        inner: .Image { dim: .Cube, arrayed: true, class: .Sampled { kind: .Float, multi: false } },
+    })
+    assert p_val_caps(m, CAP_NONE) is .Err(.Type { source: .MissingCapability { .. }, .. })
+    assert p_val_caps(m, CAP_CUBE_ARRAY_TEXTURES).is_ok()
+}
+
+test "cap_multisampled_shading_sample_index" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_u32())
+    let fs = naga_ir_core.Function {
+        name: .Some("fs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("si"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .SampleIndex }) }],
+        result: .None, local_variables: [], expressions: [], body: [],
+    }
+    m.entry_points.push(make_fs_ep("fs", move fs))
+    assert p_val_caps(m, CAP_NONE) is .Err(.EntryPoint { source: .Argument { source: .UnsupportedCapability { .. }, .. }, .. })
+    assert p_val_caps(m, CAP_MULTISAMPLED_SHADING).is_ok()
+}
+
+test "cap_subgroup_builtins_and_multidim_workgroup_restriction" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_u32())
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"),
+        arguments: [
+            naga_ir_core.FunctionArgument { name: .Some("ss"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .SubgroupSize }) },
+            naga_ir_core.FunctionArgument { name: .Some("sid"), ty: ph(0), binding: .Some(.BuiltIn { builtin: .SubgroupInvocationId }) },
+        ],
+        result: .None, local_variables: [], expressions: [], body: [],
+    }
+    m.entry_points.push(naga_ir_core.EntryPoint {
+        name: "cs", stage: .Compute, workgroup_size_x: 64, workgroup_size_y: 1, workgroup_size_z: 1, function: move cs,
+    })
+    assert p_val_caps(m, CAP_NONE) is .Err(.EntryPoint { source: .Argument { source: .UnsupportedCapability { .. }, .. }, .. })
+    assert p_val_caps(m, CAP_SUBGROUP).is_ok()
+
+    // 2D workgroup rejects SubgroupInvocationId
+    m.entry_points[0].workgroup_size_y = 2
+    assert p_val_caps(m, CAP_SUBGROUP) is .Err(.EntryPoint { source: .Argument { source: .InvalidMultiDimensionalSubgroupBuiltIn, .. }, .. })
+
+    // 3D workgroup rejects SubgroupInvocationId
+    m.entry_points[0].workgroup_size_y = 1
+    m.entry_points[0].workgroup_size_z = 2
+    assert p_val_caps(m, CAP_SUBGROUP) is .Err(.EntryPoint { source: .Argument { source: .InvalidMultiDimensionalSubgroupBuiltIn, .. }, .. })
+}
+
+test "cap_subgroup_barrier_requires_both_subgroup_and_subgroup_barrier" {
+    let m = naga_ir_core.empty_module()
+    let cs = naga_ir_core.Function {
+        name: .Some("cs"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Barrier { flags: BARRIER_SUB_GROUP }],
+    }
+    m.entry_points.push(make_compute_ep("cs", move cs))
+    assert p_val_caps(m, CAP_NONE) is .Err(.EntryPoint { source: .Function { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SUBGROUP) is .Err(.EntryPoint { source: .Function { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SUBGROUP_BARRIER) is .Err(.EntryPoint { source: .Function { source: .MissingCapability { .. } }, .. })
+    assert p_val_caps(m, CAP_SUBGROUP | CAP_SUBGROUP_BARRIER).is_ok()
+}
+
+test "cap_immediates_push_constant_single_vs_multiple_used" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_vec4f())
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("pc0"), space: .PushConstant, binding: .None, ty: ph(0), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("pc1"), space: .PushConstant, binding: .None, ty: ph(0), init: .None,
+    })
+    // Using only pc0 is valid with CAP_IMMEDIATES, rejected without it
+    let cs1 = naga_ir_core.Function {
+        name: .Some("cs1"), arguments: [], result: .None, local_variables: [],
+        expressions: [.GlobalVariable { handle: ph(0) }, .Load { pointer: ph(0) }],
+        body: [.Emit { start: 1, end: 2 }],
+    }
+    m.entry_points.push(make_compute_ep("cs1", move cs1))
+    assert p_val_caps(m, CAP_NONE) is .Err(.GlobalVariable { source: .UnsupportedCapability { .. }, .. })
+    assert p_val_caps(m, CAP_IMMEDIATES).is_ok()
+
+    // Using BOTH pc0 and pc1 in one EP fails with MoreThanOneImmediateUsed!
+    let cs2 = naga_ir_core.Function {
+        name: .Some("cs2"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(0) },
+            .GlobalVariable { handle: ph(1) },
+            .Load { pointer: ph(0) },
+            .Load { pointer: ph(1) },
+        ],
+        body: [.Emit { start: 2, end: 4 }],
+    }
+    m.entry_points.push(make_compute_ep("cs2", move cs2))
+    assert p_val_caps(m, CAP_IMMEDIATES) is .Err(.EntryPoint { source: .MoreThanOneImmediateUsed, .. })
+}
+
+test "flags_val_struct_layouts_disabled_allows_misaligned_uniform" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_f32())
+    m.types.push(naga_ir_core.Type {
+        name: .Some("BadU"),
+        inner: .Array { base: ph(0), size: .Some(4), stride: 4 },
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("u"), space: .Uniform,
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 0 }),
+        ty: ph(1), init: .None,
+    })
+    assert p_val(m) is .Err(.GlobalVariable { source: .Alignment { .. }, .. })
+    assert p_val_flags(m, VAL_ALL & ~VAL_STRUCT_LAYOUTS).is_ok()
+}
+
+test "flags_val_bindings_disabled_allows_missing_and_duplicate_bindings" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_vec4f())
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("u_no_bind"), space: .Uniform, binding: .None, ty: ph(0), init: .None,
+    })
+    let fs = naga_ir_core.Function {
+        name: .Some("fs"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("a"), ty: ph(0), binding: .None }],
+        result: .None, local_variables: [], expressions: [], body: [],
+    }
+    m.entry_points.push(make_fs_ep("fs", move fs))
+    assert p_val(m) is .Err(.GlobalVariable { source: .InvalidBinding, .. })
+    assert p_val_flags(m, VAL_ALL & ~VAL_BINDINGS).is_ok()
+}
+
+test "flags_val_expressions_disabled_skips_expr_checks" {
+    let m = naga_ir_core.empty_module()
+    let f = naga_ir_core.Function {
+        name: .Some("f"), arguments: [], result: .None, local_variables: [],
+        expressions: [.Literal { value: .F32 { v: 0x7FC0_0000 } }], // NaN
+        body: [],
+    }
+    m.functions.push(move f)
+    assert p_val(m) is .Err(.Function { source: .Expression { source: .Literal { source: .NaN }, .. }, .. })
+    assert p_val_flags(m, VAL_ALL & ~VAL_EXPRESSIONS).is_ok()
+}
+
+test "flags_val_blocks_disabled_skips_block_checks" {
+    let m = naga_ir_core.empty_module()
+    let f = naga_ir_core.Function {
+        name: .Some("f"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Break, .Continue],
+    }
+    m.functions.push(move f)
+    assert p_val(m) is .Err(.Function { source: .BreakOutsideOfLoopOrSwitch, .. })
+    assert p_val_flags(m, VAL_ALL & ~VAL_BLOCKS).is_ok()
+}
+
+test "flags_val_none_still_enforces_handle_bounds" {
+    let m = naga_ir_core.empty_module()
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("bad"), space: .Private, binding: .None, ty: ph(99), init: .None,
+    })
+    assert p_val_flags(m, VAL_NONE) is .Err(.InvalidHandle { source: .BadHandle { .. } })
+}
+
+test "bitflags_helpers_union_contains_and_defaults" {
+    let f = ValidationFlags.from_bits(VAL_EXPRESSIONS).union(ValidationFlags.from_bits(VAL_BLOCKS))
+    assert f.contains(VAL_EXPRESSIONS)
+    assert f.contains(VAL_BLOCKS)
+    assert !f.contains(VAL_BINDINGS)
+    assert ValidationFlags.empty().bits == 0
+    assert ValidationFlags.all().bits == VAL_ALL
+
+    let c = Capabilities.empty().union(Capabilities.from_bits(CAP_FLOAT64)).union(Capabilities.from_bits(CAP_SHADER_INT64))
+    assert c.contains(CAP_FLOAT64 | CAP_SHADER_INT64)
+    assert c.intersects(CAP_FLOAT64 | CAP_IMMEDIATES)
+    assert !c.contains(CAP_IMMEDIATES)
+    assert Capabilities.all().contains(CAP_ALL)
+
+    assert ShaderStages.from_stage(.Vertex).bits == STAGE_VERTEX
+    assert ShaderStages.from_stage(.Fragment).bits == STAGE_FRAGMENT
+    assert ShaderStages.from_stage(.Compute).bits == STAGE_COMPUTE
+    assert ShaderStages.all().intersect(ShaderStages.from_stage(.Compute)).bits == STAGE_COMPUTE
+
+    assert Alignment.new(0) is .None
+    assert Alignment.new(3) is .None
+    assert Alignment.new(16) == .Some(ALIGN_SIXTEEN)
+    assert ALIGN_SIXTEEN.is_aligned(32)
+    assert !ALIGN_SIXTEEN.is_aligned(20)
+    assert ALIGN_SIXTEEN.round_up(17) == 32
+    assert ALIGN_FOUR.max(ALIGN_EIGHT) == ALIGN_EIGHT
+    assert ALIGN_FOUR.mul(ALIGN_TWO) == ALIGN_EIGHT
+    let tl = TypeLayout { size: 12, alignment: ALIGN_SIXTEEN }
+    assert tl.to_stride() == 16
+}
+
+// ===========================================================================
+// PART 4: Scale boundary tests (>64 exprs, >64 globals, >64 locations) + @budget
+// ===========================================================================
+
+priv fn build_large_80expr_module() -> naga_ir_core.Module {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_u32())  // 0
+    m.types.push(p_bool()) // 1
+    // Helper 0: id(x: u32) -> u32
+    let h0 = naga_ir_core.Function {
+        name: .Some("id"),
+        arguments: [naga_ir_core.FunctionArgument { name: .Some("x"), ty: ph(0), binding: .None }],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [],
+        expressions: [.FunctionArgument { index: 0 }],
+        body: [.Return { value: .Some(ph(0)) }],
+    }
+    m.functions.push(move h0)
+
+    // Function with 80 expressions (>64 -> exercises `validate_function_general` + `begin_large_scope`!)
+    let exprs: Vec<naga_ir_core.Expression> = []
+    exprs.push(.Literal { value: .U32 { v: 1 } }) // 0
+    exprs.push(.Literal { value: .Bool { v: true } }) // 1
+    for i in 2u32..78u32 {
+        exprs.push(.Binary { op: .Add, left: ph(i - 2), right: ph(0) }) // i >= 2 uses exprs[0] and exprs[i-2]
+    }
+    // Fix expr 3 which used expr 1 (bool): override expr 3 to use expr 0 + expr 2!
+    exprs[3] = .Binary { op: .Add, left: ph(0), right: ph(2) }
+    exprs.push(.CallResult { function: ph(0) }) // 78
+    exprs.push(.Binary { op: .Add, left: ph(78), right: ph(77) }) // 79
+
+    let big = naga_ir_core.Function {
+        name: .Some("big80"),
+        arguments: [],
+        result: .Some(naga_ir_core.FunctionResult { ty: ph(0), binding: .None }),
+        local_variables: [naga_ir_core.LocalVariable { name: .Some("lv"), ty: ph(0), init: .Some(ph(0)) }],
+        expressions: move exprs,
+        body: [
+            .Emit { start: 2, end: 70 },
+            .Block {
+                body: [
+                    .Emit { start: 70, end: 75 },
+                ],
+            },
+            // Re-emitting 70..75 AFTER block exit must succeed because `scope_drain_large` drained them!
+            .Emit { start: 70, end: 78 },
+            .Call { function: ph(0), arguments: [ph(77)], result: .Some(ph(78)) },
+            .Emit { start: 79, end: 80 },
+            .Return { value: .Some(ph(79)) },
+        ],
+    }
+    m.functions.push(move big)
+    m
+}
+
+test "scale_over_64_expressions_valid_large_scope_and_drain" {
+    let m = build_large_80expr_module()
+    let v = Validator.default()
+    let info = match v.validate(m) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+    assert info.functions.len() == 2
+    assert info.get_function(ph(1)).exprs_len == 80
+    // Verify second call on reused validator works with incremented scope_gen!
+    assert v.validate_check(m).is_ok()
+}
+
+test "scale_over_64_expressions_duplicate_emit_rejected" {
+    let m = build_large_80expr_module()
+    m.functions[1].body.push(.Emit { start: 70, end: 71 })
+    assert p_val(m) is .Err(.Function { source: .ExpressionAlreadyInScope { handle: naga_ir_core.Handle { index: 70 } }, .. })
+}
+
+test "scale_over_64_expressions_unvisited_call_result_rejected" {
+    let m = build_large_80expr_module()
+    // Remove Call and last Emit+Return so CallResult 78 is never visited!
+    m.functions[1].body = [.Emit { start: 2, end: 78 }]
+    assert p_val(m) is .Err(.Function { source: .UnvisitedExpression { handle: naga_ir_core.Handle { index: 78 } }, .. })
+}
+
+test "scale_over_64_expressions_not_in_scope_after_block_exit" {
+    let m = build_large_80expr_module()
+    m.functions[1].body = [
+        .Emit { start: 2, end: 70 },
+        .Block { body: [.Emit { start: 70, end: 78 }] },
+        .Call { function: ph(0), arguments: [ph(77)], result: .Some(ph(78)) },
+        .Return { value: .Some(ph(78)) },
+    ]
+    assert p_val(m) is .Err(.Function { source: .InvalidCall { source: .Argument { index: 0, source: .NotInScope }, .. }, .. })
+}
+
+priv fn build_large_75globals_module() -> naga_ir_core.Module {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_u32()) // 0
+    for i in 0u32..75u32 {
+        m.global_variables.push(naga_ir_core.GlobalVariable {
+            name: .Some("g_$i"),
+            space: .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE },
+            binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: i }),
+            ty: ph(0),
+            init: .None,
+        })
+    }
+    // Helper 0 reads global 70 and writes global 74 (both in overflow_globals!)
+    let h0 = naga_ir_core.Function {
+        name: .Some("touch_high"), arguments: [], result: .None, local_variables: [],
+        expressions: [
+            .GlobalVariable { handle: ph(70) },
+            .GlobalVariable { handle: ph(74) },
+            .Load { pointer: ph(0) },
+        ],
+        body: [
+            .Emit { start: 2, end: 3 },
+            .Store { pointer: ph(1), value: ph(2) },
+        ],
+    }
+    m.functions.push(move h0)
+    // EP 0 calls helper 0 and also reads global 3
+    let cs0 = naga_ir_core.Function {
+        name: .Some("cs0"), arguments: [], result: .None, local_variables: [],
+        expressions: [.GlobalVariable { handle: ph(3) }, .Load { pointer: ph(0) }],
+        body: [
+            .Emit { start: 1, end: 2 },
+            .Call { function: ph(0), arguments: [], result: .None },
+        ],
+    }
+    // EP 1 only calls helper 0 (so EP 0 dominates EP 1 on both bitmask & overflow globals!)
+    let cs1 = naga_ir_core.Function {
+        name: .Some("cs1"), arguments: [], result: .None, local_variables: [],
+        expressions: [],
+        body: [.Call { function: ph(0), arguments: [], result: .None }],
+    }
+    m.entry_points.push(make_compute_ep("cs0", move cs0))
+    m.entry_points.push(make_compute_ep("cs1", move cs1))
+    m
+}
+
+test "scale_over_64_globals_transitive_usage_and_dominates" {
+    let m = build_large_75globals_module()
+    let info = match p_val(m) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+    assert info.entry_point_global_use(0, ph(3)).bits == GU_READ
+    assert info.entry_point_global_use(0, ph(70)).bits == GU_READ
+    assert info.entry_point_global_use(0, ph(74)).bits == GU_WRITE
+    assert info.entry_point_global_use(1, ph(70)).bits == GU_READ
+    assert info.entry_point_global_use(1, ph(74)).bits == GU_WRITE
+    assert info.entry_point_global_use(1, ph(3)).is_empty()
+    assert info.entry_point_dominates_global_use(0, 1)
+    assert !info.entry_point_dominates_global_use(1, 0)
+}
+
+test "scale_over_64_globals_binding_collision_on_overflow_global" {
+    let m = build_large_75globals_module()
+    // Make global 74 collide with global 70's binding (group 0, binding 70)!
+    m.global_variables[74].binding = .Some(naga_ir_core.ResourceBinding { group: 0, binding: 70 })
+    assert p_val(m) is .Err(.EntryPoint { source: .BindingCollision { handle: naga_ir_core.Handle { index: 74 } }, .. })
+}
+
+test "scale_over_64_globals_invalid_write_to_readonly_overflow_global" {
+    let m = build_large_75globals_module()
+    m.global_variables[74].space = .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD }
+    assert p_val(m) is .Err(.Function { source: .InvalidStorePointer { .. }, .. })
+}
+
+test "scale_over_64_locations_valid_and_collision_detected" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_f32())
+    let args: Vec<naga_ir_core.FunctionArgument> = []
+    for i in 0u32..70u32 {
+        args.push(naga_ir_core.FunctionArgument {
+            name: .None, ty: ph(0), binding: .Some(.Location { location: i }),
+        })
+    }
+    let fs = naga_ir_core.Function {
+        name: .Some("fs"), arguments: move args, result: .None,
+        local_variables: [], expressions: [], body: [],
+    }
+    m.entry_points.push(make_fs_ep("fs", move fs))
+    assert p_val(m).is_ok()
+
+    // Duplicate location 67 (in loc_overflow!) must be caught!
+    m.entry_points[0].function.arguments.push(naga_ir_core.FunctionArgument {
+        name: .None, ty: ph(0), binding: .Some(.Location { location: 67 }),
+    })
+    assert p_val(m) is .Err(.EntryPoint { source: .Argument { source: .BindingCollision { location: 67 }, .. }, .. })
+}
+
+test "unused_duplicate_bindings_allowed_but_transitively_used_collide" {
+    let m = naga_ir_core.empty_module()
+    m.types.push(p_vec4f())
+    // Two globals with identical (group=0, binding=0)
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("u0"), space: .Uniform,
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 0 }), ty: ph(0), init: .None,
+    })
+    m.global_variables.push(naga_ir_core.GlobalVariable {
+        name: .Some("u1"), space: .Uniform,
+        binding: .Some(naga_ir_core.ResourceBinding { group: 0, binding: 0 }), ty: ph(0), init: .None,
+    })
+    // Helper 0 reads u0; Helper 1 reads u1
+    m.functions.push(naga_ir_core.Function {
+        name: .Some("r0"), arguments: [], result: .None, local_variables: [],
+        expressions: [.GlobalVariable { handle: ph(0) }, .Load { pointer: ph(0) }],
+        body: [.Emit { start: 1, end: 2 }],
+    })
+    m.functions.push(naga_ir_core.Function {
+        name: .Some("r1"), arguments: [], result: .None, local_variables: [],
+        expressions: [.GlobalVariable { handle: ph(1) }, .Load { pointer: ph(0) }],
+        body: [.Emit { start: 1, end: 2 }],
+    })
+    // EP 0 uses only r0 -> valid!
+    m.entry_points.push(make_compute_ep("ep0", naga_ir_core.Function {
+        name: .Some("ep0"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(0), arguments: [], result: .None }],
+    }))
+    // EP 1 uses only r1 -> ALSO valid because bindings are per entry point!
+    m.entry_points.push(make_compute_ep("ep1", naga_ir_core.Function {
+        name: .Some("ep1"), arguments: [], result: .None, local_variables: [],
+        expressions: [], body: [.Call { function: ph(1), arguments: [], result: .None }],
+    }))
+    assert p_val(m).is_ok()
+
+    // EP 2 calls BOTH r0 and r1 -> transitive binding collision!
+    m.entry_points.push(make_compute_ep("ep2", naga_ir_core.Function {
+        name: .Some("ep2"), arguments: [], result: .None, local_variables: [],
+        expressions: [],
+        body: [
+            .Call { function: ph(0), arguments: [], result: .None },
+            .Call { function: ph(1), arguments: [], result: .None },
+        ],
+    }))
+    assert p_val(m) is .Err(.EntryPoint { source: .BindingCollision { handle: naga_ir_core.Handle { index: 1 } }, .. })
+}
+
+// Strict `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` wrappers!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_validate_into(mut v: Validator, m: naga_ir_core.Module, mut info: ModuleInfo) -> bool {
+    v.validate_into(m, mut info).is_ok()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_validate_check(mut v: Validator, m: naga_ir_core.Module) -> bool {
+    v.validate_check(m).is_ok()
+}
+
+test "budget_zero_alloc_zero_copy_validate_into_and_check_all_scales" {
+    let v = Validator.default()
+    let info = ModuleInfo.new()
+    let m_vf = build_valid_vertex_fragment_module()
+    let m_80 = build_large_80expr_module()
+    let m_75 = build_large_75globals_module()
+
+    // Warm up once to establish high-water capacities
+    assert v.validate_into(m_vf, mut info).is_ok()
+    assert v.validate_into(m_80, mut info).is_ok()
+    assert v.validate_into(m_75, mut info).is_ok()
+    assert v.validate_check(m_vf).is_ok()
+    assert v.validate_check(m_80).is_ok()
+    assert v.validate_check(m_75).is_ok()
+
+    // Now prove ZERO heap allocs and ZERO buffer copies via `@budget` trap enforcement!
+    for _ in 0u32..5u32 {
+        assert zero_alloc_validate_into(mut v, m_vf, mut info)
+        assert zero_alloc_validate_into(mut v, m_80, mut info)
+        assert zero_alloc_validate_into(mut v, m_75, mut info)
+        assert zero_alloc_validate_check(mut v, m_vf)
+        assert zero_alloc_validate_check(mut v, m_80)
+        assert zero_alloc_validate_check(mut v, m_75)
+    }
+}

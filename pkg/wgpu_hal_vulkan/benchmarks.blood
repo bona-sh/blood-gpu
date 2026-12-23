@@ -1,0 +1,399 @@
+/// Real timed benchmarks for `wgpu_hal_vulkan` (`blood bench`, compiled at `-O3` release):
+/// 1. `bench_tlsf_alloc_free_batch64`: 64 allocs + 64 coalescing frees (128 ops/iter)
+/// 2. `bench_tlsf_fragmented_churn_128`: 128 mixed-size LCG allocs + checkerboard coalescing frees (256 ops/iter)
+/// 3. `bench_sync2_barrier_batch64`: 32 buffer + 32 texture Sync2 barrier translations + flush (64 barriers/iter)
+/// 4. `bench_command_encoding_256cmds`: 64 draw packets x 4 recorded commands = 256 encoded Vulkan commands/iter
+namespace wgpu_hal_vulkan
+
+/// Benchmarks O(1) TLSF sub-allocator alloc + immediate coalescing free cycles
+/// (64 allocations + 64 coalescing frees = 128 allocator ops per iteration).
+pub fn bench_tlsf_alloc_free_batch64(mut b: std.perf.Bencher) -> u64 {
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 1u64 },
+        0u32,
+        .General,
+        67108864u64,
+        1u64,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let sizes: [u64; 8] = [256u64, 512u64, 1024u64, 4096u64, 16384u64, 65536u64, 131072u64, 262144u64]
+    let node_ids: Vec<u32> = Vec.with_capacity(64u64)
+    let acc: u64 = 0u64
+
+    while b.step() {
+        node_ids.clear()
+        for i in 0u64..64u64 {
+            let sz = sizes[(i.wrapping_add(acc)) & 7u64].black_box()
+            let sub = blk.allocate_fast(sz, 256u64, .Linear)
+            if sub.is_ok() {
+                acc = acc.wrapping_add(sub.offset)
+                node_ids.push(sub.node_id)
+            }
+        }
+        for nid in node_ids {
+            let _ = blk.free_fast(nid)
+        }
+    }
+    acc
+}
+
+/// Benchmarks TLSF sub-allocator under fragmented out-of-order churn with mixed
+/// alignments (64B..4096B) and Linear + NonLinear bufferImageGranularity (256 ops/iter).
+pub fn bench_tlsf_fragmented_churn_128(mut b: std.perf.Bencher) -> u64 {
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 2u64 },
+        0u32,
+        .General,
+        67108864u64,
+        1024u64,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let node_ids: Vec<u32> = Vec.with_capacity(128u64)
+    let rng: u64 = 305419896u64
+    let acc: u64 = 0u64
+
+    while b.step() {
+        node_ids.clear()
+        for i in 0u64..128u64 {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let sz = 256u64 + ((rng >> 32u64) & 32767u64)
+            let al = if (i & 3u64) == 0u64 { 4096u64 } else { 256u64 }
+            let gran: ResourceGranularity = if (i & 3u64) == 0u64 { .NonLinear } else { .Linear }
+            let sub = blk.allocate_fast(sz.black_box(), al, gran)
+            if sub.is_ok() {
+                acc = acc.wrapping_add(sub.offset)
+                node_ids.push(sub.node_id)
+            }
+        }
+        // Free evens first, then odds (worst-case checkerboard coalescing)
+        for i in 0u64..node_ids.len() {
+            if (i & 1u64) == 0u64 {
+                let _ = blk.free_fast(node_ids[i])
+            }
+        }
+        for i in 0u64..node_ids.len() {
+            if (i & 1u64) == 1u64 {
+                let _ = blk.free_fast(node_ids[i])
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks Vulkan 1.3 Synchronization2 barrier batching: translates & batches
+/// 32 buffer transitions (coalesced into a merged global `VkMemoryBarrier2` per
+/// Khronos Sync2 best practice) + 32 texture transitions (lossless 16B
+/// `PackedImageBarrier` inline slab + transition class table) and flushes via
+/// `vkCmdPipelineBarrier2` (64 barriers per iteration).
+@overflow(wrap)
+pub fn bench_sync2_barrier_batch64(mut b: std.perf.Bencher) -> u64 {
+    let dispatch = VkDispatch.mock_new()
+    dispatch.mock.record_enabled = true
+    let batch = Sync2BarrierBatch.new()
+    let cmd = VkCommandBuffer { raw: 1u64 }
+    let caps = default_private_capabilities()
+    let ctx = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        support_store_op_none: true,
+        ray_tracing: false,
+    }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        dispatch.mock.clear_records()
+        for i in 0u64..32u64 {
+            let tag = i.black_box()
+            batch.push_buffer_barrier(
+                BufferBarrierDesc {
+                    buffer: VkBuffer { raw: tag + 1u64 },
+                    from_uses: BUFFER_USE_COPY_DST,
+                    to_uses: BUFFER_USE_VERTEX | BUFFER_USE_UNIFORM,
+                    offset: 0u64,
+                    size: VK_WHOLE_SIZE,
+                },
+                ctx.queue_flags,
+                false,
+            )
+            batch.push_texture_barrier(
+                TextureBarrierDesc {
+                    image: VkImage { raw: tag + 100u64 },
+                    format: .Rgba8Unorm,
+                    aspect: .All,
+                    base_mip_level: 0u32,
+                    mip_level_count: .Some(1u32),
+                    base_array_layer: 0u32,
+                    array_layer_count: .Some(1u32),
+                    from_uses: TEXTURE_USE_COLOR_TARGET,
+                    to_uses: TEXTURE_USE_RESOURCE,
+                    src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+                },
+                ctx,
+                caps,
+            )
+        }
+        // Observe merged global memory barrier & materialized inline image barrier endpoints
+        acc = acc
+            ^ batch.mem_src_stage
+            ^ batch.mem_dst_access
+            ^ batch.packed_images[0].image_raw
+            ^ batch.packed_images[31].packed_desc
+        let n = batch.flush(mut dispatch, cmd)
+        acc = acc + n.to_u64() + dispatch.mock.records.len()
+    }
+    acc
+}
+
+/// Benchmarks Vulkan 1.3 CommandEncoder recording rate with full deterministic
+/// command stream materialization (64 draw packets x 4 commands = 256 commands/iter:
+/// bind pipeline + bind descriptor set + bind vertex buffer + draw indexed).
+@overflow(wrap)
+pub fn bench_command_encoding_256cmds(mut b: std.perf.Bencher) -> u64 {
+    let dispatch = VkDispatch.mock_new()
+    dispatch.mock.record_enabled = true
+    let enc = VulkanCommandEncoder {
+        pool: VkCommandPool { raw: 1u64 },
+        active: VkCommandBuffer { raw: 2u64 },
+        free: [],
+        discarded: [],
+        barriers: Sync2BarrierBatch.new(),
+        bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        private_caps: default_private_capabilities(),
+        force_fill_buffer_align_16: false,
+        in_render_pass: true,
+        in_compute_pass: false,
+    }
+    let rp = VulkanRenderPipeline { raw: VkPipeline { raw: 10u64 }, is_multiview: false }
+    let bg = VulkanBindGroup {
+        set: AllocatedDescriptorSet {
+            raw: VkDescriptorSet { raw: 20u64 },
+            bucket_index: 0u32,
+            pool_index: 0u32,
+            total_descriptors: 2u32,
+            update_after_bind: false,
+        },
+    }
+    let vbuf = VkBuffer { raw: 30u64 }
+    let dyn_offsets: [u32; 1] = [0u32]
+    let acc: u64 = 0u64
+
+    while b.step() {
+        dispatch.mock.clear_records()
+        for i in 0u32..64u32 {
+            let idx = i.black_box()
+            enc.set_render_pipeline(mut dispatch, rp)
+            enc.set_bind_group(mut dispatch, 0u32, bg, dyn_offsets)
+            enc.set_vertex_buffer(mut dispatch, 0u32, vbuf, idx.to_u64() * 256u64)
+            enc.draw_indexed(mut dispatch, 0u32, 36u32, 0i32, idx, 1u32)
+        }
+        acc = acc.wrapping_add(dispatch.mock.records.len().black_box())
+    }
+    acc
+}
+
+/// Benchmarks transient LIFO / frame-scoped TLSF allocation + reverse coalescing free
+/// (128 allocs + 128 reverse frees = 256 ops/iter, hitting the Wilderness Top-Chunk fast path).
+pub fn bench_tlsf_lifo_transient_128(mut b: std.perf.Bencher) -> u64 {
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 3u64 },
+        0u32,
+        .Transient,
+        67108864u64,
+        1u64,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let sizes: [u64; 8] = [256u64, 512u64, 1024u64, 2048u64, 4096u64, 8192u64, 16384u64, 32768u64]
+    let node_ids: Vec<u32> = Vec.with_capacity(128u64)
+    let acc: u64 = 0u64
+
+    while b.step() {
+        node_ids.clear()
+        for i in 0u64..128u64 {
+            let sz = sizes[(i.wrapping_add(acc)) & 7u64].black_box()
+            let sub = blk.allocate_fast(sz, 256u64, .Linear)
+            if sub.is_ok() {
+                acc = acc.wrapping_add(sub.offset)
+                node_ids.push(sub.node_id)
+            }
+        }
+        // Reverse LIFO free (transient frame stack release)
+        let k = node_ids.len()
+        while k > 0u64 {
+            k -= 1u64
+            let _ = blk.free_fast(node_ids[k])
+        }
+    }
+    acc
+}
+
+/// Benchmarks `FastCommandStream` with state-tracked redundant bind elimination
+/// (64 draw packets x 4 logical commands = 256 logical commands/iter).
+pub fn bench_fast_cmd_stream_256cmds(mut b: std.perf.Bencher) -> u64 {
+    let stream = FastCommandStream.with_capacity(512u64)
+    let p0 = VkPipeline { raw: 10u64 }
+    let p1 = VkPipeline { raw: 11u64 }
+    let s0 = VkDescriptorSet { raw: 20u64 }
+    let v0 = VkBuffer { raw: 30u64 }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        stream.reset()
+        for i in 0u32..64u32 {
+            let idx = i.black_box()
+            let pipe = if (idx & 7u32) == 0u32 { p1 } else { p0 }
+            stream.bind_pipeline(pipe)
+            stream.bind_set0(s0, (idx & 3u32) * 256u32)
+            stream.bind_vertex_buffer0(v0, 0u64)
+            stream.draw_indexed(36u32, idx)
+        }
+        acc = acc.wrapping_add(stream.encoded_cmds).wrapping_add(stream.elided_binds)
+            .wrapping_add(stream.words[0])
+            .wrapping_add(stream.words[stream.words.len().wrapping_sub(1u64)])
+    }
+    acc
+}
+
+/// Benchmarks `wgpu-hal` batch-slice Sync2 barrier API (`push_buffer_barriers` +
+/// `push_texture_barriers` + `flush` = 32 buffer + 32 texture = 64 barriers/iter).
+@overflow(wrap)
+pub fn bench_sync2_barrier_slice_batch64(mut b: std.perf.Bencher) -> u64 {
+    let dispatch = VkDispatch.mock_new()
+    dispatch.mock.record_enabled = true
+    let batch = Sync2BarrierBatch.new()
+    let cmd = VkCommandBuffer { raw: 1u64 }
+    let caps = default_private_capabilities()
+    let ctx = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        support_store_op_none: true,
+        ray_tracing: false,
+    }
+    let buf_descs: Vec<BufferBarrierDesc> = Vec.with_capacity(32u64)
+    let tex_descs: Vec<TextureBarrierDesc> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        buf_descs.push(BufferBarrierDesc {
+            buffer: VkBuffer { raw: i + 1u64 },
+            from_uses: BUFFER_USE_COPY_DST,
+            to_uses: BUFFER_USE_VERTEX | BUFFER_USE_UNIFORM,
+            offset: 0u64,
+            size: VK_WHOLE_SIZE,
+        })
+        tex_descs.push(TextureBarrierDesc {
+            image: VkImage { raw: i + 100u64 },
+            format: .Rgba8Unorm,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+            from_uses: TEXTURE_USE_COLOR_TARGET,
+            to_uses: TEXTURE_USE_RESOURCE,
+            src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+        })
+    }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        dispatch.mock.clear_records()
+        batch.push_buffer_barriers(buf_descs, ctx.queue_flags, false)
+        batch.push_texture_barriers(tex_descs, ctx, caps)
+        acc = acc
+            ^ batch.mem_src_stage
+            ^ batch.mem_dst_access
+            ^ batch.packed_images[0].image_raw
+            ^ batch.packed_images[31].packed_desc
+        let n = batch.flush(mut dispatch, cmd)
+        acc = acc + n.to_u64() + dispatch.mock.records.len().black_box()
+    }
+    acc
+}
+
+/// Benchmarks render-graph uniform Sync2 barrier batching (`push_buffer_barriers` +
+/// `push_texture_barriers_uniform` + `flush` = 32 buffer + 32 texture = 64 barriers/iter).
+@overflow(wrap)
+pub fn bench_sync2_barrier_uniform_batch64(mut b: std.perf.Bencher) -> u64 {
+    let dispatch = VkDispatch.mock_new()
+    dispatch.mock.record_enabled = true
+    let batch = Sync2BarrierBatch.new()
+    let cmd = VkCommandBuffer { raw: 1u64 }
+    let caps = default_private_capabilities()
+    let ctx = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        support_store_op_none: true,
+        ray_tracing: false,
+    }
+    let buf_descs: Vec<BufferBarrierDesc> = Vec.with_capacity(32u64)
+    let images: Vec<VkImage> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        buf_descs.push(BufferBarrierDesc {
+            buffer: VkBuffer { raw: i + 1u64 },
+            from_uses: BUFFER_USE_COPY_DST,
+            to_uses: BUFFER_USE_VERTEX | BUFFER_USE_UNIFORM,
+            offset: 0u64,
+            size: VK_WHOLE_SIZE,
+        })
+        images.push(VkImage { raw: i + 100u64 })
+    }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        dispatch.mock.clear_records()
+        batch.push_buffer_barriers(buf_descs, ctx.queue_flags, false)
+        batch.push_texture_barriers_uniform(
+            images,
+            TEXTURE_USE_COLOR_TARGET,
+            TEXTURE_USE_RESOURCE,
+            .Rgba8Unorm,
+            .All,
+            ctx,
+            caps,
+        )
+        acc = acc
+            ^ batch.mem_src_stage
+            ^ batch.mem_dst_access
+            ^ batch.packed_images[0].image_raw
+            ^ batch.packed_images[31].packed_desc
+        let n = batch.flush(mut dispatch, cmd)
+        acc = acc + n.to_u64() + dispatch.mock.records.len().black_box()
+    }
+    acc
+}
+
+/// Benchmarks register-hoisted `FastCommandStream.encode_draw_packets` batch encoding
+/// (64 draw packets x 4 logical commands = 256 logical commands/iter).
+@overflow(wrap)
+pub fn bench_fast_cmd_packets_256cmds(mut b: std.perf.Bencher) -> u64 {
+    let stream = FastCommandStream.with_capacity(512u64)
+    let p0 = VkPipeline { raw: 10u64 }
+    let p1 = VkPipeline { raw: 11u64 }
+    let s0 = VkDescriptorSet { raw: 20u64 }
+    let v0 = VkBuffer { raw: 30u64 }
+    let packets: Vec<PackedDrawPacket> = Vec.with_capacity(64u64)
+    for i in 0u32..64u32 {
+        packets.push(PackedDrawPacket {
+            pipeline: if (i & 7u32) == 0u32 { p1 } else { p0 },
+            set0: s0,
+            vbuf0: v0,
+            dyn_offset: (i & 3u32) * 256u32,
+            index_count: 36u32,
+            first_instance: i,
+            vbuf0_offset: 0u32,
+        })
+    }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        stream.reset()
+        stream.encode_draw_packets(packets)
+        acc = acc
+            + stream.encoded_cmds
+            + stream.elided_binds
+            + stream.words[0].black_box()
+            + stream.words[stream.words.len() - 1u64]
+    }
+    acc
+}

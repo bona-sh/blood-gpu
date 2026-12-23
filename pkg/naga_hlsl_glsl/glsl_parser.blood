@@ -1,0 +1,3739 @@
+/// High-speed GLSL 450 frontend with zero-copy pre-classified span tokens,
+/// reusable-buffer full preprocessor (`#version`, `#define` object & function macros, `#undef`,
+/// `#if`/`#elif`/`#ifdef`/`#ifndef`/`#else`/`#endif`, `defined()`),
+/// recursive-descent parser, and Naga IR lowering (`naga-31.0.1/src/front/glsl/`).
+namespace naga_hlsl_glsl
+
+pub struct GlslParseOptions {
+    pub stage: naga_ir_core.ShaderStage
+    pub entry_point: str
+    pub defines: Map<str, str>
+}
+
+pub fn GlslParseOptions.from_stage(stage: naga_ir_core.ShaderStage) -> GlslParseOptions {
+    GlslParseOptions {
+        stage,
+        entry_point: "main",
+        defines: Map.new(),
+    }
+}
+
+pub enum GlslParseError {
+    SyntaxError { line: u32, message: str }
+    UnsupportedFeature { line: u32, message: str }
+    UnknownIdentifier { line: u32, name: str }
+    InvalidType { line: u32, message: str }
+}
+
+// --- Fast Reusable-Buffer Preprocessor ---
+
+priv struct MacroDef {
+    pub is_fn: bool
+    pub params: Vec<str>
+    pub body: str
+    pub body_mask: u64
+}
+
+@derive(Copy)
+priv struct PpCondFrame {
+    pub parent_active: bool
+    pub branch_taken: bool
+    pub currently_active: bool
+}
+
+@inline
+priv fn ident_first_char_bit(ch: u8) -> u64 {
+    if ch >= 65 && ch <= 90 {
+        1u64 << (ch - 65).to_u64()
+    } else if ch >= 97 && ch <= 122 {
+        1u64 << (ch - 97 + 26).to_u64()
+    } else {
+        1u64 << 52u64
+    }
+}
+
+/// Bitmask of identifier-starting characters present in `text` (used to skip recursive macro expansion).
+priv fn compute_ident_start_mask(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let mask: u64 = 0u64
+    let i: u64 = 0
+    while i < n {
+        let ch = bytes[i]
+        if is_ascii_ident_start(ch) {
+            mask = mask | ident_first_char_bit(ch)
+            i += 1
+            while i < n && is_ascii_ident_continue(bytes[i]) {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    mask
+}
+
+priv fn pp_lookup_idx(names: [str], name: str) -> Option<u64> {
+    let n = name.len()
+    for i in 0..names.len() {
+        if names[i].len() == n && names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pp_insert_macro(mut names: Vec<str>, mut defs: Vec<MacroDef>, name: str, move def: MacroDef) {
+    if pp_lookup_idx(names, name) is .Some(idx) {
+        defs[idx] = def
+    } else {
+        names.push(name.clone())
+        defs.push(def)
+    }
+}
+
+priv fn pp_remove_macro(mut names: Vec<str>, mut defs: Vec<MacroDef>, name: str) {
+    if pp_lookup_idx(names, name) is .Some(idx) {
+        let last = names.len() - 1
+        if idx != last {
+            names[idx] = names[last].clone()
+            defs[idx] = defs[last].clone()
+        }
+        names.truncate(last)
+        defs.truncate(last)
+    }
+}
+
+/// Single-pass SIMD-accelerated source scanner returning flags:
+/// bit 0 (1): needs preprocessor (`#define`/`#if`/`#ifdef`/`#ifndef`/`#undef`/initial defines/backslash continuation)
+/// bit 1 (2): contains backslash or comments (`//` / `/*`)
+@overflow(wrap)
+priv fn glsl_scan_source_flags(src: str, initial_defines: Map<str, str>) -> u8 {
+    let flags: u8 = if initial_defines.len() > 0 { 1u8 } else { 0u8 }
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let hit = std.bytes.find_byte3(bytes, i, n, 35u8, 47u8, 92u8)
+        if hit >= n {
+            break
+        }
+        let ch = bytes[hit]
+        if ch == 92u8 {
+            flags = flags | 2u8
+            if hit + 1 < n && (bytes[hit + 1] == 10u8 || bytes[hit + 1] == 13u8) {
+                flags = flags | 1u8
+            }
+        } else if ch == 47u8 {
+            if hit + 1 < n && (bytes[hit + 1] == 47u8 || bytes[hit + 1] == 42u8) {
+                flags = flags | 2u8
+            }
+        } else {
+            // '#'
+            let j = hit + 1
+            while j < n && (bytes[j] == 32u8 || bytes[j] == 9u8) {
+                j += 1
+            }
+            if j < n {
+                let c0 = bytes[j]
+                if c0 != 118u8 && c0 != 101u8 && c0 != 112u8 && c0 != 108u8 {
+                    flags = flags | 1u8
+                } else if c0 == 101u8 && j + 1 < n && bytes[j + 1] != 120u8 {
+                    flags = flags | 1u8
+                }
+            }
+        }
+        if flags == 3u8 {
+            return 3u8
+        }
+        i = hit + 1
+    }
+    flags
+}
+
+priv fn join_continuations_and_strip_comments_into(src: str, mut out: std.bytes.Bytes) {
+    out.clear()
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < n {
+        if bytes[i] == 92 && i + 1 < n && bytes[i + 1] == 10 {
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
+            i += 2
+            run_start = i
+        } else if bytes[i] == 92 && i + 2 < n && bytes[i + 1] == 13 && bytes[i + 2] == 10 {
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
+            i += 3
+            run_start = i
+        } else if i + 1 < n && bytes[i] == 47 && bytes[i + 1] == 47 {
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
+            i += 2
+            while i < n && bytes[i] != 10 {
+                i += 1
+            }
+            run_start = i
+        } else if i + 1 < n && bytes[i] == 47 && bytes[i + 1] == 42 {
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
+            i += 2
+            while i + 1 < n && !(bytes[i] == 42 && bytes[i + 1] == 47) {
+                if bytes[i] == 10 { out.push_byte(10) }
+                i += 1
+            }
+            if i + 1 < n { i += 2 }
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > run_start {
+        out.push_bytes(bytes[run_start..n])
+    }
+}
+
+/// Single-pass non-recursive parameter substitution for function-like macros (C/GLSL spec compliant).
+priv fn subst_macro_params_once(body: str, params: [str], args: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    let bytes: [u8] = body
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_ident_start(bytes[i]) {
+            let start = i
+            i += 1
+            while i < n && is_ascii_ident_continue(bytes[i]) {
+                i += 1
+            }
+            let word = body[start..i]
+            let matched = for pi in 0..params.len() {
+                if params[pi] == word {
+                    if pi < args.len() {
+                        out.push_str(args[pi])
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                out.push_str(word)
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn expand_macros_in_text(
+    text: str,
+    pp_names: [str],
+    pp_defs: [MacroDef],
+    macro_mask: u64,
+    depth: u32,
+) -> str {
+    if pp_names.len() == 0 || macro_mask == 0u64 || depth > 8 {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0
+    let changed = false
+
+    while i < n {
+        let ch = bytes[i]
+        if is_ascii_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && is_ascii_ident_continue(bytes[i]) {
+                i += 1
+            }
+            let word = text[start..i]
+            if (macro_mask & ident_first_char_bit(ch)) != 0u64 {
+                if pp_lookup_idx(pp_names, word) is .Some(di) {
+                    let mdef = pp_defs[di]
+                    if !mdef.is_fn {
+                        out.push_str(mdef.body)
+                        changed = true
+                    } else {
+                        let k = i
+                        while k < n && (bytes[k] == 32 || bytes[k] == 9) {
+                            k += 1
+                        }
+                        if k < n && bytes[k] == 40 {
+                            k += 1
+                            let args: Vec<str> = []
+                            let arg_start = k
+                            let paren_depth: i32 = 0
+                            while k < n {
+                                let c = bytes[k]
+                                if c == 40 {
+                                    paren_depth += 1
+                                } else if c == 41 {
+                                    if paren_depth == 0 {
+                                        if k > arg_start || args.len() > 0 {
+                                            args.push(text[arg_start..k].trim())
+                                        }
+                                        k += 1
+                                        break
+                                    }
+                                    paren_depth -= 1
+                                } else if c == 44 && paren_depth == 0 {
+                                    args.push(text[arg_start..k].trim())
+                                    arg_start = k + 1
+                                }
+                                k += 1
+                            }
+                            let subst = subst_macro_params_once(mdef.body, mdef.params, args)
+                            out.push_str(subst)
+                            i = k
+                            changed = true
+                        } else {
+                            out.push_str(word)
+                        }
+                    }
+                } else {
+                    out.push_str(word)
+                }
+            } else {
+                out.push_str(word)
+            }
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    let res = std.text.from_utf8_lossy(out.view_of())
+    if changed {
+        expand_macros_in_text(res, pp_names, pp_defs, macro_mask, depth + 1)
+    } else {
+        res
+    }
+}
+
+// Constant integer expression evaluator for `#if` / `#elif`
+priv struct PpExprEval {
+    pub src: str
+    pub pos: u64
+}
+
+priv fn PpExprEval.skip_ws(mut ev: PpExprEval) {
+    let bytes: [u8] = ev.src
+    while ev.pos < bytes.len() && (bytes[ev.pos] == 32 || bytes[ev.pos] == 9) {
+        ev.pos += 1
+    }
+}
+
+priv fn PpExprEval.eval_or(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_and(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 124 && bytes[ev.pos + 1] == 124 {
+            ev.pos += 2
+            let rhs = ev.eval_and(pp_names, pp_defs)
+            lhs = if lhs != 0 || rhs != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_and(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_bitor(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 38 && bytes[ev.pos + 1] == 38 {
+            ev.pos += 2
+            let rhs = ev.eval_bitor(pp_names, pp_defs)
+            lhs = if lhs != 0 && rhs != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_bitor(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_bitxor(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos < bytes.len() && bytes[ev.pos] == 124 && !(ev.pos + 1 < bytes.len() && bytes[ev.pos + 1] == 124) {
+            ev.pos += 1
+            lhs = lhs | ev.eval_bitxor(pp_names, pp_defs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_bitxor(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_bitand(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos < bytes.len() && bytes[ev.pos] == 94 {
+            ev.pos += 1
+            lhs = lhs ^ ev.eval_bitand(pp_names, pp_defs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_bitand(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_eq(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos < bytes.len() && bytes[ev.pos] == 38 && !(ev.pos + 1 < bytes.len() && bytes[ev.pos + 1] == 38) {
+            ev.pos += 1
+            lhs = lhs & ev.eval_eq(pp_names, pp_defs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_eq(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_rel(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 61 && bytes[ev.pos + 1] == 61 {
+            ev.pos += 2
+            let rhs = ev.eval_rel(pp_names, pp_defs)
+            lhs = if lhs == rhs { 1 } else { 0 }
+        } else if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 33 && bytes[ev.pos + 1] == 61 {
+            ev.pos += 2
+            let rhs = ev.eval_rel(pp_names, pp_defs)
+            lhs = if lhs != rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_rel(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_shift(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 60 && bytes[ev.pos + 1] == 61 {
+            ev.pos += 2
+            let rhs = ev.eval_shift(pp_names, pp_defs)
+            lhs = if lhs <= rhs { 1 } else { 0 }
+        } else if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 62 && bytes[ev.pos + 1] == 61 {
+            ev.pos += 2
+            let rhs = ev.eval_shift(pp_names, pp_defs)
+            lhs = if lhs >= rhs { 1 } else { 0 }
+        } else if ev.pos < bytes.len() && bytes[ev.pos] == 60 && !(ev.pos + 1 < bytes.len() && bytes[ev.pos + 1] == 60) {
+            ev.pos += 1
+            let rhs = ev.eval_shift(pp_names, pp_defs)
+            lhs = if lhs < rhs { 1 } else { 0 }
+        } else if ev.pos < bytes.len() && bytes[ev.pos] == 62 && !(ev.pos + 1 < bytes.len() && bytes[ev.pos + 1] == 62) {
+            ev.pos += 1
+            let rhs = ev.eval_shift(pp_names, pp_defs)
+            lhs = if lhs > rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_shift(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_add(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 60 && bytes[ev.pos + 1] == 60 {
+            ev.pos += 2
+            let rhs = ev.eval_add(pp_names, pp_defs)
+            lhs = lhs << rhs
+        } else if ev.pos + 1 < bytes.len() && bytes[ev.pos] == 62 && bytes[ev.pos + 1] == 62 {
+            ev.pos += 2
+            let rhs = ev.eval_add(pp_names, pp_defs)
+            lhs = lhs >> rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_add(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_mul(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos < bytes.len() && bytes[ev.pos] == 43 {
+            ev.pos += 1
+            lhs += ev.eval_mul(pp_names, pp_defs)
+        } else if ev.pos < bytes.len() && bytes[ev.pos] == 45 {
+            ev.pos += 1
+            lhs -= ev.eval_mul(pp_names, pp_defs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_mul(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    let lhs = ev.eval_unary(pp_names, pp_defs)
+    while true {
+        ev.skip_ws()
+        let bytes: [u8] = ev.src
+        if ev.pos < bytes.len() && bytes[ev.pos] == 42 {
+            ev.pos += 1
+            lhs *= ev.eval_unary(pp_names, pp_defs)
+        } else if ev.pos < bytes.len() && bytes[ev.pos] == 47 {
+            ev.pos += 1
+            let rhs = ev.eval_unary(pp_names, pp_defs)
+            lhs = if rhs != 0 { lhs / rhs } else { 0 }
+        } else if ev.pos < bytes.len() && bytes[ev.pos] == 37 {
+            ev.pos += 1
+            let rhs = ev.eval_unary(pp_names, pp_defs)
+            lhs = if rhs != 0 { lhs % rhs } else { 0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn PpExprEval.eval_unary(mut ev: PpExprEval, pp_names: [str], pp_defs: [MacroDef]) -> i64 {
+    ev.skip_ws()
+    let bytes: [u8] = ev.src
+    if ev.pos >= bytes.len() {
+        return 0
+    }
+    if bytes[ev.pos] == 33 {
+        ev.pos += 1
+        return if ev.eval_unary(pp_names, pp_defs) == 0 { 1 } else { 0 }
+    }
+    if bytes[ev.pos] == 126 {
+        ev.pos += 1
+        return ev.eval_unary(pp_names, pp_defs) ^ -1i64
+    }
+    if bytes[ev.pos] == 45 {
+        ev.pos += 1
+        return -ev.eval_unary(pp_names, pp_defs)
+    }
+    if bytes[ev.pos] == 43 {
+        ev.pos += 1
+        return ev.eval_unary(pp_names, pp_defs)
+    }
+    if bytes[ev.pos] == 40 {
+        ev.pos += 1
+        let v = ev.eval_or(pp_names, pp_defs)
+        ev.skip_ws()
+        if ev.pos < bytes.len() && bytes[ev.pos] == 41 {
+            ev.pos += 1
+        }
+        return v
+    }
+    if is_ascii_ident_start(bytes[ev.pos]) {
+        let start = ev.pos
+        ev.pos += 1
+        while ev.pos < bytes.len() && is_ascii_ident_continue(bytes[ev.pos]) {
+            ev.pos += 1
+        }
+        let word = ev.src[start..ev.pos]
+        if word == "defined" {
+            ev.skip_ws()
+            let has_paren = ev.pos < bytes.len() && bytes[ev.pos] == 40
+            if has_paren {
+                ev.pos += 1
+                ev.skip_ws()
+            }
+            let ns = ev.pos
+            while ev.pos < bytes.len() && is_ascii_ident_continue(bytes[ev.pos]) {
+                ev.pos += 1
+            }
+            let target = ev.src[ns..ev.pos]
+            if has_paren {
+                ev.skip_ws()
+                if ev.pos < bytes.len() && bytes[ev.pos] == 41 {
+                    ev.pos += 1
+                }
+            }
+            return if pp_lookup_idx(pp_names, target).is_some() { 1 } else { 0 }
+        }
+        if pp_lookup_idx(pp_names, word) is .Some(di) {
+            let sub = PpExprEval { src: pp_defs[di].body.clone(), pos: 0 }
+            return sub.eval_or(pp_names, pp_defs)
+        }
+        return 0
+    }
+    if bytes[ev.pos] >= 48 && bytes[ev.pos] <= 57 {
+        let start = ev.pos
+        while ev.pos < bytes.len() && is_ascii_ident_continue(bytes[ev.pos]) {
+            ev.pos += 1
+        }
+        return parse_i64_slice(bytes[start..ev.pos])
+    }
+    0
+}
+
+priv fn eval_pp_if_cond(expr_text: str, pp_names: [str], pp_defs: [MacroDef]) -> bool {
+    let ev = PpExprEval { src: expr_text.clone(), pos: 0 }
+    ev.eval_or(pp_names, pp_defs) != 0
+}
+
+/// Fast zero-alloc single-line macro expander writing directly into `mut out` with a 64-bit first-char filter!
+priv fn expand_line_into(
+    src: str,
+    line_start: u64,
+    line_end: u64,
+    pp_names: [str],
+    pp_defs: [MacroDef],
+    macro_mask: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let bytes: [u8] = src
+    if macro_mask == 0u64 || pp_names.len() == 0 {
+        out.push_bytes(bytes[line_start..line_end])
+        return
+    }
+    let i = line_start
+    let run_start = line_start
+    while i < line_end {
+        let ch = bytes[i]
+        if is_ascii_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < line_end && is_ascii_ident_continue(bytes[i]) {
+                i += 1
+            }
+            if (macro_mask & ident_first_char_bit(ch)) != 0u64 {
+                let word = src[start..i]
+                if pp_lookup_idx(pp_names, word) is .Some(di) {
+                    let mdef = pp_defs[di]
+                    if !mdef.is_fn {
+                        if start > run_start {
+                            out.push_bytes(bytes[run_start..start])
+                        }
+                        if (mdef.body_mask & macro_mask) == 0u64 {
+                            out.push_str(mdef.body)
+                        } else {
+                            out.push_str(expand_macros_in_text(mdef.body, pp_names, pp_defs, macro_mask, 1))
+                        }
+                        run_start = i
+                    } else {
+                        let k = i
+                        while k < line_end && (bytes[k] == 32 || bytes[k] == 9) {
+                            k += 1
+                        }
+                        if k < line_end && bytes[k] == 40 {
+                            if start > run_start {
+                                out.push_bytes(bytes[run_start..start])
+                            }
+                            k += 1
+                            let args: Vec<str> = []
+                            let arg_start = k
+                            let paren_depth: i32 = 0
+                            while k < line_end {
+                                let c = bytes[k]
+                                if c == 40 {
+                                    paren_depth += 1
+                                } else if c == 41 {
+                                    if paren_depth == 0 {
+                                        if k > arg_start || args.len() > 0 {
+                                            args.push(src[arg_start..k].trim())
+                                        }
+                                        k += 1
+                                        break
+                                    }
+                                    paren_depth -= 1
+                                } else if c == 44 && paren_depth == 0 {
+                                    args.push(src[arg_start..k].trim())
+                                    arg_start = k + 1
+                                }
+                                k += 1
+                            }
+                            let subst = subst_macro_params_once(mdef.body, mdef.params, args)
+                            out.push_str(expand_macros_in_text(subst, pp_names, pp_defs, macro_mask, 1))
+                            i = k
+                            run_start = i
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    if line_end > run_start {
+        out.push_bytes(bytes[run_start..line_end])
+    }
+}
+
+priv fn preprocess_glsl_into(
+    source: str,
+    has_comments: bool,
+    initial_defines: Map<str, str>,
+    mut pp_clean: std.bytes.Bytes,
+    mut pp_names: Vec<str>,
+    mut pp_defs: Vec<MacroDef>,
+    mut pp_stack: Vec<PpCondFrame>,
+    mut pp_out: std.bytes.Bytes,
+) -> str {
+    let cleaned_owned = if has_comments {
+        join_continuations_and_strip_comments_into(source, mut pp_clean)
+        std.text.from_utf8_lossy(pp_clean.view_of())
+    } else {
+        ""
+    }
+    let use_cleaned = !cleaned_owned.is_empty()
+    let src_view: view str = if use_cleaned { cleaned_owned } else { source }
+
+    pp_names.clear()
+    pp_defs.clear()
+    pp_stack.clear()
+    pp_out.clear()
+
+    let macro_mask: u64 = 0u64
+    let keys = initial_defines.keys_view()
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        if initial_defines.lookup(k) is .Some(v) {
+            let kb: [u8] = k
+            if kb.len() > 0 {
+                macro_mask = macro_mask | ident_first_char_bit(kb[0])
+            }
+            let bmask = compute_ident_start_mask(v)
+            pp_insert_macro(mut pp_names, mut pp_defs, k, MacroDef { is_fn: false, params: [], body: v, body_mask: bmask })
+        }
+    }
+
+    let bytes: [u8] = src_view
+    let n = bytes.len()
+    let line_start: u64 = 0
+
+    while line_start <= n {
+        let line_end = line_start
+        while line_end < n && bytes[line_end] != 10 {
+            line_end += 1
+        }
+        let s = line_start
+        while s < line_end && (bytes[s] == 32 || bytes[s] == 9 || bytes[s] == 13) {
+            s += 1
+        }
+        let is_active = pp_stack.len() == 0 || pp_stack[pp_stack.len() - 1].currently_active
+
+        if s < line_end && bytes[s] == 35 {
+            let rest = src_view[(s + 1)..line_end].trim()
+            let rbytes: [u8] = rest
+            let d_end: u64 = 0
+            while d_end < rbytes.len() && is_ascii_ident_continue(rbytes[d_end]) {
+                d_end += 1
+            }
+            let dir = rest[0..d_end]
+            let after_dir = rest[d_end..rest.len()].trim()
+
+            if dir == "ifdef" {
+                let cond = pp_lookup_idx(pp_names, after_dir).is_some()
+                pp_stack.push(PpCondFrame {
+                    parent_active: is_active,
+                    branch_taken: is_active && cond,
+                    currently_active: is_active && cond,
+                })
+            } else if dir == "ifndef" {
+                let cond = pp_lookup_idx(pp_names, after_dir).is_none()
+                pp_stack.push(PpCondFrame {
+                    parent_active: is_active,
+                    branch_taken: is_active && cond,
+                    currently_active: is_active && cond,
+                })
+            } else if dir == "if" {
+                let cond = is_active && eval_pp_if_cond(after_dir, pp_names, pp_defs)
+                pp_stack.push(PpCondFrame {
+                    parent_active: is_active,
+                    branch_taken: cond,
+                    currently_active: cond,
+                })
+            } else if dir == "elif" {
+                if pp_stack.len() > 0 {
+                    let top = pp_stack[pp_stack.len() - 1]
+                    if top.parent_active && !top.branch_taken {
+                        let cond = eval_pp_if_cond(after_dir, pp_names, pp_defs)
+                        pp_stack[pp_stack.len() - 1] = PpCondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: cond,
+                            currently_active: cond,
+                        }
+                    } else {
+                        pp_stack[pp_stack.len() - 1] = PpCondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: top.branch_taken,
+                            currently_active: false,
+                        }
+                    }
+                }
+            } else if dir == "else" {
+                if pp_stack.len() > 0 {
+                    let top = pp_stack[pp_stack.len() - 1]
+                    let act = top.parent_active && !top.branch_taken
+                    pp_stack[pp_stack.len() - 1] = PpCondFrame {
+                        parent_active: top.parent_active,
+                        branch_taken: true,
+                        currently_active: act,
+                    }
+                }
+            } else if dir == "endif" {
+                if pp_stack.len() > 0 {
+                    let _ = pp_stack.pop() catch { NotFound { .. } => PpCondFrame { parent_active: true, branch_taken: true, currently_active: true } }
+                }
+            } else if is_active {
+                if dir == "define" {
+                    let ab: [u8] = after_dir
+                    let m_end: u64 = 0
+                    while m_end < ab.len() && is_ascii_ident_continue(ab[m_end]) {
+                        m_end += 1
+                    }
+                    if m_end > 0 {
+                        let mname = after_dir[0..m_end].clone()
+                        macro_mask = macro_mask | ident_first_char_bit(ab[0])
+                        if m_end < ab.len() && ab[m_end] == 40 {
+                            let k = m_end + 1
+                            let params: Vec<str> = []
+                            let ps = k
+                            while k < ab.len() && ab[k] != 41 {
+                                if ab[k] == 44 {
+                                    let p = after_dir[ps..k].trim()
+                                    if !p.is_empty() { params.push(p) }
+                                    ps = k + 1
+                                }
+                                k += 1
+                            }
+                            if k > ps {
+                                let p = after_dir[ps..k].trim()
+                                if !p.is_empty() { params.push(p) }
+                            }
+                            let body_start = if k < ab.len() { k + 1 } else { k }
+                            let body = after_dir[body_start..after_dir.len()].trim()
+                            let bmask = compute_ident_start_mask(body)
+                            pp_insert_macro(mut pp_names, mut pp_defs, mname, MacroDef { is_fn: true, params, body, body_mask: bmask })
+                        } else {
+                            let body = after_dir[m_end..after_dir.len()].trim()
+                            let bmask = compute_ident_start_mask(body)
+                            pp_insert_macro(mut pp_names, mut pp_defs, mname, MacroDef { is_fn: false, params: [], body, body_mask: bmask })
+                        }
+                    }
+                } else if dir == "undef" {
+                    pp_remove_macro(mut pp_names, mut pp_defs, after_dir)
+                }
+            }
+            pp_out.push_byte(10)
+        } else {
+            if is_active {
+                expand_line_into(src_view, line_start, line_end, pp_names, pp_defs, macro_mask, mut pp_out)
+            }
+            pp_out.push_byte(10)
+        }
+
+        if line_end >= n {
+            break
+        }
+        line_start = line_end + 1
+    }
+    pp_out.to_str_ascii() catch { std.Malformed { .. } => std.text.from_utf8_lossy(pp_out.view_of()) }
+}
+
+// --- Zero-Copy Pre-Classified Span-Based Lexer ---
+
+// Pre-classified identifier sub-tags (computed ONCE during lexing -> O(1) dispatch in parser!)
+priv const SUB_NONE: u8 = 0
+// Statement / control keywords (1..19)
+priv const SUB_KW_IF: u8 = 1
+priv const SUB_KW_ELSE: u8 = 2
+priv const SUB_KW_SWITCH: u8 = 3
+priv const SUB_KW_CASE: u8 = 4
+priv const SUB_KW_DEFAULT: u8 = 5
+priv const SUB_KW_WHILE: u8 = 6
+priv const SUB_KW_DO: u8 = 7
+priv const SUB_KW_FOR: u8 = 8
+priv const SUB_KW_BREAK: u8 = 9
+priv const SUB_KW_CONTINUE: u8 = 10
+priv const SUB_KW_DISCARD: u8 = 11
+priv const SUB_KW_RETURN: u8 = 12
+priv const SUB_KW_STRUCT: u8 = 13
+priv const SUB_KW_PRECISION: u8 = 14
+priv const SUB_KW_VOID: u8 = 15
+priv const SUB_KW_TRUE: u8 = 16
+priv const SUB_KW_FALSE: u8 = 17
+// Qualifiers (20..35)
+priv const SUB_QUAL_LAYOUT: u8 = 20
+priv const SUB_QUAL_IN: u8 = 21
+priv const SUB_QUAL_OUT: u8 = 22
+priv const SUB_QUAL_INOUT: u8 = 23
+priv const SUB_QUAL_UNIFORM: u8 = 24
+priv const SUB_QUAL_BUFFER: u8 = 25
+priv const SUB_QUAL_SHARED: u8 = 26
+priv const SUB_QUAL_READONLY: u8 = 27
+priv const SUB_QUAL_WRITEONLY: u8 = 28
+priv const SUB_QUAL_CONST: u8 = 29
+priv const SUB_QUAL_PREC: u8 = 30
+priv const SUB_QUAL_OTHER: u8 = 31
+// Barriers (40..43)
+priv const SUB_BARRIER_WG: u8 = 40
+priv const SUB_BARRIER_BUF: u8 = 41
+priv const SUB_BARRIER_IMG: u8 = 42
+priv const SUB_BARRIER_ALL: u8 = 43
+// Built-in types (50..99)
+priv const SUB_TYPE_BOOL: u8 = 50
+priv const SUB_TYPE_INT: u8 = 51
+priv const SUB_TYPE_UINT: u8 = 52
+priv const SUB_TYPE_FLOAT: u8 = 53
+priv const SUB_TYPE_DOUBLE: u8 = 54
+priv const SUB_TYPE_ATOMIC_UINT: u8 = 55
+priv const SUB_TYPE_VEC2: u8 = 56
+priv const SUB_TYPE_VEC3: u8 = 57
+priv const SUB_TYPE_VEC4: u8 = 58
+priv const SUB_TYPE_IVEC2: u8 = 59
+priv const SUB_TYPE_IVEC3: u8 = 60
+priv const SUB_TYPE_IVEC4: u8 = 61
+priv const SUB_TYPE_UVEC2: u8 = 62
+priv const SUB_TYPE_UVEC3: u8 = 63
+priv const SUB_TYPE_UVEC4: u8 = 64
+priv const SUB_TYPE_BVEC2: u8 = 65
+priv const SUB_TYPE_BVEC3: u8 = 66
+priv const SUB_TYPE_BVEC4: u8 = 67
+priv const SUB_TYPE_DVEC2: u8 = 68
+priv const SUB_TYPE_DVEC3: u8 = 69
+priv const SUB_TYPE_DVEC4: u8 = 70
+priv const SUB_TYPE_MAT2: u8 = 71
+priv const SUB_TYPE_MAT2X3: u8 = 72
+priv const SUB_TYPE_MAT2X4: u8 = 73
+priv const SUB_TYPE_MAT3X2: u8 = 74
+priv const SUB_TYPE_MAT3: u8 = 75
+priv const SUB_TYPE_MAT3X4: u8 = 76
+priv const SUB_TYPE_MAT4X2: u8 = 77
+priv const SUB_TYPE_MAT4X3: u8 = 78
+priv const SUB_TYPE_MAT4: u8 = 79
+priv const SUB_TYPE_DMAT2: u8 = 80
+priv const SUB_TYPE_DMAT3: u8 = 81
+priv const SUB_TYPE_DMAT4: u8 = 82
+priv const SUB_TYPE_SAMP1D: u8 = 83
+priv const SUB_TYPE_SAMP2D: u8 = 84
+priv const SUB_TYPE_ISAMP2D: u8 = 85
+priv const SUB_TYPE_USAMP2D: u8 = 86
+priv const SUB_TYPE_SAMP2DARR: u8 = 87
+priv const SUB_TYPE_SAMP2DMS: u8 = 88
+priv const SUB_TYPE_SAMP2DSHADOW: u8 = 89
+priv const SUB_TYPE_SAMP3D: u8 = 90
+priv const SUB_TYPE_SAMPCUBE: u8 = 91
+priv const SUB_TYPE_IMG1D: u8 = 92
+priv const SUB_TYPE_IMG2D: u8 = 93
+priv const SUB_TYPE_IMG3D: u8 = 94
+priv const SUB_TYPE_SAMPLER: u8 = 95
+priv const SUB_TYPE_SAMPLER_SHADOW: u8 = 96
+priv const SUB_TYPE_IMG2DARR: u8 = 97
+priv const SUB_TYPE_SAMPCUBEARR: u8 = 98
+// Built-in variables (100..115)
+priv const SUB_BI_POS: u8 = 100
+priv const SUB_BI_FRAGCOORD: u8 = 101
+priv const SUB_BI_VERTEXID: u8 = 102
+priv const SUB_BI_INSTANCEID: u8 = 103
+priv const SUB_BI_FRONTFACING: u8 = 104
+priv const SUB_BI_FRAGDEPTH: u8 = 105
+priv const SUB_BI_SAMPLEID: u8 = 106
+priv const SUB_BI_GLOBAL_ID: u8 = 107
+priv const SUB_BI_LOCAL_ID: u8 = 108
+priv const SUB_BI_LOCAL_IDX: u8 = 109
+priv const SUB_BI_WG_ID: u8 = 110
+priv const SUB_BI_NUM_WG: u8 = 111
+priv const SUB_BI_SG_SIZE: u8 = 112
+priv const SUB_BI_SG_ID: u8 = 113
+priv const SUB_BI_POINTSIZE: u8 = 114
+// Special builtin functions (120..131)
+priv const SUB_FN_F2I_BITS: u8 = 120
+priv const SUB_FN_F2U_BITS: u8 = 121
+priv const SUB_FN_IU2F_BITS: u8 = 122
+priv const SUB_FN_LT: u8 = 123
+priv const SUB_FN_LE: u8 = 124
+priv const SUB_FN_GT: u8 = 125
+priv const SUB_FN_GE: u8 = 126
+priv const SUB_FN_EQ: u8 = 127
+priv const SUB_FN_NE: u8 = 128
+priv const SUB_FN_NOT: u8 = 129
+priv const SUB_FN_MIX: u8 = 130
+
+/// O(1) first-byte-dispatched zero-copy GLSL token classifier on `[u8]` (ZERO `str_copy_bytes`!).
+@inline(never)
+priv fn classify_glsl_ident_bytes(word: [u8]) -> u8 {
+    let n = word.len()
+    if n < 2 || n > 24 {
+        return SUB_NONE
+    }
+    match word[0] {
+        97u8 => if eq_bytes_str(word, "atomic_uint") { SUB_TYPE_ATOMIC_UINT } else { SUB_NONE },
+        98u8 => {
+            if n == 4 {
+                if eq_bytes_str(word, "bool") { return SUB_TYPE_BOOL }
+            } else if n == 5 {
+                if eq_bytes_str(word, "break") { return SUB_KW_BREAK }
+                if eq_bytes_str(word, "bvec2") { return SUB_TYPE_BVEC2 }
+                if eq_bytes_str(word, "bvec3") { return SUB_TYPE_BVEC3 }
+                if eq_bytes_str(word, "bvec4") { return SUB_TYPE_BVEC4 }
+            } else if n == 6 {
+                if eq_bytes_str(word, "buffer") { return SUB_QUAL_BUFFER }
+            } else if n == 7 {
+                if eq_bytes_str(word, "barrier") { return SUB_BARRIER_WG }
+            }
+            SUB_NONE
+        }
+        99u8 => {
+            if eq_bytes_str(word, "const") { return SUB_QUAL_CONST }
+            if eq_bytes_str(word, "case") { return SUB_KW_CASE }
+            if eq_bytes_str(word, "continue") { return SUB_KW_CONTINUE }
+            if eq_bytes_str(word, "centroid") || eq_bytes_str(word, "coherent") || eq_bytes_str(word, "column_major") { return SUB_QUAL_OTHER }
+            SUB_NONE
+        }
+        100u8 => {
+            if eq_bytes_str(word, "do") { return SUB_KW_DO }
+            if eq_bytes_str(word, "default") { return SUB_KW_DEFAULT }
+            if eq_bytes_str(word, "discard") { return SUB_KW_DISCARD }
+            if eq_bytes_str(word, "double") { return SUB_TYPE_DOUBLE }
+            if eq_bytes_str(word, "dvec2") { return SUB_TYPE_DVEC2 }
+            if eq_bytes_str(word, "dvec3") { return SUB_TYPE_DVEC3 }
+            if eq_bytes_str(word, "dvec4") { return SUB_TYPE_DVEC4 }
+            if eq_bytes_str(word, "dmat2") || eq_bytes_str(word, "dmat2x2") { return SUB_TYPE_DMAT2 }
+            if eq_bytes_str(word, "dmat3") || eq_bytes_str(word, "dmat3x3") { return SUB_TYPE_DMAT3 }
+            if eq_bytes_str(word, "dmat4") || eq_bytes_str(word, "dmat4x4") { return SUB_TYPE_DMAT4 }
+            SUB_NONE
+        }
+        101u8 => if eq_bytes_str(word, "else") { SUB_KW_ELSE } else if eq_bytes_str(word, "equal") { SUB_FN_EQ } else { SUB_NONE },
+        102u8 => {
+            if n == 5 && eq_bytes_str(word, "float") { return SUB_TYPE_FLOAT }
+            if n == 3 && eq_bytes_str(word, "for") { return SUB_KW_FOR }
+            if n == 5 && eq_bytes_str(word, "false") { return SUB_KW_FALSE }
+            if n == 4 && eq_bytes_str(word, "flat") { return SUB_QUAL_OTHER }
+            if eq_bytes_str(word, "floatBitsToInt") { return SUB_FN_F2I_BITS }
+            if eq_bytes_str(word, "floatBitsToUint") { return SUB_FN_F2U_BITS }
+            SUB_NONE
+        }
+        103u8 => {
+            if n >= 3 && word[1] == 108u8 && word[2] == 95u8 {
+                if eq_bytes_str(word, "gl_Position") { return SUB_BI_POS }
+                if eq_bytes_str(word, "gl_FragCoord") { return SUB_BI_FRAGCOORD }
+                if eq_bytes_str(word, "gl_VertexID") || eq_bytes_str(word, "gl_VertexIndex") { return SUB_BI_VERTEXID }
+                if eq_bytes_str(word, "gl_InstanceID") || eq_bytes_str(word, "gl_InstanceIndex") { return SUB_BI_INSTANCEID }
+                if eq_bytes_str(word, "gl_FrontFacing") { return SUB_BI_FRONTFACING }
+                if eq_bytes_str(word, "gl_FragDepth") { return SUB_BI_FRAGDEPTH }
+                if eq_bytes_str(word, "gl_SampleID") { return SUB_BI_SAMPLEID }
+                if eq_bytes_str(word, "gl_GlobalInvocationID") { return SUB_BI_GLOBAL_ID }
+                if eq_bytes_str(word, "gl_LocalInvocationID") { return SUB_BI_LOCAL_ID }
+                if eq_bytes_str(word, "gl_LocalInvocationIndex") { return SUB_BI_LOCAL_IDX }
+                if eq_bytes_str(word, "gl_WorkGroupID") { return SUB_BI_WG_ID }
+                if eq_bytes_str(word, "gl_NumWorkGroups") { return SUB_BI_NUM_WG }
+                if eq_bytes_str(word, "gl_SubgroupSize") { return SUB_BI_SG_SIZE }
+                if eq_bytes_str(word, "gl_SubgroupInvocationID") { return SUB_BI_SG_ID }
+                if eq_bytes_str(word, "gl_PointSize") { return SUB_BI_POINTSIZE }
+                return SUB_NONE
+            }
+            if eq_bytes_str(word, "greaterThan") { return SUB_FN_GT }
+            if eq_bytes_str(word, "greaterThanEqual") { return SUB_FN_GE }
+            if eq_bytes_str(word, "groupMemoryBarrier") { return SUB_BARRIER_WG }
+            SUB_NONE
+        }
+        104u8 => if eq_bytes_str(word, "highp") { SUB_QUAL_PREC } else { SUB_NONE },
+        105u8 => {
+            if n == 2 {
+                if word[1] == 110u8 { return SUB_QUAL_IN }
+                if word[1] == 102u8 { return SUB_KW_IF }
+                return SUB_NONE
+            }
+            if n == 3 && eq_bytes_str(word, "int") { return SUB_TYPE_INT }
+            if eq_bytes_str(word, "inout") { return SUB_QUAL_INOUT }
+            if eq_bytes_str(word, "ivec2") { return SUB_TYPE_IVEC2 }
+            if eq_bytes_str(word, "ivec3") { return SUB_TYPE_IVEC3 }
+            if eq_bytes_str(word, "ivec4") { return SUB_TYPE_IVEC4 }
+            if eq_bytes_str(word, "invariant") { return SUB_QUAL_OTHER }
+            if eq_bytes_str(word, "intBitsToFloat") { return SUB_FN_IU2F_BITS }
+            if eq_bytes_str(word, "isampler2D") || eq_bytes_str(word, "itexture2D") { return SUB_TYPE_ISAMP2D }
+            if eq_bytes_str(word, "image1D") || eq_bytes_str(word, "iimage1D") { return SUB_TYPE_IMG1D }
+            if eq_bytes_str(word, "image2D") || eq_bytes_str(word, "iimage2D") { return SUB_TYPE_IMG2D }
+            if eq_bytes_str(word, "image2DArray") || eq_bytes_str(word, "iimage2DArray") { return SUB_TYPE_IMG2DARR }
+            if eq_bytes_str(word, "image3D") || eq_bytes_str(word, "iimage3D") { return SUB_TYPE_IMG3D }
+            SUB_NONE
+        }
+        108u8 => {
+            if n == 6 && eq_bytes_str(word, "layout") { return SUB_QUAL_LAYOUT }
+            if n == 4 && eq_bytes_str(word, "lowp") { return SUB_QUAL_PREC }
+            if eq_bytes_str(word, "lessThan") { return SUB_FN_LT }
+            if eq_bytes_str(word, "lessThanEqual") { return SUB_FN_LE }
+            SUB_NONE
+        }
+        109u8 => {
+            if n == 4 {
+                if eq_bytes_str(word, "mat4") { return SUB_TYPE_MAT4 }
+                if eq_bytes_str(word, "mat3") { return SUB_TYPE_MAT3 }
+                if eq_bytes_str(word, "mat2") { return SUB_TYPE_MAT2 }
+                return SUB_NONE
+            }
+            if n == 3 && eq_bytes_str(word, "mix") { return SUB_FN_MIX }
+            if eq_bytes_str(word, "mat4x4") { return SUB_TYPE_MAT4 }
+            if eq_bytes_str(word, "mat3x3") { return SUB_TYPE_MAT3 }
+            if eq_bytes_str(word, "mat2x2") { return SUB_TYPE_MAT2 }
+            if eq_bytes_str(word, "mat2x3") { return SUB_TYPE_MAT2X3 }
+            if eq_bytes_str(word, "mat2x4") { return SUB_TYPE_MAT2X4 }
+            if eq_bytes_str(word, "mat3x2") { return SUB_TYPE_MAT3X2 }
+            if eq_bytes_str(word, "mat3x4") { return SUB_TYPE_MAT3X4 }
+            if eq_bytes_str(word, "mat4x2") { return SUB_TYPE_MAT4X2 }
+            if eq_bytes_str(word, "mat4x3") { return SUB_TYPE_MAT4X3 }
+            if eq_bytes_str(word, "mediump") { return SUB_QUAL_PREC }
+            if eq_bytes_str(word, "memoryBarrierShared") { return SUB_BARRIER_WG }
+            if eq_bytes_str(word, "memoryBarrierBuffer") { return SUB_BARRIER_BUF }
+            if eq_bytes_str(word, "memoryBarrierImage") { return SUB_BARRIER_IMG }
+            if eq_bytes_str(word, "memoryBarrier") { return SUB_BARRIER_ALL }
+            SUB_NONE
+        }
+        110u8 => {
+            if eq_bytes_str(word, "not") { return SUB_FN_NOT }
+            if eq_bytes_str(word, "notEqual") { return SUB_FN_NE }
+            if eq_bytes_str(word, "noperspective") { return SUB_QUAL_OTHER }
+            SUB_NONE
+        }
+        111u8 => if n == 3 && word[1] == 117u8 && word[2] == 116u8 { SUB_QUAL_OUT } else { SUB_NONE },
+        112u8 => if eq_bytes_str(word, "precision") { SUB_KW_PRECISION } else { SUB_NONE },
+        114u8 => {
+            if n == 6 && eq_bytes_str(word, "return") { return SUB_KW_RETURN }
+            if eq_bytes_str(word, "readonly") { return SUB_QUAL_READONLY }
+            if eq_bytes_str(word, "restrict") || eq_bytes_str(word, "row_major") { return SUB_QUAL_OTHER }
+            SUB_NONE
+        }
+        115u8 => {
+            if n == 6 {
+                if eq_bytes_str(word, "struct") { return SUB_KW_STRUCT }
+                if eq_bytes_str(word, "shared") { return SUB_QUAL_SHARED }
+                if eq_bytes_str(word, "switch") { return SUB_KW_SWITCH }
+                if eq_bytes_str(word, "smooth") { return SUB_QUAL_OTHER }
+                return SUB_NONE
+            }
+            if eq_bytes_str(word, "sampler") { return SUB_TYPE_SAMPLER }
+            if eq_bytes_str(word, "samplerShadow") { return SUB_TYPE_SAMPLER_SHADOW }
+            if eq_bytes_str(word, "sampler1D") { return SUB_TYPE_SAMP1D }
+            if eq_bytes_str(word, "sampler2D") { return SUB_TYPE_SAMP2D }
+            if eq_bytes_str(word, "sampler2DArray") { return SUB_TYPE_SAMP2DARR }
+            if eq_bytes_str(word, "sampler2DMS") { return SUB_TYPE_SAMP2DMS }
+            if eq_bytes_str(word, "sampler2DShadow") { return SUB_TYPE_SAMP2DSHADOW }
+            if eq_bytes_str(word, "sampler3D") { return SUB_TYPE_SAMP3D }
+            if eq_bytes_str(word, "samplerCube") { return SUB_TYPE_SAMPCUBE }
+            if eq_bytes_str(word, "samplerCubeArray") { return SUB_TYPE_SAMPCUBEARR }
+            SUB_NONE
+        }
+        116u8 => {
+            if n == 4 && eq_bytes_str(word, "true") { return SUB_KW_TRUE }
+            if eq_bytes_str(word, "texture1D") { return SUB_TYPE_SAMP1D }
+            if eq_bytes_str(word, "texture2D") { return SUB_TYPE_SAMP2D }
+            if eq_bytes_str(word, "texture2DArray") { return SUB_TYPE_SAMP2DARR }
+            if eq_bytes_str(word, "texture2DMS") { return SUB_TYPE_SAMP2DMS }
+            if eq_bytes_str(word, "texture3D") { return SUB_TYPE_SAMP3D }
+            if eq_bytes_str(word, "textureCube") { return SUB_TYPE_SAMPCUBE }
+            if eq_bytes_str(word, "textureCubeArray") { return SUB_TYPE_SAMPCUBEARR }
+            SUB_NONE
+        }
+        117u8 => {
+            if n == 7 && eq_bytes_str(word, "uniform") { return SUB_QUAL_UNIFORM }
+            if n == 4 && eq_bytes_str(word, "uint") { return SUB_TYPE_UINT }
+            if n == 5 {
+                if eq_bytes_str(word, "uvec2") { return SUB_TYPE_UVEC2 }
+                if eq_bytes_str(word, "uvec3") { return SUB_TYPE_UVEC3 }
+                if eq_bytes_str(word, "uvec4") { return SUB_TYPE_UVEC4 }
+            }
+            if eq_bytes_str(word, "uintBitsToFloat") { return SUB_FN_IU2F_BITS }
+            if eq_bytes_str(word, "usampler2D") || eq_bytes_str(word, "utexture2D") { return SUB_TYPE_USAMP2D }
+            if eq_bytes_str(word, "uimage1D") { return SUB_TYPE_IMG1D }
+            if eq_bytes_str(word, "uimage2D") { return SUB_TYPE_IMG2D }
+            if eq_bytes_str(word, "uimage2DArray") { return SUB_TYPE_IMG2DARR }
+            if eq_bytes_str(word, "uimage3D") { return SUB_TYPE_IMG3D }
+            SUB_NONE
+        }
+        118u8 => {
+            if n == 4 {
+                if eq_bytes_str(word, "vec4") { return SUB_TYPE_VEC4 }
+                if eq_bytes_str(word, "vec3") { return SUB_TYPE_VEC3 }
+                if eq_bytes_str(word, "vec2") { return SUB_TYPE_VEC2 }
+                if eq_bytes_str(word, "void") { return SUB_KW_VOID }
+                return SUB_NONE
+            }
+            if eq_bytes_str(word, "volatile") { return SUB_QUAL_OTHER }
+            SUB_NONE
+        }
+        119u8 => if eq_bytes_str(word, "while") { SUB_KW_WHILE } else if eq_bytes_str(word, "writeonly") { SUB_QUAL_WRITEONLY } else { SUB_NONE },
+        _ => SUB_NONE,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TokKind {
+    Ident
+    IntLit
+    UintLit
+    FloatLit
+    DoubleLit
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semicolon
+    Comma
+    Dot
+    Colon
+    Question
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Bang
+    Lt
+    Gt
+    Eq
+    EqEq
+    BangEq
+    LtEq
+    GtEq
+    AmpAmp
+    PipePipe
+    CaretCaret
+    Shl
+    Shr
+    PlusPlus
+    MinusMinus
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Eof
+}
+
+/// Zero-copy 16-byte pre-classified token referencing byte offsets in `src`.
+@derive(Copy, Eq, Hash)
+priv struct Token {
+    pub kind: TokKind
+    pub sub: u8
+    pub start: u32
+    pub end: u32
+    pub line: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_digit(ch: u8) -> bool {
+    (ch - 48u8) < 10u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_hex_digit(ch: u8) -> bool {
+    (ch - 48u8) < 10u8 || ((ch | 32u8) - 97u8) < 6u8
+}
+
+/// Zero-copy single-pass lexer into a reusable `Vec<Token>`.
+/// Skips `//` comments, `/* */` block comments, and `#...` directive lines inline,
+/// and classifies every identifier ONCE into `Token.sub`!
+@overflow(wrap)
+priv fn lex_glsl_into(src: str, mut tokens: Vec<Token>) {
+    tokens.clear()
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let i: u64 = 0
+    let line: u32 = 1
+
+    while i < n {
+        let ch = bytes[i]
+        if ch == 32u8 {
+            i += 1
+            while i < n && bytes[i] == 32u8 {
+                i += 1
+            }
+        } else if ch <= 32u8 {
+            if ch == 10u8 { line += 1u32 }
+            i += 1
+        } else if is_ascii_ident_start(ch) {
+            let start = i
+            let has_us = ch == 95u8
+            i += 1
+            while i < n {
+                let c = bytes[i]
+                if is_ascii_ident_continue(c) {
+                    if c == 95u8 { has_us = true }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let sub = if ch < 97u8 {
+                SUB_NONE
+            } else if has_us && ch != 103u8 && ch != 97u8 && ch != 114u8 && ch != 99u8 {
+                SUB_NONE
+            } else {
+                classify_glsl_ident_bytes(bytes[start..i])
+            }
+            tokens.push(Token { kind: .Ident, sub, start: start.to_u32(), end: i.to_u32(), line })
+        } else if is_digit(ch) || (ch == 46u8 && i + 1 < n && is_digit(bytes[i + 1])) {
+            let start = i
+            let is_float = false
+            let is_uint = false
+            let is_double = false
+            if ch == 48u8 && i + 1 < n && (bytes[i + 1] == 120u8 || bytes[i + 1] == 88u8) {
+                i += 2
+                while i < n && is_hex_digit(bytes[i]) {
+                    i += 1
+                }
+            } else {
+                while i < n && is_digit(bytes[i]) {
+                    i += 1
+                }
+                if i < n && bytes[i] == 46u8 {
+                    is_float = true
+                    i += 1
+                    while i < n && is_digit(bytes[i]) {
+                        i += 1
+                    }
+                }
+                if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                    is_float = true
+                    i += 1
+                    if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+                        i += 1
+                    }
+                    while i < n && is_digit(bytes[i]) {
+                        i += 1
+                    }
+                }
+            }
+            let num_end = i
+            if i < n {
+                let suf = bytes[i] | 32u8
+                if suf == 117u8 {
+                    is_uint = true
+                    i += 1
+                } else if suf == 102u8 {
+                    is_float = true
+                    i += 1
+                } else if suf == 108u8 && i + 1 < n && (bytes[i + 1] | 32u8) == 102u8 {
+                    is_double = true
+                    i += 2
+                }
+            }
+            let kind: TokKind = if is_double {
+                .DoubleLit
+            } else if is_float {
+                .FloatLit
+            } else if is_uint {
+                .UintLit
+            } else {
+                .IntLit
+            }
+            tokens.push(Token { kind, sub: SUB_NONE, start: start.to_u32(), end: num_end.to_u32(), line })
+        } else if ch == 35u8 {
+            i = std.bytes.find_byte(bytes, i + 1, n, 10u8)
+        } else if ch == 47u8 && i + 1 < n && (bytes[i + 1] == 47u8 || bytes[i + 1] == 42u8) {
+            if bytes[i + 1] == 47u8 {
+                i = std.bytes.find_byte(bytes, i + 2, n, 10u8)
+            } else {
+                i += 2
+                while i + 1 < n && !(bytes[i] == 42u8 && bytes[i + 1] == 47u8) {
+                    if bytes[i] == 10u8 { line += 1u32 }
+                    i += 1
+                }
+                if i + 1 < n { i += 2 }
+            }
+        } else {
+            let s = i.to_u32()
+            let b1: u8 = if i + 1 < n { bytes[i + 1] } else { 0u8 }
+            match ch {
+                40u8 => { tokens.push(Token { kind: .LParen, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                41u8 => { tokens.push(Token { kind: .RParen, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                123u8 => { tokens.push(Token { kind: .LBrace, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                125u8 => { tokens.push(Token { kind: .RBrace, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                91u8 => { tokens.push(Token { kind: .LBracket, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                93u8 => { tokens.push(Token { kind: .RBracket, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                59u8 => { tokens.push(Token { kind: .Semicolon, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                44u8 => { tokens.push(Token { kind: .Comma, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                46u8 => { tokens.push(Token { kind: .Dot, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                58u8 => { tokens.push(Token { kind: .Colon, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                63u8 => { tokens.push(Token { kind: .Question, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                126u8 => { tokens.push(Token { kind: .Tilde, sub: 0, start: s, end: s + 1u32, line }); i += 1 }
+                61u8 => if b1 == 61u8 {
+                    tokens.push(Token { kind: .EqEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Eq, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                33u8 => if b1 == 61u8 {
+                    tokens.push(Token { kind: .BangEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Bang, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                43u8 => if b1 == 43u8 {
+                    tokens.push(Token { kind: .PlusPlus, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .PlusEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Plus, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                45u8 => if b1 == 45u8 {
+                    tokens.push(Token { kind: .MinusMinus, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .MinusEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Minus, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                42u8 => if b1 == 61u8 {
+                    tokens.push(Token { kind: .StarEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Star, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                47u8 => if b1 == 61u8 {
+                    tokens.push(Token { kind: .SlashEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Slash, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                37u8 => if b1 == 61u8 {
+                    tokens.push(Token { kind: .PercentEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Percent, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                38u8 => if b1 == 38u8 {
+                    tokens.push(Token { kind: .AmpAmp, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .AmpEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Amp, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                124u8 => if b1 == 124u8 {
+                    tokens.push(Token { kind: .PipePipe, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .PipeEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Pipe, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                94u8 => if b1 == 94u8 {
+                    tokens.push(Token { kind: .CaretCaret, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .CaretEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Caret, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                60u8 => if b1 == 60u8 {
+                    if i + 2 < n && bytes[i + 2] == 61u8 {
+                        tokens.push(Token { kind: .ShlEq, sub: 0, start: s, end: s + 3u32, line }); i += 3
+                    } else {
+                        tokens.push(Token { kind: .Shl, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                    }
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .LtEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Lt, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                62u8 => if b1 == 62u8 {
+                    if i + 2 < n && bytes[i + 2] == 61u8 {
+                        tokens.push(Token { kind: .ShrEq, sub: 0, start: s, end: s + 3u32, line }); i += 3
+                    } else {
+                        tokens.push(Token { kind: .Shr, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                    }
+                } else if b1 == 61u8 {
+                    tokens.push(Token { kind: .GtEq, sub: 0, start: s, end: s + 2u32, line }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Gt, sub: 0, start: s, end: s + 1u32, line }); i += 1
+                }
+                _ => { i += 1 }
+            }
+        }
+    }
+    tokens.push(Token { kind: .Eof, sub: 0, start: n.to_u32(), end: n.to_u32(), line })
+}
+
+// --- Zero-Alloc Byte Slice Number Parsers ---
+
+priv fn parse_u32_slice(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    if n == 0 { return 0 }
+    if n >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) {
+        let acc: u64 = 0
+        for i in 2..n {
+            let c = bytes[i]
+            let d: u64 = if c >= 48 && c <= 57 {
+                (c - 48).to_u64()
+            } else if c >= 65 && c <= 70 {
+                (c - 55).to_u64()
+            } else if c >= 97 && c <= 102 {
+                (c - 87).to_u64()
+            } else {
+                break
+            }
+            acc = (acc << 4) | d
+        }
+        return acc.to_u32()
+    }
+    if n >= 2 && bytes[0] == 48 {
+        let acc: u64 = 0
+        for i in 1..n {
+            let c = bytes[i]
+            if c >= 48 && c <= 55 {
+                acc = (acc << 3) | (c - 48).to_u64()
+            } else {
+                break
+            }
+        }
+        return acc.to_u32()
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let c = bytes[i]
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48).to_u64()
+        } else {
+            break
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn parse_i64_slice(bytes: [u8]) -> i64 {
+    let n = bytes.len()
+    if n == 0 { return 0 }
+    if n >= 2 && bytes[0] == 48 {
+        return parse_u32_slice(bytes).to_i64()
+    }
+    let acc: i64 = 0
+    for i in 0..n {
+        let c = bytes[i]
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48).to_i64()
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+// --- Parser & IR Lowering ---
+
+priv const NO_TY: u32 = 4294967295u32
+
+@derive(Copy)
+priv struct LayoutSpec {
+    pub has_location: bool
+    pub location: u32
+    pub has_set: bool
+    pub set: u32
+    pub has_binding: bool
+    pub binding: u32
+    pub is_std140: bool
+    pub is_std430: bool
+    pub is_push_constant: bool
+    pub has_local_size: bool
+    pub local_size_x: u32
+    pub local_size_y: u32
+    pub local_size_z: u32
+    pub storage_format: u32
+}
+
+priv fn default_layout() -> LayoutSpec {
+    LayoutSpec {
+        has_location: false,
+        location: 0,
+        has_set: false,
+        set: 0,
+        has_binding: false,
+        binding: 0,
+        is_std140: false,
+        is_std430: false,
+        is_push_constant: false,
+        has_local_size: false,
+        local_size_x: 1,
+        local_size_y: 1,
+        local_size_z: 1,
+        storage_format: FMT_RGBA8_UNORM,
+    }
+}
+
+priv struct StageInputInfo {
+    pub name: str
+    pub ty: naga_ir_core.Handle
+    pub binding: naga_ir_core.Binding
+}
+
+priv struct StageOutputInfo {
+    pub name: str
+    pub ty: naga_ir_core.Handle
+    pub binding: naga_ir_core.Binding
+    pub local_handle: naga_ir_core.Handle
+}
+
+@derive(Copy)
+priv struct AnonMemberRef {
+    pub global_handle: naga_ir_core.Handle
+    pub member_index: u32
+    pub ty: naga_ir_core.Handle
+}
+
+@derive(Copy)
+priv struct LocalBinding {
+    pub is_arg: bool
+    pub index: u32
+    pub ty: naga_ir_core.Handle
+    pub is_ptr: bool
+}
+
+priv struct LocalScopeEntry {
+    pub name: str
+    pub binding: LocalBinding
+    pub depth: u32
+}
+
+priv struct GlslParser {
+    pub src: str
+    pub tokens: Vec<Token>
+    pub pos: u64
+    pub stage: naga_ir_core.ShaderStage
+    pub entry_point_name: str
+    pub module: naga_ir_core.Module
+    pub struct_names: Vec<str>
+    pub struct_handles: Vec<naga_ir_core.Handle>
+    pub global_names: Vec<str>
+    pub global_handles: Vec<naga_ir_core.Handle>
+    pub anon_names: Vec<str>
+    pub anon_refs: Vec<AnonMemberRef>
+    pub func_names: Vec<str>
+    pub func_handles: Vec<naga_ir_core.Handle>
+    pub stage_inputs: Vec<StageInputInfo>
+    pub stage_outputs: Vec<StageOutputInfo>
+    pub fn_locals: Vec<LocalScopeEntry>
+    pub wg_x: u32
+    pub wg_y: u32
+    pub wg_z: u32
+    // O(1) cached common type handles (NO_TY = not yet interned)
+    pub ty_bool: u32
+    pub ty_i32: u32
+    pub ty_u32: u32
+    pub ty_f32: u32
+    pub ty_vec2f: u32
+    pub ty_vec3f: u32
+    pub ty_vec4f: u32
+    pub ty_uvec3: u32
+    pub ty_mat4f: u32
+}
+
+@inline(always)
+priv fn GlslParser.cur(p: GlslParser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        Token { kind: .Eof, sub: 0, start: 0, end: 0, line: 0 }
+    }
+}
+
+@inline(always)
+priv fn GlslParser.tok_view(p: GlslParser, tok: Token) -> view str {
+    p.src[tok.start.to_u64()..tok.end.to_u64()]
+}
+
+@inline(always)
+priv fn GlslParser.tok_str(p: GlslParser, tok: Token) -> str {
+    p.src[tok.start.to_u64()..tok.end.to_u64()].clone()
+}
+
+@inline(always)
+priv fn GlslParser.peek_kind(p: GlslParser, offset: u64) -> TokKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+@inline(always)
+priv fn GlslParser.bump(mut p: GlslParser) -> Token {
+    let tok = p.cur()
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    tok
+}
+
+@inline(always)
+priv fn GlslParser.expect(mut p: GlslParser, kind: TokKind, msg: str) -> Token fails { GlslParseError } {
+    let tok = p.cur()
+    if tok.kind != kind {
+        fail .SyntaxError { line: tok.line, message: "expected ${msg}, got '${p.tok_view(tok)}'" }
+    }
+    p.bump()
+}
+
+@inline
+priv fn GlslParser.lookup_struct(p: GlslParser, name: str) -> Option<naga_ir_core.Handle> {
+    if p.struct_names.len() == 0 { return .None }
+    let n = name.len()
+    for i in 0..p.struct_names.len() {
+        if p.struct_names[i].len() == n && p.struct_names[i] == name {
+            return .Some(p.struct_handles[i])
+        }
+    }
+    .None
+}
+
+@inline
+priv fn GlslParser.lookup_global(p: GlslParser, name: str) -> Option<naga_ir_core.Handle> {
+    if p.global_names.len() == 0 { return .None }
+    let n = name.len()
+    for i in 0..p.global_names.len() {
+        if p.global_names[i].len() == n && p.global_names[i] == name {
+            return .Some(p.global_handles[i])
+        }
+    }
+    .None
+}
+
+@inline
+priv fn GlslParser.lookup_anon(p: GlslParser, name: str) -> Option<AnonMemberRef> {
+    if p.anon_names.len() == 0 { return .None }
+    let n = name.len()
+    for i in 0..p.anon_names.len() {
+        if p.anon_names[i].len() == n && p.anon_names[i] == name {
+            return .Some(p.anon_refs[i])
+        }
+    }
+    .None
+}
+
+@inline
+priv fn GlslParser.lookup_func(p: GlslParser, name: str) -> Option<naga_ir_core.Handle> {
+    if p.func_names.len() == 0 { return .None }
+    let n = name.len()
+    for i in 0..p.func_names.len() {
+        if p.func_names[i].len() == n && p.func_names[i] == name {
+            return .Some(p.func_handles[i])
+        }
+    }
+    .None
+}
+
+@inline
+priv fn GlslParser.lookup_stage_output(p: GlslParser, name: str) -> Option<u64> {
+    if p.stage_outputs.len() == 0 { return .None }
+    let n = name.len()
+    for i in 0..p.stage_outputs.len() {
+        if p.stage_outputs[i].name.len() == n && p.stage_outputs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline
+priv fn GlslParser.add_type(mut p: GlslParser, move name: Option<str>, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
+    let idx = p.module.types.len().to_u32()
+    p.module.types.push(naga_ir_core.Type { name, inner })
+    naga_ir_core.Handle { index: idx }
+}
+
+priv fn GlslParser.intern_scalar(mut p: GlslParser, kind: naga_ir_core.ScalarKind, width: u8) -> naga_ir_core.Handle {
+    if width == 4 {
+        match kind {
+            .Float => {
+                if p.ty_f32 != NO_TY { return naga_ir_core.Handle { index: p.ty_f32 } }
+                let h = p.add_type(.None, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+                p.ty_f32 = h.index
+                return h
+            }
+            .Sint => {
+                if p.ty_i32 != NO_TY { return naga_ir_core.Handle { index: p.ty_i32 } }
+                let h = p.add_type(.None, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+                p.ty_i32 = h.index
+                return h
+            }
+            .Uint => {
+                if p.ty_u32 != NO_TY { return naga_ir_core.Handle { index: p.ty_u32 } }
+                let h = p.add_type(.None, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+                p.ty_u32 = h.index
+                return h
+            }
+            _ => {}
+        }
+    } else if kind == .Bool && width == 1 {
+        if p.ty_bool != NO_TY { return naga_ir_core.Handle { index: p.ty_bool } }
+        let h = p.add_type(.None, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+        p.ty_bool = h.index
+        return h
+    }
+    for i in 0..p.module.types.len() {
+        if p.module.types[i].inner is .Scalar { scalar } {
+            if scalar.kind == kind && scalar.width == width {
+                return naga_ir_core.Handle { index: i.to_u32() }
+            }
+        }
+    }
+    p.add_type(.None, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+}
+
+priv fn GlslParser.intern_vector(mut p: GlslParser, size: naga_ir_core.VectorSize, kind: naga_ir_core.ScalarKind, width: u8) -> naga_ir_core.Handle {
+    if width == 4 {
+        if kind == .Float {
+            match size {
+                .Bi => {
+                    if p.ty_vec2f != NO_TY { return naga_ir_core.Handle { index: p.ty_vec2f } }
+                    let h = p.add_type(.None, .Vector { size, scalar: naga_ir_core.Scalar { kind, width } })
+                    p.ty_vec2f = h.index
+                    return h
+                }
+                .Tri => {
+                    if p.ty_vec3f != NO_TY { return naga_ir_core.Handle { index: p.ty_vec3f } }
+                    let h = p.add_type(.None, .Vector { size, scalar: naga_ir_core.Scalar { kind, width } })
+                    p.ty_vec3f = h.index
+                    return h
+                }
+                .Quad => {
+                    if p.ty_vec4f != NO_TY { return naga_ir_core.Handle { index: p.ty_vec4f } }
+                    let h = p.add_type(.None, .Vector { size, scalar: naga_ir_core.Scalar { kind, width } })
+                    p.ty_vec4f = h.index
+                    return h
+                }
+            }
+        } else if kind == .Uint && size == .Tri {
+            if p.ty_uvec3 != NO_TY { return naga_ir_core.Handle { index: p.ty_uvec3 } }
+            let h = p.add_type(.None, .Vector { size, scalar: naga_ir_core.Scalar { kind, width } })
+            p.ty_uvec3 = h.index
+            return h
+        }
+    }
+    for i in 0..p.module.types.len() {
+        if p.module.types[i].inner is .Vector { size: s, scalar } {
+            if s == size && scalar.kind == kind && scalar.width == width {
+                return naga_ir_core.Handle { index: i.to_u32() }
+            }
+        }
+    }
+    p.add_type(.None, .Vector { size, scalar: naga_ir_core.Scalar { kind, width } })
+}
+
+priv fn GlslParser.intern_matrix(
+    mut p: GlslParser,
+    columns: naga_ir_core.VectorSize,
+    rows: naga_ir_core.VectorSize,
+    width: u8,
+) -> naga_ir_core.Handle {
+    if width == 4 && columns == .Quad && rows == .Quad {
+        if p.ty_mat4f != NO_TY { return naga_ir_core.Handle { index: p.ty_mat4f } }
+        let h = p.add_type(.None, .Matrix {
+            columns,
+            rows,
+            scalar: naga_ir_core.Scalar { kind: .Float, width },
+        })
+        p.ty_mat4f = h.index
+        return h
+    }
+    for i in 0..p.module.types.len() {
+        if p.module.types[i].inner is .Matrix { columns: c, rows: r, scalar } {
+            if c == columns && r == rows && scalar.kind == .Float && scalar.width == width {
+                return naga_ir_core.Handle { index: i.to_u32() }
+            }
+        }
+    }
+    p.add_type(.None, .Matrix {
+        columns,
+        rows,
+        scalar: naga_ir_core.Scalar { kind: .Float, width },
+    })
+}
+
+priv fn glsl_lookup_storage_format(name: str) -> Option<u32> {
+    match name {
+        "r8" => .Some(FMT_R8_UNORM),
+        "r8_snorm" => .Some(FMT_R8_SNORM),
+        "r8ui" => .Some(FMT_R8_UINT),
+        "r8i" => .Some(FMT_R8_SINT),
+        "r16ui" => .Some(FMT_R16_UINT),
+        "r16i" => .Some(FMT_R16_SINT),
+        "r16f" => .Some(FMT_R16_FLOAT),
+        "rg8" => .Some(FMT_RG8_UNORM),
+        "rg8_snorm" => .Some(FMT_RG8_SNORM),
+        "rg8ui" => .Some(FMT_RG8_UINT),
+        "rg8i" => .Some(FMT_RG8_SINT),
+        "r32ui" => .Some(FMT_R32_UINT),
+        "r32i" => .Some(FMT_R32_SINT),
+        "r32f" => .Some(FMT_R32_FLOAT),
+        "rg16ui" => .Some(FMT_RG16_UINT),
+        "rg16i" => .Some(FMT_RG16_SINT),
+        "rg16f" => .Some(FMT_RG16_FLOAT),
+        "rgba8" => .Some(FMT_RGBA8_UNORM),
+        "rgba8_snorm" => .Some(FMT_RGBA8_SNORM),
+        "rgba8ui" => .Some(FMT_RGBA8_UINT),
+        "rgba8i" => .Some(FMT_RGBA8_SINT),
+        "rg32ui" => .Some(FMT_RG32_UINT),
+        "rg32i" => .Some(FMT_RG32_SINT),
+        "rg32f" => .Some(FMT_RG32_FLOAT),
+        "rgba16ui" => .Some(FMT_RGBA16_UINT),
+        "rgba16i" => .Some(FMT_RGBA16_SINT),
+        "rgba16f" => .Some(FMT_RGBA16_FLOAT),
+        "rgba32ui" => .Some(FMT_RGBA32_UINT),
+        "rgba32i" => .Some(FMT_RGBA32_SINT),
+        "rgba32f" => .Some(FMT_RGBA32_FLOAT),
+        _ => .None,
+    }
+}
+
+/// O(1) integer-dispatched type resolution using pre-classified `tok.sub` (ZERO string comparisons for builtin types!).
+priv fn GlslParser.resolve_type_tok(mut p: GlslParser, tok: Token, fmt: u32, access: u32) -> Option<naga_ir_core.Handle> {
+    let sub = tok.sub
+    if sub >= 50 && sub <= 99 {
+        return match sub {
+            50 => .Some(p.intern_scalar(.Bool, 1)),
+            51 => .Some(p.intern_scalar(.Sint, 4)),
+            52 => .Some(p.intern_scalar(.Uint, 4)),
+            53 => .Some(p.intern_scalar(.Float, 4)),
+            54 => .Some(p.intern_scalar(.Float, 8)),
+            55 => .Some(p.add_type(.None, .Atomic { scalar: naga_ir_core.Scalar { kind: .Uint, width: 4 } })),
+            56 => .Some(p.intern_vector(.Bi, .Float, 4)),
+            57 => .Some(p.intern_vector(.Tri, .Float, 4)),
+            58 => .Some(p.intern_vector(.Quad, .Float, 4)),
+            59 => .Some(p.intern_vector(.Bi, .Sint, 4)),
+            60 => .Some(p.intern_vector(.Tri, .Sint, 4)),
+            61 => .Some(p.intern_vector(.Quad, .Sint, 4)),
+            62 => .Some(p.intern_vector(.Bi, .Uint, 4)),
+            63 => .Some(p.intern_vector(.Tri, .Uint, 4)),
+            64 => .Some(p.intern_vector(.Quad, .Uint, 4)),
+            65 => .Some(p.intern_vector(.Bi, .Bool, 1)),
+            66 => .Some(p.intern_vector(.Tri, .Bool, 1)),
+            67 => .Some(p.intern_vector(.Quad, .Bool, 1)),
+            68 => .Some(p.intern_vector(.Bi, .Float, 8)),
+            69 => .Some(p.intern_vector(.Tri, .Float, 8)),
+            70 => .Some(p.intern_vector(.Quad, .Float, 8)),
+            71 => .Some(p.intern_matrix(.Bi, .Bi, 4)),
+            72 => .Some(p.intern_matrix(.Bi, .Tri, 4)),
+            73 => .Some(p.intern_matrix(.Bi, .Quad, 4)),
+            74 => .Some(p.intern_matrix(.Tri, .Bi, 4)),
+            75 => .Some(p.intern_matrix(.Tri, .Tri, 4)),
+            76 => .Some(p.intern_matrix(.Tri, .Quad, 4)),
+            77 => .Some(p.intern_matrix(.Quad, .Bi, 4)),
+            78 => .Some(p.intern_matrix(.Quad, .Tri, 4)),
+            79 => .Some(p.intern_matrix(.Quad, .Quad, 4)),
+            80 => .Some(p.intern_matrix(.Bi, .Bi, 8)),
+            81 => .Some(p.intern_matrix(.Tri, .Tri, 8)),
+            82 => .Some(p.intern_matrix(.Quad, .Quad, 8)),
+            83 => .Some(p.add_type(.None, .Image { dim: .D1, arrayed: false, class: .Sampled { kind: .Float, multi: false } })),
+            84 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } })),
+            85 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Sint, multi: false } })),
+            86 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Uint, multi: false } })),
+            87 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: true, class: .Sampled { kind: .Float, multi: false } })),
+            88 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: true } })),
+            89 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Depth { multi: false } })),
+            90 => .Some(p.add_type(.None, .Image { dim: .D3, arrayed: false, class: .Sampled { kind: .Float, multi: false } })),
+            91 => .Some(p.add_type(.None, .Image { dim: .Cube, arrayed: false, class: .Sampled { kind: .Float, multi: false } })),
+            92 => .Some(p.add_type(.None, .Image { dim: .D1, arrayed: false, class: .Storage { format: fmt, access } })),
+            93 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: false, class: .Storage { format: fmt, access } })),
+            94 => .Some(p.add_type(.None, .Image { dim: .D3, arrayed: false, class: .Storage { format: fmt, access } })),
+            95 => .Some(p.add_type(.None, .Sampler { comparison: false })),
+            96 => .Some(p.add_type(.None, .Sampler { comparison: true })),
+            97 => .Some(p.add_type(.None, .Image { dim: .D2, arrayed: true, class: .Storage { format: fmt, access } })),
+            98 => .Some(p.add_type(.None, .Image { dim: .Cube, arrayed: true, class: .Sampled { kind: .Float, multi: false } })),
+            _ => .None,
+        }
+    }
+    if p.struct_names.len() > 0 {
+        return p.lookup_struct(p.src[tok.start.to_u64()..tok.end.to_u64()])
+    }
+    .None
+}
+
+priv fn GlslParser.parse_layout(mut p: GlslParser) -> LayoutSpec fails { GlslParseError } {
+    let spec = default_layout()
+    let _ = p.expect(.LParen, "'(' after layout")?
+    while p.cur().kind != .RParen && p.cur().kind != .Eof {
+        let key_tok = p.expect(.Ident, "layout qualifier")?
+        if p.cur().kind == .Eq {
+            let _ = p.bump()
+            let val_tok = p.bump()
+            let bytes: [u8] = p.src
+            let v = parse_u32_slice(bytes[val_tok.start.to_u64()..val_tok.end.to_u64()])
+            let key = p.tok_view(key_tok)
+            if key == "location" {
+                spec.has_location = true
+                spec.location = v
+            } else if key == "set" {
+                spec.has_set = true
+                spec.set = v
+            } else if key == "binding" {
+                spec.has_binding = true
+                spec.binding = v
+            } else if key == "local_size_x" {
+                spec.has_local_size = true
+                spec.local_size_x = v
+            } else if key == "local_size_y" {
+                spec.has_local_size = true
+                spec.local_size_y = v
+            } else if key == "local_size_z" {
+                spec.has_local_size = true
+                spec.local_size_z = v
+            }
+        } else {
+            let key = p.tok_view(key_tok)
+            if key == "std140" {
+                spec.is_std140 = true
+            } else if key == "std430" {
+                spec.is_std430 = true
+            } else if key == "push_constant" {
+                spec.is_push_constant = true
+            } else if glsl_lookup_storage_format(key) is .Some(fmt) {
+                spec.storage_format = fmt
+            }
+        }
+        if p.cur().kind == .Comma {
+            let _ = p.bump()
+        }
+    }
+    let _ = p.expect(.RParen, "')' after layout")?
+    spec
+}
+
+priv fn GlslParser.parse_optional_array_suffix(
+    mut p: GlslParser,
+    base_ty: naga_ir_core.Handle,
+    is_std140: bool,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let ty = base_ty
+    let bytes: [u8] = p.src
+    while p.cur().kind == .LBracket {
+        let _ = p.bump()
+        let arr_size: Option<u32> = if p.cur().kind == .RBracket {
+            .None
+        } else {
+            let num_tok = p.bump()
+            .Some(parse_u32_slice(bytes[num_tok.start.to_u64()..num_tok.end.to_u64()]))
+        }
+        let _ = p.expect(.RBracket, "']'")?
+        let elem_align = type_align(p.module, ty)
+        let elem_sz = type_size(p.module, ty)
+        let raw_stride = round_up(elem_sz, elem_align)
+        let stride = if is_std140 { round_up(raw_stride, 16) } else { raw_stride }
+        let final_stride = if stride == 0 { 4 } else { stride }
+        ty = p.add_type(.None, .Array { base: ty, size: arr_size, stride: final_stride })
+    }
+    ty
+}
+
+/// Fast-path IEEE-754 float32 literal parser for common shader constants before full strtod.
+@inline
+priv fn parse_f32_bits_fast(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    if n == 3 && bytes[1] == 46u8 {
+        let a = bytes[0]
+        let b = bytes[2]
+        if b == 48u8 {
+            if a == 48u8 { return 0u32 }          // 0.0
+            if a == 49u8 { return 1065353216u32 } // 1.0
+            if a == 50u8 { return 1073741824u32 } // 2.0
+            if a == 51u8 { return 1077936128u32 } // 3.0
+            if a == 52u8 { return 1082130432u32 } // 4.0
+        } else if b == 53u8 {
+            if a == 48u8 { return 1056964608u32 } // 0.5
+            if a == 49u8 { return 1069547520u32 } // 1.5
+        }
+    } else if n == 4 && bytes[1] == 46u8 {
+        if eq_bytes_str(bytes, "1.25") { return 1067450368u32 }
+        if eq_bytes_str(bytes, "0.25") { return 1048576000u32 }
+        if eq_bytes_str(bytes, "0.75") { return 1061158912u32 }
+    } else if n == 5 && eq_bytes_str(bytes, "0.125") {
+        return 1040187392u32
+    }
+    let fv = std.num.parse_f32_bytes(bytes) catch {
+        std.Malformed { .. } => 0.0f32,
+    }
+    std.f32.to_bits(fv)
+}
+
+priv fn GlslParser.parse_struct_body(mut p: GlslParser, sname: str, is_std140: bool) -> naga_ir_core.Handle fails { GlslParseError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    let members: Vec<naga_ir_core.StructMember> = Vec.with_capacity(4)
+    let cur_offset: u32 = 0
+    let max_align: u32 = if is_std140 { 16 } else { 4 }
+
+    while p.cur().kind != .RBrace && p.cur().kind != .Eof {
+        while p.cur().kind == .Ident && (p.cur().sub == SUB_QUAL_PREC || p.cur().sub == SUB_QUAL_OTHER) {
+            let _ = p.bump()
+        }
+        let ty_tok = p.expect(.Ident, "member type")?
+        let base_ty = match p.resolve_type_tok(ty_tok, FMT_RGBA8_UNORM, 3) {
+            .Some(h) => h,
+            .None => fail .InvalidType { line: ty_tok.line, message: "unknown member type '${p.tok_view(ty_tok)}'" },
+        }
+        let mname_tok = p.expect(.Ident, "member name")?
+        let mname = p.tok_str(mname_tok)
+        let mty = p.parse_optional_array_suffix(base_ty, is_std140)?
+        let _ = p.expect(.Semicolon, "';' after struct member")?
+
+        let a = type_align(p.module, mty)
+        if a > max_align { max_align = a }
+        cur_offset = round_up(cur_offset, a)
+        members.push(naga_ir_core.StructMember {
+            name: .Some(mname),
+            ty: mty,
+            binding: .None,
+            offset: cur_offset,
+        })
+        cur_offset += type_size(p.module, mty)
+    }
+    let _ = p.expect(.RBrace, "'}'")?
+    let span = round_up(cur_offset, max_align)
+    p.add_type(.Some(sname.clone()), .Struct { members, span })
+}
+
+// --- Function Body Context with Lexical Scope Stack ---
+
+priv struct FnBuildCtx {
+    pub func: naga_ir_core.Function
+    pub locals: Vec<LocalScopeEntry>
+    pub scope_depth: u32
+    pub is_entry_point: bool
+}
+
+@inline(always)
+priv fn FnBuildCtx.emit_expr(mut ctx: FnBuildCtx, move expr: naga_ir_core.Expression) -> naga_ir_core.Handle {
+    let idx = ctx.func.expressions.len().to_u32()
+    ctx.func.expressions.push(expr)
+    naga_ir_core.Handle { index: idx }
+}
+
+@inline
+priv fn FnBuildCtx.lookup_local(ctx: FnBuildCtx, name: str) -> Option<LocalBinding> {
+    let n = name.len()
+    let i = ctx.locals.len()
+    while i > 0 {
+        i -= 1
+        if ctx.locals[i].name.len() == n && ctx.locals[i].name == name {
+            return .Some(ctx.locals[i].binding)
+        }
+    }
+    .None
+}
+
+@inline
+priv fn FnBuildCtx.push_scope(mut ctx: FnBuildCtx) {
+    ctx.scope_depth += 1
+}
+
+@inline
+priv fn FnBuildCtx.pop_scope(mut ctx: FnBuildCtx) {
+    while ctx.locals.len() > 0 && ctx.locals[ctx.locals.len() - 1].depth == ctx.scope_depth {
+        let _ = ctx.locals.pop() catch { NotFound { .. } => break }
+    }
+    if ctx.scope_depth > 0 {
+        ctx.scope_depth -= 1
+    }
+}
+
+priv fn FnBuildCtx.add_local(
+    mut ctx: FnBuildCtx,
+    name: str,
+    ty: naga_ir_core.Handle,
+    init: Option<naga_ir_core.Handle>,
+) -> naga_ir_core.Handle {
+    let idx = ctx.func.local_variables.len().to_u32()
+    ctx.func.local_variables.push(naga_ir_core.LocalVariable {
+        name: .Some(name.clone()),
+        ty,
+        init,
+    })
+    ctx.locals.push(LocalScopeEntry {
+        name: name.clone(),
+        binding: LocalBinding { is_arg: false, index: idx, ty, is_ptr: true },
+        depth: ctx.scope_depth,
+    })
+    naga_ir_core.Handle { index: idx }
+}
+
+@inline
+priv fn glsl_builtin_info_sub(sub: u8, stage: naga_ir_core.ShaderStage) -> Option<(naga_ir_core.BuiltIn, bool, u8)> {
+    match sub {
+        100 => .Some((.Position, stage == .Vertex, 0)),
+        101 => .Some((.Position, false, 0)),
+        102 => .Some((.VertexIndex, false, 1)),
+        103 => .Some((.InstanceIndex, false, 1)),
+        104 => .Some((.FrontFacing, false, 2)),
+        105 => .Some((.FragDepth, true, 3)),
+        106 => .Some((.SampleIndex, false, 1)),
+        107 => .Some((.GlobalInvocationId, false, 4)),
+        108 => .Some((.LocalInvocationId, false, 4)),
+        109 => .Some((.LocalInvocationIndex, false, 1)),
+        110 => .Some((.WorkGroupId, false, 4)),
+        111 => .Some((.NumWorkGroups, false, 4)),
+        112 => .Some((.SubgroupSize, false, 1)),
+        113 => .Some((.SubgroupInvocationId, false, 1)),
+        _ => .None,
+    }
+}
+
+priv fn GlslParser.builtin_type(mut p: GlslParser, tag: u8) -> naga_ir_core.Handle {
+    match tag {
+        0 => p.intern_vector(.Quad, .Float, 4),
+        1 => p.intern_scalar(.Uint, 4),
+        2 => p.intern_scalar(.Bool, 1),
+        3 => p.intern_scalar(.Float, 4),
+        4 => p.intern_vector(.Tri, .Uint, 4),
+        _ => p.intern_scalar(.Sint, 4),
+    }
+}
+
+priv fn GlslParser.ensure_builtin_input(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    name: str,
+    bi: naga_ir_core.BuiltIn,
+    tag: u8,
+) -> naga_ir_core.Handle {
+    if ctx.lookup_local(name) is .Some(lb) {
+        return ctx.emit_expr(.FunctionArgument { index: lb.index })
+    }
+    let ty = p.builtin_type(tag)
+    let arg_idx = ctx.func.arguments.len().to_u32()
+    ctx.func.arguments.push(naga_ir_core.FunctionArgument {
+        name: .Some(name.clone()),
+        ty,
+        binding: .Some(.BuiltIn { builtin: bi }),
+    })
+    ctx.locals.push(LocalScopeEntry {
+        name: name.clone(),
+        binding: LocalBinding { is_arg: true, index: arg_idx, ty, is_ptr: false },
+        depth: 0,
+    })
+    ctx.emit_expr(.FunctionArgument { index: arg_idx })
+}
+
+priv fn GlslParser.ensure_builtin_output(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    name: str,
+    bi: naga_ir_core.BuiltIn,
+    tag: u8,
+) -> naga_ir_core.Handle {
+    if p.lookup_stage_output(name) is .Some(oi) {
+        return ctx.emit_expr(.LocalVariable { handle: p.stage_outputs[oi].local_handle })
+    }
+    let ty = p.builtin_type(tag)
+    let lh = ctx.add_local(name, ty, .None)
+    p.stage_outputs.push(StageOutputInfo {
+        name: name.clone(),
+        ty,
+        binding: .BuiltIn { builtin: bi },
+        local_handle: lh,
+    })
+    ctx.emit_expr(.LocalVariable { handle: lh })
+}
+
+@inline
+priv fn swizzle_component_idx(ch: u8) -> Option<u32> {
+    match ch {
+        120 | 114 | 115 => .Some(0),
+        121 | 103 | 116 => .Some(1),
+        122 | 98 | 112 => .Some(2),
+        119 | 97 | 113 => .Some(3),
+        _ => .None,
+    }
+}
+
+priv fn is_pure_swizzle(field: str) -> bool {
+    let bytes: [u8] = field
+    if bytes.len() == 0 || bytes.len() > 4 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if swizzle_component_idx(bytes[i]).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn GlslParser.expr_is_pointer(p: GlslParser, ctx: FnBuildCtx, h: naga_ir_core.Handle) -> bool {
+    let idx = h.index.to_u64()
+    if idx >= ctx.func.expressions.len() {
+        return false
+    }
+    match ctx.func.expressions[idx] {
+        .LocalVariable { .. } | .GlobalVariable { .. } => true,
+        .FunctionArgument { index } => {
+            let ai = index.to_u64()
+            if ai < ctx.func.arguments.len() {
+                let ti = ctx.func.arguments[ai].ty.index.to_u64()
+                if ti < p.module.types.len() {
+                    match p.module.types[ti].inner {
+                        .Pointer { .. } | .ValuePointer { .. } => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        .Access { base, .. } | .AccessIndex { base, .. } => p.expr_is_pointer(ctx, base),
+        _ => false,
+    }
+}
+
+@inline
+priv fn GlslParser.load_if_ptr(p: GlslParser, mut ctx: FnBuildCtx, h: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    if p.expr_is_pointer(ctx, h) {
+        ctx.emit_expr(.Load { pointer: h })
+    } else {
+        h
+    }
+}
+
+priv fn GlslParser.parse_expr_lvalue(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    p.parse_ternary(mut ctx, mut stmts)?
+}
+
+priv fn GlslParser.parse_expr_rvalue(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let h = p.parse_ternary(mut ctx, mut stmts)?
+    p.load_if_ptr(mut ctx, h)
+}
+
+priv fn GlslParser.parse_ternary(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let cond = p.parse_binary(mut ctx, mut stmts, 1)?
+    if p.cur().kind == .Question {
+        let _ = p.bump()
+        let c_val = p.load_if_ptr(mut ctx, cond)
+        let acc = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let _ = p.expect(.Colon, "':' in ternary expression")?
+        let rej = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        return ctx.emit_expr(.Select { condition: c_val, accept: acc, reject: rej })
+    }
+    cond
+}
+
+@inline
+priv fn binary_prec_and_op(kind: TokKind) -> Option<(u32, naga_ir_core.BinaryOperator)> {
+    match kind {
+        .PipePipe => .Some((1, .LogicalOr)),
+        .CaretCaret => .Some((2, .NotEqual)),
+        .AmpAmp => .Some((3, .LogicalAnd)),
+        .Pipe => .Some((4, .InclusiveOr)),
+        .Caret => .Some((5, .ExclusiveOr)),
+        .Amp => .Some((6, .And)),
+        .EqEq => .Some((7, .Equal)),
+        .BangEq => .Some((7, .NotEqual)),
+        .Lt => .Some((8, .Less)),
+        .LtEq => .Some((8, .LessEqual)),
+        .Gt => .Some((8, .Greater)),
+        .GtEq => .Some((8, .GreaterEqual)),
+        .Shl => .Some((9, .ShiftLeft)),
+        .Shr => .Some((9, .ShiftRight)),
+        .Plus => .Some((10, .Add)),
+        .Minus => .Some((10, .Subtract)),
+        .Star => .Some((11, .Multiply)),
+        .Slash => .Some((11, .Divide)),
+        .Percent => .Some((11, .Modulo)),
+        _ => .None,
+    }
+}
+
+priv fn GlslParser.parse_binary(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    min_prec: u32,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let left = p.parse_unary(mut ctx, mut stmts)?
+    while true {
+        let info = binary_prec_and_op(p.cur().kind)
+        let .Some((prec, op)) = info else { break }
+        if prec < min_prec { break }
+        let _ = p.bump()
+        let lval = p.load_if_ptr(mut ctx, left)
+        let right_raw = p.parse_binary(mut ctx, mut stmts, prec + 1)?
+        let rval = p.load_if_ptr(mut ctx, right_raw)
+        left = ctx.emit_expr(.Binary { op, left: lval, right: rval })
+    }
+    left
+}
+
+priv fn GlslParser.parse_unary(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let tok = p.cur()
+    match tok.kind {
+        .Minus => {
+            let _ = p.bump()
+            let inner = p.parse_unary(mut ctx, mut stmts)?
+            let val = p.load_if_ptr(mut ctx, inner)
+            ctx.emit_expr(.Unary { op: .Negate, expr: val })
+        }
+        .Plus => {
+            let _ = p.bump()
+            p.parse_unary(mut ctx, mut stmts)?
+        }
+        .Bang => {
+            let _ = p.bump()
+            let inner = p.parse_unary(mut ctx, mut stmts)?
+            let val = p.load_if_ptr(mut ctx, inner)
+            ctx.emit_expr(.Unary { op: .LogicalNot, expr: val })
+        }
+        .Tilde => {
+            let _ = p.bump()
+            let inner = p.parse_unary(mut ctx, mut stmts)?
+            let val = p.load_if_ptr(mut ctx, inner)
+            ctx.emit_expr(.Unary { op: .BitwiseNot, expr: val })
+        }
+        .PlusPlus | .MinusMinus => {
+            let is_inc = tok.kind == .PlusPlus
+            let _ = p.bump()
+            let target = p.parse_unary(mut ctx, mut stmts)?
+            let cur_val = p.load_if_ptr(mut ctx, target)
+            let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, cur_val))
+            let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
+            let next_val = ctx.emit_expr(.Binary { op, left: cur_val, right: one })
+            stmts.push(.Store { pointer: target, value: next_val })
+            next_val
+        }
+        _ => p.parse_postfix(mut ctx, mut stmts)?,
+    }
+}
+
+priv fn GlslParser.make_one_literal(mut p: GlslParser, mut ctx: FnBuildCtx, rt: ResolvedType) -> naga_ir_core.Handle {
+    match resolved_scalar(rt) {
+        .Some(sc) => match sc.kind {
+            .Float => ctx.emit_expr(.Literal { value: .F32 { v: 1065353216u32 } }),
+            .Uint => ctx.emit_expr(.Literal { value: .U32 { v: 1 } }),
+            _ => ctx.emit_expr(.Literal { value: .I32 { v: 1 } }),
+        }
+        .None => ctx.emit_expr(.Literal { value: .I32 { v: 1 } }),
+    }
+}
+
+priv fn GlslParser.parse_postfix(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let expr = p.parse_primary(mut ctx, mut stmts)?
+    while true {
+        let k = p.cur().kind
+        if k == .LBracket {
+            let _ = p.bump()
+            let idx_h = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let _ = p.expect(.RBracket, "']'")?
+            let idx_i = idx_h.index.to_u64()
+            let is_const_idx = false
+            let const_idx_val: u32 = 0
+            if idx_i < ctx.func.expressions.len() {
+                if ctx.func.expressions[idx_i] is .Literal { value } {
+                    match value {
+                        .I32 { v } => {
+                            if v >= 0 {
+                                is_const_idx = true
+                                const_idx_val = v.to_u32()
+                            }
+                        }
+                        .U32 { v } => {
+                            is_const_idx = true
+                            const_idx_val = v
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_const_idx {
+                expr = ctx.emit_expr(.AccessIndex { base: expr, index: const_idx_val })
+            } else {
+                expr = ctx.emit_expr(.Access { base: expr, index: idx_h })
+            }
+        } else if k == .Dot {
+            let _ = p.bump()
+            let field_tok = p.expect(.Ident, "field or swizzle name")?
+            let field = p.tok_view(field_tok)
+            let base_ty = resolve_expr_type(p.module, ctx.func, expr)
+            let handled_struct = false
+            if base_ty is .Handle { ty } {
+                let ti = ty.index.to_u64()
+                if ti < p.module.types.len() {
+                    if p.module.types[ti].inner is .Struct { members, .. } {
+                        let flen = field.len()
+                        for mi in 0..members.len() {
+                            if members[mi].name is .Some(mn) {
+                                if mn.len() == flen && mn == field {
+                                    expr = ctx.emit_expr(.AccessIndex { base: expr, index: mi.to_u32() })
+                                    handled_struct = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled_struct {
+                if is_pure_swizzle(field) {
+                    let fb: [u8] = field
+                    if fb.len() == 1 {
+                        let ci = swizzle_component_idx(fb[0]) ?? 0u32
+                        expr = ctx.emit_expr(.AccessIndex { base: expr, index: ci })
+                    } else {
+                        let base_val = p.load_if_ptr(mut ctx, expr)
+                        let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(fb.len())
+                        for si in 0..fb.len() {
+                            let ci = swizzle_component_idx(fb[si]) ?? 0u32
+                            comps.push(ctx.emit_expr(.AccessIndex { base: base_val, index: ci }))
+                        }
+                        let sc = resolved_scalar(base_ty) ?? naga_ir_core.Scalar { kind: .Float, width: 4 }
+                        let vsz: naga_ir_core.VectorSize = match fb.len() {
+                            2 => .Bi,
+                            3 => .Tri,
+                            _ => .Quad,
+                        }
+                        let vec_ty = p.intern_vector(vsz, sc.kind, sc.width)
+                        expr = ctx.emit_expr(.Compose { ty: vec_ty, components: comps })
+                    }
+                } else {
+                    fail .SyntaxError { line: field_tok.line, message: "unknown field '${field}'" }
+                }
+            }
+        } else if k == .PlusPlus || k == .MinusMinus {
+            let is_inc = k == .PlusPlus
+            let _ = p.bump()
+            let old_val = p.load_if_ptr(mut ctx, expr)
+            let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, old_val))
+            let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
+            let next_val = ctx.emit_expr(.Binary { op, left: old_val, right: one })
+            stmts.push(.Store { pointer: expr, value: next_val })
+            expr = old_val
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn GlslParser.parse_call_args(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> Vec<naga_ir_core.Handle> fails { GlslParseError } {
+    let args: Vec<naga_ir_core.Handle> = Vec.with_capacity(4)
+    let _ = p.expect(.LParen, "'('")?
+    while p.cur().kind != .RParen && p.cur().kind != .Eof {
+        args.push(p.parse_expr_rvalue(mut ctx, mut stmts)?)
+        if p.cur().kind == .Comma {
+            let _ = p.bump()
+        }
+    }
+    let _ = p.expect(.RParen, "')'")?
+    args
+}
+
+priv fn GlslParser.parse_fn_call_args_with_ptrs(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    fn_h: naga_ir_core.Handle,
+) -> Vec<naga_ir_core.Handle> fails { GlslParseError } {
+    let args: Vec<naga_ir_core.Handle> = Vec.with_capacity(4)
+    let fi = fn_h.index.to_u64()
+    let _ = p.expect(.LParen, "'('")?
+    let ai: u64 = 0
+    while p.cur().kind != .RParen && p.cur().kind != .Eof {
+        let wants_ptr = if fi < p.module.functions.len() && ai < p.module.functions[fi].arguments.len() {
+            let pti = p.module.functions[fi].arguments[ai].ty.index.to_u64()
+            pti < p.module.types.len() && match p.module.types[pti].inner {
+                .Pointer { .. } | .ValuePointer { .. } => true,
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if wants_ptr {
+            args.push(p.parse_expr_lvalue(mut ctx, mut stmts)?)
+        } else {
+            args.push(p.parse_expr_rvalue(mut ctx, mut stmts)?)
+        }
+        ai += 1
+        if p.cur().kind == .Comma {
+            let _ = p.bump()
+        }
+    }
+    let _ = p.expect(.RParen, "')'")?
+    args
+}
+
+priv fn GlslParser.parse_primary(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let tok = p.cur()
+    let bytes: [u8] = p.src
+    match tok.kind {
+        .LParen => {
+            let _ = p.bump()
+            let inner = p.parse_expr_lvalue(mut ctx, mut stmts)?
+            let _ = p.expect(.RParen, "')'")?
+            inner
+        }
+        .IntLit => {
+            let _ = p.bump()
+            let v = parse_i64_slice(bytes[tok.start.to_u64()..tok.end.to_u64()]).to_i32()
+            ctx.emit_expr(.Literal { value: .I32 { v } })
+        }
+        .UintLit => {
+            let _ = p.bump()
+            let v = parse_u32_slice(bytes[tok.start.to_u64()..tok.end.to_u64()])
+            ctx.emit_expr(.Literal { value: .U32 { v } })
+        }
+        .FloatLit => {
+            let _ = p.bump()
+            let bits = parse_f32_bits_fast(bytes[tok.start.to_u64()..tok.end.to_u64()])
+            ctx.emit_expr(.Literal { value: .F32 { v: bits } })
+        }
+        .DoubleLit => {
+            let _ = p.bump()
+            let dv = std.num.parse_f64_bytes(bytes[tok.start.to_u64()..tok.end.to_u64()]) catch {
+                std.Malformed { .. } => 0.0f64,
+            }
+            ctx.emit_expr(.Literal { value: .F64 { v: std.f64.to_bits(dv) } })
+        }
+        .Ident => {
+            let _ = p.bump()
+            let sub = tok.sub
+
+            // Fast path: boolean literals
+            if sub == SUB_KW_TRUE {
+                return ctx.emit_expr(.Literal { value: .Bool { v: true } })
+            }
+            if sub == SUB_KW_FALSE {
+                return ctx.emit_expr(.Literal { value: .Bool { v: false } })
+            }
+
+            // Array constructor e.g. `float[3](1.0, 2.0, 3.0)`
+            let next_k = p.cur().kind
+            if next_k == .LBracket && ((sub >= 50 && sub <= 99) || p.struct_names.len() > 0) {
+                if p.resolve_type_tok(tok, FMT_RGBA8_UNORM, 3) is .Some(base_ty) {
+                    let arr_ty = p.parse_optional_array_suffix(base_ty, false)?
+                    if p.cur().kind == .LParen {
+                        let args = p.parse_call_args(mut ctx, mut stmts)?
+                        return ctx.emit_expr(.Compose { ty: arr_ty, components: args })
+                    }
+                }
+            }
+
+            if next_k == .LParen {
+                // Special builtin functions (O(1) integer match on `sub`!)
+                if sub >= 120 && sub <= 130 {
+                    match sub {
+                        120 | 121 | 122 => {
+                            let kind: naga_ir_core.ScalarKind = if sub == 120 { .Sint } else if sub == 121 { .Uint } else { .Float }
+                            let args = p.parse_call_args(mut ctx, mut stmts)?
+                            if args.len() != 1 {
+                                fail .SyntaxError { line: tok.line, message: "bitcast builtin expects 1 argument" }
+                            }
+                            return ctx.emit_expr(.As { expr: args[0], kind, convert: .None })
+                        }
+                        123 | 124 | 125 | 126 | 127 | 128 => {
+                            let op: naga_ir_core.BinaryOperator = match sub {
+                                123 => .Less,
+                                124 => .LessEqual,
+                                125 => .Greater,
+                                126 => .GreaterEqual,
+                                127 => .Equal,
+                                _ => .NotEqual,
+                            }
+                            let args = p.parse_call_args(mut ctx, mut stmts)?
+                            if args.len() != 2 {
+                                fail .SyntaxError { line: tok.line, message: "relational builtin expects 2 arguments" }
+                            }
+                            return ctx.emit_expr(.Binary { op, left: args[0], right: args[1] })
+                        }
+                        129 => {
+                            let args = p.parse_call_args(mut ctx, mut stmts)?
+                            if args.len() != 1 {
+                                fail .SyntaxError { line: tok.line, message: "not expects 1 argument" }
+                            }
+                            return ctx.emit_expr(.Unary { op: .LogicalNot, expr: args[0] })
+                        }
+                        130 => {
+                            let args = p.parse_call_args(mut ctx, mut stmts)?
+                            if args.len() == 3 {
+                                return ctx.emit_expr(.Select { condition: args[2], accept: args[1], reject: args[0] })
+                            }
+                            fail .SyntaxError { line: tok.line, message: "mix expects 3 arguments" }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Type constructor / cast / diagonal matrix constructor
+                if (sub >= 50 && sub <= 99) || p.struct_names.len() > 0 {
+                    if p.resolve_type_tok(tok, FMT_RGBA8_UNORM, 3) is .Some(ty_h) {
+                        let args = p.parse_call_args(mut ctx, mut stmts)?
+                        let ti = ty_h.index.to_u64()
+                        if ti < p.module.types.len() {
+                            match p.module.types[ti].inner {
+                                .Scalar { scalar } => {
+                                    if args.len() == 1 {
+                                        return ctx.emit_expr(.As { expr: args[0], kind: scalar.kind, convert: .Some(scalar.width) })
+                                    }
+                                    return ctx.emit_expr(.ZeroValue { ty: ty_h })
+                                }
+                                .Vector { size, scalar } => {
+                                    let n = vector_size_u32(size)
+                                    if args.len() == 1 {
+                                        let arg_rt = resolve_expr_type(p.module, ctx.func, args[0])
+                                        if arg_rt is .Scalar { .. } {
+                                            let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(n.to_u64())
+                                            for _ in 0..n { comps.push(args[0]) }
+                                            return ctx.emit_expr(.Compose { ty: ty_h, components: comps })
+                                        }
+                                        return ctx.emit_expr(.As { expr: args[0], kind: scalar.kind, convert: .Some(scalar.width) })
+                                    }
+                                    // Fast path: when args.len() == vector dimension, all args are scalars -> reuse `args` directly!
+                                    if args.len() == n.to_u64() {
+                                        return ctx.emit_expr(.Compose { ty: ty_h, components: args })
+                                    }
+                                    let flat: Vec<naga_ir_core.Handle> = Vec.with_capacity(n.to_u64())
+                                    for ai in 0..args.len() {
+                                        let art = resolve_expr_type(p.module, ctx.func, args[ai])
+                                        match art {
+                                            .Vector { size: vsz, .. } => {
+                                                let vn = vector_size_u32(vsz)
+                                                for ci in 0..vn {
+                                                    flat.push(ctx.emit_expr(.AccessIndex { base: args[ai], index: ci }))
+                                                }
+                                            }
+                                            _ => flat.push(args[ai]),
+                                        }
+                                    }
+                                    return ctx.emit_expr(.Compose { ty: ty_h, components: flat })
+                                }
+                                .Matrix { columns, rows, scalar } => {
+                                    if args.len() == 1 {
+                                        let c_n = vector_size_u32(columns)
+                                        let r_n = vector_size_u32(rows)
+                                        let col_ty = p.intern_vector(rows, scalar.kind, scalar.width)
+                                        let zero_h = ctx.emit_expr(.Literal { value: .F32 { v: 0u32 } })
+                                        let col_handles: Vec<naga_ir_core.Handle> = Vec.with_capacity(c_n.to_u64())
+                                        for c in 0..c_n {
+                                            let elems: Vec<naga_ir_core.Handle> = Vec.with_capacity(r_n.to_u64())
+                                            for r in 0..r_n {
+                                                elems.push(if c == r { args[0] } else { zero_h })
+                                            }
+                                            col_handles.push(ctx.emit_expr(.Compose { ty: col_ty, components: elems }))
+                                        }
+                                        return ctx.emit_expr(.Compose { ty: ty_h, components: col_handles })
+                                    }
+                                    if args.len() == 0 {
+                                        return ctx.emit_expr(.ZeroValue { ty: ty_h })
+                                    }
+                                    return ctx.emit_expr(.Compose { ty: ty_h, components: args })
+                                }
+                                _ => {
+                                    if args.len() == 0 {
+                                        return ctx.emit_expr(.ZeroValue { ty: ty_h })
+                                    }
+                                    return ctx.emit_expr(.Compose { ty: ty_h, components: args })
+                                }
+                            }
+                        }
+                        return ctx.emit_expr(.Compose { ty: ty_h, components: args })
+                    }
+                }
+
+                // User-defined function call (preserving pointer args for `inout`/`out`)
+                if p.lookup_func(p.tok_view(tok)) is .Some(fn_h) {
+                    let args = p.parse_fn_call_args_with_ptrs(mut ctx, mut stmts, fn_h)?
+                    let fi = fn_h.index.to_u64()
+                    let has_ret = fi < p.module.functions.len() && p.module.functions[fi].result.is_some()
+                    if has_ret {
+                        let res_h = ctx.emit_expr(.CallResult { function: fn_h })
+                        stmts.push(.Call { function: fn_h, arguments: args, result: .Some(res_h) })
+                        return res_h
+                    } else {
+                        stmts.push(.Call { function: fn_h, arguments: args, result: .None })
+                        return ctx.emit_expr(.Literal { value: .I32 { v: 0 } })
+                    }
+                }
+
+                fail .UnknownIdentifier { line: tok.line, name: p.tok_str(tok) }
+            }
+
+            // Built-in variable fast path (`gl_*` already pre-classified in `tok.sub`!)
+            if sub >= 100 && sub <= 113 && ctx.is_entry_point {
+                if glsl_builtin_info_sub(sub, p.stage) is .Some((bi, is_out, tag)) {
+                    let bname = p.tok_str(tok)
+                    if is_out {
+                        return p.ensure_builtin_output(mut ctx, bname, bi, tag)
+                    } else {
+                        return p.ensure_builtin_input(mut ctx, bname, bi, tag)
+                    }
+                }
+            }
+
+            let name_v = p.tok_view(tok)
+            if ctx.lookup_local(name_v) is .Some(lb) {
+                if lb.is_arg {
+                    return ctx.emit_expr(.FunctionArgument { index: lb.index })
+                } else {
+                    return ctx.emit_expr(.LocalVariable { handle: naga_ir_core.Handle { index: lb.index } })
+                }
+            }
+
+            if ctx.is_entry_point {
+                if p.lookup_stage_output(name_v) is .Some(oi) {
+                    return ctx.emit_expr(.LocalVariable { handle: p.stage_outputs[oi].local_handle })
+                }
+            }
+
+            if p.lookup_global(name_v) is .Some(gh) {
+                return ctx.emit_expr(.GlobalVariable { handle: gh })
+            }
+
+            if p.lookup_anon(name_v) is .Some(aref) {
+                let g_expr = ctx.emit_expr(.GlobalVariable { handle: aref.global_handle })
+                return ctx.emit_expr(.AccessIndex { base: g_expr, index: aref.member_index })
+            }
+
+            fail .UnknownIdentifier { line: tok.line, name: p.tok_str(tok) }
+        }
+        _ => fail .SyntaxError { line: tok.line, message: "unexpected token '${p.tok_view(tok)}' in expression" },
+    }
+}
+
+@inline
+priv fn compound_assign_op(kind: TokKind) -> Option<naga_ir_core.BinaryOperator> {
+    match kind {
+        .PlusEq => .Some(.Add),
+        .MinusEq => .Some(.Subtract),
+        .StarEq => .Some(.Multiply),
+        .SlashEq => .Some(.Divide),
+        .PercentEq => .Some(.Modulo),
+        .AmpEq => .Some(.And),
+        .PipeEq => .Some(.InclusiveOr),
+        .CaretEq => .Some(.ExclusiveOr),
+        .ShlEq => .Some(.ShiftLeft),
+        .ShrEq => .Some(.ShiftRight),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn GlslParser.is_var_decl_start(p: GlslParser) -> bool {
+    let tok = p.cur()
+    if tok.kind != .Ident {
+        return false
+    }
+    let sub = tok.sub
+    if sub == SUB_QUAL_CONST || sub == SUB_QUAL_PREC {
+        return true
+    }
+    if sub >= 50 && sub <= 82 {
+        return p.peek_kind(1) == .Ident
+    }
+    if sub == SUB_NONE && p.struct_names.len() > 0 && p.peek_kind(1) == .Ident {
+        return p.lookup_struct(p.tok_view(tok)).is_some()
+    }
+    false
+}
+
+priv fn GlslParser.parse_var_decl_no_semi(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    while p.cur().kind == .Ident && (p.cur().sub == SUB_QUAL_CONST || p.cur().sub == SUB_QUAL_PREC) {
+        let _ = p.bump()
+    }
+    let ty_tok = p.expect(.Ident, "type name")?
+    let base_ty = match p.resolve_type_tok(ty_tok, FMT_RGBA8_UNORM, 3) {
+        .Some(h) => h,
+        .None => fail .InvalidType { line: ty_tok.line, message: "unknown type '${p.tok_view(ty_tok)}'" },
+    }
+    while true {
+        let vname_tok = p.expect(.Ident, "variable name")?
+        let vname = p.tok_str(vname_tok)
+        let vty = p.parse_optional_array_suffix(base_ty, false)?
+        let lh = ctx.add_local(vname, vty, .None)
+        if p.cur().kind == .Eq {
+            let _ = p.bump()
+            let init_val = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let ptr_expr = ctx.emit_expr(.LocalVariable { handle: lh })
+            stmts.push(.Store { pointer: ptr_expr, value: init_val })
+        }
+        if p.cur().kind == .Comma {
+            let _ = p.bump()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn GlslParser.parse_assign_or_expr(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    if p.cur().kind == .Ident && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Ident && p.peek_kind(3) == .Eq {
+        let field_tok = p.tokens[p.pos + 2]
+        let flen = field_tok.end - field_tok.start
+        if flen >= 2 && flen <= 4 && is_pure_swizzle(p.tok_view(field_tok)) {
+            let base_expr = p.parse_primary(mut ctx, mut stmts)?
+            let _ = p.bump()
+            let _ = p.bump()
+            let _ = p.bump()
+            let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let fb: [u8] = p.tok_view(field_tok)
+            for si in 0..fb.len() {
+                let dst_ci = swizzle_component_idx(fb[si]) ?? 0u32
+                let dst_ptr = ctx.emit_expr(.AccessIndex { base: base_expr, index: dst_ci })
+                let src_comp = ctx.emit_expr(.AccessIndex { base: rhs, index: si.to_u32() })
+                stmts.push(.Store { pointer: dst_ptr, value: src_comp })
+            }
+            return
+        }
+    }
+
+    let lhs = p.parse_expr_lvalue(mut ctx, mut stmts)?
+    if p.cur().kind == .Eq {
+        let _ = p.bump()
+        let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        stmts.push(.Store { pointer: lhs, value: rhs })
+    } else if compound_assign_op(p.cur().kind) is .Some(op) {
+        let _ = p.bump()
+        let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let lval = p.load_if_ptr(mut ctx, lhs)
+        let combined = ctx.emit_expr(.Binary { op, left: lval, right: rhs })
+        stmts.push(.Store { pointer: lhs, value: combined })
+    }
+}
+
+priv fn GlslParser.parse_block_into(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    let _ = p.expect(.LBrace, "'{'")?
+    ctx.push_scope()
+    while p.cur().kind != .RBrace && p.cur().kind != .Eof {
+        p.parse_stmt(mut ctx, mut stmts)?
+    }
+    ctx.pop_scope()
+    let _ = p.expect(.RBrace, "'}'")?
+}
+
+priv fn GlslParser.parse_block(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+) -> Vec<naga_ir_core.Statement> fails { GlslParseError } {
+    let stmts: Vec<naga_ir_core.Statement> = Vec.with_capacity(8)
+    p.parse_block_into(mut ctx, mut stmts)?
+    stmts
+}
+
+priv fn GlslParser.parse_switch_stmt(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    let _ = p.expect(.LParen, "'(' after switch")?
+    let selector = p.parse_expr_rvalue(mut ctx, mut stmts)?
+    let _ = p.expect(.RParen, "')' after switch selector")?
+    let _ = p.expect(.LBrace, "'{'")?
+
+    let case_vals: Vec<Option<naga_ir_core.Handle>> = []
+    let case_bodies: Vec<Vec<naga_ir_core.Statement>> = []
+
+    while p.cur().kind != .RBrace && p.cur().kind != .Eof {
+        let sub = p.cur().sub
+        if p.cur().kind == .Ident && sub == SUB_KW_CASE {
+            let _ = p.bump()
+            let val = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let _ = p.expect(.Colon, "':' after case")?
+            let body: Vec<naga_ir_core.Statement> = []
+            while p.cur().kind != .RBrace && p.cur().kind != .Eof && p.cur().sub != SUB_KW_CASE && p.cur().sub != SUB_KW_DEFAULT {
+                p.parse_stmt(mut ctx, mut body)?
+            }
+            case_vals.push(.Some(val))
+            case_bodies.push(body)
+        } else if p.cur().kind == .Ident && sub == SUB_KW_DEFAULT {
+            let _ = p.bump()
+            let _ = p.expect(.Colon, "':' after default")?
+            let body: Vec<naga_ir_core.Statement> = []
+            while p.cur().kind != .RBrace && p.cur().kind != .Eof && p.cur().sub != SUB_KW_CASE && p.cur().sub != SUB_KW_DEFAULT {
+                p.parse_stmt(mut ctx, mut body)?
+            }
+            case_vals.push(.None)
+            case_bodies.push(body)
+        } else {
+            let tok = p.cur()
+            fail .SyntaxError { line: tok.line, message: "expected 'case' or 'default' in switch" }
+        }
+    }
+    let _ = p.expect(.RBrace, "'}' after switch")?
+
+    let chain: Vec<naga_ir_core.Statement> = []
+    let ci = case_vals.len()
+    while ci > 0 {
+        ci -= 1
+        let cbody = case_bodies[ci].clone()
+        match case_vals[ci] {
+            .None => {
+                chain = cbody
+            }
+            .Some(cval) => {
+                let cmp = ctx.emit_expr(.Binary { op: .Equal, left: selector, right: cval })
+                chain = [.If { condition: cmp, accept: cbody, reject: chain }]
+            }
+        }
+    }
+    chain.push(.Break)
+    stmts.push(.Loop { body: chain, continuing: [], break_if: .None })
+}
+
+priv fn GlslParser.parse_stmt(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    let tok = p.cur()
+    if tok.kind == .Semicolon {
+        let _ = p.bump()
+        return
+    }
+    if tok.kind == .LBrace {
+        let body = p.parse_block(mut ctx)?
+        stmts.push(.Block { body })
+        return
+    }
+    if tok.kind == .Ident {
+        let sub = tok.sub
+        if sub != SUB_NONE {
+            match sub {
+                1 => { // if
+                    let _ = p.bump()
+                    let _ = p.expect(.LParen, "'(' after if")?
+                    let cond = p.parse_expr_rvalue(mut ctx, mut stmts)?
+                    let _ = p.expect(.RParen, "')' after if condition")?
+                    let accept: Vec<naga_ir_core.Statement> = []
+                    if p.cur().kind == .LBrace {
+                        p.parse_block_into(mut ctx, mut accept)?
+                    } else {
+                        p.parse_stmt(mut ctx, mut accept)?
+                    }
+                    let reject: Vec<naga_ir_core.Statement> = []
+                    if p.cur().kind == .Ident && p.cur().sub == SUB_KW_ELSE {
+                        let _ = p.bump()
+                        if p.cur().kind == .LBrace {
+                            p.parse_block_into(mut ctx, mut reject)?
+                        } else {
+                            p.parse_stmt(mut ctx, mut reject)?
+                        }
+                    }
+                    stmts.push(.If { condition: cond, accept, reject })
+                    return
+                }
+                3 => { // switch
+                    let _ = p.bump()
+                    p.parse_switch_stmt(mut ctx, mut stmts)?
+                    return
+                }
+                6 => { // while
+                    let _ = p.bump()
+                    let _ = p.expect(.LParen, "'(' after while")?
+                    let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(4)
+                    let cond = p.parse_expr_rvalue(mut ctx, mut body)?
+                    let _ = p.expect(.RParen, "')' after while condition")?
+                    let neg_cond = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                    body.push(.If { condition: neg_cond, accept: [.Break], reject: [] })
+                    if p.cur().kind == .LBrace {
+                        p.parse_block_into(mut ctx, mut body)?
+                    } else {
+                        p.parse_stmt(mut ctx, mut body)?
+                    }
+                    stmts.push(.Loop { body, continuing: [], break_if: .None })
+                    return
+                }
+                7 => { // do
+                    let _ = p.bump()
+                    let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(4)
+                    if p.cur().kind == .LBrace {
+                        p.parse_block_into(mut ctx, mut body)?
+                    } else {
+                        p.parse_stmt(mut ctx, mut body)?
+                    }
+                    let w_tok = p.expect(.Ident, "'while'")?
+                    if w_tok.sub != SUB_KW_WHILE {
+                        fail .SyntaxError { line: w_tok.line, message: "expected 'while' after do body" }
+                    }
+                    let _ = p.expect(.LParen, "'('")?
+                    let cont: Vec<naga_ir_core.Statement> = []
+                    let cond = p.parse_expr_rvalue(mut ctx, mut cont)?
+                    let _ = p.expect(.RParen, "')'")?
+                    let _ = p.expect(.Semicolon, "';'")?
+                    let break_cond = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                    stmts.push(.Loop { body, continuing: cont, break_if: .Some(break_cond) })
+                    return
+                }
+                8 => { // for
+                    let _ = p.bump()
+                    let _ = p.expect(.LParen, "'(' after for")?
+                    ctx.push_scope()
+                    if p.cur().kind != .Semicolon {
+                        if p.is_var_decl_start() {
+                            p.parse_var_decl_no_semi(mut ctx, mut stmts)?
+                        } else {
+                            p.parse_assign_or_expr(mut ctx, mut stmts)?
+                        }
+                    }
+                    let _ = p.expect(.Semicolon, "';' in for")?
+                    let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(4)
+                    if p.cur().kind != .Semicolon {
+                        let cond = p.parse_expr_rvalue(mut ctx, mut body)?
+                        let neg = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                        body.push(.If { condition: neg, accept: [.Break], reject: [] })
+                    }
+                    let _ = p.expect(.Semicolon, "';' in for")?
+                    let continuing: Vec<naga_ir_core.Statement> = Vec.with_capacity(2)
+                    if p.cur().kind != .RParen {
+                        p.parse_assign_or_expr(mut ctx, mut continuing)?
+                    }
+                    let _ = p.expect(.RParen, "')' in for")?
+                    if p.cur().kind == .LBrace {
+                        p.parse_block_into(mut ctx, mut body)?
+                    } else {
+                        p.parse_stmt(mut ctx, mut body)?
+                    }
+                    ctx.pop_scope()
+                    stmts.push(.Loop { body, continuing, break_if: .None })
+                    return
+                }
+                9 => { // break
+                    let _ = p.bump()
+                    let _ = p.expect(.Semicolon, "';'")?
+                    stmts.push(.Break)
+                    return
+                }
+                10 => { // continue
+                    let _ = p.bump()
+                    let _ = p.expect(.Semicolon, "';'")?
+                    stmts.push(.Continue)
+                    return
+                }
+                11 => { // discard
+                    let _ = p.bump()
+                    let _ = p.expect(.Semicolon, "';'")?
+                    stmts.push(.Kill)
+                    return
+                }
+                12 => { // return
+                    let _ = p.bump()
+                    if p.cur().kind == .Semicolon {
+                        let _ = p.bump()
+                        if !ctx.is_entry_point {
+                            stmts.push(.Return { value: .None })
+                        }
+                    } else {
+                        let val = p.parse_expr_rvalue(mut ctx, mut stmts)?
+                        let _ = p.expect(.Semicolon, "';'")?
+                        stmts.push(.Return { value: .Some(val) })
+                    }
+                    return
+                }
+                40 | 41 | 42 | 43 => { // barriers
+                    if p.peek_kind(1) == .LParen {
+                        let flags: u32 = match sub {
+                            40 => BARRIER_WORK_GROUP,
+                            41 => BARRIER_STORAGE,
+                            42 => BARRIER_TEXTURE,
+                            _ => BARRIER_WORK_GROUP | BARRIER_STORAGE,
+                        }
+                        let _ = p.bump()
+                        let _ = p.expect(.LParen, "'('")?
+                        let _ = p.expect(.RParen, "')'")?
+                        let _ = p.expect(.Semicolon, "';'")?
+                        stmts.push(.Barrier { flags })
+                        return
+                    }
+                }
+                114 => { // gl_PointSize
+                    if p.peek_kind(1) == .Eq {
+                        while p.cur().kind != .Semicolon && p.cur().kind != .Eof {
+                            let _ = p.bump()
+                        }
+                        if p.cur().kind == .Semicolon { let _ = p.bump() }
+                        return
+                    }
+                }
+                29 | 30 => { // const / precision qualifier -> var decl
+                    p.parse_var_decl_no_semi(mut ctx, mut stmts)?
+                    let _ = p.expect(.Semicolon, "';'")?
+                    return
+                }
+                _ => {
+                    if sub >= 50 && sub <= 82 && p.peek_kind(1) == .Ident {
+                        p.parse_var_decl_no_semi(mut ctx, mut stmts)?
+                        let _ = p.expect(.Semicolon, "';'")?
+                        return
+                    }
+                }
+            }
+        } else if p.struct_names.len() > 0 && p.peek_kind(1) == .Ident {
+            if p.lookup_struct(p.tok_view(tok)).is_some() {
+                p.parse_var_decl_no_semi(mut ctx, mut stmts)?
+                let _ = p.expect(.Semicolon, "';'")?
+                return
+            }
+        }
+    }
+
+    p.parse_assign_or_expr(mut ctx, mut stmts)?
+    let _ = p.expect(.Semicolon, "';'")?
+}
+
+priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
+    while p.cur().kind != .Eof {
+        if p.cur().kind == .Semicolon {
+            let _ = p.bump()
+            continue
+        }
+        if p.cur().kind == .Ident && p.cur().sub == SUB_KW_PRECISION {
+            while p.cur().kind != .Semicolon && p.cur().kind != .Eof {
+                let _ = p.bump()
+            }
+            if p.cur().kind == .Semicolon { let _ = p.bump() }
+            continue
+        }
+
+        let layout = default_layout()
+        let storage_qual: u8 = 0 // 0=none, 1=in, 2=out, 3=uniform, 4=buffer, 5=shared
+        let is_readonly = false
+        let is_writeonly = false
+
+        while p.cur().kind == .Ident {
+            match p.cur().sub {
+                20 => { let _ = p.bump(); layout = p.parse_layout()? }
+                21 => { storage_qual = 1; let _ = p.bump() }
+                22 => { storage_qual = 2; let _ = p.bump() }
+                24 => { storage_qual = 3; let _ = p.bump() }
+                25 => { storage_qual = 4; let _ = p.bump() }
+                26 => { storage_qual = 5; let _ = p.bump() }
+                27 => { is_readonly = true; let _ = p.bump() }
+                28 => { is_writeonly = true; let _ = p.bump() }
+                29 | 30 | 31 => { let _ = p.bump() }
+                _ => break,
+            }
+        }
+
+        if p.cur().kind == .Semicolon {
+            let _ = p.bump()
+            if layout.has_local_size {
+                p.wg_x = layout.local_size_x
+                p.wg_y = layout.local_size_y
+                p.wg_z = layout.local_size_z
+            }
+            continue
+        }
+
+        if p.cur().kind == .Ident && p.cur().sub == SUB_KW_STRUCT {
+            let _ = p.bump()
+            let sname_tok = p.expect(.Ident, "struct name")?
+            let sname = p.tok_str(sname_tok)
+            let sh = p.parse_struct_body(sname, layout.is_std140)?
+            p.struct_names.push(sname)
+            p.struct_handles.push(sh)
+            let _ = p.expect(.Semicolon, "';' after struct")?
+            continue
+        }
+
+        if (storage_qual == 3 || storage_qual == 4) && p.cur().kind == .Ident && p.peek_kind(1) == .LBrace {
+            let blk_tok = p.bump()
+            let blk_name = p.tok_str(blk_tok)
+            let is_140 = layout.is_std140 || (storage_qual == 3 && !layout.is_std430)
+            let sh = p.parse_struct_body(blk_name, is_140)?
+            let inst_name: Option<str> = if p.cur().kind == .Ident {
+                .Some(p.tok_str(p.bump()))
+            } else {
+                .None
+            }
+            let _ = p.expect(.Semicolon, "';' after interface block")?
+
+            let space: naga_ir_core.AddressSpace = if layout.is_push_constant {
+                .PushConstant
+            } else if storage_qual == 4 {
+                let acc: u32 = if is_readonly {
+                    naga_ir_core.STORAGE_ACCESS_LOAD
+                } else if is_writeonly {
+                    naga_ir_core.STORAGE_ACCESS_STORE
+                } else {
+                    naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+                }
+                .Storage { access: acc }
+            } else {
+                .Uniform
+            }
+            let binding: Option<naga_ir_core.ResourceBinding> = if layout.has_binding || layout.has_set {
+                .Some(naga_ir_core.ResourceBinding { group: layout.set, binding: layout.binding })
+            } else {
+                .None
+            }
+            let gname = match inst_name {
+                .Some(n) => n,
+                .None => blk_name.clone(),
+            }
+            let gh = naga_ir_core.Handle { index: p.module.global_variables.len().to_u32() }
+            p.module.global_variables.push(naga_ir_core.GlobalVariable {
+                name: .Some(gname.clone()),
+                space,
+                binding,
+                ty: sh,
+                init: .None,
+            })
+            if inst_name is .Some(iname) {
+                p.global_names.push(iname)
+                p.global_handles.push(gh)
+            } else {
+                let ti = sh.index.to_u64()
+                if ti < p.module.types.len() {
+                    if p.module.types[ti].inner is .Struct { members, .. } {
+                        for mi in 0..members.len() {
+                            if members[mi].name is .Some(mn) {
+                                p.anon_names.push(mn.clone())
+                                p.anon_refs.push(AnonMemberRef {
+                                    global_handle: gh,
+                                    member_index: mi.to_u32(),
+                                    ty: members[mi].ty,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        let ty_tok = p.expect(.Ident, "type or void")?
+        let is_void = ty_tok.sub == SUB_KW_VOID
+        let img_acc: u32 = if is_readonly {
+            naga_ir_core.STORAGE_ACCESS_LOAD
+        } else if is_writeonly {
+            naga_ir_core.STORAGE_ACCESS_STORE
+        } else {
+            naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+        }
+        let decl_ty: Option<naga_ir_core.Handle> = if is_void {
+            .None
+        } else {
+            match p.resolve_type_tok(ty_tok, layout.storage_format, img_acc) {
+                .Some(h) => .Some(h),
+                .None => fail .InvalidType { line: ty_tok.line, message: "unknown type '${p.tok_view(ty_tok)}'" },
+            }
+        }
+        let name_tok = p.expect(.Ident, "declaration name")?
+        let name = p.tok_str(name_tok)
+
+        if p.cur().kind == .LParen {
+            p.parse_function_def(name, decl_ty)?
+            continue
+        }
+
+        let base_ty = match decl_ty {
+            .Some(h) => h,
+            .None => fail .InvalidType { line: ty_tok.line, message: "cannot declare variable of type void" },
+        }
+        let full_ty = p.parse_optional_array_suffix(base_ty, layout.is_std140)?
+
+        if p.cur().kind == .Eq {
+            let _ = p.bump()
+            while p.cur().kind != .Semicolon && p.cur().kind != .Eof {
+                let _ = p.bump()
+            }
+        }
+        let _ = p.expect(.Semicolon, "';' after global declaration")?
+
+        if storage_qual == 1 {
+            let loc = if layout.has_location { layout.location } else { p.stage_inputs.len().to_u32() }
+            p.stage_inputs.push(StageInputInfo {
+                name,
+                ty: full_ty,
+                binding: .Location { location: loc },
+            })
+        } else if storage_qual == 2 {
+            let loc = if layout.has_location { layout.location } else { p.stage_outputs.len().to_u32() }
+            p.stage_outputs.push(StageOutputInfo {
+                name,
+                ty: full_ty,
+                binding: .Location { location: loc },
+                local_handle: naga_ir_core.Handle { index: 0 },
+            })
+        } else {
+            let space: naga_ir_core.AddressSpace = if storage_qual == 5 {
+                .WorkGroup
+            } else if storage_qual == 3 {
+                let ti = full_ty.index.to_u64()
+                let is_handle = ti < p.module.types.len() && match p.module.types[ti].inner {
+                    .Image { .. } | .Sampler { .. } => true,
+                    _ => false,
+                }
+                if is_handle {
+                    .Handle
+                } else if layout.has_binding || layout.has_set {
+                    .Uniform
+                } else {
+                    .PushConstant
+                }
+            } else {
+                .Private
+            }
+            let binding: Option<naga_ir_core.ResourceBinding> = if layout.has_binding || layout.has_set {
+                .Some(naga_ir_core.ResourceBinding { group: layout.set, binding: layout.binding })
+            } else {
+                .None
+            }
+            let gh = naga_ir_core.Handle { index: p.module.global_variables.len().to_u32() }
+            p.module.global_variables.push(naga_ir_core.GlobalVariable {
+                name: .Some(name.clone()),
+                space,
+                binding,
+                ty: full_ty,
+                init: .None,
+            })
+            p.global_names.push(name)
+            p.global_handles.push(gh)
+        }
+    }
+}
+
+priv fn GlslParser.parse_function_def(
+    mut p: GlslParser,
+    name: str,
+    ret_ty: Option<naga_ir_core.Handle>,
+) fails { GlslParseError } {
+    let _ = p.expect(.LParen, "'('")?
+    let is_ep = name == "main"
+    let args: Vec<naga_ir_core.FunctionArgument> = if is_ep {
+        Vec.with_capacity(p.stage_inputs.len() + 2)
+    } else {
+        Vec.with_capacity(4)
+    }
+    let reused_locals = std.mem.replace(mut p.fn_locals, [])
+    reused_locals.clear()
+
+    while p.cur().kind != .RParen && p.cur().kind != .Eof {
+        let is_inout = false
+        while p.cur().kind == .Ident {
+            match p.cur().sub {
+                22 | 23 => { is_inout = true; let _ = p.bump() }
+                21 | 29 | 30 => { let _ = p.bump() }
+                _ => break,
+            }
+        }
+        let pty_tok = p.expect(.Ident, "parameter type")?
+        if pty_tok.sub == SUB_KW_VOID && p.cur().kind == .RParen {
+            break
+        }
+        let pty = match p.resolve_type_tok(pty_tok, FMT_RGBA8_UNORM, 3) {
+            .Some(h) => h,
+            .None => {
+                p.fn_locals = reused_locals
+                fail .InvalidType { line: pty_tok.line, message: "unknown param type '${p.tok_view(pty_tok)}'" }
+            }
+        }
+        let pname = if p.cur().kind == .Ident {
+            p.tok_str(p.bump())
+        } else {
+            "param_${args.len()}"
+        }
+        let full_pty = p.parse_optional_array_suffix(pty, false)?
+        let final_pty = if is_inout {
+            p.add_type(.None, .Pointer { base: full_pty, space: .Function })
+        } else {
+            full_pty
+        }
+        let a_idx = args.len().to_u32()
+        args.push(naga_ir_core.FunctionArgument {
+            name: .Some(pname.clone()),
+            ty: final_pty,
+            binding: .None,
+        })
+        reused_locals.push(LocalScopeEntry {
+            name: pname,
+            binding: LocalBinding { is_arg: true, index: a_idx, ty: final_pty, is_ptr: is_inout },
+            depth: 0,
+        })
+        if p.cur().kind == .Comma {
+            let _ = p.bump()
+        }
+    }
+    let _ = p.expect(.RParen, "')'")?
+
+    if p.cur().kind == .Semicolon {
+        let _ = p.bump()
+        p.fn_locals = reused_locals
+        return
+    }
+
+    let fn_res: Option<naga_ir_core.FunctionResult> = match ret_ty {
+        .Some(t) => .Some(naga_ir_core.FunctionResult { ty: t, binding: .None }),
+        .None => .None,
+    }
+
+    let ctx = FnBuildCtx {
+        func: naga_ir_core.Function {
+            name: .Some(if is_ep { p.entry_point_name.clone() } else { name.clone() }),
+            arguments: args,
+            result: fn_res,
+            local_variables: if is_ep { Vec.with_capacity(4) } else { [] },
+            expressions: Vec.with_capacity(if is_ep { 32 } else { 8 }),
+            body: [],
+        },
+        locals: reused_locals,
+        scope_depth: 0,
+        is_entry_point: is_ep,
+    }
+
+    if is_ep {
+        for si in 0..p.stage_inputs.len() {
+            let inp = p.stage_inputs[si]
+            let a_idx = ctx.func.arguments.len().to_u32()
+            ctx.func.arguments.push(naga_ir_core.FunctionArgument {
+                name: .Some(inp.name.clone()),
+                ty: inp.ty,
+                binding: .Some(inp.binding),
+            })
+            ctx.locals.push(LocalScopeEntry {
+                name: inp.name.clone(),
+                binding: LocalBinding { is_arg: true, index: a_idx, ty: inp.ty, is_ptr: false },
+                depth: 0,
+            })
+        }
+        for out_info in mut p.stage_outputs {
+            let lh = ctx.add_local(out_info.name, out_info.ty, .None)
+            out_info.local_handle = lh
+        }
+    }
+
+    let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(if is_ep { 8 } else { 2 })
+    let blk_res = try p.parse_block_into(mut ctx, mut body)
+    p.fn_locals = std.mem.replace(mut ctx.locals, [])
+    match blk_res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+
+    if is_ep {
+        let n_out = p.stage_outputs.len()
+        if n_out == 1 {
+            let o = p.stage_outputs[0]
+            ctx.func.result = .Some(naga_ir_core.FunctionResult { ty: o.ty, binding: .Some(o.binding) })
+            let ptr_h = ctx.emit_expr(.LocalVariable { handle: o.local_handle })
+            let val_h = ctx.emit_expr(.Load { pointer: ptr_h })
+            body.push(.Return { value: .Some(val_h) })
+        } else if n_out > 1 {
+            let members: Vec<naga_ir_core.StructMember> = Vec.with_capacity(n_out)
+            let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(n_out)
+            let cur_off: u32 = 0
+            let max_a: u32 = 4
+            for oi in 0..n_out {
+                let o = p.stage_outputs[oi]
+                let a = type_align(p.module, o.ty)
+                if a > max_a { max_a = a }
+                cur_off = round_up(cur_off, a)
+                members.push(naga_ir_core.StructMember {
+                    name: .Some(o.name.clone()),
+                    ty: o.ty,
+                    binding: .Some(o.binding),
+                    offset: cur_off,
+                })
+                cur_off += type_size(p.module, o.ty)
+                let ptr_h = ctx.emit_expr(.LocalVariable { handle: o.local_handle })
+                comps.push(ctx.emit_expr(.Load { pointer: ptr_h }))
+            }
+            let span = round_up(cur_off, max_a)
+            let sname = match p.stage {
+                .Vertex => "VertexOutput",
+                .Fragment => "FragmentOutput",
+                .Compute => "ComputeOutput",
+            }
+            let out_ty = p.add_type(.Some(sname), .Struct { members, span })
+            ctx.func.result = .Some(naga_ir_core.FunctionResult { ty: out_ty, binding: .None })
+            let comp_h = ctx.emit_expr(.Compose { ty: out_ty, components: comps })
+            body.push(.Return { value: .Some(comp_h) })
+        }
+        ctx.func.body = body
+        p.module.entry_points.push(naga_ir_core.EntryPoint {
+            name: p.entry_point_name.clone(),
+            stage: p.stage,
+            workgroup_size_x: p.wg_x,
+            workgroup_size_y: p.wg_y,
+            workgroup_size_z: p.wg_z,
+            function: ctx.func,
+        })
+    } else {
+        ctx.func.body = body
+        let fh = naga_ir_core.Handle { index: p.module.functions.len().to_u32() }
+        p.module.functions.push(ctx.func)
+        p.func_names.push(name.clone())
+        p.func_handles.push(fh)
+    }
+}
+
+/// Reusable GLSL 450 frontend preserving all preprocessor, lexer, and parser scratch buffers across parses.
+pub struct GlslFrontend {
+    pub parser: GlslParser
+    pub pp_clean: std.bytes.Bytes
+    pub pp_out: std.bytes.Bytes
+    pub pp_names: Vec<str>
+    pub pp_defs: Vec<MacroDef>
+    pub pp_stack: Vec<PpCondFrame>
+}
+
+pub fn GlslFrontend.new() -> GlslFrontend {
+    GlslFrontend {
+        parser: GlslParser {
+            src: "",
+            tokens: Vec.with_capacity(256),
+            pos: 0,
+            stage: .Vertex,
+            entry_point_name: "main",
+            module: naga_ir_core.empty_module(),
+            struct_names: Vec.with_capacity(8),
+            struct_handles: Vec.with_capacity(8),
+            global_names: Vec.with_capacity(8),
+            global_handles: Vec.with_capacity(8),
+            anon_names: Vec.with_capacity(8),
+            anon_refs: Vec.with_capacity(8),
+            func_names: Vec.with_capacity(8),
+            func_handles: Vec.with_capacity(8),
+            stage_inputs: Vec.with_capacity(8),
+            stage_outputs: Vec.with_capacity(8),
+            fn_locals: Vec.with_capacity(16),
+            wg_x: 1,
+            wg_y: 1,
+            wg_z: 1,
+            ty_bool: NO_TY,
+            ty_i32: NO_TY,
+            ty_u32: NO_TY,
+            ty_f32: NO_TY,
+            ty_vec2f: NO_TY,
+            ty_vec3f: NO_TY,
+            ty_vec4f: NO_TY,
+            ty_uvec3: NO_TY,
+            ty_mat4f: NO_TY,
+        },
+        pp_clean: std.bytes.Bytes.with_capacity(2048),
+        pp_out: std.bytes.Bytes.with_capacity(2048),
+        pp_names: Vec.with_capacity(16),
+        pp_defs: Vec.with_capacity(16),
+        pp_stack: Vec.with_capacity(8),
+    }
+}
+
+pub fn GlslFrontend.parse(
+    mut fe: GlslFrontend,
+    source: str,
+    options: GlslParseOptions,
+) -> naga_ir_core.Module fails { GlslParseError } {
+    let scan_flags = glsl_scan_source_flags(source, options.defines)
+    let eff_src = if (scan_flags & 1u8) != 0u8 {
+        preprocess_glsl_into(
+            source,
+            (scan_flags & 2u8) != 0u8,
+            options.defines,
+            mut fe.pp_clean,
+            mut fe.pp_names,
+            mut fe.pp_defs,
+            mut fe.pp_stack,
+            mut fe.pp_out,
+        )
+    } else {
+        source.clone()
+    }
+    fe.parser.src = eff_src
+    lex_glsl_into(fe.parser.src, mut fe.parser.tokens)
+    fe.parser.pos = 0
+    fe.parser.stage = options.stage
+    fe.parser.entry_point_name = options.entry_point.clone()
+    fe.parser.module = naga_ir_core.Module {
+        types: Vec.with_capacity(12),
+        global_variables: Vec.with_capacity(4),
+        functions: [],
+        entry_points: Vec.with_capacity(1),
+    }
+    fe.parser.struct_names.clear()
+    fe.parser.struct_handles.clear()
+    fe.parser.global_names.clear()
+    fe.parser.global_handles.clear()
+    fe.parser.anon_names.clear()
+    fe.parser.anon_refs.clear()
+    fe.parser.func_names.clear()
+    fe.parser.func_handles.clear()
+    fe.parser.stage_inputs.clear()
+    fe.parser.stage_outputs.clear()
+    fe.parser.wg_x = 1
+    fe.parser.wg_y = 1
+    fe.parser.wg_z = 1
+    fe.parser.ty_bool = NO_TY
+    fe.parser.ty_i32 = NO_TY
+    fe.parser.ty_u32 = NO_TY
+    fe.parser.ty_f32 = NO_TY
+    fe.parser.ty_vec2f = NO_TY
+    fe.parser.ty_vec3f = NO_TY
+    fe.parser.ty_vec4f = NO_TY
+    fe.parser.ty_uvec3 = NO_TY
+    fe.parser.ty_mat4f = NO_TY
+
+    let res = try fe.parser.parse_top_level()
+    let module = std.mem.replace(mut fe.parser.module, naga_ir_core.empty_module())
+    match res {
+        .Ok(_) => module,
+        .Err(e) => fail e,
+    }
+}
+
+/// One-shot convenience API: parse GLSL 450 source for a given stage.
+pub fn parse_glsl(source: str, stage: naga_ir_core.ShaderStage) -> naga_ir_core.Module fails { GlslParseError } {
+    parse_glsl_with_options(source, GlslParseOptions.from_stage(stage))?
+}
+
+/// One-shot convenience API: parse GLSL 450 source with custom preprocessor defines & options.
+pub fn parse_glsl_with_options(
+    source: str,
+    options: GlslParseOptions,
+) -> naga_ir_core.Module fails { GlslParseError } {
+    let fe = GlslFrontend.new()
+    fe.parse(source, options)?
+}

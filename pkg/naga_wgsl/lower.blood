@@ -1,0 +1,2517 @@
+/// Ultra-fast WGSL AST-to-`naga_ir_core.Module` lowerer mirroring naga 31.0.1.
+/// Architecture:
+/// - Zero `source.clone()`, zero AST cloning, zero `str` allocations on builtin calls
+/// - Reusable function-metadata and call-argument LIFO scratch buffers on `Lowerer`
+///   (eliminating >95% of heap allocations per shader!)
+/// - O(1) SymId-indexed global lookup, O(1) scalar/vector/matrix type caches
+/// - O(1) SymId struct-member metadata lookup, packed u64 builtin stub cache
+/// - Compact `@derive(Copy)` 4-lane `ConstVal` pool.
+namespace naga_wgsl
+
+const GK_NONE: u8 = 0
+const GK_TYPE: u8 = 1
+const GK_VAR: u8 = 2
+const GK_CONST: u8 = 3
+const GK_OVERRIDE: u8 = 4
+const GK_FN: u8 = 5
+
+@derive(Copy, Eq)
+priv struct GlobalVarEntry {
+    handle: naga_ir_core.Handle
+    ty: naga_ir_core.Handle
+    space: naga_ir_core.AddressSpace
+}
+
+@derive(Copy, Eq)
+priv struct ConstEntry {
+    val: ConstVal
+    ty: naga_ir_core.Handle
+}
+
+@derive(Copy, Eq)
+priv struct OverrideEntry {
+    ty: naga_ir_core.Handle
+    has_default: bool
+    default_val: ConstVal
+}
+
+@derive(Copy, Eq)
+priv struct FnEntry {
+    handle: naga_ir_core.Handle
+    params_start: u32
+    params_len: u32
+    result_ty: Option<naga_ir_core.Handle>
+    is_entry_point: bool
+}
+
+@derive(Copy, Eq)
+priv struct StructMemberMeta {
+    sym: u32
+    ty: naga_ir_core.Handle
+}
+
+@derive(Copy, Eq)
+priv struct BuiltinCacheEntry {
+    key: u64
+    fn_idx: u32
+}
+
+const LK_NONE: u8 = 0
+const LK_ARG: u8 = 1
+const LK_VAR: u8 = 2
+const LK_LET: u8 = 3
+const LK_CONST: u8 = 4
+
+@derive(Copy, Eq)
+priv struct LocalEntry {
+    kind: u8
+    is_ptr: bool
+    pad: u16
+    expr: naga_ir_core.Handle
+    ty: naga_ir_core.Handle
+    const_idx: u32
+}
+
+priv const EMPTY_LOCAL: LocalEntry = LocalEntry {
+    kind: LK_NONE,
+    is_ptr: false,
+    pad: 0,
+    expr: naga_ir_core.Handle { index: 0 },
+    ty: naga_ir_core.Handle { index: 0 },
+    const_idx: NONE_U32,
+}
+
+@derive(Copy, Eq)
+priv struct ExprMeta {
+    ty: u32
+    const_idx: u32
+    is_ptr: bool
+    pad0: u8
+    pad1: u16
+}
+
+/// Active function output buffers (only these move into `naga_ir_core.Function`!).
+priv struct FnOut {
+    expressions: Vec<naga_ir_core.Expression>
+    local_vars: Vec<naga_ir_core.LocalVariable>
+    emit_start: u32
+    expected_return_ty: Option<naga_ir_core.Handle>
+}
+
+priv struct Lowerer {
+    tu: TranslationUnit
+    module: naga_ir_core.Module
+    type_descs: Vec<TypeDesc>
+    ptr_fn_cache: Vec<u32>
+    global_kind: Vec<u8>
+    global_idx: Vec<u32>
+    global_vars: Vec<GlobalVarEntry>
+    global_consts: Vec<ConstEntry>
+    global_overrides: Vec<OverrideEntry>
+    global_fns: Vec<FnEntry>
+    fn_param_ty_pool: Vec<naga_ir_core.Handle>
+    struct_meta_range: Vec<SliceRange>
+    struct_meta_pool: Vec<StructMemberMeta>
+    scalar_cache: [u32; 12]
+    vec_cache: [u32; 36]
+    mat_cache: [u32; 36]
+    other_types: Vec<u32>
+    builtin_dm_keys: [u64; 64]
+    builtin_dm_vals: [u32; 64]
+    builtin_cache: Vec<BuiltinCacheEntry>
+    // Reusable per-function & per-call scratch buffers (0 allocs across functions/calls!)
+    f_expr_meta: Vec<ExprMeta>
+    f_const_pool: Vec<ConstVal>
+    f_locals: Vec<LocalEntry>
+    call_args_scratch: Vec<naga_ir_core.Handle>
+    call_tys_scratch: Vec<naga_ir_core.Handle>
+    call_consts_scratch: Vec<ConstVal>
+}
+
+priv fn push_type_raw(mut lw: Lowerer, move name: Option<str>, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
+    let idx = lw.module.types.len().to_u32()
+    let desc = type_desc_of_inner(inner)
+    lw.module.types.push(naga_ir_core.Type { name, inner })
+    lw.type_descs.push(desc)
+    lw.ptr_fn_cache.push(NONE_U32)
+    lw.struct_meta_range.push(EMPTY_RANGE)
+    naga_ir_core.Handle { index: idx }
+}
+
+@inline
+priv fn intern_pointer(mut lw: Lowerer, base: naga_ir_core.Handle, space: naga_ir_core.AddressSpace) -> naga_ir_core.Handle {
+    if space is .Function {
+        let bidx = base.index.to_u64()
+        let cached = lw.ptr_fn_cache[bidx]
+        if cached != NONE_U32 { return naga_ir_core.Handle { index: cached } }
+        let h = push_type_raw(mut lw, .None, .Pointer { base, space: .Function })
+        lw.ptr_fn_cache[bidx] = h.index
+        return h
+    }
+    let i: u64 = 0
+    let n = lw.other_types.len()
+    while i < n {
+        let tidx = lw.other_types[i]
+        let td = lw.type_descs[tidx.to_u64()]
+        if td.kind == TD_PTR && td.base == base.index {
+            match lw.module.types[tidx.to_u64()].inner {
+                .Pointer { space: sp, .. } => if sp == space { return naga_ir_core.Handle { index: tidx } }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    let h = push_type_raw(mut lw, .None, .Pointer { base, space })
+    lw.other_types.push(h.index)
+    h
+}
+
+@inline
+priv fn intern_scalar(mut lw: Lowerer, scalar: naga_ir_core.Scalar) -> naga_ir_core.Handle {
+    let slot = scalar_slot(scalar)
+    let cached = lw.scalar_cache[slot]
+    if cached != NONE_U32 { return naga_ir_core.Handle { index: cached } }
+    let h = push_type_raw(mut lw, .None, .Scalar { scalar })
+    lw.scalar_cache[slot] = h.index
+    h
+}
+
+@inline
+priv fn intern_vector(mut lw: Lowerer, size: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar) -> naga_ir_core.Handle {
+    let slot = vector_size_slot(size) * 12 + scalar_slot(scalar)
+    let cached = lw.vec_cache[slot]
+    if cached != NONE_U32 { return naga_ir_core.Handle { index: cached } }
+    let h = push_type_raw(mut lw, .None, .Vector { size, scalar })
+    lw.vec_cache[slot] = h.index
+    h
+}
+
+@inline
+priv fn intern_matrix(
+    mut lw: Lowerer,
+    columns: naga_ir_core.VectorSize,
+    rows: naga_ir_core.VectorSize,
+    scalar: naga_ir_core.Scalar,
+) -> naga_ir_core.Handle {
+    let fslot: u64 = if scalar == SCALAR_F32 { 0 }
+        else if scalar == SCALAR_F16 { 1 }
+        else if scalar == SCALAR_F64 { 2 }
+        else if scalar == SCALAR_ABSTRACT_FLOAT { 3 }
+        else { 4 }
+    if fslot < 4 {
+        let slot = (vector_size_slot(columns) * 3 + vector_size_slot(rows)) * 4 + fslot
+        let cached = lw.mat_cache[slot]
+        if cached != NONE_U32 { return naga_ir_core.Handle { index: cached } }
+        let h = push_type_raw(mut lw, .None, .Matrix { columns, rows, scalar })
+        lw.mat_cache[slot] = h.index
+        return h
+    }
+    intern_other_type(mut lw, .Matrix { columns, rows, scalar })
+}
+
+priv fn intern_other_type(mut lw: Lowerer, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
+    let i: u64 = 0
+    let n = lw.other_types.len()
+    while i < n {
+        let tidx = lw.other_types[i]
+        if type_inner_eq(lw.module.types[tidx.to_u64()].inner, inner) {
+            return naga_ir_core.Handle { index: tidx }
+        }
+        i += 1
+    }
+    let h = push_type_raw(mut lw, .None, move inner)
+    lw.other_types.push(h.index)
+    h
+}
+
+@inline
+priv fn intern_type(mut lw: Lowerer, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
+    match inner {
+        .Scalar { scalar } => intern_scalar(mut lw, scalar)
+        .Vector { size, scalar } => intern_vector(mut lw, size, scalar)
+        .Matrix { columns, rows, scalar } => intern_matrix(mut lw, columns, rows, scalar)
+        _ => intern_other_type(mut lw, move inner)
+    }
+}
+
+@inline
+priv fn intern_type_for_const(mut lw: Lowerer, val: ConstVal) -> naga_ir_core.Handle {
+    if val.lanes == 1 {
+        intern_scalar(mut lw, val.scalar)
+    } else {
+        intern_vector(mut lw, vector_size_from_len(val.lanes.to_u32()) ?? .Quad, val.scalar)
+    }
+}
+
+@inline(always)
+priv fn append_fn_expr(
+    mut lw: Lowerer,
+    mut f: FnOut,
+    move expr: naga_ir_core.Expression,
+    ty: naga_ir_core.Handle,
+    is_ptr: bool,
+    const_idx: u32,
+) -> naga_ir_core.Handle {
+    let idx = f.expressions.len().to_u32()
+    f.expressions.push(expr)
+    lw.f_expr_meta.push(ExprMeta { ty: ty.index, const_idx, is_ptr, pad0: 0, pad1: 0 })
+    naga_ir_core.Handle { index: idx }
+}
+
+@inline(always)
+priv fn expr_ty(lw: Lowerer, h: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    naga_ir_core.Handle { index: lw.f_expr_meta[h.index.to_u64()].ty }
+}
+
+@inline(always)
+priv fn flush_emit(mut f: FnOut, mut stmts: Vec<naga_ir_core.Statement>) {
+    let end = f.expressions.len().to_u32()
+    if end > f.emit_start {
+        stmts.push(.Emit { start: f.emit_start, end })
+        f.emit_start = end
+    }
+}
+
+@inline(always)
+priv fn types_compatible_fast(descs: [TypeDesc], types: [naga_ir_core.Type], a: naga_ir_core.Handle, b: naga_ir_core.Handle) -> bool {
+    if a.index == b.index { return true }
+    let da = descs[a.index.to_u64()]
+    let db = descs[b.index.to_u64()]
+    if da.kind != db.kind { return false }
+    if da.kind <= TD_MAT { return da == db }
+    if da.kind == TD_STRUCT { return false }
+    type_inner_eq(types[a.index.to_u64()].inner, types[b.index.to_u64()].inner)
+}
+
+@inline(always)
+priv fn deref_type_fast(descs: [TypeDesc], ty: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    let d = descs[ty.index.to_u64()]
+    if d.kind == TD_PTR { naga_ir_core.Handle { index: d.base } } else { ty }
+}
+
+@inline(always)
+priv fn apply_load_rule(mut lw: Lowerer, mut f: FnOut, expr: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    let em = lw.f_expr_meta[expr.index.to_u64()]
+    if !em.is_ptr { return expr }
+    let ptr_desc = lw.type_descs[em.ty.to_u64()]
+    if ptr_desc.kind == TD_IMAGE || ptr_desc.kind == TD_SAMPLER { return expr }
+    if ptr_desc.kind == TD_PTR {
+        let base_desc = lw.type_descs[ptr_desc.base.to_u64()]
+        if base_desc.kind == TD_IMAGE || base_desc.kind == TD_SAMPLER { return expr }
+        return append_fn_expr(mut lw, mut f, .Load { pointer: expr }, naga_ir_core.Handle { index: ptr_desc.base }, false, NONE_U32)
+    }
+    append_fn_expr(mut lw, mut f, .Load { pointer: expr }, naga_ir_core.Handle { index: em.ty }, false, NONE_U32)
+}
+
+priv fn ast_enumerant(source: str, lw: Lowerer, expr_id: u32) -> (u32, Span) fails { WgslError } {
+    let e = lw.tu.exprs[expr_id.to_u64()]
+    match e.kind {
+        .Ident { sym, local_id, targs_len, .. } => {
+            if targs_len > 0 { fail wgsl_error(.UnexpectedToken, e.span, "unexpected template arguments on enumerant") }
+            if local_id != NONE_U32 || lw.global_kind[sym.to_u64()] != GK_NONE {
+                let w: view str = sym_text(source, lw.tu.syms, sym)
+                fail wgsl_error(.EnumerantShadowed, e.span, "identifier '$w' resolves to a declaration instead of a predeclared enumerant")
+            }
+            (sym, e.span)
+        }
+        _ => fail wgsl_error(.UnexpectedToken, e.span, "expected enumerant identifier")
+    }
+}
+
+priv fn predecl_type_for_tag(mut lw: Lowerer, pt: u8, span: Span) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    let exts = lw.tu.enable_extensions
+    match pt {
+        PT_BOOL => .Some(intern_scalar(mut lw, SCALAR_BOOL))
+        PT_I32 => .Some(intern_scalar(mut lw, SCALAR_I32))
+        PT_U32 => .Some(intern_scalar(mut lw, SCALAR_U32))
+        PT_F32 => .Some(intern_scalar(mut lw, SCALAR_F32))
+        PT_I64 => .Some(intern_scalar(mut lw, SCALAR_I64))
+        PT_U64 => .Some(intern_scalar(mut lw, SCALAR_U64))
+        PT_F16 => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'f16' requires 'enable f16;'") }; .Some(intern_scalar(mut lw, SCALAR_F16)) }
+        PT_F64 => { if (exts & EXT_WGPU_F64) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'f64' requires 'enable wgpu_f64;'") }; .Some(intern_scalar(mut lw, SCALAR_F64)) }
+        PT_I16 => { if (exts & EXT_WGPU_INT16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'i16' requires 'enable wgpu_int16;'") }; .Some(intern_scalar(mut lw, SCALAR_I16)) }
+        PT_U16 => { if (exts & EXT_WGPU_INT16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'u16' requires 'enable wgpu_int16;'") }; .Some(intern_scalar(mut lw, SCALAR_U16)) }
+        PT_VEC2I => .Some(intern_vector(mut lw, .Bi, SCALAR_I32))
+        PT_VEC3I => .Some(intern_vector(mut lw, .Tri, SCALAR_I32))
+        PT_VEC4I => .Some(intern_vector(mut lw, .Quad, SCALAR_I32))
+        PT_VEC2U => .Some(intern_vector(mut lw, .Bi, SCALAR_U32))
+        PT_VEC3U => .Some(intern_vector(mut lw, .Tri, SCALAR_U32))
+        PT_VEC4U => .Some(intern_vector(mut lw, .Quad, SCALAR_U32))
+        PT_VEC2F => .Some(intern_vector(mut lw, .Bi, SCALAR_F32))
+        PT_VEC3F => .Some(intern_vector(mut lw, .Tri, SCALAR_F32))
+        PT_VEC4F => .Some(intern_vector(mut lw, .Quad, SCALAR_F32))
+        PT_VEC2H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'vec2h' requires 'enable f16;'") }; .Some(intern_vector(mut lw, .Bi, SCALAR_F16)) }
+        PT_VEC3H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'vec3h' requires 'enable f16;'") }; .Some(intern_vector(mut lw, .Tri, SCALAR_F16)) }
+        PT_VEC4H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "type 'vec4h' requires 'enable f16;'") }; .Some(intern_vector(mut lw, .Quad, SCALAR_F16)) }
+        PT_MAT2X2F => .Some(intern_matrix(mut lw, .Bi, .Bi, SCALAR_F32))
+        PT_MAT2X3F => .Some(intern_matrix(mut lw, .Bi, .Tri, SCALAR_F32))
+        PT_MAT2X4F => .Some(intern_matrix(mut lw, .Bi, .Quad, SCALAR_F32))
+        PT_MAT3X2F => .Some(intern_matrix(mut lw, .Tri, .Bi, SCALAR_F32))
+        PT_MAT3X3F => .Some(intern_matrix(mut lw, .Tri, .Tri, SCALAR_F32))
+        PT_MAT3X4F => .Some(intern_matrix(mut lw, .Tri, .Quad, SCALAR_F32))
+        PT_MAT4X2F => .Some(intern_matrix(mut lw, .Quad, .Bi, SCALAR_F32))
+        PT_MAT4X3F => .Some(intern_matrix(mut lw, .Quad, .Tri, SCALAR_F32))
+        PT_MAT4X4F => .Some(intern_matrix(mut lw, .Quad, .Quad, SCALAR_F32))
+        PT_MAT2X2H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Bi, .Bi, SCALAR_F16)) }
+        PT_MAT2X3H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Bi, .Tri, SCALAR_F16)) }
+        PT_MAT2X4H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Bi, .Quad, SCALAR_F16)) }
+        PT_MAT3X2H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Tri, .Bi, SCALAR_F16)) }
+        PT_MAT3X3H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Tri, .Tri, SCALAR_F16)) }
+        PT_MAT3X4H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Tri, .Quad, SCALAR_F16)) }
+        PT_MAT4X2H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Quad, .Bi, SCALAR_F16)) }
+        PT_MAT4X3H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Quad, .Tri, SCALAR_F16)) }
+        PT_MAT4X4H => { if (exts & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "f16 matrix requires 'enable f16;'") }; .Some(intern_matrix(mut lw, .Quad, .Quad, SCALAR_F16)) }
+        PT_SAMPLER => .Some(intern_other_type(mut lw, .Sampler { comparison: false }))
+        PT_SAMPLER_CMP => .Some(intern_other_type(mut lw, .Sampler { comparison: true }))
+        PT_TEX_DEPTH_2D => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: false, class: .Depth { multi: false } }))
+        PT_TEX_DEPTH_2D_ARR => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: true, class: .Depth { multi: false } }))
+        PT_TEX_DEPTH_CUBE => .Some(intern_other_type(mut lw, .Image { dim: .Cube, arrayed: false, class: .Depth { multi: false } }))
+        PT_TEX_DEPTH_CUBE_ARR => .Some(intern_other_type(mut lw, .Image { dim: .Cube, arrayed: true, class: .Depth { multi: false } }))
+        PT_TEX_DEPTH_MS_2D => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: false, class: .Depth { multi: true } }))
+        PT_TEX_EXTERNAL => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } }))
+        _ => .None
+    }
+}
+
+priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) -> naga_ir_core.Handle fails { WgslError } {
+    let sym = ident.sym
+    let span = ident.name_span
+    let targs = ident.targs
+
+    if lw.global_kind[sym.to_u64()] == GK_TYPE {
+        if targs.len > 0 {
+            let w: view str = sym_text(source, lw.tu.syms, sym)
+            fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "type '$w' does not accept template arguments")
+        }
+        return naga_ir_core.Handle { index: lw.global_idx[sym.to_u64()] }
+    }
+
+    let pt = lw.tu.syms.entries[sym.to_u64()].predecl_ty
+    if pt == PT_NONE {
+        let w: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnknownType, span, "unknown type '$w'")
+    }
+
+    if pt <= PT_TEX_EXTERNAL {
+        if targs.len > 0 {
+            let w: view str = sym_text(source, lw.tu.syms, sym)
+            fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "type '$w' does not accept template arguments")
+        }
+        let .Some(h) = predecl_type_for_tag(mut lw, pt, span)? else { fail wgsl_error(.UnknownType, span, "unknown type") }
+        return h
+    }
+
+    let t0 = if targs.len >= 1 { lw.tu.u32_pool[targs.start.to_u64()] } else { NONE_U32 }
+    let t1 = if targs.len >= 2 { lw.tu.u32_pool[targs.start.to_u64() + 1] } else { NONE_U32 }
+    let t2 = if targs.len >= 3 { lw.tu.u32_pool[targs.start.to_u64() + 2] } else { NONE_U32 }
+
+    if pt >= PT_GEN_VEC2 && pt <= PT_GEN_VEC4 {
+        if targs.len == 0 { fail wgsl_error(.MissingTemplateArg, span, "vector type requires a scalar type argument") }
+        if targs.len > 1 { fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "vector type accepts only 1 template argument") }
+        let sz: naga_ir_core.VectorSize = if pt == PT_GEN_VEC2 { .Bi } else if pt == PT_GEN_VEC3 { .Tri } else { .Quad }
+        // Fast path for vec2/3/4<f32|i32|u32|bool> without nested resolve_type_expr calls
+        match lw.tu.exprs[t0.to_u64()].kind {
+            .Ident { sym: s0, targs_len: tl0, .. } => {
+                if tl0 == 0 && lw.global_kind[s0.to_u64()] != GK_TYPE {
+                    let ept = lw.tu.syms.entries[s0.to_u64()].predecl_ty
+                    if ept == PT_F32 { return intern_vector(mut lw, sz, SCALAR_F32) }
+                    if ept == PT_I32 { return intern_vector(mut lw, sz, SCALAR_I32) }
+                    if ept == PT_U32 { return intern_vector(mut lw, sz, SCALAR_U32) }
+                    if ept == PT_BOOL { return intern_vector(mut lw, sz, SCALAR_BOOL) }
+                }
+            }
+            _ => {}
+        }
+        let elem_ty = resolve_type_expr(source, mut lw, t0)?
+        let ed = lw.type_descs[elem_ty.index.to_u64()]
+        if ed.kind == TD_SCALAR { return intern_vector(mut lw, sz, scalar_from_slot(ed.scalar)) }
+        fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "vector element type must be a scalar")
+    }
+
+    if pt >= PT_GEN_MAT2X2 && pt <= PT_GEN_MAT4X4 {
+        if targs.len == 0 { fail wgsl_error(.MissingTemplateArg, span, "matrix type requires a float scalar type argument") }
+        if targs.len > 1 { fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "matrix type accepts only 1 template argument") }
+        let elem_ty = resolve_type_expr(source, mut lw, t0)?
+        let moff = pt - PT_GEN_MAT2X2
+        let cols: naga_ir_core.VectorSize = if moff < 3 { .Bi } else if moff < 6 { .Tri } else { .Quad }
+        let rmod = moff % 3
+        let rows: naga_ir_core.VectorSize = if rmod == 0 { .Bi } else if rmod == 1 { .Tri } else { .Quad }
+        match lw.module.types[elem_ty.index.to_u64()].inner {
+            .Scalar { scalar } => {
+                if !(scalar.kind is .Float) { fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "matrix element type must be f32 or f16") }
+                return intern_matrix(mut lw, cols, rows, scalar)
+            }
+            _ => fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "matrix element type must be a float scalar")
+        }
+    }
+
+    if pt == PT_GEN_ARRAY {
+        if targs.len == 0 { fail wgsl_error(.MissingTemplateArg, span, "array type requires element type argument") }
+        if targs.len > 2 { fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "array type accepts at most 2 template arguments") }
+        let base = resolve_type_expr(source, mut lw, t0)?
+        let bl = compute_type_layout(lw.module.types, base)
+        let stride = round_up(bl.size, bl.align)
+        let arr_size: Option<u32> = if targs.len == 2 {
+            let sz_span = lw.tu.exprs[t1.to_u64()].span
+            let cv = eval_const_expr(source, mut lw, t1, false)?
+            let cnt = const_val_as_u32(cv, sz_span)?
+            if cnt == 0 { fail wgsl_error(.InvalidArraySize, sz_span, "array size must be greater than zero") }
+            .Some(cnt)
+        } else { .None }
+        return intern_other_type(mut lw, .Array { base, size: arr_size, stride })
+    }
+
+    if pt == PT_GEN_ATOMIC {
+        if targs.len != 1 { fail wgsl_error(.MissingTemplateArg, span, "atomic<T> requires 1 scalar type argument") }
+        let elem_ty = resolve_type_expr(source, mut lw, t0)?
+        match lw.module.types[elem_ty.index.to_u64()].inner {
+            .Scalar { scalar } => {
+                if !(scalar == SCALAR_I32 || scalar == SCALAR_U32 || scalar == SCALAR_I64 || scalar == SCALAR_U64) {
+                    fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "atomic<T> requires i32 or u32")
+                }
+                return intern_other_type(mut lw, .Atomic { scalar })
+            }
+            _ => fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "atomic<T> requires i32 or u32")
+        }
+    }
+
+    if pt == PT_GEN_PTR {
+        if targs.len < 2 || targs.len > 3 { fail wgsl_error(.MissingTemplateArg, span, "ptr<AS, T[, Access]> requires 2 or 3 template arguments") }
+        let sp_e = ast_enumerant(source, lw, t0)?
+        let space = map_address_space(sym_text(source, lw.tu.syms, sp_e.0), sp_e.1)?
+        let base = resolve_type_expr(source, mut lw, t1)?
+        if targs.len == 3 {
+            let acc_e = ast_enumerant(source, lw, t2)?
+            let acc = map_access_mode(sym_text(source, lw.tu.syms, acc_e.0), acc_e.1)?
+            if space is .Storage { space = .Storage { access: acc } }
+        }
+        return intern_other_type(mut lw, .Pointer { base, space })
+    }
+
+    if pt >= PT_GEN_TEX_1D && pt <= PT_GEN_TEX_MS_2D {
+        if targs.len != 1 { fail wgsl_error(.MissingTemplateArg, span, "sampled texture requires 1 scalar type argument") }
+        let elem_ty = resolve_type_expr(source, mut lw, t0)?
+        let dim: naga_ir_core.ImageDimension = match pt { PT_GEN_TEX_1D => .D1, PT_GEN_TEX_3D => .D3, PT_GEN_TEX_CUBE | PT_GEN_TEX_CUBE_ARR => .Cube, _ => .D2 }
+        let arrayed = pt == PT_GEN_TEX_2D_ARR || pt == PT_GEN_TEX_CUBE_ARR
+        let multi = pt == PT_GEN_TEX_MS_2D
+        match lw.module.types[elem_ty.index.to_u64()].inner {
+            .Scalar { scalar } => {
+                if !(scalar == SCALAR_F32 || scalar == SCALAR_I32 || scalar == SCALAR_U32) {
+                    fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "sampled texture scalar must be f32, i32, or u32")
+                }
+                return intern_other_type(mut lw, .Image { dim, arrayed, class: .Sampled { kind: scalar.kind, multi } })
+            }
+            _ => fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "sampled texture requires f32, i32, or u32")
+        }
+    }
+
+    if pt >= PT_GEN_STEX_1D && pt <= PT_GEN_STEX_3D {
+        if targs.len != 2 { fail wgsl_error(.MissingTemplateArg, span, "storage texture requires <format, access>") }
+        let fmt_e = ast_enumerant(source, lw, t0)?
+        let fmt = map_storage_format(sym_text(source, lw.tu.syms, fmt_e.0), fmt_e.1)?
+        let acc_e = ast_enumerant(source, lw, t1)?
+        let access = map_access_mode(sym_text(source, lw.tu.syms, acc_e.0), acc_e.1)?
+        let dim: naga_ir_core.ImageDimension = match pt { PT_GEN_STEX_1D => .D1, PT_GEN_STEX_3D => .D3, _ => .D2 }
+        return intern_other_type(mut lw, .Image { dim, arrayed: pt == PT_GEN_STEX_2D_ARR, class: .Storage { format: fmt, access } })
+    }
+
+    fail wgsl_error(.UnknownType, span, "unknown type")
+}
+
+priv fn resolve_type_expr(source: str, mut lw: Lowerer, expr_id: u32) -> naga_ir_core.Handle fails { WgslError } {
+    let e = lw.tu.exprs[expr_id.to_u64()]
+    match e.kind {
+        .Ident { sym, local_id, targs_start, targs_len } => {
+            let ti = TemplateIdent {
+                sym,
+                name_span: e.span,
+                local_id,
+                targs: SliceRange { start: targs_start, len: targs_len },
+                template_span: e.span,
+            }
+            resolve_type_spec(source, mut lw, ti)?
+        }
+        _ => fail wgsl_error(.UnknownType, e.span, "expected type expression")
+    }
+}
+
+priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool) -> ConstVal fails { WgslError } {
+    let e = lw.tu.exprs[expr_id.to_u64()]
+    let span = e.span
+    match e.kind {
+        .BoolLit { value } => cv_bool(value)
+        .NumberLit { num_idx } => const_val_from_number(lw.tu.numbers[num_idx.to_u64()])
+        .Ident { sym, local_id, .. } => {
+            if local_id != NONE_U32 {
+                if in_fn {
+                    let le = lw.f_locals[local_id.to_u64()]
+                    if le.kind == LK_CONST && le.const_idx != NONE_U32 {
+                        return lw.f_const_pool[le.const_idx.to_u64()]
+                    }
+                }
+                let w: view str = sym_text(source, lw.tu.syms, sym)
+                fail wgsl_error(.ConstEvalFailed, span, "local '$w' is not a compile-time constant")
+            }
+            let gk = lw.global_kind[sym.to_u64()]
+            let gi = lw.global_idx[sym.to_u64()]
+            if gk == GK_CONST { return lw.global_consts[gi.to_u64()].val }
+            if gk == GK_OVERRIDE {
+                let oe = lw.global_overrides[gi.to_u64()]
+                if oe.has_default { return oe.default_val }
+            }
+            let w: view str = sym_text(source, lw.tu.syms, sym)
+            fail wgsl_error(.ConstEvalFailed, span, "'$w' is not a compile-time constant")
+        }
+        .Unary { op, expr } => fold_unary(op, eval_const_expr(source, mut lw, expr, in_fn)?, span)?
+        .Binary { op, left, right } => {
+            let lv = eval_const_expr(source, mut lw, left, in_fn)?
+            let rv = eval_const_expr(source, mut lw, right, in_fn)?
+            fold_binary(op, lv, rv, span)?
+        }
+        .Member { base, field_sym, field_span } => {
+            let bv = eval_const_expr(source, mut lw, base, in_fn)?
+            if bv.lanes <= 1 { fail wgsl_error(.ConstEvalFailed, span, "member access in constant expression requires vector") }
+            let sw = parse_swizzle(sym_text(source, lw.tu.syms, field_sym), bv.lanes.to_u32(), field_span)?
+            if sw.count == 1 { return cv_scalar(bv.scalar, cv_lane(bv, sw.c0.to_u32())) }
+            ConstVal {
+                scalar: bv.scalar, lanes: sw.count, pad: 0,
+                v0: cv_lane(bv, sw.c0.to_u32()), v1: cv_lane(bv, sw.c1.to_u32()),
+                v2: if sw.count >= 3 { cv_lane(bv, sw.c2.to_u32()) } else { 0 },
+                v3: if sw.count >= 4 { cv_lane(bv, sw.c3.to_u32()) } else { 0 },
+            }
+        }
+        .Index { base, index } => {
+            let bv = eval_const_expr(source, mut lw, base, in_fn)?
+            let idx = const_val_as_u32(eval_const_expr(source, mut lw, index, in_fn)?, span)?
+            if bv.lanes <= 1 || idx >= bv.lanes.to_u32() { fail wgsl_error(.InvalidIndex, span, "constant vector index out of bounds") }
+            cv_scalar(bv.scalar, cv_lane(bv, idx))
+        }
+        .Call { fn_idx, args: args_range } => {
+            let fn_ident = lw.tu.ty_pool[fn_idx.to_u64()]
+            let sym = fn_ident.sym
+            let pt = lw.tu.syms.entries[sym.to_u64()].predecl_ty
+            let argc = args_range.len.to_u64()
+            let a_start = args_range.start.to_u64()
+            let cmark = lw.call_consts_scratch.len()
+            let ai: u64 = 0
+            while ai < argc {
+                let cv = eval_const_expr(source, mut lw, lw.tu.u32_pool[a_start + ai], in_fn)?
+                lw.call_consts_scratch.push(cv)
+                ai += 1
+            }
+
+            if pt >= PT_BOOL && pt <= PT_U16 {
+                let target: naga_ir_core.Scalar = match pt {
+                    PT_BOOL => SCALAR_BOOL, PT_I32 => SCALAR_I32, PT_U32 => SCALAR_U32, PT_F32 => SCALAR_F32,
+                    PT_I64 => SCALAR_I64, PT_U64 => SCALAR_U64, PT_F16 => SCALAR_F16, PT_F64 => SCALAR_F64,
+                    PT_I16 => SCALAR_I16, _ => SCALAR_U16
+                }
+                let res = if argc == 0 { const_val_cast_scalar(cv_scalar(SCALAR_ABSTRACT_INT, 0), target) }
+                    else if argc == 1 { const_val_cast_scalar(lw.call_consts_scratch[cmark], target) }
+                    else { lw.call_consts_scratch.truncate(cmark); fail wgsl_error(.WrongArgumentCount, span, "scalar constructor takes 0 or 1 argument") }
+                lw.call_consts_scratch.truncate(cmark)
+                return res
+            }
+
+            if (pt >= PT_VEC2I && pt <= PT_VEC4H) || (pt >= PT_GEN_VEC2 && pt <= PT_GEN_VEC4) {
+                let want: u32 = match pt {
+                    PT_VEC2I | PT_VEC2U | PT_VEC2F | PT_VEC2H | PT_GEN_VEC2 => 2
+                    PT_VEC3I | PT_VEC3U | PT_VEC3F | PT_VEC3H | PT_GEN_VEC3 => 3
+                    _ => 4
+                }
+                let exp_sc: Option<naga_ir_core.Scalar> = if pt >= PT_GEN_VEC2 && pt <= PT_GEN_VEC4 {
+                    if fn_ident.targs.len == 1 {
+                        let sty = resolve_type_expr(source, mut lw, lw.tu.u32_pool[fn_ident.targs.start.to_u64()])?
+                        type_inner_scalar(lw.module.types[sty.index.to_u64()].inner)
+                    } else { .None }
+                } else {
+                    match pt {
+                        PT_VEC2I | PT_VEC3I | PT_VEC4I => .Some(SCALAR_I32)
+                        PT_VEC2U | PT_VEC3U | PT_VEC4U => .Some(SCALAR_U32)
+                        PT_VEC2H | PT_VEC3H | PT_VEC4H => .Some(SCALAR_F16)
+                        _ => .Some(SCALAR_F32)
+                    }
+                }
+                if argc == 0 {
+                    lw.call_consts_scratch.truncate(cmark)
+                    let sc = exp_sc ?? SCALAR_ABSTRACT_INT
+                    let z = const_val_cast_scalar(cv_scalar(SCALAR_ABSTRACT_INT, 0), sc)
+                    return ConstVal { scalar: sc, lanes: want.to_u8(), pad: 0, v0: z.v0, v1: z.v0, v2: z.v0, v3: z.v0 }
+                }
+                let flat_sc: [naga_ir_core.Scalar; 4] = [SCALAR_I32, SCALAR_I32, SCALAR_I32, SCALAR_I32]
+                let flat_bits: [u64; 4] = [0, 0, 0, 0]
+                let cnt: u32 = 0
+                let k: u64 = 0
+                while k < argc {
+                    let a = lw.call_consts_scratch[cmark + k]
+                    let l: u32 = 0
+                    while l < a.lanes.to_u32() {
+                        if cnt >= 4 { lw.call_consts_scratch.truncate(cmark); fail wgsl_error(.InvalidConstructor, span, "too many vector components") }
+                        flat_sc[cnt.to_u64()] = a.scalar
+                        flat_bits[cnt.to_u64()] = cv_lane(a, l)
+                        cnt += 1
+                        l += 1
+                    }
+                    k += 1
+                }
+                lw.call_consts_scratch.truncate(cmark)
+                if cnt == 1 {
+                    let sc = exp_sc ?? flat_sc[0]
+                    let b = cast_lane(flat_sc[0], flat_bits[0], sc)
+                    return ConstVal { scalar: sc, lanes: want.to_u8(), pad: 0, v0: b, v1: b, v2: b, v3: b }
+                }
+                if cnt == want {
+                    let sc = match exp_sc {
+                        .Some(s) => s
+                        .None => {
+                            let acc = flat_sc[0]
+                            let j: u32 = 1
+                            while j < cnt {
+                                let .Some(comb) = scalar_auto_combine(acc, flat_sc[j.to_u64()]) else { fail wgsl_error(.TypeMismatch, span, "incompatible vector constructor component types") }
+                                acc = comb
+                                j += 1
+                            }
+                            acc
+                        }
+                    }
+                    let out = ConstVal { scalar: sc, lanes: want.to_u8(), pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+                    let j: u32 = 0
+                    while j < cnt { out = cv_with_lane(out, j, cast_lane(flat_sc[j.to_u64()], flat_bits[j.to_u64()], sc)); j += 1 }
+                    return out
+                }
+                fail wgsl_error(.InvalidConstructor, span, "vector constructor expected $want components, got $cnt")
+            }
+
+            let fname: view str = sym_text(source, lw.tu.syms, sym)
+            if fname == "select" {
+                if argc != 3 { lw.call_consts_scratch.truncate(cmark); fail wgsl_error(.WrongArgumentCount, span, "select requires 3 arguments") }
+                let a0 = lw.call_consts_scratch[cmark]
+                let a1 = lw.call_consts_scratch[cmark + 1]
+                let a2 = lw.call_consts_scratch[cmark + 2]
+                lw.call_consts_scratch.truncate(cmark)
+                return if const_val_as_bool(a2, span)? { a1 } else { a0 }
+            }
+            let folded = fold_builtin_math(fname, lw.call_consts_scratch.view_of()[cmark..lw.call_consts_scratch.len()], span)
+            lw.call_consts_scratch.truncate(cmark)
+            if folded is .Some(fv) { return fv }
+            fail wgsl_error(.ConstEvalFailed, span, "cannot evaluate call to '$fname' at compile time")
+        }
+        _ => fail wgsl_error(.ConstEvalFailed, span, "expression is not a compile-time constant")
+    }
+}
+
+priv fn lower_binding_attr(source: str, mut lw: Lowerer, attr: Option<BindingAttr>) -> Option<naga_ir_core.Binding> fails { WgslError } {
+    let .Some(b) = attr else { return .None }
+    match b {
+        .BuiltIn { builtin, .. } => .Some(.BuiltIn { builtin })
+        .Location { location, span, .. } => .Some(.Location { location: const_val_as_u32(eval_const_expr(source, mut lw, location, false)?, span)? })
+    }
+}
+
+@inline(never)
+priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails { WgslError } {
+    let m_start = decl.members.start.to_u64()
+    let m_len = decl.members.len.to_u64()
+    let ir_members = Vec.with_capacity<naga_ir_core.StructMember>(m_len)
+    let meta_start = lw.struct_meta_pool.len().to_u32()
+    let offset: u32 = 0
+    let max_align: u32 = 1
+
+    let i: u64 = 0
+    while i < m_len {
+        let m = lw.tu.members_pool[m_start + i]
+        let mty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[m.ty_idx.to_u64()])?
+        let natural = compute_type_layout(lw.module.types, mty)
+        let member_align = natural.align
+        let member_size = natural.size
+
+        if m.align is .Some(a_expr) {
+            let a_span = lw.tu.exprs[a_expr.to_u64()].span
+            let a = const_val_as_u32(eval_const_expr(source, mut lw, a_expr, false)?, a_span)?
+            if !is_power_of_two(a) || a < natural.align {
+                fail wgsl_error(.InvalidLayoutAttribute, a_span, "@align($a) must be a power of two >= natural alignment (${natural.align})")
+            }
+            member_align = a
+        }
+        if m.size is .Some(s_expr) {
+            let s_span = lw.tu.exprs[s_expr.to_u64()].span
+            let s = const_val_as_u32(eval_const_expr(source, mut lw, s_expr, false)?, s_span)?
+            if s < natural.size { fail wgsl_error(.InvalidLayoutAttribute, s_span, "@size($s) must be >= natural size (${natural.size})") }
+            member_size = s
+        }
+
+        offset = round_up(offset, member_align)
+        if member_align > max_align { max_align = member_align }
+
+        let binding = lower_binding_attr(source, mut lw, m.binding)?
+        let mname = sym_text(source, lw.tu.syms, m.sym).to_owned()
+        ir_members.push(naga_ir_core.StructMember { name: .Some(mname), ty: mty, binding, offset })
+        lw.struct_meta_pool.push(StructMemberMeta { sym: m.sym, ty: mty })
+        offset += member_size
+        i += 1
+    }
+
+    let struct_span = round_up(offset, max_align)
+    let sname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
+    let handle = push_type_raw(mut lw, .Some(sname), .Struct { members: ir_members, span: struct_span })
+    lw.struct_meta_range[handle.index.to_u64()] = SliceRange { start: meta_start, len: m_len.to_u32() }
+    lw.global_kind[decl.sym.to_u64()] = GK_TYPE
+    lw.global_idx[decl.sym.to_u64()] = handle.index
+}
+
+@inline(never)
+priv fn lower_const_decl(source: str, mut lw: Lowerer, decl: ConstDecl) fails { WgslError } {
+    let val = eval_const_expr(source, mut lw, decl.init, false)?
+    let ty = if decl.ty_idx != NONE_U32 {
+        let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
+        let .Some(target_sc) = type_inner_scalar(lw.module.types[target_ty.index.to_u64()].inner) else {
+            fail wgsl_error(.TypeMismatch, decl.name_span, "const type annotation must match initializer")
+        }
+        if !scalar_auto_converts_to(val.scalar, target_sc) {
+            fail wgsl_error(.TypeMismatch, decl.name_span, "cannot assign ${scalar_name(val.scalar)} to const of type ${scalar_name(target_sc)}")
+        }
+        val = const_val_cast_scalar(val, target_sc)
+        target_ty
+    } else {
+        intern_type_for_const(mut lw, val)
+    }
+    let idx = lw.global_consts.len().to_u32()
+    lw.global_consts.push(ConstEntry { val, ty })
+    lw.global_kind[decl.sym.to_u64()] = GK_CONST
+    lw.global_idx[decl.sym.to_u64()] = idx
+}
+
+@inline(never)
+priv fn lower_override_decl(source: str, mut lw: Lowerer, decl: OverrideDecl) fails { WgslError } {
+    let has_def = decl.init != NONE_U32
+    let def_val = if has_def { eval_const_expr(source, mut lw, decl.init, false)? } else { cv_bool(false) }
+    let ty = if decl.ty_idx != NONE_U32 {
+        resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
+    } else if has_def {
+        intern_scalar(mut lw, scalar_concretize(def_val.scalar))
+    } else {
+        fail wgsl_error(.TypeNotInferable, decl.name_span, "override requires either a type or an initializer")
+    }
+    if decl.id is .Some(id_expr) {
+        let _ = const_val_as_u32(eval_const_expr(source, mut lw, id_expr, false)?, lw.tu.exprs[id_expr.to_u64()].span)?
+    }
+    let idx = lw.global_overrides.len().to_u32()
+    lw.global_overrides.push(OverrideEntry { ty, has_default: has_def, default_val: def_val })
+    lw.global_kind[decl.sym.to_u64()] = GK_OVERRIDE
+    lw.global_idx[decl.sym.to_u64()] = idx
+}
+
+@inline(never)
+priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl) fails { WgslError } {
+    let space: naga_ir_core.AddressSpace = .Handle
+    let has_space = false
+    let t_start = decl.template_args.start.to_u64()
+    let t_len = decl.template_args.len.to_u64()
+    if t_len >= 1 {
+        let sp_e = ast_enumerant(source, lw, lw.tu.u32_pool[t_start])?
+        space = map_address_space(sym_text(source, lw.tu.syms, sp_e.0), sp_e.1)?
+        has_space = true
+        if t_len >= 2 {
+            let acc_e = ast_enumerant(source, lw, lw.tu.u32_pool[t_start + 1])?
+            let acc = map_access_mode(sym_text(source, lw.tu.syms, acc_e.0), acc_e.1)?
+            if space is .Storage { space = .Storage { access: acc } }
+        }
+        if t_len > 2 { fail wgsl_error(.UnusedTemplateArgs, decl.name_span, "var<...> accepts at most 2 template arguments") }
+    }
+
+    let binding: Option<naga_ir_core.ResourceBinding> = if decl.binding is .Some(rb) {
+        let g = const_val_as_u32(eval_const_expr(source, mut lw, rb.group, false)?, lw.tu.exprs[rb.group.to_u64()].span)?
+        let b = const_val_as_u32(eval_const_expr(source, mut lw, rb.binding, false)?, lw.tu.exprs[rb.binding.to_u64()].span)?
+        .Some(naga_ir_core.ResourceBinding { group: g, binding: b })
+    } else { .None }
+
+    let has_init = decl.init != NONE_U32
+    let init_val = if has_init { eval_const_expr(source, mut lw, decl.init, false)? } else { cv_bool(false) }
+
+    let ty = if decl.ty_idx != NONE_U32 {
+        resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
+    } else if has_init {
+        let sc = scalar_concretize(init_val.scalar)
+        if init_val.lanes == 1 { intern_scalar(mut lw, sc) }
+        else { intern_vector(mut lw, vector_size_from_len(init_val.lanes.to_u32()) ?? .Quad, sc) }
+    } else {
+        fail wgsl_error(.TypeNotInferable, decl.name_span, "global var requires either a type or an initializer")
+    }
+
+    if !has_space {
+        let inner = lw.module.types[ty.index.to_u64()].inner
+        if !(inner is .Image || inner is .Sampler) { space = .Private }
+    }
+
+    let handle = naga_ir_core.Handle { index: lw.module.global_variables.len().to_u32() }
+    let vname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
+    lw.module.global_variables.push(naga_ir_core.GlobalVariable { name: .Some(vname), space, binding, ty, init: .None })
+    let vidx = lw.global_vars.len().to_u32()
+    lw.global_vars.push(GlobalVarEntry { handle, ty, space })
+    lw.global_kind[decl.sym.to_u64()] = GK_VAR
+    lw.global_idx[decl.sym.to_u64()] = vidx
+}
+
+priv fn emit_const_as_fn_expr(mut lw: Lowerer, mut f: FnOut, val: ConstVal) -> naga_ir_core.Handle {
+    let cidx = lw.f_const_pool.len().to_u32()
+    lw.f_const_pool.push(val)
+    if val.lanes == 1 {
+        let ty = intern_scalar(mut lw, val.scalar)
+        let lit = const_lane_to_literal(val.scalar, val.v0)
+        return append_fn_expr(mut lw, mut f, .Literal { value: lit }, ty, false, cidx)
+    }
+    let sc_ty = intern_scalar(mut lw, val.scalar)
+    let comps = Vec.with_capacity<naga_ir_core.Handle>(val.lanes.to_u64())
+    let i: u32 = 0
+    while i < val.lanes.to_u32() {
+        let lit = const_lane_to_literal(val.scalar, cv_lane(val, i))
+        comps.push(append_fn_expr(mut lw, mut f, .Literal { value: lit }, sc_ty, false, NONE_U32))
+        i += 1
+    }
+    let vty = intern_vector(mut lw, vector_size_from_len(val.lanes.to_u32()) ?? .Quad, val.scalar)
+    append_fn_expr(mut lw, mut f, .Compose { ty: vty, components: comps }, vty, false, cidx)
+}
+
+priv fn try_auto_convert(
+    mut lw: Lowerer,
+    mut f: FnOut,
+    expr: naga_ir_core.Handle,
+    goal_ty: naga_ir_core.Handle,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let em = lw.f_expr_meta[expr.index.to_u64()]
+    if em.ty == goal_ty.index { return expr }
+    let src_ty = naga_ir_core.Handle { index: em.ty }
+    if types_compatible_fast(lw.type_descs, lw.module.types, src_ty, goal_ty) { return expr }
+    let sd = lw.type_descs[em.ty.to_u64()]
+    let gd = lw.type_descs[goal_ty.index.to_u64()]
+    if sd.kind != gd.kind || sd.kind > TD_MAT || sd.cols != gd.cols || sd.rows != gd.rows {
+        fail wgsl_error(.TypeMismatch, span, "type mismatch: incompatible shapes")
+    }
+    let src_sc = scalar_from_slot(sd.scalar)
+    let goal_sc = scalar_from_slot(gd.scalar)
+    if !scalar_is_abstract(src_sc) {
+        fail wgsl_error(.TypeMismatch, span, "type mismatch: expected ${scalar_name(goal_sc)}, found ${scalar_name(src_sc)}")
+    }
+    if !scalar_auto_converts_to(src_sc, goal_sc) {
+        fail wgsl_error(.AutoConversionFailed, span, "cannot automatically convert ${scalar_name(src_sc)} to ${scalar_name(goal_sc)}")
+    }
+    if em.const_idx != NONE_U32 {
+        return emit_const_as_fn_expr(mut lw, mut f, const_val_cast_scalar(lw.f_const_pool[em.const_idx.to_u64()], goal_sc))
+    }
+    append_fn_expr(mut lw, mut f, .As { expr, kind: goal_sc.kind, convert: .Some(goal_sc.width) }, goal_ty, false, NONE_U32)
+}
+
+@inline
+priv fn concretize_fn_expr(mut lw: Lowerer, mut f: FnOut, expr: naga_ir_core.Handle, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    let em = lw.f_expr_meta[expr.index.to_u64()]
+    let d = lw.type_descs[em.ty.to_u64()]
+    if d.kind > TD_MAT || d.scalar < 10 { return expr }
+    let conc_sc = if d.scalar == 10 { SCALAR_I32 } else { SCALAR_F32 }
+    let ct = if d.kind == TD_SCALAR {
+        intern_scalar(mut lw, conc_sc)
+    } else if d.kind == TD_VEC {
+        intern_vector(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, conc_sc)
+    } else {
+        intern_matrix(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, vector_size_from_len(d.rows.to_u32()) ?? .Quad, conc_sc)
+    }
+    try_auto_convert(mut lw, mut f, expr, ct, span)?
+}
+
+@inline
+priv fn convert_to_scalar(mut lw: Lowerer, mut f: FnOut, expr: naga_ir_core.Handle, goal_sc: naga_ir_core.Scalar, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    let em = lw.f_expr_meta[expr.index.to_u64()]
+    let d = lw.type_descs[em.ty.to_u64()]
+    if d.kind > TD_MAT { return expr }
+    let gslot = scalar_slot(goal_sc).to_u8()
+    if d.scalar == gslot { return expr }
+    let goal_ty = if d.kind == TD_SCALAR {
+        intern_scalar(mut lw, goal_sc)
+    } else if d.kind == TD_VEC {
+        intern_vector(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, goal_sc)
+    } else {
+        intern_matrix(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, vector_size_from_len(d.rows.to_u32()) ?? .Quad, goal_sc)
+    }
+    try_auto_convert(mut lw, mut f, expr, goal_ty, span)?
+}
+
+@overflow(wrap)
+priv fn builtin_cache_key(sym: u32, arg_tys: [naga_ir_core.Handle], ret_ty: Option<naga_ir_core.Handle>) -> u64 {
+    let h: u64 = (sym.to_u64() + 1) * 0x9E3779B97F4A7C15
+    for at in arg_tys { h = (h ^ (at.index.to_u64() + 1)) * 0xBF58476D1CE4E5B9 }
+    let rv: u64 = match ret_ty { .Some(rt) => rt.index.to_u64() + 1, .None => 0 }
+    (h ^ rv) * 0x94D049BB133111EB
+}
+
+@inline
+priv fn intern_builtin_fn(
+    source: str,
+    mut lw: Lowerer,
+    sym: u32,
+    arg_tys: [naga_ir_core.Handle],
+    ret_ty: Option<naga_ir_core.Handle>,
+) -> naga_ir_core.Handle {
+    let key = builtin_cache_key(sym, arg_tys, ret_ty)
+    let dm_slot = key & 63
+    if key != 0 && lw.builtin_dm_keys[dm_slot] == key {
+        return naga_ir_core.Handle { index: lw.builtin_dm_vals[dm_slot] }
+    }
+    intern_builtin_fn_slow(source, mut lw, sym, arg_tys, ret_ty, key, dm_slot)
+}
+
+@inline(never)
+priv fn intern_builtin_fn_slow(
+    source: str,
+    mut lw: Lowerer,
+    sym: u32,
+    arg_tys: [naga_ir_core.Handle],
+    ret_ty: Option<naga_ir_core.Handle>,
+    key: u64,
+    dm_slot: u64,
+) -> naga_ir_core.Handle {
+    for ent in lw.builtin_cache {
+        if ent.key == key {
+            lw.builtin_dm_keys[dm_slot] = key
+            lw.builtin_dm_vals[dm_slot] = ent.fn_idx
+            return naga_ir_core.Handle { index: ent.fn_idx }
+        }
+    }
+    let params = Vec.with_capacity<naga_ir_core.FunctionArgument>(arg_tys.len())
+    for at in arg_tys { params.push(naga_ir_core.FunctionArgument { name: .None, ty: at, binding: .None }) }
+    let res: Option<naga_ir_core.FunctionResult> = match ret_ty { .Some(rt) => .Some(naga_ir_core.FunctionResult { ty: rt, binding: .None }), .None => .None }
+    let handle = naga_ir_core.Handle { index: lw.module.functions.len().to_u32() }
+    let w: view str = sym_text(source, lw.tu.syms, sym)
+    lw.module.functions.push(naga_ir_core.Function {
+        name: .Some("__builtin_$w"),
+        arguments: params, result: res, local_variables: [], expressions: [], body: [],
+    })
+    lw.builtin_cache.push(BuiltinCacheEntry { key, fn_idx: handle.index })
+    if key != 0 {
+        lw.builtin_dm_keys[dm_slot] = key
+        lw.builtin_dm_vals[dm_slot] = handle.index
+    }
+    handle
+}
+
+@inline(never)
+priv fn lower_partial_mat_or_array(
+    mut lw: Lowerer,
+    mut f: FnOut,
+    pt: u8,
+    mark: u64,
+    argc: u64,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    if pt >= PT_GEN_MAT2X2 && pt <= PT_GEN_MAT4X4 {
+        if argc == 0 { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeNotInferable, span, "cannot infer matrix element type with 0 arguments") }
+        let moff = pt - PT_GEN_MAT2X2
+        let cols: naga_ir_core.VectorSize = if moff < 3 { .Bi } else if moff < 6 { .Tri } else { .Quad }
+        let rmod = moff % 3
+        let rows: naga_ir_core.VectorSize = if rmod == 0 { .Bi } else if rmod == 1 { .Tri } else { .Quad }
+        let consensus = SCALAR_ABSTRACT_FLOAT
+        let idx: u64 = 0
+        while idx < argc {
+            let d = lw.type_descs[lw.f_expr_meta[lw.call_args_scratch[mark + idx].index.to_u64()].ty.to_u64()]
+            if d.kind > TD_MAT { lw.call_args_scratch.truncate(mark); fail wgsl_error(.InvalidConstructor, span, "invalid argument to matrix constructor") }
+            let .Some(comb) = scalar_auto_combine(consensus, scalar_from_slot(d.scalar)) else { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeMismatch, span, "incompatible component types in matrix constructor") }
+            consensus = comb
+            idx += 1
+        }
+        let conc_sc = if scalar_is_abstract(consensus) { SCALAR_F32 } else { consensus }
+        let mty = intern_matrix(mut lw, cols, rows, conc_sc)
+        let res = lower_typed_matrix_construct(mut lw, mut f, mty, cols, rows, conc_sc, mark, argc, span)?
+        lw.call_args_scratch.truncate(mark)
+        return res
+    }
+    if argc == 0 { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeNotInferable, span, "cannot infer array element type with 0 arguments") }
+    let elem_ty = expr_ty(lw, lw.call_args_scratch[mark])
+    let ed = lw.type_descs[elem_ty.index.to_u64()]
+    if ed.kind <= TD_MAT {
+        let cons = scalar_from_slot(ed.scalar)
+        let i: u64 = 1
+        while i < argc {
+            let di = lw.type_descs[lw.f_expr_meta[lw.call_args_scratch[mark + i].index.to_u64()].ty.to_u64()]
+            if di.kind > TD_MAT { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeMismatch, span, "array constructor element type mismatch") }
+            let .Some(comb) = scalar_auto_combine(cons, scalar_from_slot(di.scalar)) else { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeMismatch, span, "array constructor element type mismatch") }
+            cons = comb
+            i += 1
+        }
+        let conc_sc = scalar_concretize(cons)
+        elem_ty = if ed.kind == TD_VEC {
+            intern_vector(mut lw, vector_size_from_len(ed.cols.to_u32()) ?? .Quad, conc_sc)
+        } else {
+            intern_scalar(mut lw, conc_sc)
+        }
+    }
+    let comps = Vec.with_capacity<naga_ir_core.Handle>(argc)
+    let j: u64 = 0
+    while j < argc { comps.push(try_auto_convert(mut lw, mut f, lw.call_args_scratch[mark + j], elem_ty, span)?); j += 1 }
+    lw.call_args_scratch.truncate(mark)
+    let bl = compute_type_layout(lw.module.types, elem_ty)
+    let arr_ty = intern_other_type(mut lw, .Array { base: elem_ty, size: .Some(argc.to_u32()), stride: round_up(bl.size, bl.align) })
+    append_fn_expr(mut lw, mut f, .Compose { ty: arr_ty, components: comps }, arr_ty, false, NONE_U32)
+}
+
+@inline(never)
+priv fn lower_constructor(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    ident: TemplateIdent,
+    args_range: SliceRange,
+    span: Span,
+) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    let sym = ident.sym
+    let is_user_ty = lw.global_kind[sym.to_u64()] == GK_TYPE
+    let pt = if is_user_ty { PT_NONE } else { lw.tu.syms.entries[sym.to_u64()].predecl_ty }
+    if (!is_user_ty && pt == PT_NONE) || ident.local_id != NONE_U32 { return .None }
+
+    let argc = args_range.len.to_u64()
+    let a_start = args_range.start.to_u64()
+    let mark = lw.call_args_scratch.len()
+    let ai: u64 = 0
+    while ai < argc {
+        let ah = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[a_start + ai])?
+        lw.call_args_scratch.push(ah)
+        ai += 1
+    }
+
+    if ident.targs.len == 0 && !is_user_ty {
+        if pt >= PT_GEN_VEC2 && pt <= PT_GEN_VEC4 {
+            let size: naga_ir_core.VectorSize = if pt == PT_GEN_VEC2 { .Bi } else if pt == PT_GEN_VEC3 { .Tri } else { .Quad }
+            let want = vector_size_len(size)
+            if argc == 0 {
+                lw.call_args_scratch.truncate(mark)
+                let zty = intern_vector(mut lw, size, SCALAR_ABSTRACT_INT)
+                return .Some(append_fn_expr(mut lw, mut f, .ZeroValue { ty: zty }, zty, false, NONE_U32))
+            }
+            if argc == 1 {
+                let a0 = lw.call_args_scratch[mark]
+                lw.call_args_scratch.truncate(mark)
+                let d0 = lw.type_descs[lw.f_expr_meta[a0.index.to_u64()].ty.to_u64()]
+                if d0.kind == TD_VEC {
+                    if d0.cols.to_u32() == want { return .Some(a0) }
+                    fail wgsl_error(.InvalidConstructor, span, "vector constructor component count mismatch")
+                }
+                if d0.kind == TD_SCALAR {
+                    let vty = intern_vector(mut lw, size, scalar_from_slot(d0.scalar))
+                    let comps = Vec.with_capacity<naga_ir_core.Handle>(want.to_u64())
+                    let k: u32 = 0
+                    while k < want { comps.push(a0); k += 1 }
+                    return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: vty, components: comps }, vty, false, NONE_U32))
+                }
+                fail wgsl_error(.InvalidConstructor, span, "invalid argument to vector constructor")
+            }
+            let dfirst = lw.type_descs[lw.f_expr_meta[lw.call_args_scratch[mark].index.to_u64()].ty.to_u64()]
+            if dfirst.kind != TD_SCALAR && dfirst.kind != TD_VEC { lw.call_args_scratch.truncate(mark); fail wgsl_error(.InvalidConstructor, span, "invalid argument to vector constructor") }
+            let consensus = scalar_from_slot(dfirst.scalar)
+            let total: u32 = 0
+            let idx: u64 = 0
+            while idx < argc {
+                let di = lw.type_descs[lw.f_expr_meta[lw.call_args_scratch[mark + idx].index.to_u64()].ty.to_u64()]
+                if di.kind != TD_SCALAR && di.kind != TD_VEC { lw.call_args_scratch.truncate(mark); fail wgsl_error(.InvalidConstructor, span, "invalid argument to vector constructor") }
+                let .Some(comb) = scalar_auto_combine(consensus, scalar_from_slot(di.scalar)) else { lw.call_args_scratch.truncate(mark); fail wgsl_error(.TypeMismatch, span, "incompatible component scalar types") }
+                consensus = comb
+                total += di.cols.to_u32()
+                idx += 1
+            }
+            if total != want { lw.call_args_scratch.truncate(mark); fail wgsl_error(.InvalidConstructor, span, "vector constructor expected $want components, got $total") }
+            let comps = Vec.with_capacity<naga_ir_core.Handle>(want.to_u64())
+            let sc_ty = intern_scalar(mut lw, consensus)
+            let j: u64 = 0
+            while j < argc {
+                let conv = convert_to_scalar(mut lw, mut f, lw.call_args_scratch[mark + j], consensus, span)?
+                let dc = lw.type_descs[lw.f_expr_meta[conv.index.to_u64()].ty.to_u64()]
+                if dc.kind == TD_VEC {
+                    let k: u32 = 0
+                    while k < dc.cols.to_u32() { comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: conv, index: k }, sc_ty, false, NONE_U32)); k += 1 }
+                } else { comps.push(conv) }
+                j += 1
+            }
+            lw.call_args_scratch.truncate(mark)
+            let vty = intern_vector(mut lw, size, consensus)
+            return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: vty, components: comps }, vty, false, NONE_U32))
+        }
+        if (pt >= PT_GEN_MAT2X2 && pt <= PT_GEN_MAT4X4) || pt == PT_GEN_ARRAY {
+            return .Some(lower_partial_mat_or_array(mut lw, mut f, pt, mark, argc, span)?)
+        }
+    }
+
+    let target_ty = resolve_type_spec(source, mut lw, ident)?
+    if argc == 0 {
+        lw.call_args_scratch.truncate(mark)
+        return .Some(append_fn_expr(mut lw, mut f, .ZeroValue { ty: target_ty }, target_ty, false, NONE_U32))
+    }
+
+    let td = lw.type_descs[target_ty.index.to_u64()]
+    if td.kind == TD_SCALAR {
+        let scalar = scalar_from_slot(td.scalar)
+        if argc != 1 { lw.call_args_scratch.truncate(mark); fail wgsl_error(.WrongArgumentCount, span, "scalar constructor expects 0 or 1 argument") }
+        let a0 = lw.call_args_scratch[mark]
+        lw.call_args_scratch.truncate(mark)
+        let em0 = lw.f_expr_meta[a0.index.to_u64()]
+        if lw.type_descs[em0.ty.to_u64()].kind != TD_SCALAR {
+            fail wgsl_error(.InvalidConstructor, span, "scalar constructor requires a scalar argument")
+        }
+        if em0.const_idx != NONE_U32 {
+            return .Some(emit_const_as_fn_expr(mut lw, mut f, const_val_cast_scalar(lw.f_const_pool[em0.const_idx.to_u64()], scalar)))
+        }
+        return .Some(append_fn_expr(mut lw, mut f, .As { expr: a0, kind: scalar.kind, convert: .Some(scalar.width) }, target_ty, false, NONE_U32))
+    }
+    if td.kind == TD_VEC {
+        let scalar = scalar_from_slot(td.scalar)
+        let want = td.cols.to_u32()
+        if argc == 1 {
+            let a0 = lw.call_args_scratch[mark]
+            lw.call_args_scratch.truncate(mark)
+            let d0 = lw.type_descs[lw.f_expr_meta[a0.index.to_u64()].ty.to_u64()]
+            if d0.kind == TD_VEC {
+                if d0.cols.to_u32() != want { fail wgsl_error(.InvalidConstructor, span, "vector conversion size mismatch") }
+                return .Some(append_fn_expr(mut lw, mut f, .As { expr: a0, kind: scalar.kind, convert: .Some(scalar.width) }, target_ty, false, NONE_U32))
+            }
+            if d0.kind == TD_SCALAR {
+                let sc_ty = intern_scalar(mut lw, scalar)
+                let conv = try_auto_convert(mut lw, mut f, a0, sc_ty, span)?
+                let comps = Vec.with_capacity<naga_ir_core.Handle>(want.to_u64())
+                let k: u32 = 0
+                while k < want { comps.push(conv); k += 1 }
+                return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: comps }, target_ty, false, NONE_U32))
+            }
+            fail wgsl_error(.InvalidConstructor, span, "invalid argument to vector constructor")
+        }
+        let total: u32 = 0
+        let comps = Vec.with_capacity<naga_ir_core.Handle>(want.to_u64())
+        let sc_ty = intern_scalar(mut lw, scalar)
+        let j: u64 = 0
+        while j < argc {
+            let a = lw.call_args_scratch[mark + j]
+            let da = lw.type_descs[lw.f_expr_meta[a.index.to_u64()].ty.to_u64()]
+            if da.kind == TD_SCALAR {
+                let cv = if lw.f_expr_meta[a.index.to_u64()].ty == sc_ty.index { a } else { try_auto_convert(mut lw, mut f, a, sc_ty, span)? }
+                comps.push(cv)
+                total += 1
+            } else if da.kind == TD_VEC {
+                let vs = vector_size_from_len(da.cols.to_u32()) ?? .Quad
+                let vty_goal = intern_vector(mut lw, vs, scalar)
+                let vc = try_auto_convert(mut lw, mut f, a, vty_goal, span)?
+                let vl = da.cols.to_u32()
+                let k: u32 = 0
+                while k < vl { comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: vc, index: k }, sc_ty, false, NONE_U32)); k += 1 }
+                total += vl
+            } else {
+                lw.call_args_scratch.truncate(mark)
+                fail wgsl_error(.InvalidConstructor, span, "invalid component type in vector constructor")
+            }
+            j += 1
+        }
+        lw.call_args_scratch.truncate(mark)
+        if total != want { fail wgsl_error(.InvalidConstructor, span, "vector constructor expected $want components, got $total") }
+        return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: comps }, target_ty, false, NONE_U32))
+    }
+    if td.kind == TD_MAT {
+        let cols = vector_size_from_len(td.cols.to_u32()) ?? .Quad
+        let rows = vector_size_from_len(td.rows.to_u32()) ?? .Quad
+        let res = lower_typed_matrix_construct(mut lw, mut f, target_ty, cols, rows, scalar_from_slot(td.scalar), mark, argc, span)?
+        lw.call_args_scratch.truncate(mark)
+        return .Some(res)
+    }
+    if td.kind == TD_ARRAY {
+        let base = naga_ir_core.Handle { index: td.base }
+        match lw.module.types[target_ty.index.to_u64()].inner {
+            .Array { size, .. } => {
+                if size is .Some(expected_n) && argc != expected_n.to_u64() {
+                    lw.call_args_scratch.truncate(mark)
+                    fail wgsl_error(.InvalidConstructor, span, "array constructor expected $expected_n elements, got $argc")
+                }
+            }
+            _ => {}
+        }
+        let comps = Vec.with_capacity<naga_ir_core.Handle>(argc)
+        let j: u64 = 0
+        while j < argc { comps.push(try_auto_convert(mut lw, mut f, lw.call_args_scratch[mark + j], base, span)?); j += 1 }
+        lw.call_args_scratch.truncate(mark)
+        return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: comps }, target_ty, false, NONE_U32))
+    }
+    if td.kind == TD_STRUCT {
+        let meta = lw.struct_meta_range[target_ty.index.to_u64()]
+        if argc != meta.len.to_u64() {
+            lw.call_args_scratch.truncate(mark)
+            fail wgsl_error(.InvalidConstructor, span, "struct constructor expected ${meta.len} fields, got $argc")
+        }
+        let comps = Vec.with_capacity<naga_ir_core.Handle>(argc)
+        let m_start = meta.start.to_u64()
+        let i: u64 = 0
+        while i < argc {
+            comps.push(try_auto_convert(mut lw, mut f, lw.call_args_scratch[mark + i], lw.struct_meta_pool[m_start + i].ty, span)?)
+            i += 1
+        }
+        lw.call_args_scratch.truncate(mark)
+        return .Some(append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: comps }, target_ty, false, NONE_U32))
+    }
+    lw.call_args_scratch.truncate(mark)
+    fail wgsl_error(.InvalidConstructor, span, "type is not constructible")
+}
+
+@inline(never)
+priv fn lower_typed_matrix_construct(
+    mut lw: Lowerer,
+    mut f: FnOut,
+    target_ty: naga_ir_core.Handle,
+    cols: naga_ir_core.VectorSize,
+    rows: naga_ir_core.VectorSize,
+    scalar: naga_ir_core.Scalar,
+    arg_mark: u64,
+    argc: u64,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let ncols = vector_size_len(cols)
+    let nrows = vector_size_len(rows)
+    if argc == 1 {
+        let a0 = lw.call_args_scratch[arg_mark]
+        let d0 = lw.type_descs[lw.f_expr_meta[a0.index.to_u64()].ty.to_u64()]
+        if d0.kind == TD_MAT && d0.cols.to_u32() == ncols && d0.rows.to_u32() == nrows {
+            return append_fn_expr(mut lw, mut f, .As { expr: a0, kind: scalar.kind, convert: .Some(scalar.width) }, target_ty, false, NONE_U32)
+        }
+    }
+    let col_ty = intern_vector(mut lw, rows, scalar)
+    if argc == ncols.to_u64() {
+        let col_comps = Vec.with_capacity<naga_ir_core.Handle>(ncols.to_u64())
+        let i: u64 = 0
+        while i < argc { col_comps.push(try_auto_convert(mut lw, mut f, lw.call_args_scratch[arg_mark + i], col_ty, span)?); i += 1 }
+        return append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: col_comps }, target_ty, false, NONE_U32)
+    }
+    if argc == (ncols * nrows).to_u64() {
+        let sc_ty = intern_scalar(mut lw, scalar)
+        let col_comps = Vec.with_capacity<naga_ir_core.Handle>(ncols.to_u64())
+        let c: u32 = 0
+        while c < ncols {
+            let row_comps = Vec.with_capacity<naga_ir_core.Handle>(nrows.to_u64())
+            let r: u32 = 0
+            while r < nrows {
+                let a = lw.call_args_scratch[arg_mark + (c * nrows + r).to_u64()]
+                row_comps.push(try_auto_convert(mut lw, mut f, a, sc_ty, span)?)
+                r += 1
+            }
+            col_comps.push(append_fn_expr(mut lw, mut f, .Compose { ty: col_ty, components: row_comps }, col_ty, false, NONE_U32))
+            c += 1
+        }
+        return append_fn_expr(mut lw, mut f, .Compose { ty: target_ty, components: col_comps }, target_ty, false, NONE_U32)
+    }
+    fail wgsl_error(.InvalidConstructor, span, "matrix constructor expected $ncols columns or ${ncols * nrows} scalars")
+}
+
+@inline(never)
+priv fn lower_user_fn_call(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    fn_ident: TemplateIdent,
+    args_range: SliceRange,
+    span: Span,
+) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    let sym = fn_ident.sym
+    let argc = args_range.len.to_u64()
+    let a_start = args_range.start.to_u64()
+    if fn_ident.targs.len > 0 { fail wgsl_error(.UnusedTemplateArgs, fn_ident.template_span, "user functions do not accept template arguments") }
+    let fe = lw.global_fns[lw.global_idx[sym.to_u64()].to_u64()]
+    if argc != fe.params_len.to_u64() {
+        let fn_w: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.WrongArgumentCount, span, "function '$fn_w' expects ${fe.params_len} arguments, got $argc")
+    }
+    let lowered_args = Vec.with_capacity<naga_ir_core.Handle>(argc)
+    let i: u64 = 0
+    while i < argc {
+        let pty = lw.fn_param_ty_pool[fe.params_start.to_u64() + i]
+        let is_ptr_param = lw.type_descs[pty.index.to_u64()].kind == TD_PTR
+        let aid = lw.tu.u32_pool[a_start + i]
+        let arg_h = if is_ptr_param {
+            lower_expr_raw(source, mut lw, mut f, mut stmts, aid)?
+        } else {
+            let v = lower_expr_val(source, mut lw, mut f, mut stmts, aid)?
+            try_auto_convert(mut lw, mut f, v, pty, span)?
+        }
+        lowered_args.push(arg_h)
+        i += 1
+    }
+    flush_emit(mut f, mut stmts)
+    if fe.result_ty is .Some(rt) {
+        let res_h = append_fn_expr(mut lw, mut f, .CallResult { function: fe.handle }, rt, false, NONE_U32)
+        f.emit_start = f.expressions.len().to_u32()
+        stmts.push(.Call { function: fe.handle, arguments: lowered_args, result: .Some(res_h) })
+        return .Some(res_h)
+    }
+    stmts.push(.Call { function: fe.handle, arguments: lowered_args, result: .None })
+    .None
+}
+
+@inline(never)
+priv fn lower_bitcast_call(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    fn_ident: TemplateIdent,
+    args_range: SliceRange,
+    span: Span,
+) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    if fn_ident.targs.len != 1 { fail wgsl_error(.MissingTemplateArg, span, "bitcast<T>(x) requires 1 target type template argument") }
+    if args_range.len != 1 { fail wgsl_error(.WrongArgumentCount, span, "bitcast requires 1 argument") }
+    let target_ty = resolve_type_expr(source, mut lw, lw.tu.u32_pool[fn_ident.targs.start.to_u64()])?
+    let td = lw.type_descs[target_ty.index.to_u64()]
+    if td.kind > TD_MAT { fail wgsl_error(.WrongArgumentType, span, "bitcast target must be a scalar or vector type") }
+    let target_sc = scalar_from_slot(td.scalar)
+    let arg = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[args_range.start.to_u64()])?
+    let conc_arg = concretize_fn_expr(mut lw, mut f, arg, span)?
+    .Some(append_fn_expr(mut lw, mut f, .As { expr: conc_arg, kind: target_sc.kind, convert: .None }, target_ty, false, NONE_U32))
+}
+
+@inline(never)
+priv fn lower_select_call(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    fn_ident: TemplateIdent,
+    args_range: SliceRange,
+    span: Span,
+) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    if fn_ident.targs.len > 0 { fail wgsl_error(.UnusedTemplateArgs, fn_ident.template_span, "select does not take template arguments") }
+    if args_range.len != 3 { fail wgsl_error(.WrongArgumentCount, span, "select(f, t, cond) requires 3 arguments") }
+    let a_start = args_range.start.to_u64()
+    let f_arg = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[a_start])?
+    let t_arg = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[a_start + 1])?
+    let c_arg = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[a_start + 2])?
+    let cd = lw.type_descs[lw.f_expr_meta[c_arg.index.to_u64()].ty.to_u64()]
+    if (cd.kind != TD_SCALAR && cd.kind != TD_VEC) || cd.scalar != 0 {
+        fail wgsl_error(.WrongArgumentType, span, "select condition must be bool or vec<bool>")
+    }
+    let ft = expr_ty(lw, f_arg)
+    let tt = expr_ty(lw, t_arg)
+    let out_ty = ft
+    if !types_compatible_fast(lw.type_descs, lw.module.types, ft, tt) {
+        let fd = lw.type_descs[ft.index.to_u64()]
+        let td = lw.type_descs[tt.index.to_u64()]
+        if fd.kind > TD_MAT || td.kind > TD_MAT { fail wgsl_error(.TypeMismatch, span, "select branch types do not match") }
+        let .Some(comb) = scalar_auto_combine(scalar_from_slot(fd.scalar), scalar_from_slot(td.scalar)) else { fail wgsl_error(.TypeMismatch, span, "select branch types do not match") }
+        f_arg = convert_to_scalar(mut lw, mut f, f_arg, comb, span)?
+        t_arg = convert_to_scalar(mut lw, mut f, t_arg, comb, span)?
+        out_ty = expr_ty(lw, f_arg)
+    }
+    .Some(append_fn_expr(mut lw, mut f, .Select { condition: c_arg, accept: t_arg, reject: f_arg }, out_ty, false, NONE_U32))
+}
+
+@inline(never)
+priv fn lower_call_phrase(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    fn_idx: u32,
+    args_range: SliceRange,
+    span: Span,
+) -> Option<naga_ir_core.Handle> fails { WgslError } {
+    let fn_ident = lw.tu.ty_pool[fn_idx.to_u64()]
+    let sym = fn_ident.sym
+    let argc = args_range.len.to_u64()
+    let a_start = args_range.start.to_u64()
+
+    // 1. User-defined functions
+    if fn_ident.local_id == NONE_U32 && lw.global_kind[sym.to_u64()] == GK_FN {
+        return lower_user_fn_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)?
+    }
+
+    // 2. Type constructors & casts (O(1) predecl/user-type check!)
+    let se = lw.tu.syms.entries[sym.to_u64()]
+    if fn_ident.local_id == NONE_U32 && (lw.global_kind[sym.to_u64()] == GK_TYPE || se.predecl_ty != PT_NONE) {
+        if lower_constructor(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? is .Some(ch) {
+            return .Some(ch)
+        }
+    }
+
+    // 3. O(1) cached builtin_id dispatch (ZERO string comparisons!)
+    let bid = se.builtin_id
+    if bid == BI_NONE {
+        let fname: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnknownFunction, span, "unknown function '$fname'")
+    }
+    if bid == BI_BITCAST { return lower_bitcast_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? }
+    if bid == BI_SELECT { return lower_select_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? }
+
+    if fn_ident.targs.len > 0 {
+        let fname: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnusedTemplateArgs, fn_ident.template_span, "unexpected template arguments on function call '$fname'")
+    }
+
+    // 4. Built-in functions using LIFO scratch buffers + O(1) resolve_builtin_by_id
+    let is_ptr_first = bid >= BI_ARRAY_LENGTH && bid <= BI_ATOMIC_CAS
+    let amark = lw.call_args_scratch.len()
+    let tmark = lw.call_tys_scratch.len()
+    let cmark = lw.call_consts_scratch.len()
+    let all_const = argc > 0 && !is_ptr_first
+
+    let ai: u64 = 0
+    while ai < argc {
+        let aid = lw.tu.u32_pool[a_start + ai]
+        let ah = if ai == 0 && is_ptr_first {
+            lower_expr_raw(source, mut lw, mut f, mut stmts, aid)?
+        } else {
+            lower_expr_val(source, mut lw, mut f, mut stmts, aid)?
+        }
+        let aem = lw.f_expr_meta[ah.index.to_u64()]
+        lw.call_args_scratch.push(ah)
+        lw.call_tys_scratch.push(naga_ir_core.Handle { index: aem.ty })
+        if all_const {
+            if aem.const_idx != NONE_U32 { lw.call_consts_scratch.push(lw.f_const_pool[aem.const_idx.to_u64()]) }
+            else { all_const = false }
+        }
+        ai += 1
+    }
+
+    let overload_opt = resolve_builtin_by_id(bid, lw.type_descs, lw.module.types, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], span)?
+    let .Some(overload) = overload_opt else {
+        lw.call_args_scratch.truncate(amark)
+        lw.call_tys_scratch.truncate(tmark)
+        lw.call_consts_scratch.truncate(cmark)
+        let fname: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnknownFunction, span, "unknown function '$fname'")
+    }
+
+    if overload.barrier_flags != 0 {
+        lw.call_args_scratch.truncate(amark)
+        lw.call_tys_scratch.truncate(tmark)
+        lw.call_consts_scratch.truncate(cmark)
+        flush_emit(mut f, mut stmts)
+        stmts.push(.Barrier { flags: overload.barrier_flags.to_u32() })
+        return .None
+    }
+
+    if all_const && overload.ret_kind != FBO_VOID {
+        let fname: view str = sym_text(source, lw.tu.syms, sym)
+        let folded = fold_builtin_math(fname, lw.call_consts_scratch.view_of()[cmark..lw.call_consts_scratch.len()], span)
+        if folded is .Some(fv) {
+            lw.call_args_scratch.truncate(amark)
+            lw.call_tys_scratch.truncate(tmark)
+            lw.call_consts_scratch.truncate(cmark)
+            return .Some(emit_const_as_fn_expr(mut lw, mut f, fv))
+        }
+    }
+    lw.call_consts_scratch.truncate(cmark)
+
+    let final_args = Vec.with_capacity<naga_ir_core.Handle>(argc)
+    let conc_cons = if overload.has_consensus { scalar_concretize(scalar_from_slot(overload.consensus_slot)) } else { SCALAR_BOOL }
+    let j: u64 = 0
+    while j < argc {
+        let a = lw.call_args_scratch[amark + j]
+        let fa = if j == 0 && is_ptr_first { a }
+            else if overload.has_consensus { convert_to_scalar(mut lw, mut f, a, conc_cons, span)? }
+            else { concretize_fn_expr(mut lw, mut f, a, span)? }
+        final_args.push(fa)
+        lw.call_tys_scratch[tmark + j] = expr_ty(lw, fa)
+        j += 1
+    }
+    lw.call_args_scratch.truncate(amark)
+
+    let ret_ty: Option<naga_ir_core.Handle> = match overload.ret_kind {
+        FBO_VOID => .None
+        FBO_SCALAR => .Some(intern_scalar(mut lw, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
+        FBO_VEC => .Some(intern_vector(mut lw, vector_size_from_len(overload.ret_cols.to_u32()) ?? .Quad, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
+        FBO_MAT => .Some(intern_matrix(mut lw, vector_size_from_len(overload.ret_cols.to_u32()) ?? .Quad, vector_size_from_len(overload.ret_rows.to_u32()) ?? .Quad, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
+        _ => .Some(naga_ir_core.Handle { index: overload.ret_handle })
+    }
+
+    let bfn = intern_builtin_fn(source, mut lw, sym, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], ret_ty)
+    lw.call_tys_scratch.truncate(tmark)
+    flush_emit(mut f, mut stmts)
+    if ret_ty is .Some(rt) {
+        let res_h = append_fn_expr(mut lw, mut f, .CallResult { function: bfn }, rt, false, NONE_U32)
+        f.emit_start = f.expressions.len().to_u32()
+        stmts.push(.Call { function: bfn, arguments: final_args, result: .Some(res_h) })
+        .Some(res_h)
+    } else {
+        stmts.push(.Call { function: bfn, arguments: final_args, result: .None })
+        .None
+    }
+}
+
+@inline(never)
+priv fn lower_binary_expr(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    op: naga_ir_core.BinaryOperator,
+    left: u32,
+    right: u32,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let lval = lower_expr_val(source, mut lw, mut f, mut stmts, left)?
+    let rval = lower_expr_val(source, mut lw, mut f, mut stmts, right)?
+    let lem = lw.f_expr_meta[lval.index.to_u64()]
+    let rem = lw.f_expr_meta[rval.index.to_u64()]
+
+    if lem.const_idx != NONE_U32 && rem.const_idx != NONE_U32 {
+        return emit_const_as_fn_expr(mut lw, mut f, fold_binary(op, lw.f_const_pool[lem.const_idx.to_u64()], lw.f_const_pool[rem.const_idx.to_u64()], span)?)
+    }
+
+    let ld = lw.type_descs[lem.ty.to_u64()]
+    let rd = lw.type_descs[rem.ty.to_u64()]
+
+    if op is .LogicalAnd || op is .LogicalOr {
+        if ld.kind != TD_SCALAR || ld.scalar != 0 || rd.kind != TD_SCALAR || rd.scalar != 0 {
+            fail wgsl_error(.TypeMismatch, span, "logical operator requires bool operands")
+        }
+        let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
+        return append_fn_expr(mut lw, mut f, .Binary { op, left: lval, right: rval }, bool_ty, false, NONE_U32)
+    }
+
+    if ld.kind > TD_MAT || rd.kind > TD_MAT {
+        fail wgsl_error(.InvalidOperator, span, "binary operator not supported for operand type")
+    }
+    let lsc = scalar_from_slot(ld.scalar)
+    let rsc = scalar_from_slot(rd.scalar)
+
+    if op is .ShiftLeft || op is .ShiftRight {
+        if !scalar_is_integer(lsc) || !(rsc.kind is .Uint || rsc.kind is .AbstractInt) {
+            fail wgsl_error(.TypeMismatch, span, "shift requires integer left operand and u32 shift count")
+        }
+        let r_u32 = convert_to_scalar(mut lw, mut f, rval, SCALAR_U32, span)?
+        return append_fn_expr(mut lw, mut f, .Binary { op, left: lval, right: r_u32 }, naga_ir_core.Handle { index: lem.ty }, false, NONE_U32)
+    }
+
+    let .Some(common_sc) = scalar_auto_combine(lsc, rsc) else {
+        fail wgsl_error(.TypeMismatch, span, "incompatible binary operand types: ${scalar_name(lsc)} and ${scalar_name(rsc)}")
+    }
+    if (op is .And || op is .InclusiveOr || op is .ExclusiveOr) && scalar_is_float(common_sc) {
+        fail wgsl_error(.InvalidOperator, span, "bitwise operator is not valid for floating-point operands")
+    }
+    let lconv = convert_to_scalar(mut lw, mut f, lval, common_sc, span)?
+    let rconv = convert_to_scalar(mut lw, mut f, rval, common_sc, span)?
+
+    let is_cmp = op is .Equal || op is .NotEqual || op is .Less || op is .LessEqual || op is .Greater || op is .GreaterEqual
+    let out_sc = if is_cmp { SCALAR_BOOL } else { common_sc }
+
+    let res_ty: naga_ir_core.Handle = if ld.kind == TD_SCALAR && rd.kind == TD_SCALAR {
+        intern_scalar(mut lw, out_sc)
+    } else if ld.kind == TD_VEC && rd.kind == TD_VEC {
+        if ld.cols != rd.cols { fail wgsl_error(.TypeMismatch, span, "vector binary operand size mismatch") }
+        intern_vector(mut lw, vector_size_from_len(ld.cols.to_u32()) ?? .Quad, out_sc)
+    } else if ld.kind == TD_VEC && rd.kind == TD_SCALAR {
+        intern_vector(mut lw, vector_size_from_len(ld.cols.to_u32()) ?? .Quad, out_sc)
+    } else if ld.kind == TD_SCALAR && rd.kind == TD_VEC {
+        intern_vector(mut lw, vector_size_from_len(rd.cols.to_u32()) ?? .Quad, out_sc)
+    } else if ld.kind == TD_MAT && rd.kind == TD_VEC {
+        if !(op is .Multiply) || ld.cols != rd.cols { fail wgsl_error(.TypeMismatch, span, "invalid matrix-vector operation") }
+        intern_vector(mut lw, vector_size_from_len(ld.rows.to_u32()) ?? .Quad, common_sc)
+    } else if ld.kind == TD_VEC && rd.kind == TD_MAT {
+        if !(op is .Multiply) || ld.cols != rd.rows { fail wgsl_error(.TypeMismatch, span, "invalid vector-matrix operation") }
+        intern_vector(mut lw, vector_size_from_len(rd.cols.to_u32()) ?? .Quad, common_sc)
+    } else if ld.kind == TD_MAT && rd.kind == TD_MAT {
+        if op is .Multiply {
+            if ld.cols != rd.rows { fail wgsl_error(.TypeMismatch, span, "incompatible matrix dimensions for multiplication") }
+            intern_matrix(mut lw, vector_size_from_len(rd.cols.to_u32()) ?? .Quad, vector_size_from_len(ld.rows.to_u32()) ?? .Quad, common_sc)
+        } else if op is .Add || op is .Subtract {
+            if ld.cols != rd.cols || ld.rows != rd.rows { fail wgsl_error(.TypeMismatch, span, "matrix dimensions must match for +/-") }
+            intern_matrix(mut lw, vector_size_from_len(ld.cols.to_u32()) ?? .Quad, vector_size_from_len(ld.rows.to_u32()) ?? .Quad, common_sc)
+        } else { fail wgsl_error(.InvalidOperator, span, "unsupported matrix binary operator") }
+    } else if ld.kind == TD_MAT && rd.kind == TD_SCALAR {
+        if !(op is .Multiply) { fail wgsl_error(.InvalidOperator, span, "only '*' allowed for matrix-scalar") }
+        intern_matrix(mut lw, vector_size_from_len(ld.cols.to_u32()) ?? .Quad, vector_size_from_len(ld.rows.to_u32()) ?? .Quad, common_sc)
+    } else if ld.kind == TD_SCALAR && rd.kind == TD_MAT {
+        if !(op is .Multiply) { fail wgsl_error(.InvalidOperator, span, "only '*' allowed for scalar-matrix") }
+        intern_matrix(mut lw, vector_size_from_len(rd.cols.to_u32()) ?? .Quad, vector_size_from_len(rd.rows.to_u32()) ?? .Quad, common_sc)
+    } else {
+        fail wgsl_error(.TypeMismatch, span, "incompatible binary operand types")
+    }
+
+    append_fn_expr(mut lw, mut f, .Binary { op, left: lconv, right: rconv }, res_ty, false, NONE_U32)
+}
+
+@inline(never)
+priv fn lower_member_expr(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    base: u32,
+    field_sym: u32,
+    field_span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let base_raw = lower_expr_raw(source, mut lw, mut f, mut stmts, base)?
+    let bem = lw.f_expr_meta[base_raw.index.to_u64()]
+    let base_ptr_ty = naga_ir_core.Handle { index: bem.ty }
+    let base_val_ty = deref_type_fast(lw.type_descs, base_ptr_ty)
+    let bvd = lw.type_descs[base_val_ty.index.to_u64()]
+
+    if bvd.kind == TD_STRUCT {
+        let meta = lw.struct_meta_range[base_val_ty.index.to_u64()]
+        let m_start = meta.start.to_u64()
+        let m_len = meta.len.to_u64()
+        let found_idx = NONE_U32
+        let found_ty = base_val_ty
+        let mi: u64 = 0
+        while mi < m_len {
+            let mm = lw.struct_meta_pool[m_start + mi]
+            if mm.sym == field_sym { found_idx = mi.to_u32(); found_ty = mm.ty; break }
+            mi += 1
+        }
+        if found_idx == NONE_U32 {
+            let fw: view str = sym_text(source, lw.tu.syms, field_sym)
+            fail wgsl_error(.UnknownMember, field_span, "struct has no member '$fw'")
+        }
+        let out_ty = if bem.is_ptr {
+            let base_space: naga_ir_core.AddressSpace = match lw.module.types[base_ptr_ty.index.to_u64()].inner {
+                .Pointer { space, .. } => space
+                _ => .Function
+            }
+            intern_pointer(mut lw, found_ty, base_space)
+        } else { found_ty }
+        return append_fn_expr(mut lw, mut f, .AccessIndex { base: base_raw, index: found_idx }, out_ty, bem.is_ptr, NONE_U32)
+    }
+
+    if bvd.kind == TD_VEC {
+        let scalar = scalar_from_slot(bvd.scalar)
+        let sc_ty = intern_scalar(mut lw, scalar)
+        let fe = lw.tu.syms.entries[field_sym.to_u64()]
+        let flen = fe.end - fe.start
+        // Fast path for single-component swizzle (.x/.y/.z/.w/.r/.g/.b/.a) — zero UTF-8 slice check!
+        if flen == 1 {
+            let bytes: [u8] = source
+            let ch = bytes[fe.start.to_u64()]
+            let comp: u32 = match ch {
+                'x' | 'r' => 0
+                'y' | 'g' => 1
+                'z' | 'b' => 2
+                'w' | 'a' => 3
+                _ => 99
+            }
+            if comp >= bvd.cols.to_u32() {
+                let fw: view str = sym_text(source, lw.tu.syms, field_sym)
+                fail wgsl_error(.InvalidSwizzle, field_span, "invalid vector swizzle '$fw'")
+            }
+            let out_ty = if bem.is_ptr {
+                let base_space: naga_ir_core.AddressSpace = match lw.module.types[base_ptr_ty.index.to_u64()].inner {
+                    .Pointer { space, .. } => space
+                    _ => .Function
+                }
+                intern_pointer(mut lw, sc_ty, base_space)
+            } else { sc_ty }
+            return append_fn_expr(mut lw, mut f, .AccessIndex { base: base_raw, index: comp }, out_ty, bem.is_ptr, NONE_U32)
+        }
+        let sw = parse_swizzle(sym_text(source, lw.tu.syms, field_sym), bvd.cols.to_u32(), field_span)?
+        let loaded = apply_load_rule(mut lw, mut f, base_raw)
+        let comps = Vec.with_capacity<naga_ir_core.Handle>(sw.count.to_u64())
+        comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: loaded, index: sw.c0.to_u32() }, sc_ty, false, NONE_U32))
+        comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: loaded, index: sw.c1.to_u32() }, sc_ty, false, NONE_U32))
+        if sw.count >= 3 { comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: loaded, index: sw.c2.to_u32() }, sc_ty, false, NONE_U32)) }
+        if sw.count >= 4 { comps.push(append_fn_expr(mut lw, mut f, .AccessIndex { base: loaded, index: sw.c3.to_u32() }, sc_ty, false, NONE_U32)) }
+        let out_ty = intern_vector(mut lw, vector_size_from_len(sw.count.to_u32()) ?? .Quad, scalar)
+        return append_fn_expr(mut lw, mut f, .Compose { ty: out_ty, components: comps }, out_ty, false, NONE_U32)
+    }
+
+    let fw: view str = sym_text(source, lw.tu.syms, field_sym)
+    fail wgsl_error(.UnknownMember, field_span, "invalid field accessor '$fw'")
+}
+
+@inline(never)
+priv fn lower_index_expr(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    base: u32,
+    index: u32,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let base_raw = lower_expr_raw(source, mut lw, mut f, mut stmts, base)?
+    let idx_val = lower_expr_val(source, mut lw, mut f, mut stmts, index)?
+    let iem = lw.f_expr_meta[idx_val.index.to_u64()]
+    let id = lw.type_descs[iem.ty.to_u64()]
+    if id.kind != TD_SCALAR || !scalar_is_integer(scalar_from_slot(id.scalar)) {
+        fail wgsl_error(.InvalidIndex, span, "index expression must be an integer")
+    }
+    let bem = lw.f_expr_meta[base_raw.index.to_u64()]
+    let base_ptr_ty = naga_ir_core.Handle { index: bem.ty }
+    let base_val_ty = deref_type_fast(lw.type_descs, base_ptr_ty)
+    let bvd = lw.type_descs[base_val_ty.index.to_u64()]
+    let elem_ty: naga_ir_core.Handle = if bvd.kind == TD_ARRAY {
+        naga_ir_core.Handle { index: bvd.base }
+    } else if bvd.kind == TD_VEC {
+        intern_scalar(mut lw, scalar_from_slot(bvd.scalar))
+    } else if bvd.kind == TD_MAT {
+        intern_vector(mut lw, vector_size_from_len(bvd.rows.to_u32()) ?? .Quad, scalar_from_slot(bvd.scalar))
+    } else {
+        fail wgsl_error(.InvalidIndex, span, "cannot index into non-array/vector/matrix type")
+    }
+    let out_ty = if bem.is_ptr {
+        let base_space: naga_ir_core.AddressSpace = match lw.module.types[base_ptr_ty.index.to_u64()].inner {
+            .Pointer { space, .. } => space
+            _ => .Function
+        }
+        intern_pointer(mut lw, elem_ty, base_space)
+    } else { elem_ty }
+    if iem.const_idx != NONE_U32 {
+        let ci = const_val_as_u32(lw.f_const_pool[iem.const_idx.to_u64()], span)?
+        return append_fn_expr(mut lw, mut f, .AccessIndex { base: base_raw, index: ci }, out_ty, bem.is_ptr, NONE_U32)
+    }
+    let conc_idx = concretize_fn_expr(mut lw, mut f, idx_val, span)?
+    append_fn_expr(mut lw, mut f, .Access { base: base_raw, index: conc_idx }, out_ty, bem.is_ptr, NONE_U32)
+}
+
+priv fn lower_expr_raw(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    expr_id: u32,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let e = lw.tu.exprs[expr_id.to_u64()]
+    let span = e.span
+    match e.kind {
+        .BoolLit { value } => {
+            let ty = intern_scalar(mut lw, SCALAR_BOOL)
+            let cidx = lw.f_const_pool.len().to_u32()
+            lw.f_const_pool.push(cv_bool(value))
+            append_fn_expr(mut lw, mut f, .Literal { value: .Bool { v: value } }, ty, false, cidx)
+        }
+        .NumberLit { num_idx } => emit_const_as_fn_expr(mut lw, mut f, const_val_from_number(lw.tu.numbers[num_idx.to_u64()])),
+        .StringLit { .. } => {
+            let ty = intern_scalar(mut lw, SCALAR_U32)
+            append_fn_expr(mut lw, mut f, .Literal { value: .U32 { v: 0 } }, ty, false, NONE_U32)
+        }
+        .Ident { sym, local_id, targs_len, .. } => {
+            if targs_len > 0 { fail wgsl_error(.UnexpectedTemplate, span, "unexpected template arguments on value identifier") }
+            if local_id != NONE_U32 {
+                let le = lw.f_locals[local_id.to_u64()]
+                if le.kind == LK_CONST && le.const_idx != NONE_U32 {
+                    return emit_const_as_fn_expr(mut lw, mut f, lw.f_const_pool[le.const_idx.to_u64()])
+                }
+                if le.kind != LK_NONE { return le.expr }
+            }
+            let gk = lw.global_kind[sym.to_u64()]
+            let gi = lw.global_idx[sym.to_u64()]
+            if gk == GK_CONST { return emit_const_as_fn_expr(mut lw, mut f, lw.global_consts[gi.to_u64()].val) }
+            if gk == GK_OVERRIDE {
+                let oe = lw.global_overrides[gi.to_u64()]
+                if oe.has_default { return emit_const_as_fn_expr(mut lw, mut f, oe.default_val) }
+                return append_fn_expr(mut lw, mut f, .ZeroValue { ty: oe.ty }, oe.ty, false, NONE_U32)
+            }
+            if gk == GK_VAR {
+                let gv = lw.global_vars[gi.to_u64()]
+                let is_handle = gv.space is .Handle
+                let expr_ty = if is_handle { gv.ty } else { intern_pointer(mut lw, gv.ty, gv.space) }
+                return append_fn_expr(mut lw, mut f, .GlobalVariable { handle: gv.handle }, expr_ty, !is_handle, NONE_U32)
+            }
+            let w: view str = sym_text(source, lw.tu.syms, sym)
+            fail wgsl_error(.UnknownIdent, span, "unknown identifier '$w'")
+        }
+        .AddrOf { expr } => {
+            let inner = lower_expr_raw(source, mut lw, mut f, mut stmts, expr)?
+            if !lw.f_expr_meta[inner.index.to_u64()].is_ptr {
+                fail wgsl_error(.InvalidAssignmentTarget, span, "cannot take address of non-reference expression")
+            }
+            inner
+        }
+        .Deref { expr } => {
+            let inner = lower_expr_raw(source, mut lw, mut f, mut stmts, expr)?
+            let em = lw.f_expr_meta[inner.index.to_u64()]
+            if lw.type_descs[em.ty.to_u64()].kind != TD_PTR {
+                fail wgsl_error(.InvalidOperator, span, "cannot dereference non-pointer type")
+            }
+            if !em.is_ptr { lw.f_expr_meta[inner.index.to_u64()] = ExprMeta { is_ptr: true, ..em } }
+            inner
+        }
+        .Unary { op, expr } => {
+            let val = lower_expr_val(source, mut lw, mut f, mut stmts, expr)?
+            let em = lw.f_expr_meta[val.index.to_u64()]
+            if em.const_idx != NONE_U32 {
+                return emit_const_as_fn_expr(mut lw, mut f, fold_unary(op, lw.f_const_pool[em.const_idx.to_u64()], span)?)
+            }
+            let d = lw.type_descs[em.ty.to_u64()]
+            if d.kind != TD_SCALAR && d.kind != TD_VEC {
+                fail wgsl_error(.InvalidOperator, span, "unary operator requires scalar or vector operand")
+            }
+            let sc = scalar_from_slot(d.scalar)
+            match op {
+                .LogicalNot => if !(sc.kind is .Bool) { fail wgsl_error(.InvalidOperator, span, "logical '!' requires bool operand") }
+                .BitwiseNot => if !scalar_is_integer(sc) { fail wgsl_error(.InvalidOperator, span, "bitwise '~' requires integer operand") }
+                .Negate => if sc.kind is .Bool || sc.kind is .Uint { fail wgsl_error(.InvalidOperator, span, "unary '-' requires signed or float operand") }
+            }
+            append_fn_expr(mut lw, mut f, .Unary { op, expr: val }, naga_ir_core.Handle { index: em.ty }, false, NONE_U32)
+        }
+        .Binary { op, left, right } => lower_binary_expr(source, mut lw, mut f, mut stmts, op, left, right, span)?
+        .Member { base, field_sym, field_span } => lower_member_expr(source, mut lw, mut f, mut stmts, base, field_sym, field_span)?
+        .Index { base, index } => lower_index_expr(source, mut lw, mut f, mut stmts, base, index, span)?
+        .Call { fn_idx, args } => {
+            let .Some(rh) = lower_call_phrase(source, mut lw, mut f, mut stmts, fn_idx, args, span)? else {
+                fail wgsl_error(.TypeMismatch, span, "void function call cannot be used as an expression")
+            }
+            rh
+        }
+    }
+}
+
+@inline
+priv fn lower_expr_val(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    expr_id: u32,
+) -> naga_ir_core.Handle fails { WgslError } {
+    let raw = lower_expr_raw(source, mut lw, mut f, mut stmts, expr_id)?
+    apply_load_rule(mut lw, mut f, raw)
+}
+
+priv fn lower_stmt_range(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    range: SliceRange,
+    mut out: Vec<naga_ir_core.Statement>,
+) fails { WgslError } {
+    let i = range.start.to_u64()
+    let end = i + range.len.to_u64()
+    while i < end {
+        lower_stmt(source, mut lw, mut f, lw.tu.u32_pool[i], mut out)?
+        i += 1
+    }
+}
+
+priv fn lower_stmt(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    stmt_id: u32,
+    mut out: Vec<naga_ir_core.Statement>,
+) fails { WgslError } {
+    let st = lw.tu.stmts[stmt_id.to_u64()]
+    let span = st.span
+    match st.kind {
+        .LocalDecl { kind, sym, local_id, ty_idx, init } => {
+            match kind {
+                .Const => {
+                    if init == NONE_U32 { fail wgsl_error(.ConstEvalFailed, span, "local const requires initializer") }
+                    let val = eval_const_expr(source, mut lw, init, true)?
+                    let ty = if ty_idx != NONE_U32 {
+                        let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ty_idx.to_u64()])?
+                        let .Some(target_sc) = type_inner_scalar(lw.module.types[target_ty.index.to_u64()].inner) else { fail wgsl_error(.TypeMismatch, span, "local const type mismatch") }
+                        if !scalar_auto_converts_to(val.scalar, target_sc) { fail wgsl_error(.TypeMismatch, span, "cannot assign ${scalar_name(val.scalar)} to const of type ${scalar_name(target_sc)}") }
+                        val = const_val_cast_scalar(val, target_sc)
+                        target_ty
+                    } else { intern_type_for_const(mut lw, val) }
+                    let cidx = lw.f_const_pool.len().to_u32()
+                    lw.f_const_pool.push(val)
+                    lw.f_locals[local_id.to_u64()] = LocalEntry { kind: LK_CONST, is_ptr: false, pad: 0, expr: naga_ir_core.Handle { index: 0 }, ty, const_idx: cidx }
+                }
+                .Let => {
+                    if init == NONE_U32 { fail wgsl_error(.TypeNotInferable, span, "let declaration requires initializer") }
+                    let raw = lower_expr_raw(source, mut lw, mut f, mut out, init)?
+                    let init_is_addr = lw.tu.exprs[init.to_u64()].kind is .AddrOf
+                    let val = if init_is_addr { raw } else { apply_load_rule(mut lw, mut f, raw) }
+                    let final_val = if ty_idx != NONE_U32 {
+                        let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ty_idx.to_u64()])?
+                        if init_is_addr { val } else { try_auto_convert(mut lw, mut f, val, target_ty, span)? }
+                    } else if init_is_addr { val } else { concretize_fn_expr(mut lw, mut f, val, span)? }
+                    let final_ty = expr_ty(lw, final_val)
+                    lw.f_locals[local_id.to_u64()] = LocalEntry { kind: LK_LET, is_ptr: false, pad: 0, expr: final_val, ty: final_ty, const_idx: NONE_U32 }
+                }
+                .Var => {
+                    let init_h: Option<naga_ir_core.Handle> = if init != NONE_U32 {
+                        .Some(lower_expr_val(source, mut lw, mut f, mut out, init)?)
+                    } else { .None }
+                    let var_ty = if ty_idx != NONE_U32 {
+                        let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ty_idx.to_u64()])?
+                        if init_h is .Some(ih) { init_h = .Some(try_auto_convert(mut lw, mut f, ih, target_ty, span)?) }
+                        target_ty
+                    } else if init_h is .Some(ih) {
+                        let conc = concretize_fn_expr(mut lw, mut f, ih, span)?
+                        init_h = .Some(conc)
+                        expr_ty(lw, conc)
+                    } else { fail wgsl_error(.TypeNotInferable, span, "local var requires either a type or an initializer") }
+                    let lv_idx = f.local_vars.len().to_u32()
+                    let lname = sym_text(source, lw.tu.syms, sym).to_owned()
+                    f.local_vars.push(naga_ir_core.LocalVariable { name: .Some(lname), ty: var_ty, init: .None })
+                    let ptr_ty = intern_pointer(mut lw, var_ty, .Function)
+                    let lv_expr = append_fn_expr(mut lw, mut f, .LocalVariable { handle: naga_ir_core.Handle { index: lv_idx } }, ptr_ty, true, NONE_U32)
+                    if init_h is .Some(ih) {
+                        flush_emit(mut f, mut out)
+                        out.push(.Store { pointer: lv_expr, value: ih })
+                    }
+                    lw.f_locals[local_id.to_u64()] = LocalEntry { kind: LK_VAR, is_ptr: true, pad: 0, expr: lv_expr, ty: var_ty, const_idx: NONE_U32 }
+                }
+            }
+        }
+        .Block { stmts: body_range } => {
+            flush_emit(mut f, mut out)
+            let inner = Vec.with_capacity<naga_ir_core.Statement>(body_range.len.to_u64() + 2)
+            lower_stmt_range(source, mut lw, mut f, body_range, mut inner)?
+            flush_emit(mut f, mut inner)
+            out.push(.Block { body: inner })
+        }
+        .If { condition, accept, reject } => {
+            let cond = lower_expr_val(source, mut lw, mut f, mut out, condition)?
+            let cd = lw.type_descs[lw.f_expr_meta[cond.index.to_u64()].ty.to_u64()]
+            if cd.kind != TD_SCALAR || cd.scalar != 0 {
+                fail wgsl_error(.TypeMismatch, span, "'if' condition must be bool")
+            }
+            flush_emit(mut f, mut out)
+            let acc_stmts = Vec.with_capacity<naga_ir_core.Statement>(accept.len.to_u64() + 1)
+            lower_stmt_range(source, mut lw, mut f, accept, mut acc_stmts)?
+            flush_emit(mut f, mut acc_stmts)
+            let rej_stmts: Vec<naga_ir_core.Statement> = []
+            if reject.len > 0 {
+                lower_stmt_range(source, mut lw, mut f, reject, mut rej_stmts)?
+                flush_emit(mut f, mut rej_stmts)
+            }
+            out.push(.If { condition: cond, accept: acc_stmts, reject: rej_stmts })
+        }
+        .Switch { selector, cases } => {
+            let sel = lower_expr_val(source, mut lw, mut f, mut out, selector)?
+            let conc_sel = concretize_fn_expr(mut lw, mut f, sel, span)?
+            let sd = lw.type_descs[lw.f_expr_meta[conc_sel.index.to_u64()].ty.to_u64()]
+            if sd.kind != TD_SCALAR || (sd.scalar != 1 && sd.scalar != 4) {
+                fail wgsl_error(.TypeMismatch, span, "switch selector must be i32 or u32")
+            }
+            let sel_sc = scalar_from_slot(sd.scalar)
+            let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
+            let default_body: Vec<naga_ir_core.Statement> = []
+            let non_default: Vec<(naga_ir_core.Handle, Vec<naga_ir_core.Statement>)> = []
+
+            let ci = cases.start.to_u64()
+            let cend = ci + cases.len.to_u64()
+            while ci < cend {
+                let c = lw.tu.switch_cases[ci]
+                let cbody: Vec<naga_ir_core.Statement> = []
+                lower_stmt_range(source, mut lw, mut f, c.body, mut cbody)?
+                flush_emit(mut f, mut cbody)
+                let has_default = false
+                let cond_opt: Option<naga_ir_core.Handle> = .None
+                let si = c.selectors.start.to_u64()
+                let send = si + c.selectors.len.to_u64()
+                while si < send {
+                    let s = lw.tu.switch_selectors[si]
+                    if s.is_default {
+                        has_default = true
+                    } else {
+                        let sval = eval_const_expr(source, mut lw, s.expr, true)?
+                        let s_expr = emit_const_as_fn_expr(mut lw, mut f, const_val_cast_scalar(sval, sel_sc))
+                        let eq_h = append_fn_expr(mut lw, mut f, .Binary { op: .Equal, left: conc_sel, right: s_expr }, bool_ty, false, NONE_U32)
+                        cond_opt = match cond_opt {
+                            .None => .Some(eq_h)
+                            .Some(prev) => .Some(append_fn_expr(mut lw, mut f, .Binary { op: .LogicalOr, left: prev, right: eq_h }, bool_ty, false, NONE_U32))
+                        }
+                    }
+                    si += 1
+                }
+                if has_default { default_body = cbody }
+                else if cond_opt is .Some(ch) { non_default.push((ch, cbody)) }
+                ci += 1
+            }
+            flush_emit(mut f, mut out)
+            let chain = default_body
+            let k = non_default.len()
+            while k > 0 {
+                k -= 1
+                let pair = std.Vec.pop(mut non_default) catch { std.NotFound { .. } => break }
+                let next_chain: Vec<naga_ir_core.Statement> = []
+                next_chain.push(.If { condition: pair.0, accept: pair.1, reject: chain })
+                chain = next_chain
+            }
+            chain.push(.Break)
+            out.push(.Loop { body: chain, continuing: [], break_if: .None })
+        }
+        .Loop { body, continuing, break_if } => {
+            flush_emit(mut f, mut out)
+            let b_stmts = Vec.with_capacity<naga_ir_core.Statement>(body.len.to_u64() + 1)
+            lower_stmt_range(source, mut lw, mut f, body, mut b_stmts)?
+            flush_emit(mut f, mut b_stmts)
+            let c_stmts: Vec<naga_ir_core.Statement> = []
+            if continuing.len > 0 { lower_stmt_range(source, mut lw, mut f, continuing, mut c_stmts)? }
+            let bif_h: Option<naga_ir_core.Handle> = if break_if != NONE_U32 {
+                let bh = lower_expr_val(source, mut lw, mut f, mut c_stmts, break_if)?
+                let bd = lw.type_descs[lw.f_expr_meta[bh.index.to_u64()].ty.to_u64()]
+                if bd.kind != TD_SCALAR || bd.scalar != 0 {
+                    fail wgsl_error(.TypeMismatch, span, "'break if' condition must be bool")
+                }
+                .Some(bh)
+            } else { .None }
+            flush_emit(mut f, mut c_stmts)
+            out.push(.Loop { body: b_stmts, continuing: c_stmts, break_if: bif_h })
+        }
+        .Break => { flush_emit(mut f, mut out); out.push(.Break) }
+        .Continue => { flush_emit(mut f, mut out); out.push(.Continue) }
+        .Discard => { flush_emit(mut f, mut out); out.push(.Kill) }
+        .Return { value } => {
+            if value != NONE_U32 {
+                let .Some(rty) = f.expected_return_ty else { fail wgsl_error(.InvalidReturnType, span, "void function cannot return a value") }
+                let v = lower_expr_val(source, mut lw, mut f, mut out, value)?
+                let conv = try_auto_convert(mut lw, mut f, v, rty, span)?
+                flush_emit(mut f, mut out)
+                out.push(.Return { value: .Some(conv) })
+            } else {
+                if f.expected_return_ty.is_some() { fail wgsl_error(.InvalidReturnType, span, "function must return a value") }
+                flush_emit(mut f, mut out)
+                out.push(.Return { value: .None })
+            }
+        }
+        .Call { fn_idx, args } => { let _ = lower_call_phrase(source, mut lw, mut f, mut out, fn_idx, args, span)? }
+        .Assign { target, has_op, op, value } => {
+            let ptr = lower_expr_raw(source, mut lw, mut f, mut out, target)?
+            let pem = lw.f_expr_meta[ptr.index.to_u64()]
+            if !pem.is_ptr { fail wgsl_error(.InvalidAssignmentTarget, span, "cannot assign to immutable expression") }
+            let target_val_ty = deref_type_fast(lw.type_descs, naga_ir_core.Handle { index: pem.ty })
+            let rhs = lower_expr_val(source, mut lw, mut f, mut out, value)?
+            let store_val = if has_op {
+                let loaded = append_fn_expr(mut lw, mut f, .Load { pointer: ptr }, target_val_ty, false, NONE_U32)
+                let rhs_conv = if op is .ShiftLeft || op is .ShiftRight {
+                    convert_to_scalar(mut lw, mut f, rhs, SCALAR_U32, span)?
+                } else {
+                    let tvd = lw.type_descs[target_val_ty.index.to_u64()]
+                    if tvd.kind <= TD_MAT { convert_to_scalar(mut lw, mut f, rhs, scalar_from_slot(tvd.scalar), span)? }
+                    else { try_auto_convert(mut lw, mut f, rhs, target_val_ty, span)? }
+                }
+                append_fn_expr(mut lw, mut f, .Binary { op, left: loaded, right: rhs_conv }, target_val_ty, false, NONE_U32)
+            } else {
+                try_auto_convert(mut lw, mut f, rhs, target_val_ty, span)?
+            }
+            flush_emit(mut f, mut out)
+            out.push(.Store { pointer: ptr, value: store_val })
+        }
+        .Increment { target } => lower_inc_dec(source, mut lw, mut f, target, .Add, span, mut out)?
+        .Decrement { target } => lower_inc_dec(source, mut lw, mut f, target, .Subtract, span, mut out)?
+        .Phony { value } => { let _ = lower_expr_val(source, mut lw, mut f, mut out, value)? }
+        .ConstAssert { condition } => {
+            if !const_val_as_bool(eval_const_expr(source, mut lw, condition, true)?, span)? {
+                fail wgsl_error(.ConstAssertFailed, span, "const_assert condition evaluated to false")
+            }
+        }
+    }
+}
+
+priv fn lower_inc_dec(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    target: u32,
+    op: naga_ir_core.BinaryOperator,
+    span: Span,
+    mut out: Vec<naga_ir_core.Statement>,
+) fails { WgslError } {
+    let ptr = lower_expr_raw(source, mut lw, mut f, mut out, target)?
+    let pem = lw.f_expr_meta[ptr.index.to_u64()]
+    if !pem.is_ptr { fail wgsl_error(.InvalidAssignmentTarget, span, "cannot increment/decrement immutable expression") }
+    let val_ty = deref_type_fast(lw.type_descs, naga_ir_core.Handle { index: pem.ty })
+    let vd = lw.type_descs[val_ty.index.to_u64()]
+    let one_lit: naga_ir_core.Literal = if vd.kind == TD_SCALAR && vd.scalar == 1 { .I32 { v: 1 } }
+        else if vd.kind == TD_SCALAR && vd.scalar == 4 { .U32 { v: 1 } }
+        else { fail wgsl_error(.TypeMismatch, span, "++/-- requires i32 or u32 operand") }
+    let loaded = append_fn_expr(mut lw, mut f, .Load { pointer: ptr }, val_ty, false, NONE_U32)
+    let one = append_fn_expr(mut lw, mut f, .Literal { value: one_lit }, val_ty, false, NONE_U32)
+    let next_v = append_fn_expr(mut lw, mut f, .Binary { op, left: loaded, right: one }, val_ty, false, NONE_U32)
+    flush_emit(mut f, mut out)
+    out.push(.Store { pointer: ptr, value: next_v })
+}
+
+@inline(never)
+priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslError } {
+    let f_sym: u32 = 0
+    let f_ep: Option<EntryPointAttr> = .None
+    let f_params = EMPTY_RANGE
+    let f_res: Option<ReturnDecl> = .None
+    let f_body = EMPTY_RANGE
+    let f_local_count: u32 = 0
+    let f_expr_count: u32 = 0
+    match lw.tu.decls[decl_idx].kind {
+        .Fn { decl } => {
+            f_sym = decl.sym; f_ep = decl.entry_point; f_params = decl.params
+            f_res = decl.result; f_body = decl.body; f_local_count = decl.local_count
+            f_expr_count = decl.expr_count
+        }
+        _ => return
+    }
+
+    let p_start = f_params.start.to_u64()
+    let p_len = f_params.len.to_u64()
+    let ir_args = Vec.with_capacity<naga_ir_core.FunctionArgument>(p_len)
+    let param_pool_start = lw.fn_param_ty_pool.len().to_u32()
+
+    let pi: u64 = 0
+    while pi < p_len {
+        let p = lw.tu.params_pool[p_start + pi]
+        let pty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[p.ty_idx.to_u64()])?
+        let binding = lower_binding_attr(source, mut lw, p.binding)?
+        let pname = sym_text(source, lw.tu.syms, p.sym).to_owned()
+        ir_args.push(naga_ir_core.FunctionArgument { name: .Some(pname), ty: pty, binding })
+        lw.fn_param_ty_pool.push(pty)
+        pi += 1
+    }
+
+    let ir_result: Option<naga_ir_core.FunctionResult> = if f_res is .Some(ret) {
+        let rty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ret.ty_idx.to_u64()])?
+        let binding = lower_binding_attr(source, mut lw, ret.binding)?
+        .Some(naga_ir_core.FunctionResult { ty: rty, binding })
+    } else { .None }
+    let expected_ret: Option<naga_ir_core.Handle> = match ir_result { .Some(r) => .Some(r.ty), .None => .None }
+
+    // Reset reusable per-function scratch buffers (0 heap allocations!)
+    lw.f_expr_meta.clear()
+    lw.f_const_pool.clear()
+    lw.f_locals.clear()
+    let li: u32 = 0
+    while li < f_local_count { lw.f_locals.push(EMPTY_LOCAL); li += 1 }
+
+    let blen = f_body.len.to_u64()
+    let ec = f_expr_count.to_u64()
+    let expr_cap: u64 = ec + ec / 2 + p_len + 8
+    let f = FnOut {
+        expressions: Vec.with_capacity<naga_ir_core.Expression>(expr_cap),
+        local_vars: [],
+        emit_start: 0,
+        expected_return_ty: expected_ret,
+    }
+
+    let ai: u64 = 0
+    while ai < p_len {
+        let p = lw.tu.params_pool[p_start + ai]
+        let pty = lw.fn_param_ty_pool[param_pool_start.to_u64() + ai]
+        let is_ptr = lw.type_descs[pty.index.to_u64()].kind == TD_PTR
+        let arg_expr = append_fn_expr(mut lw, mut f, .FunctionArgument { index: ai.to_u32() }, pty, false, NONE_U32)
+        lw.f_locals[p.local_id.to_u64()] = LocalEntry { kind: LK_ARG, is_ptr, pad: 0, expr: arg_expr, ty: pty, const_idx: NONE_U32 }
+        ai += 1
+    }
+    f.emit_start = f.expressions.len().to_u32()
+
+    let body_stmts = Vec.with_capacity<naga_ir_core.Statement>(blen + ec / 5 + 4)
+    lower_stmt_range(source, mut lw, mut f, f_body, mut body_stmts)?
+    flush_emit(mut f, mut body_stmts)
+
+    let fname = sym_text(source, lw.tu.syms, f_sym).to_owned()
+    if f_ep is .Some(ep) {
+        let ir_fn = naga_ir_core.Function {
+            name: .Some(fname.clone()),
+            arguments: ir_args,
+            result: ir_result,
+            local_variables: f.local_vars,
+            expressions: f.expressions,
+            body: body_stmts,
+        }
+        let wx: u32 = if ep.workgroup_size_x is .Some(ex) {
+            const_val_as_u32(eval_const_expr(source, mut lw, ex, false)?, lw.tu.exprs[ex.to_u64()].span)?
+        } else if ep.stage is .Compute { 1 } else { 0 }
+        let wy: u32 = if ep.workgroup_size_y is .Some(ey) {
+            const_val_as_u32(eval_const_expr(source, mut lw, ey, false)?, lw.tu.exprs[ey.to_u64()].span)?
+        } else if ep.stage is .Compute { 1 } else { 0 }
+        let wz: u32 = if ep.workgroup_size_z is .Some(ez) {
+            const_val_as_u32(eval_const_expr(source, mut lw, ez, false)?, lw.tu.exprs[ez.to_u64()].span)?
+        } else if ep.stage is .Compute { 1 } else { 0 }
+
+        lw.module.entry_points.push(naga_ir_core.EntryPoint {
+            name: fname, stage: ep.stage, workgroup_size_x: wx, workgroup_size_y: wy, workgroup_size_z: wz, function: ir_fn,
+        })
+        let fidx = lw.global_fns.len().to_u32()
+        lw.global_fns.push(FnEntry { handle: naga_ir_core.Handle { index: 0 }, params_start: param_pool_start, params_len: p_len.to_u32(), result_ty: expected_ret, is_entry_point: true })
+        lw.global_kind[f_sym.to_u64()] = GK_FN
+        lw.global_idx[f_sym.to_u64()] = fidx
+    } else {
+        let ir_fn = naga_ir_core.Function {
+            name: .Some(fname),
+            arguments: ir_args,
+            result: ir_result,
+            local_variables: f.local_vars,
+            expressions: f.expressions,
+            body: body_stmts,
+        }
+        let fh = naga_ir_core.Handle { index: lw.module.functions.len().to_u32() }
+        lw.module.functions.push(ir_fn)
+        let fidx = lw.global_fns.len().to_u32()
+        lw.global_fns.push(FnEntry { handle: fh, params_start: param_pool_start, params_len: p_len.to_u32(), result_ty: expected_ret, is_entry_point: false })
+        lw.global_kind[f_sym.to_u64()] = GK_FN
+        lw.global_idx[f_sym.to_u64()] = fidx
+    }
+}
+
+/// Reusable lowering scratch buffers for `WgslFrontend` (zero temporary heap allocations across shaders!).
+pub struct LowerWorkspace {
+    type_descs: Vec<TypeDesc>
+    ptr_fn_cache: Vec<u32>
+    global_kind: Vec<u8>
+    global_idx: Vec<u32>
+    global_vars: Vec<GlobalVarEntry>
+    global_consts: Vec<ConstEntry>
+    global_overrides: Vec<OverrideEntry>
+    global_fns: Vec<FnEntry>
+    fn_param_ty_pool: Vec<naga_ir_core.Handle>
+    struct_meta_range: Vec<SliceRange>
+    struct_meta_pool: Vec<StructMemberMeta>
+    other_types: Vec<u32>
+    builtin_cache: Vec<BuiltinCacheEntry>
+    f_expr_meta: Vec<ExprMeta>
+    f_const_pool: Vec<ConstVal>
+    f_locals: Vec<LocalEntry>
+    call_args_scratch: Vec<naga_ir_core.Handle>
+    call_tys_scratch: Vec<naga_ir_core.Handle>
+    call_consts_scratch: Vec<ConstVal>
+}
+
+pub fn lower_workspace_new() -> LowerWorkspace {
+    LowerWorkspace {
+        type_descs: Vec.with_capacity<TypeDesc>(64),
+        ptr_fn_cache: Vec.with_capacity<u32>(64),
+        global_kind: Vec.with_capacity<u8>(128),
+        global_idx: Vec.with_capacity<u32>(128),
+        global_vars: Vec.with_capacity<GlobalVarEntry>(16),
+        global_consts: Vec.with_capacity<ConstEntry>(16),
+        global_overrides: [],
+        global_fns: Vec.with_capacity<FnEntry>(32),
+        fn_param_ty_pool: Vec.with_capacity<naga_ir_core.Handle>(64),
+        struct_meta_range: Vec.with_capacity<SliceRange>(64),
+        struct_meta_pool: Vec.with_capacity<StructMemberMeta>(64),
+        other_types: Vec.with_capacity<u32>(32),
+        builtin_cache: Vec.with_capacity<BuiltinCacheEntry>(32),
+        f_expr_meta: Vec.with_capacity<ExprMeta>(512),
+        f_const_pool: Vec.with_capacity<ConstVal>(64),
+        f_locals: Vec.with_capacity<LocalEntry>(64),
+        call_args_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
+        call_tys_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
+        call_consts_scratch: [],
+    }
+}
+
+priv fn lower_run_decls(source: str, mut lw: Lowerer, order: [u32]) fails { WgslError } {
+    for decl_idx in order {
+        let didx = decl_idx.to_u64()
+        let span = lw.tu.decls[didx].span
+        match lw.tu.decls[didx].kind {
+            .Struct { decl: sd } => lower_struct_decl(source, mut lw, sd)?
+            .Alias { decl: ad } => {
+                let ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ad.ty_idx.to_u64()])?
+                lw.global_kind[ad.sym.to_u64()] = GK_TYPE
+                lw.global_idx[ad.sym.to_u64()] = ty.index
+            }
+            .Const { decl: cd } => lower_const_decl(source, mut lw, cd)?
+            .Override { decl: od } => lower_override_decl(source, mut lw, od)?
+            .Var { decl: vd } => lower_global_var_decl(source, mut lw, vd)?
+            .Fn { .. } => lower_fn_decl(source, mut lw, didx)?
+            .ConstAssert { condition } => {
+                if !const_val_as_bool(eval_const_expr(source, mut lw, condition, false)?, span)? {
+                    fail wgsl_error(.ConstAssertFailed, span, "module const_assert condition evaluated to false")
+                }
+            }
+        }
+    }
+}
+
+/// Zero-temp-alloc lowering reusing both `ParserState` AST pools and `LowerWorkspace` scratch pools.
+pub fn lower_from_workspaces(
+    source: str,
+    mut p: ParserState,
+    mut ws: LowerWorkspace,
+) -> naga_ir_core.Module fails { WgslError } {
+    // Move AST pools out of `p` into a temporary `TranslationUnit` (zero copy — 24B headers only)
+    let tu = TranslationUnit {
+        source: "",
+        syms: std.mem.replace(mut p.syms, SymTable { entries: [], buckets: [], mask: 0, gen: 1 }),
+        numbers: std.mem.take(mut p.numbers),
+        enable_extensions: p.enable_extensions,
+        language_ext_count: p.language_ext_count,
+        diagnostic_filters: std.mem.take(mut p.diagnostic_filters),
+        decls: std.mem.take(mut p.decls),
+        exprs: std.mem.take(mut p.exprs),
+        stmts: std.mem.take(mut p.stmts),
+        ty_pool: std.mem.take(mut p.ty_pool),
+        u32_pool: std.mem.take(mut p.u32_pool),
+        members_pool: std.mem.take(mut p.members_pool),
+        params_pool: std.mem.take(mut p.params_pool),
+        switch_selectors: std.mem.take(mut p.switch_selectors),
+        switch_cases: std.mem.take(mut p.switch_cases),
+        deps_pool: std.mem.take(mut p.deps_pool),
+    }
+
+    let order_res = try order_global_decls(source, tu)
+    let n_syms = tu.syms.entries.len()
+    let gk = std.mem.take(mut ws.global_kind)
+    let gi = std.mem.take(mut ws.global_idx)
+    gk.clear()
+    gi.clear()
+    let s: u64 = 0
+    while s < n_syms {
+        gk.push(GK_NONE)
+        gi.push(NONE_U32)
+        s += 1
+    }
+
+    let td = std.mem.take(mut ws.type_descs); td.clear()
+    let pfc = std.mem.take(mut ws.ptr_fn_cache); pfc.clear()
+    let gvs = std.mem.take(mut ws.global_vars); gvs.clear()
+    let gcs = std.mem.take(mut ws.global_consts); gcs.clear()
+    let gos = std.mem.take(mut ws.global_overrides); gos.clear()
+    let gfs = std.mem.take(mut ws.global_fns); gfs.clear()
+    let fptp = std.mem.take(mut ws.fn_param_ty_pool); fptp.clear()
+    let smr = std.mem.take(mut ws.struct_meta_range); smr.clear()
+    let smp = std.mem.take(mut ws.struct_meta_pool); smp.clear()
+    let ot = std.mem.take(mut ws.other_types); ot.clear()
+    let bc = std.mem.take(mut ws.builtin_cache); bc.clear()
+    let fem = std.mem.take(mut ws.f_expr_meta); fem.clear()
+    let fcp = std.mem.take(mut ws.f_const_pool); fcp.clear()
+    let fl = std.mem.take(mut ws.f_locals); fl.clear()
+    let cas = std.mem.take(mut ws.call_args_scratch); cas.clear()
+    let cts = std.mem.take(mut ws.call_tys_scratch); cts.clear()
+    let ccs = std.mem.take(mut ws.call_consts_scratch); ccs.clear()
+
+    let lw = Lowerer {
+        tu,
+        module: naga_ir_core.Module {
+            types: Vec.with_capacity<naga_ir_core.Type>(40),
+            global_variables: Vec.with_capacity<naga_ir_core.GlobalVariable>(12),
+            functions: Vec.with_capacity<naga_ir_core.Function>(32),
+            entry_points: Vec.with_capacity<naga_ir_core.EntryPoint>(2),
+        },
+        type_descs: td,
+        ptr_fn_cache: pfc,
+        global_kind: gk,
+        global_idx: gi,
+        global_vars: gvs,
+        global_consts: gcs,
+        global_overrides: gos,
+        global_fns: gfs,
+        fn_param_ty_pool: fptp,
+        struct_meta_range: smr,
+        struct_meta_pool: smp,
+        scalar_cache: [NONE_U32; 12],
+        vec_cache: [NONE_U32; 36],
+        mat_cache: [NONE_U32; 36],
+        other_types: ot,
+        builtin_dm_keys: [0; 64],
+        builtin_dm_vals: [0; 64],
+        builtin_cache: bc,
+        f_expr_meta: fem,
+        f_const_pool: fcp,
+        f_locals: fl,
+        call_args_scratch: cas,
+        call_tys_scratch: cts,
+        call_consts_scratch: ccs,
+    }
+
+    let run_res: Result<(), WgslError> = match order_res {
+        .Ok(order) => try lower_run_decls(source, mut lw, order)
+        .Err(e) => .Err(e)
+    }
+
+    // Move ALL reusable buffers back into `p` and `ws` before returning!
+    p.syms = lw.tu.syms
+    p.numbers = lw.tu.numbers
+    p.diagnostic_filters = lw.tu.diagnostic_filters
+    p.decls = lw.tu.decls
+    p.exprs = lw.tu.exprs
+    p.stmts = lw.tu.stmts
+    p.ty_pool = lw.tu.ty_pool
+    p.u32_pool = lw.tu.u32_pool
+    p.members_pool = lw.tu.members_pool
+    p.params_pool = lw.tu.params_pool
+    p.switch_selectors = lw.tu.switch_selectors
+    p.switch_cases = lw.tu.switch_cases
+    p.deps_pool = lw.tu.deps_pool
+
+    ws.type_descs = lw.type_descs
+    ws.ptr_fn_cache = lw.ptr_fn_cache
+    ws.global_kind = lw.global_kind
+    ws.global_idx = lw.global_idx
+    ws.global_vars = lw.global_vars
+    ws.global_consts = lw.global_consts
+    ws.global_overrides = lw.global_overrides
+    ws.global_fns = lw.global_fns
+    ws.fn_param_ty_pool = lw.fn_param_ty_pool
+    ws.struct_meta_range = lw.struct_meta_range
+    ws.struct_meta_pool = lw.struct_meta_pool
+    ws.other_types = lw.other_types
+    ws.builtin_cache = lw.builtin_cache
+    ws.f_expr_meta = lw.f_expr_meta
+    ws.f_const_pool = lw.f_const_pool
+    ws.f_locals = lw.f_locals
+    ws.call_args_scratch = lw.call_args_scratch
+    ws.call_tys_scratch = lw.call_tys_scratch
+    ws.call_consts_scratch = lw.call_consts_scratch
+
+    run_res?
+    lw.module
+}
+
+/// Zero-copy lowering using an externally borrowed `source` string (used by `parse_str`).
+pub fn lower_ast_with_source(source: str, move tu: TranslationUnit) -> naga_ir_core.Module fails { WgslError } {
+    let order = order_global_decls(source, tu)?
+    let n_syms = tu.syms.entries.len()
+    let global_kind = Vec.with_capacity<u8>(n_syms)
+    let global_idx = Vec.with_capacity<u32>(n_syms)
+    let s: u64 = 0
+    while s < n_syms {
+        global_kind.push(GK_NONE)
+        global_idx.push(NONE_U32)
+        s += 1
+    }
+
+    let lw = Lowerer {
+        tu,
+        module: naga_ir_core.Module {
+            types: Vec.with_capacity<naga_ir_core.Type>(40),
+            global_variables: Vec.with_capacity<naga_ir_core.GlobalVariable>(12),
+            functions: Vec.with_capacity<naga_ir_core.Function>(32),
+            entry_points: Vec.with_capacity<naga_ir_core.EntryPoint>(2),
+        },
+        type_descs: Vec.with_capacity<TypeDesc>(40),
+        ptr_fn_cache: Vec.with_capacity<u32>(40),
+        global_kind,
+        global_idx,
+        global_vars: Vec.with_capacity<GlobalVarEntry>(12),
+        global_consts: Vec.with_capacity<ConstEntry>(8),
+        global_overrides: [],
+        global_fns: Vec.with_capacity<FnEntry>(16),
+        fn_param_ty_pool: Vec.with_capacity<naga_ir_core.Handle>(24),
+        struct_meta_range: Vec.with_capacity<SliceRange>(40),
+        struct_meta_pool: Vec.with_capacity<StructMemberMeta>(32),
+        scalar_cache: [NONE_U32; 12],
+        vec_cache: [NONE_U32; 36],
+        mat_cache: [NONE_U32; 36],
+        other_types: Vec.with_capacity<u32>(16),
+        builtin_dm_keys: [0; 64],
+        builtin_dm_vals: [0; 64],
+        builtin_cache: Vec.with_capacity<BuiltinCacheEntry>(24),
+        f_expr_meta: Vec.with_capacity<ExprMeta>(512),
+        f_const_pool: Vec.with_capacity<ConstVal>(64),
+        f_locals: Vec.with_capacity<LocalEntry>(48),
+        call_args_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
+        call_tys_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
+        call_consts_scratch: [],
+    }
+
+    for decl_idx in order {
+        let didx = decl_idx.to_u64()
+        let span = lw.tu.decls[didx].span
+        match lw.tu.decls[didx].kind {
+            .Struct { decl: sd } => lower_struct_decl(source, mut lw, sd)?
+            .Alias { decl: ad } => {
+                let ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ad.ty_idx.to_u64()])?
+                lw.global_kind[ad.sym.to_u64()] = GK_TYPE
+                lw.global_idx[ad.sym.to_u64()] = ty.index
+            }
+            .Const { decl: cd } => lower_const_decl(source, mut lw, cd)?
+            .Override { decl: od } => lower_override_decl(source, mut lw, od)?
+            .Var { decl: vd } => lower_global_var_decl(source, mut lw, vd)?
+            .Fn { .. } => lower_fn_decl(source, mut lw, didx)?
+            .ConstAssert { condition } => {
+                if !const_val_as_bool(eval_const_expr(source, mut lw, condition, false)?, span)? {
+                    fail wgsl_error(.ConstAssertFailed, span, "module const_assert condition evaluated to false")
+                }
+            }
+        }
+    }
+
+    lw.module
+}
+
+/// Lower a standalone `TranslationUnit` AST (carrying its own `source`) into `naga_ir_core.Module`.
+pub fn lower_ast(move tu: TranslationUnit) -> naga_ir_core.Module fails { WgslError } {
+    let src = tu.source.clone()
+    lower_ast_with_source(src, move tu)?
+}

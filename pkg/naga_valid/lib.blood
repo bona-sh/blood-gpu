@@ -1,10 +1,1091 @@
+/// Naga 31.0.1 shader IR validator in Blood.
+///
+/// Ultra-fast zero-allocation reusable `Validator` with 24-byte `CompactType`
+/// descriptors, 64-bit canonical packed type keys, single-pass fused expression
+/// & statement validation, generation-stamped scopes, bitmask varying/global
+/// tracking, and zero-`sret` cold error channels.
 namespace naga_valid
 
 pub fn version() -> u32 {
     31
 }
 
-test "naga_valid_smoke" {
-    let m = naga_ir_core.empty_module()
-    assert version() == 31 && m.types.len() == 0
+/// Maximum size of a type in bytes (`i32::MAX as u32`).
+pub const MAX_TYPE_SIZE: u32 = 2147483647
+
+/// Width in bytes of a boolean scalar in Naga IR.
+pub const BOOL_WIDTH: u8 = 1
+
+/// Footprint in bytes of a pointer type in Naga's layouter.
+pub const POINTER_SPAN: u32 = 4
+
+/// Maximum allowed dimension for any single workgroup_size axis.
+pub const MAX_WORKGROUP_SIZE: u32 = 16384
+
+// ---------------------------------------------------------------------------
+// ValidationFlags bitflags (matches naga::valid::ValidationFlags)
+// ---------------------------------------------------------------------------
+
+pub const VAL_NONE: u8 = 0
+pub const VAL_EXPRESSIONS: u8 = 1
+pub const VAL_BLOCKS: u8 = 2
+pub const VAL_CONTROL_FLOW_UNIFORMITY: u8 = 4
+pub const VAL_STRUCT_LAYOUTS: u8 = 8
+pub const VAL_CONSTANTS: u8 = 16
+pub const VAL_BINDINGS: u8 = 32
+pub const VAL_ALL: u8 = 63
+
+@derive(Copy, Eq, Hash)
+pub struct ValidationFlags {
+    pub bits: u8
+}
+
+pub fn ValidationFlags.empty() -> ValidationFlags {
+    ValidationFlags { bits: VAL_NONE }
+}
+
+pub fn ValidationFlags.all() -> ValidationFlags {
+    ValidationFlags { bits: VAL_ALL }
+}
+
+pub fn ValidationFlags.default() -> ValidationFlags {
+    ValidationFlags { bits: VAL_ALL }
+}
+
+pub fn ValidationFlags.from_bits(bits: u8) -> ValidationFlags {
+    ValidationFlags { bits: bits & VAL_ALL }
+}
+
+@inline
+pub fn ValidationFlags.contains(f: ValidationFlags, flag: u8) -> bool {
+    (f.bits & flag) == flag
+}
+
+@inline
+pub fn ValidationFlags.union(f: ValidationFlags, other: ValidationFlags) -> ValidationFlags {
+    ValidationFlags { bits: f.bits | other.bits }
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities bitflags (matches naga 31.0.1 Capabilities bit positions)
+// ---------------------------------------------------------------------------
+
+pub const CAP_NONE: u64 = 0
+pub const CAP_IMMEDIATES: u64 = 1 << 0
+pub const CAP_PUSH_CONSTANT: u64 = 1 << 0
+pub const CAP_FLOAT64: u64 = 1 << 1
+pub const CAP_PRIMITIVE_INDEX: u64 = 1 << 2
+pub const CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY: u64 = 1 << 3
+pub const CAP_BUFFER_BINDING_ARRAY: u64 = 1 << 4
+pub const CAP_STORAGE_TEXTURE_BINDING_ARRAY: u64 = 1 << 5
+pub const CAP_STORAGE_BUFFER_BINDING_ARRAY: u64 = 1 << 6
+pub const CAP_CLIP_DISTANCES: u64 = 1 << 7
+pub const CAP_CULL_DISTANCE: u64 = 1 << 8
+pub const CAP_STORAGE_TEXTURE_16BIT_NORM_FORMATS: u64 = 1 << 9
+pub const CAP_MULTIVIEW: u64 = 1 << 10
+pub const CAP_EARLY_DEPTH_TEST: u64 = 1 << 11
+pub const CAP_MULTISAMPLED_SHADING: u64 = 1 << 12
+pub const CAP_RAY_QUERY: u64 = 1 << 13
+pub const CAP_DUAL_SOURCE_BLENDING: u64 = 1 << 14
+pub const CAP_CUBE_ARRAY_TEXTURES: u64 = 1 << 15
+pub const CAP_SHADER_INT64: u64 = 1 << 16
+pub const CAP_SUBGROUP: u64 = 1 << 17
+pub const CAP_SUBGROUP_BARRIER: u64 = 1 << 18
+pub const CAP_SUBGROUP_VERTEX_STAGE: u64 = 1 << 19
+pub const CAP_SHADER_INT64_ATOMIC_MIN_MAX: u64 = 1 << 20
+pub const CAP_SHADER_INT64_ATOMIC_ALL_OPS: u64 = 1 << 21
+pub const CAP_SHADER_FLOAT32_ATOMIC: u64 = 1 << 22
+pub const CAP_TEXTURE_ATOMIC: u64 = 1 << 23
+pub const CAP_TEXTURE_INT64_ATOMIC: u64 = 1 << 24
+pub const CAP_RAY_HIT_VERTEX_POSITION: u64 = 1 << 25
+pub const CAP_SHADER_FLOAT16: u64 = 1 << 26
+pub const CAP_TEXTURE_EXTERNAL: u64 = 1 << 27
+pub const CAP_SHADER_BARYCENTRICS: u64 = 1 << 29
+pub const CAP_MESH_SHADER: u64 = 1 << 30
+pub const CAP_MESH_SHADER_POINT_TOPOLOGY: u64 = 1 << 31
+pub const CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING: u64 = 1 << 32
+pub const CAP_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING: u64 = 1 << 33
+pub const CAP_STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING: u64 = 1 << 34
+pub const CAP_STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING: u64 = 1 << 35
+pub const CAP_COOPERATIVE_MATRIX: u64 = 1 << 36
+pub const CAP_PER_VERTEX: u64 = 1 << 37
+pub const CAP_RAY_TRACING_PIPELINE: u64 = 1 << 38
+pub const CAP_DRAW_INDEX: u64 = 1 << 39
+pub const CAP_ACCELERATION_STRUCTURE_BINDING_ARRAY: u64 = 1 << 40
+pub const CAP_MEMORY_DECORATION_COHERENT: u64 = 1 << 41
+pub const CAP_MEMORY_DECORATION_VOLATILE: u64 = 1 << 42
+pub const CAP_SHADER_INT16: u64 = 1 << 43
+pub const CAP_LINEAR_INTERPOLATION: u64 = 1 << 44
+pub const CAP_DEBUG_PRINTF: u64 = 1 << 45
+pub const CAP_RAY_TRACING_INVOCATION_REORDER: u64 = 1 << 46
+pub const CAP_ALL: u64 = 0x0000_7FFF_EFFF_FFFF
+
+@derive(Copy, Eq, Hash)
+pub struct Capabilities {
+    pub bits: u64
+}
+
+pub fn Capabilities.empty() -> Capabilities {
+    Capabilities { bits: CAP_NONE }
+}
+
+pub fn Capabilities.default() -> Capabilities {
+    Capabilities { bits: CAP_MULTISAMPLED_SHADING | CAP_CUBE_ARRAY_TEXTURES }
+}
+
+pub fn Capabilities.all() -> Capabilities {
+    Capabilities { bits: CAP_ALL }
+}
+
+pub fn Capabilities.from_bits(bits: u64) -> Capabilities {
+    Capabilities { bits }
+}
+
+@inline
+pub fn Capabilities.contains(c: Capabilities, mask: u64) -> bool {
+    (c.bits & mask) == mask
+}
+
+@inline
+pub fn Capabilities.intersects(c: Capabilities, mask: u64) -> bool {
+    (c.bits & mask) != 0
+}
+
+@inline
+pub fn Capabilities.union(c: Capabilities, other: Capabilities) -> Capabilities {
+    Capabilities { bits: c.bits | other.bits }
+}
+
+// ---------------------------------------------------------------------------
+// ShaderStages, BarrierFlags, SubgroupOperationSet, TypeFlags, GlobalUse, UniformityRequirements
+// ---------------------------------------------------------------------------
+
+pub const STAGE_NONE: u16 = 0
+pub const STAGE_VERTEX: u16 = 1
+pub const STAGE_FRAGMENT: u16 = 2
+pub const STAGE_COMPUTE: u16 = 4
+pub const STAGE_ALL: u16 = 7
+
+@derive(Copy, Eq, Hash)
+pub struct ShaderStages {
+    pub bits: u16
+}
+
+pub fn ShaderStages.empty() -> ShaderStages {
+    ShaderStages { bits: STAGE_NONE }
+}
+
+pub fn ShaderStages.all() -> ShaderStages {
+    ShaderStages { bits: STAGE_ALL }
+}
+
+@inline
+pub fn ShaderStages.from_stage(stage: naga_ir_core.ShaderStage) -> ShaderStages {
+    match stage {
+        .Vertex => ShaderStages { bits: STAGE_VERTEX }
+        .Fragment => ShaderStages { bits: STAGE_FRAGMENT }
+        .Compute => ShaderStages { bits: STAGE_COMPUTE }
+    }
+}
+
+@inline
+pub fn ShaderStages.contains(s: ShaderStages, mask: u16) -> bool {
+    (s.bits & mask) == mask
+}
+
+@inline
+pub fn ShaderStages.intersect(s: ShaderStages, other: ShaderStages) -> ShaderStages {
+    ShaderStages { bits: s.bits & other.bits }
+}
+
+pub const BARRIER_STORAGE: u32 = 1
+pub const BARRIER_WORK_GROUP: u32 = 2
+pub const BARRIER_SUB_GROUP: u32 = 4
+pub const BARRIER_TEXTURE: u32 = 8
+
+pub const SG_NONE: u8 = 0
+pub const SG_BASIC: u8 = 1
+pub const SG_VOTE: u8 = 2
+pub const SG_ARITHMETIC: u8 = 4
+pub const SG_BALLOT: u8 = 8
+pub const SG_SHUFFLE: u8 = 16
+pub const SG_SHUFFLE_RELATIVE: u8 = 32
+pub const SG_QUAD_FRAGMENT_COMPUTE: u8 = 128
+pub const SG_ALL: u8 = 191
+
+@derive(Copy, Eq, Hash)
+pub struct SubgroupOperationSet {
+    pub bits: u8
+}
+
+pub fn SubgroupOperationSet.empty() -> SubgroupOperationSet {
+    SubgroupOperationSet { bits: SG_NONE }
+}
+
+pub fn SubgroupOperationSet.all() -> SubgroupOperationSet {
+    SubgroupOperationSet { bits: SG_ALL }
+}
+
+@inline
+pub fn SubgroupOperationSet.contains(s: SubgroupOperationSet, mask: u8) -> bool {
+    (s.bits & mask) == mask
+}
+
+pub const TF_NONE: u8 = 0
+pub const TF_DATA: u8 = 1
+pub const TF_SIZED: u8 = 2
+pub const TF_COPY: u8 = 4
+pub const TF_IO_SHAREABLE: u8 = 8
+pub const TF_HOST_SHAREABLE: u8 = 16
+pub const TF_CREATION_RESOLVED: u8 = 32
+pub const TF_ARGUMENT: u8 = 64
+pub const TF_CONSTRUCTIBLE: u8 = 128
+
+@derive(Copy, Eq, Hash)
+pub struct TypeFlags {
+    pub bits: u8
+}
+
+pub fn TypeFlags.empty() -> TypeFlags {
+    TypeFlags { bits: TF_NONE }
+}
+
+pub fn TypeFlags.from_bits(bits: u8) -> TypeFlags {
+    TypeFlags { bits }
+}
+
+@inline
+pub fn TypeFlags.contains(tf: TypeFlags, mask: u8) -> bool {
+    (tf.bits & mask) == mask
+}
+
+pub const GU_NONE: u8 = 0
+pub const GU_READ: u8 = 1
+pub const GU_WRITE: u8 = 2
+pub const GU_QUERY: u8 = 4
+pub const GU_ATOMIC: u8 = 8
+
+@derive(Copy, Eq, Hash)
+pub struct GlobalUse {
+    pub bits: u8
+}
+
+pub fn GlobalUse.empty() -> GlobalUse {
+    GlobalUse { bits: GU_NONE }
+}
+
+pub fn GlobalUse.from_bits(bits: u8) -> GlobalUse {
+    GlobalUse { bits }
+}
+
+@inline
+pub fn GlobalUse.is_empty(gu: GlobalUse) -> bool {
+    gu.bits == 0
+}
+
+@inline
+pub fn GlobalUse.contains(gu: GlobalUse, other: GlobalUse) -> bool {
+    (gu.bits & other.bits) == other.bits
+}
+
+@inline
+pub fn GlobalUse.union(gu: GlobalUse, other: GlobalUse) -> GlobalUse {
+    GlobalUse { bits: gu.bits | other.bits }
+}
+
+pub const UR_NONE: u8 = 0
+pub const UR_WORK_GROUP_BARRIER: u8 = 1
+pub const UR_DERIVATIVE: u8 = 2
+pub const UR_IMPLICIT_LEVEL: u8 = 4
+pub const UR_COOP_OPS: u8 = 8
+
+@derive(Copy, Eq, Hash)
+pub struct UniformityRequirements {
+    pub bits: u8
+}
+
+pub fn UniformityRequirements.empty() -> UniformityRequirements {
+    UniformityRequirements { bits: UR_NONE }
+}
+
+pub fn UniformityRequirements.from_bits(bits: u8) -> UniformityRequirements {
+    UniformityRequirements { bits }
+}
+
+@inline
+pub fn UniformityRequirements.is_empty(ur: UniformityRequirements) -> bool {
+    ur.bits == 0
+}
+
+@inline
+pub fn UniformityRequirements.contains(ur: UniformityRequirements, mask: u8) -> bool {
+    (ur.bits & mask) == mask
+}
+
+@inline
+pub fn UniformityRequirements.union(ur: UniformityRequirements, other: UniformityRequirements) -> UniformityRequirements {
+    UniformityRequirements { bits: ur.bits | other.bits }
+}
+
+// ---------------------------------------------------------------------------
+// Error types (matching naga::valid error hierarchy)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum InvalidHandleError {
+    BadHandle { kind: str, index: u32 }
+    ForwardDependency { subject_kind: str, subject: u32, depends_on_kind: str, depends_on: u32 }
+    BadRange { kind: str, start: u32, end: u32, len: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum LayoutErrorKind {
+    InvalidArrayElementType { handle: naga_ir_core.Handle }
+    InvalidStructMemberType { index: u32, handle: naga_ir_core.Handle }
+    NonPowerOfTwoWidth
+    TooLarge
+}
+
+@derive(Copy, Eq)
+pub struct LayoutError {
+    pub ty: naga_ir_core.Handle
+    pub inner: LayoutErrorKind
+}
+
+@derive(Copy, Eq)
+pub enum Disalignment {
+    ArrayStride { stride: u32, alignment: u32 }
+    StructSpan { span: u32, alignment: u32 }
+    MemberOffset { index: u32, offset: u32, alignment: u32 }
+    MemberOffsetAfterStruct { index: u32, offset: u32, expected: u32 }
+    UnsizedMember { index: u32 }
+    NonHostShareable
+}
+
+@derive(Eq)
+pub enum WidthError {
+    Invalid { kind: naga_ir_core.ScalarKind, width: u8 }
+    MissingCapability { name: str, flag: str }
+    Abstract
+}
+
+@derive(Copy, Eq)
+pub enum ImmediateError {
+    InvalidScalar { scalar: naga_ir_core.Scalar }
+    InvalidArray
+}
+
+@derive(Eq)
+pub enum TypeError {
+    MissingCapability { capability: Capabilities }
+    InvalidAtomicWidth { kind: naga_ir_core.ScalarKind, width: u8 }
+    InvalidPointerBase { base: naga_ir_core.Handle }
+    InvalidPointerToUnsized { base: naga_ir_core.Handle, space: naga_ir_core.AddressSpace }
+    InvalidData { handle: naga_ir_core.Handle }
+    InvalidArrayBaseType { handle: naga_ir_core.Handle }
+    MatrixElementNotFloat
+    UnsupportedImageType { dim: naga_ir_core.ImageDimension, arrayed: bool, class: naga_ir_core.ImageClass }
+    InvalidArrayStride { stride: u32, expected: u32 }
+    InvalidDynamicArray { name: str, handle: naga_ir_core.Handle }
+    MemberOverlap { index: u32, offset: u32 }
+    MemberOutOfBounds { index: u32, offset: u32, size: u32, span: u32 }
+    EmptyStruct
+    WidthError { source: WidthError }
+    InvalidArraySize { handle: naga_ir_core.Handle }
+}
+
+@derive(Copy, Eq)
+pub enum ComposeError {
+    Type { handle: naga_ir_core.Handle }
+    ComponentCount { given: u32, expected: u32 }
+    ComponentType { index: u32 }
+}
+
+@derive(Eq)
+pub enum LiteralError {
+    NaN
+    Infinity
+    Width { source: WidthError }
+}
+
+@derive(Copy, Eq)
+pub enum ResolveError {
+    OutOfBoundsIndex { expr: naga_ir_core.Handle, index: u32 }
+    InvalidAccess { expr: naga_ir_core.Handle, indexed: bool }
+    InvalidSubAccess { ty: naga_ir_core.Handle, indexed: bool }
+    InvalidPointer { expr: naga_ir_core.Handle }
+    FunctionReturnsVoid
+    IncompatibleOperands
+    FunctionArgumentNotFound { index: u32 }
+}
+
+@derive(Eq)
+pub enum ExpressionError {
+    NotInScope
+    InvalidBaseType { expr: naga_ir_core.Handle }
+    InvalidIndexType { expr: naga_ir_core.Handle }
+    NegativeIndex { expr: naga_ir_core.Handle }
+    IndexOutOfBounds { expr: naga_ir_core.Handle, index: u32 }
+    FunctionArgumentDoesntExist { index: u32 }
+    InvalidPointerType { expr: naga_ir_core.Handle }
+    Compose { source: ComposeError }
+    InvalidZeroValue { ty: naga_ir_core.Handle }
+    InvalidUnaryOperandType { op: naga_ir_core.UnaryOperator, expr: naga_ir_core.Handle }
+    InvalidBinaryOperandTypes { op: naga_ir_core.BinaryOperator, lhs: naga_ir_core.Handle, rhs: naga_ir_core.Handle }
+    SelectValuesTypeMismatch
+    SelectConditionNotABool
+    Type { source: ResolveError }
+    InvalidCastArgument
+    Literal { source: LiteralError }
+    ShiftAmountTooLarge { rhs: naga_ir_core.Handle }
+    DivideByZero
+}
+
+@derive(Copy, Eq)
+pub enum LocalVariableError {
+    InvalidType { ty: naga_ir_core.Handle }
+    InitializerType
+    NonConstOrOverrideInitializer
+}
+
+@derive(Eq)
+pub enum CallError {
+    Argument { index: u32, source: ExpressionError }
+    ResultAlreadyInScope { expr: naga_ir_core.Handle }
+    ResultAlreadyPopulated { expr: naga_ir_core.Handle }
+    ArgumentCount { required: u32, seen: u32 }
+    ArgumentType { index: u32, required: naga_ir_core.Handle, seen_expression: naga_ir_core.Handle }
+    ExpressionMismatch { expr: Option<naga_ir_core.Handle> }
+}
+
+@derive(Copy, Eq)
+pub enum UniformityDisruptor {
+    Expression { handle: naga_ir_core.Handle }
+    Return
+    Discard
+    Break
+    Continue
+}
+
+@derive(Eq)
+pub enum FunctionError {
+    Expression { handle: naga_ir_core.Handle, source: ExpressionError }
+    ExpressionAlreadyInScope { handle: naga_ir_core.Handle }
+    LocalVariable { handle: naga_ir_core.Handle, name: str, source: LocalVariableError }
+    InvalidArgumentType { index: u32, name: str }
+    NonConstructibleReturnType
+    InvalidArgumentPointerSpace { index: u32, name: str, space: naga_ir_core.AddressSpace }
+    BreakOutsideOfLoopOrSwitch
+    ContinueOutsideOfLoop
+    InvalidReturnSpot
+    InvalidReturnType { expression: Option<naga_ir_core.Handle>, expected_ty: Option<naga_ir_core.Handle> }
+    InvalidIfType { condition: naga_ir_core.Handle }
+    InvalidStorePointer { pointer: naga_ir_core.Handle }
+    InvalidStoreTexture { actual: naga_ir_core.Handle }
+    InvalidStoreTypes { pointer: naga_ir_core.Handle, value: naga_ir_core.Handle }
+    InvalidCall { function: naga_ir_core.Handle, source: CallError }
+    MissingCapability { capability: Capabilities }
+    NonUniformControlFlow { requirements: UniformityRequirements, expression: Option<naga_ir_core.Handle>, disruptor: UniformityDisruptor }
+    PipelineInputRegularFunction { name: str }
+    PipelineOutputRegularFunction
+    EmitResult { handle: naga_ir_core.Handle }
+    UnvisitedExpression { handle: naga_ir_core.Handle }
+    CallCycle { callee: naga_ir_core.Handle }
+}
+
+@derive(Copy, Eq)
+pub enum GlobalVariableError {
+    InvalidUsage { space: naga_ir_core.AddressSpace }
+    InvalidType { space: naga_ir_core.AddressSpace }
+    MissingTypeFlags { required: TypeFlags, seen: TypeFlags }
+    UnsupportedCapability { capability: Capabilities }
+    InvalidBinding
+    Alignment { space: naga_ir_core.AddressSpace, ty: naga_ir_core.Handle, disalignment: Disalignment }
+    InitializerExprType
+    InitializerType
+    InitializerNotAllowed { space: naga_ir_core.AddressSpace }
+    StorageAddressSpaceWriteOnlyNotSupported
+    InvalidImmediateType { source: ImmediateError }
+}
+
+@derive(Copy, Eq)
+pub enum VaryingError {
+    InvalidType { ty: naga_ir_core.Handle }
+    NotIOShareableType { ty: naga_ir_core.Handle }
+    InvalidBuiltInStage { builtin: naga_ir_core.BuiltIn }
+    InvalidBuiltInType { builtin: naga_ir_core.BuiltIn, ty: naga_ir_core.Handle }
+    MissingBinding
+    MemberMissingBinding { index: u32 }
+    BindingCollision { location: u32 }
+    DuplicateBuiltIn { builtin: naga_ir_core.BuiltIn }
+    UnsupportedCapability { capability: Capabilities }
+    InvalidAttributeInStage { stage: naga_ir_core.ShaderStage }
+    InvalidMultiDimensionalSubgroupBuiltIn
+}
+
+@derive(Eq)
+pub enum EntryPointError {
+    Conflict
+    MissingVertexOutputPosition
+    UnexpectedWorkgroupSize
+    OutOfRangeWorkgroupSize
+    ForbiddenStageOperations
+    InvalidGlobalUsage { handle: naga_ir_core.Handle, usage: GlobalUse }
+    MoreThanOneImmediateUsed
+    BindingCollision { handle: naga_ir_core.Handle }
+    Argument { index: u32, source: VaryingError }
+    Result { source: VaryingError }
+    Function { source: FunctionError }
+    UnsupportedCapability { capability: Capabilities }
+    UnexpectedComputeShaderEntryResult
+}
+
+@derive(Copy, Eq)
+pub enum PipelineInterfaceError {
+    InvalidEntryPointIndex { index: u32 }
+    WrongStage { expected: naga_ir_core.ShaderStage, actual: naga_ir_core.ShaderStage }
+    MissingVertexOutputLocation { location: u32 }
+    LocationTypeMismatch { location: u32, vertex_ty: naga_ir_core.Handle, fragment_ty: naga_ir_core.Handle }
+}
+
+@derive(Eq)
+pub enum ValidationError {
+    InvalidHandle { source: InvalidHandleError }
+    Layouter { source: LayoutError }
+    Type { handle: naga_ir_core.Handle, name: str, source: TypeError }
+    GlobalVariable { handle: naga_ir_core.Handle, name: str, source: GlobalVariableError }
+    Function { handle: naga_ir_core.Handle, name: str, source: FunctionError }
+    EntryPoint { stage: naga_ir_core.ShaderStage, name: str, source: EntryPointError }
+}
+
+// ---------------------------------------------------------------------------
+// Flat zero-alloc ModuleInfo (inline u64 bitmasks for <=64 globals!)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct FunctionSummary {
+    pub flags: ValidationFlags
+    pub available_stages: ShaderStages
+    pub uniformity: Uniformity
+    pub may_kill: bool
+    pub read_mask: u64
+    pub write_mask: u64
+    pub query_mask: u64
+    pub atomic_mask: u64
+    pub overflow_globals_offset: u32
+    pub overflow_globals_len: u32
+    pub exprs_offset: u32
+    pub exprs_len: u32
+}
+
+pub fn FunctionSummary.empty() -> FunctionSummary {
+    FunctionSummary {
+        flags: ValidationFlags.empty(),
+        available_stages: ShaderStages.all(),
+        uniformity: Uniformity.new(),
+        may_kill: false,
+        read_mask: 0,
+        write_mask: 0,
+        query_mask: 0,
+        atomic_mask: 0,
+        overflow_globals_offset: 0,
+        overflow_globals_len: 0,
+        exprs_offset: 0,
+        exprs_len: 0,
+    }
+}
+
+pub struct ModuleInfo {
+    pub type_flags: Vec<TypeFlags>
+    pub functions: Vec<FunctionSummary>
+    pub entry_points: Vec<FunctionSummary>
+    pub global_uses_overflow: Vec<GlobalUse>
+    pub expr_infos_pool: Vec<ExpressionInfo>
+}
+
+pub fn ModuleInfo.new() -> ModuleInfo {
+    ModuleInfo {
+        type_flags: [],
+        functions: [],
+        entry_points: [],
+        global_uses_overflow: [],
+        expr_infos_pool: [],
+    }
+}
+
+pub fn ModuleInfo.clear(mut mi: ModuleInfo) {
+    mi.type_flags.clear()
+    mi.functions.clear()
+    mi.entry_points.clear()
+    mi.global_uses_overflow.clear()
+}
+
+@inline
+pub fn ModuleInfo.type_flags_of(mi: ModuleInfo, handle: naga_ir_core.Handle) -> TypeFlags {
+    mi.type_flags[handle.index.to_u64()]
+}
+
+@inline
+pub fn ModuleInfo.get_function(mi: ModuleInfo, handle: naga_ir_core.Handle) -> FunctionSummary {
+    mi.functions[handle.index.to_u64()]
+}
+
+@inline
+pub fn ModuleInfo.get_entry_point(mi: ModuleInfo, index: u64) -> FunctionSummary {
+    mi.entry_points[index]
+}
+
+@inline
+priv fn summary_global_use(mi: ModuleInfo, s: FunctionSummary, g_idx: u32) -> GlobalUse {
+    if g_idx < 64 {
+        let bit: u64 = 1u64 << g_idx
+        let bits: u8 = 0
+        if (s.read_mask & bit) != 0 { bits |= GU_READ }
+        if (s.write_mask & bit) != 0 { bits |= GU_WRITE }
+        if (s.query_mask & bit) != 0 { bits |= GU_QUERY }
+        if (s.atomic_mask & bit) != 0 { bits |= GU_ATOMIC }
+        GlobalUse { bits }
+    } else {
+        mi.global_uses_overflow[(s.overflow_globals_offset + (g_idx - 64)).to_u64()]
+    }
+}
+
+@inline
+pub fn ModuleInfo.function_global_use(mi: ModuleInfo, fn_handle: naga_ir_core.Handle, global_handle: naga_ir_core.Handle) -> GlobalUse {
+    summary_global_use(mi, mi.functions[fn_handle.index.to_u64()], global_handle.index)
+}
+
+@inline
+pub fn ModuleInfo.entry_point_global_use(mi: ModuleInfo, ep_index: u64, global_handle: naga_ir_core.Handle) -> GlobalUse {
+    summary_global_use(mi, mi.entry_points[ep_index], global_handle.index)
+}
+
+@inline
+pub fn ModuleInfo.function_expr_info(mi: ModuleInfo, fn_handle: naga_ir_core.Handle, expr_handle: naga_ir_core.Handle) -> ExpressionInfo {
+    let s = mi.functions[fn_handle.index.to_u64()]
+    mi.expr_infos_pool[(s.exprs_offset + expr_handle.index).to_u64()]
+}
+
+@inline
+pub fn ModuleInfo.entry_point_expr_info(mi: ModuleInfo, ep_index: u64, expr_handle: naga_ir_core.Handle) -> ExpressionInfo {
+    let s = mi.entry_points[ep_index]
+    mi.expr_infos_pool[(s.exprs_offset + expr_handle.index).to_u64()]
+}
+
+pub fn ModuleInfo.entry_point_dominates_global_use(mi: ModuleInfo, ep_a: u64, ep_b: u64) -> bool {
+    let sa = mi.entry_points[ep_a]
+    let sb = mi.entry_points[ep_b]
+    if (sa.read_mask & sb.read_mask) != sb.read_mask { return false }
+    if (sa.write_mask & sb.write_mask) != sb.write_mask { return false }
+    if (sa.query_mask & sb.query_mask) != sb.query_mask { return false }
+    if (sa.atomic_mask & sb.atomic_mask) != sb.atomic_mask { return false }
+    if sa.overflow_globals_len != sb.overflow_globals_len { return false }
+    for i in 0u32..sa.overflow_globals_len {
+        let ga = mi.global_uses_overflow[(sa.overflow_globals_offset + i).to_u64()]
+        let gb = mi.global_uses_overflow[(sb.overflow_globals_offset + i).to_u64()]
+        if !ga.contains(gb) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc Validator with 24-byte CompactType table & cold error channel
+// ---------------------------------------------------------------------------
+
+pub struct Validator {
+    pub flags: ValidationFlags
+    pub capabilities: Capabilities
+    pub subgroup_stages: ShaderStages
+    pub subgroup_operations: SubgroupOperationSet
+    // Single compact 24-byte/type array (ONE reserve, ONE push, ONE cache-line lookup!)
+    priv types: Vec<CompactType>
+    // Cold disalignment pool: only written when a type actually has a layout disalignment!
+    priv disalignments: Vec<DisalignmentRecord>
+    // Cold call-graph scratch (only touched on forward/cyclic function calls!)
+    priv call_head: Vec<u32>
+    priv call_to: Vec<u32>
+    priv call_next: Vec<u32>
+    priv call_color: Vec<u8>
+    priv topo_order: Vec<u32>
+    // Generation-stamped function scope scratch
+    priv scope_gen: u32
+    priv valid_gen: Vec<u32>
+    priv valid_list: Vec<u32>
+    priv needs_visit_gen: Vec<u32>
+    priv needs_visit_list: Vec<u32>
+    priv const_gen: Vec<u32>
+    // Entry point bitmask overflow & binding scratch
+    priv loc_overflow: Vec<u32>
+    priv ep_bindings: Vec<u64>
+    // Reusable scratch buffers for zero-alloc validate_check (avoids 240B ModuleInfo swap!)
+    priv scratch_fns: Vec<FunctionSummary>
+    priv scratch_exprs: Vec<ExpressionInfo>
+    priv scratch_ov: Vec<GlobalUse>
+    // Cold error channel (written only on Err path!)
+    priv last_error: Option<ValidationError>
+    priv dirty_flags: u8
+}
+
+priv const DIRTY_DISALIGN: u8 = 1
+priv const DIRTY_CALLGRAPH: u8 = 2
+priv const DIRTY_ERROR: u8 = 4
+
+pub fn Validator.new(flags: ValidationFlags, capabilities: Capabilities) -> Validator {
+    let subgroup_operations = if capabilities.contains(CAP_SUBGROUP) {
+        SubgroupOperationSet.all()
+    } else {
+        SubgroupOperationSet.empty()
+    }
+    let sg_stage_bits: u16 = 0
+    if capabilities.contains(CAP_SUBGROUP_VERTEX_STAGE) {
+        sg_stage_bits |= STAGE_VERTEX
+    }
+    if capabilities.contains(CAP_SUBGROUP) {
+        sg_stage_bits |= STAGE_FRAGMENT | STAGE_COMPUTE
+    }
+    Validator {
+        flags,
+        capabilities,
+        subgroup_stages: ShaderStages { bits: sg_stage_bits },
+        subgroup_operations,
+        types: [],
+        disalignments: [],
+        call_head: [],
+        call_to: [],
+        call_next: [],
+        call_color: [],
+        topo_order: [],
+        scope_gen: 1,
+        valid_gen: [],
+        valid_list: [],
+        needs_visit_gen: [],
+        needs_visit_list: [],
+        const_gen: [],
+        loc_overflow: [],
+        ep_bindings: [],
+        scratch_fns: [],
+        scratch_exprs: [],
+        scratch_ov: [],
+        last_error: .None,
+        dirty_flags: 0,
+    }
+}
+
+pub fn Validator.default() -> Validator {
+    Validator.new(ValidationFlags.default(), Capabilities.default())
+}
+
+@cold
+priv fn validator_reset_slow(mut v: Validator) {
+    let df = v.dirty_flags
+    if (df & DIRTY_DISALIGN) != 0 { v.disalignments.clear() }
+    if (df & DIRTY_CALLGRAPH) != 0 {
+        v.call_head.clear()
+        v.call_to.clear()
+        v.call_next.clear()
+        v.call_color.clear()
+        v.topo_order.clear()
+    }
+    if (df & DIRTY_ERROR) != 0 {
+        v.last_error = .None
+    }
+    v.dirty_flags = 0
+}
+
+@inline
+pub fn Validator.reset(mut v: Validator) {
+    if v.dirty_flags != 0 {
+        validator_reset_slow(mut v)
+    }
+}
+
+@cold
+priv fn validator_fail(mut v: Validator, move err: ValidationError) -> bool {
+    v.last_error = .Some(move err)
+    v.dirty_flags |= DIRTY_ERROR
+    false
+}
+
+@cold
+priv fn validator_take_error(mut v: Validator) -> ValidationError {
+    v.dirty_flags &= ~DIRTY_ERROR
+    match std.mem.replace(mut v.last_error, .None) {
+        .Some(e) => e
+        .None => .InvalidHandle { source: .BadHandle { kind: "Internal", index: 0 } }
+    }
+}
+
+/// Validates `module` and returns a freshly allocated `ModuleInfo`.
+pub fn Validator.validate(mut v: Validator, module: naga_ir_core.Module) -> Result<ModuleInfo, ValidationError> {
+    let out = ModuleInfo.new()
+    if validate_into_impl(mut v, module, mut out, true) {
+        .Ok(out)
+    } else {
+        .Err(validator_take_error(mut v))
+    }
+}
+
+/// Validates `module` reusing `v`'s internal scratch buffers (0 heap allocations, 0 buffer copies).
+pub fn Validator.validate_check(mut v: Validator, module: naga_ir_core.Module) -> Result<(), ValidationError> {
+    let fns = std.mem.take(mut v.scratch_fns)
+    let exprs = std.mem.take(mut v.scratch_exprs)
+    let ov = std.mem.take(mut v.scratch_ov)
+    let out = ModuleInfo {
+        type_flags: [],
+        functions: move fns,
+        entry_points: [],
+        global_uses_overflow: move ov,
+        expr_infos_pool: move exprs,
+    }
+    let ok = validate_into_impl(mut v, module, mut out, false)
+    v.scratch_fns = move out.functions
+    v.scratch_exprs = move out.expr_infos_pool
+    v.scratch_ov = move out.global_uses_overflow
+    if ok {
+        .Ok(())
+    } else {
+        .Err(validator_take_error(mut v))
+    }
+}
+
+/// Validates `module` writing results into caller-owned `out` (0 heap allocations in steady state).
+pub fn Validator.validate_into(mut v: Validator, module: naga_ir_core.Module, mut out: ModuleInfo) -> Result<(), ValidationError> {
+    if validate_into_impl(mut v, module, mut out, true) {
+        .Ok(())
+    } else {
+        .Err(validator_take_error(mut v))
+    }
+}
+
+@cold
+priv fn grow_expr_pool(mut pool: Vec<ExpressionInfo>, need: u64) {
+    let cur = pool.len()
+    if need > cur {
+        pool.reserve(need - cur)
+        let zero = ExpressionInfo { ty: 0, non_uniform_plus1: 0, ag_and_req: 0 }
+        for _ in cur..need {
+            pool.push(zero)
+        }
+    }
+}
+
+@cold
+priv fn grow_fn_summaries(mut fns: Vec<FunctionSummary>, need: u64) {
+    let cur = fns.len()
+    if need > cur {
+        fns.reserve(need - cur)
+        let zero = FunctionSummary.empty()
+        for _ in cur..need {
+            fns.push(zero)
+        }
+    }
+}
+
+@cold
+priv fn validate_functions_slow_topo(
+    mut v: Validator,
+    mut out: ModuleInfo,
+    mut expr_pool: Vec<ExpressionInfo>,
+    mut expr_cursor: u32,
+    types: [CompactType],
+    module: naga_ir_core.Module,
+    keep_expr_history: bool,
+) -> bool {
+    let type_len = types.len()
+    let global_len = module.global_variables.len()
+    let fn_len = module.functions.len()
+    for i in 0u64..fn_len {
+        if !validate_function_handles_full(mut v, module.functions[i], type_len, global_len, fn_len) {
+            return false
+        }
+    }
+    if !build_call_graph_order(mut v, module) {
+        return false
+    }
+    out.functions.clear()
+    out.global_uses_overflow.clear()
+    expr_cursor = 0
+    grow_fn_summaries(mut out.functions, fn_len)
+    for k in 0u64..v.topo_order.len() {
+        let fn_idx = v.topo_order[k]
+        let idx = fn_idx.to_u64()
+        let summary = FunctionSummary.empty()
+        let saw_forward = false
+        if !validate_function_dispatch(mut v, mut out, mut expr_pool, mut expr_cursor, types, module.functions[idx], module, false, fn_idx, keep_expr_history, false, mut saw_forward, mut summary) {
+            return false
+        }
+        out.functions[idx] = summary
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn validate_into_impl(
+    mut v: Validator,
+    module: naga_ir_core.Module,
+    mut out: ModuleInfo,
+    keep_expr_history: bool,
+) -> bool {
+    v.reset()
+    if !out.global_uses_overflow.is_empty() { out.global_uses_overflow.clear() }
+
+    let types_vec = std.mem.take(mut v.types)
+    let expr_pool = std.mem.take(mut out.expr_infos_pool)
+    let expr_cursor: u32 = 0
+    let ok = true
+
+    // Phase 1: Fused handle check + layouter + type validation via `slice_mut`!
+    let num_types = module.types.len()
+    if !validate_and_layout_types(mut v, mut types_vec, mut out.type_flags, module, keep_expr_history) {
+        ok = false
+    }
+
+    if ok {
+        let types: [CompactType] = types_vec.items.slice(0, num_types)
+
+        // Phase 2: Global variable validation!
+        let globals: [naga_ir_core.GlobalVariable] = module.global_variables
+        let num_globals = globals.len()
+        for i in 0u64..num_globals {
+            if !validate_global_var(mut v, types, i.to_u32(), globals[i]) {
+                ok = false
+                break
+            }
+        }
+
+        // Phase 3: Single-pass optimistic validation of functions (direct `slice_mut`, 0 push, 0 extra copies!).
+        let fast_module = num_globals <= 63 && v.flags.bits == VAL_ALL
+        if ok {
+            let fns: [naga_ir_core.Function] = module.functions
+            let num_fns = fns.len()
+            if num_fns == 0 {
+                if !out.functions.is_empty() { out.functions.clear() }
+            } else if fast_module {
+                if out.functions.len() < num_fns {
+                    grow_fn_summaries(mut out.functions, num_fns)
+                } else if out.functions.len() > num_fns {
+                    out.functions.truncate(num_fns)
+                }
+                let fn_slice: [FunctionSummary] = out.functions.items.slice_mut(0, num_fns)
+                let need_topo = false
+                let dummy_sum = FunctionSummary.empty()
+                // Pre-compute total expression count once so we take `slice_mut` ONCE outside the loop!
+                let total_e: u64 = 0
+                if keep_expr_history {
+                    for k in 0u64..num_fns { total_e += fns[k].expressions.len() }
+                } else {
+                    for k in 0u64..num_fns {
+                        let el = fns[k].expressions.len()
+                        if el > total_e { total_e = el }
+                    }
+                }
+                if expr_pool.len() < total_e {
+                    grow_expr_pool(mut expr_pool, total_e)
+                }
+                for k in 0u64..num_fns {
+                    let fun = fns[k]
+                    let e_len = fun.expressions.len()
+                    let expr_base: u32 = if keep_expr_history { expr_cursor } else { 0 }
+                    let need = expr_base.to_u64() + e_len
+                    let expr_slice: [ExpressionInfo] = expr_pool.items.slice_mut(expr_base.to_u64(), need)
+                    if e_len <= 64 {
+                        let meta: u64 = k | ((expr_base & 0x3FFF_FFFF).to_u64() << 32) | (1u64 << 62)
+                        let rc = validate_function_fast64(
+                            mut v,
+                            mut expr_slice,
+                            types,
+                            mut fn_slice,
+                            fun,
+                            module,
+                            meta,
+                            mut dummy_sum,
+                        )
+                        if rc == 2 {
+                            need_topo = true
+                            break
+                        }
+                        if rc == 0 {
+                            ok = false
+                            break
+                        }
+                        if keep_expr_history { expr_cursor = need.to_u32() }
+                    } else {
+                        let summary = FunctionSummary.empty()
+                        let saw_forward = false
+                        if !validate_function_general(mut v, mut out.global_uses_overflow, mut expr_slice, types, fn_slice, fun, module, false, k.to_u32(), expr_base, true, mut saw_forward, mut summary) {
+                            if saw_forward {
+                                need_topo = true
+                                break
+                            }
+                            ok = false
+                            break
+                        }
+                        fn_slice[k] = summary
+                        if keep_expr_history { expr_cursor = need.to_u32() }
+                    }
+                }
+                if need_topo {
+                    if !validate_functions_slow_topo(mut v, mut out, mut expr_pool, mut expr_cursor, types, module, keep_expr_history) {
+                        ok = false
+                    }
+                }
+            } else {
+                out.functions.clear()
+                out.functions.reserve(num_fns)
+                for k in 0u64..num_fns {
+                    let fn_idx = k.to_u32()
+                    let summary = FunctionSummary.empty()
+                    let saw_forward = false
+                    if !validate_function_dispatch(mut v, mut out, mut expr_pool, mut expr_cursor, types, fns[k], module, false, fn_idx, keep_expr_history, true, mut saw_forward, mut summary) {
+                        if saw_forward {
+                            if !validate_functions_slow_topo(mut v, mut out, mut expr_pool, mut expr_cursor, types, module, keep_expr_history) {
+                                ok = false
+                            }
+                            break
+                        }
+                        ok = false
+                        break
+                    }
+                    out.functions.push(summary)
+                }
+            }
+        }
+
+        // Phase 4: Validate entry points in a single fused pass (zero push/copy via `slice_mut`!).
+        if ok {
+            let eps: [naga_ir_core.EntryPoint] = module.entry_points
+            let num_eps = eps.len()
+            if keep_expr_history {
+                if out.entry_points.len() < num_eps {
+                    grow_fn_summaries(mut out.entry_points, num_eps)
+                } else if out.entry_points.len() > num_eps {
+                    out.entry_points.truncate(num_eps)
+                }
+            }
+            let summary = FunctionSummary.empty()
+            for i in 0u64..num_eps {
+                let ep = eps[i]
+                for prev in 0u64..i {
+                    let pep = eps[prev]
+                    if pep.stage == ep.stage && pep.name == ep.name {
+                        ok = fail_ep(mut v, ep, .Conflict)
+                        break
+                    }
+                }
+                if !ok { break }
+                if !validate_entry_point(mut v, mut out, mut expr_pool, mut expr_cursor, types, ep, module, keep_expr_history, fast_module, mut summary) {
+                    ok = false
+                    break
+                }
+                if keep_expr_history {
+                    out.entry_points[i] = summary
+                }
+            }
+        }
+    }
+
+    // Restore high-water buffers (0 allocs, 0 copies!).
+    v.types = move types_vec
+    out.expr_infos_pool = move expr_pool
+    ok
 }

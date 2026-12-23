@@ -1,0 +1,241 @@
+/// Comprehensive unit tests for Blood wgpu_api (all 118 TextureFormats, 46 VertexFormats,
+/// full wgpu 31.0.1 API + QuerySet + RenderBundle + ErrorScope, 115+ webgpu.h C ABI, NDJSON).
+namespace wgpu_api
+
+test "all_49_core_and_118_full_texture_formats_and_46_vertex_formats" {
+    let fmts = all_texture_formats()
+    assert fmts.len() == 49
+    for fmt in fmts {
+        let name = format_name(fmt)
+        assert format_from_name(name) == .Some(fmt)
+        let info = format_info(fmt)
+        assert info.block_width == 1 && info.block_height == 1
+        assert info.components >= 1 && info.components <= 4
+    }
+    let full = build_full_format_table()
+    assert full.len() == 118
+    for i in 0..118 {
+        let m = full[i]
+        assert packed_block_width(m) >= 1 && packed_block_width(m) <= 12
+        assert packed_block_height(m) >= 1 && packed_block_height(m) <= 12
+        assert packed_components(m) >= 1 && packed_components(m) <= 4
+        assert !full_format_name(i.to_u32()).is_empty()
+    }
+    assert packed_is_bcn(full[52]) && packed_is_compressed(full[52]) && packed_block_copy_size(full[52]) == 8
+    assert packed_is_srgb(full[53]) && packed_is_bcn(full[53])
+    assert packed_is_astc(full[76]) && packed_block_width(full[76]) == 4 && packed_block_height(full[76]) == 4
+    assert packed_is_astc(full[115]) && packed_block_width(full[115]) == 12 && packed_block_height(full[115]) == 12
+    assert packed_is_multi_planar(full[50]) && !packed_has_color(full[50])
+
+    for i in 0..VERTEX_FORMAT_COUNT.to_u64() {
+        let sz = vertex_format_size(i.to_u32())
+        assert sz >= 1 && sz <= 32
+        assert !vertex_format_name(i.to_u32()).is_empty()
+    }
+    assert vertex_format_size(30) == 16 && vertex_format_size(42) == 32 && vertex_format_size(45) == 4
+    assert format_block_copy_size_aspect(.Depth24PlusStencil8, .StencilOnly) == .Some(1)
+    assert format_block_copy_size_aspect(.Depth32FloatStencil8, .DepthOnly) == .Some(4)
+}
+
+test "instance_adapter_device_queue_error_scopes_lifecycle" {
+    let inst = Instance.default()
+    let adapters = inst.enumerate_adapters(BACKEND_BIT_ALL)
+    assert adapters.len() >= 2
+    let adapter = inst.request_adapter(RequestAdapterOptions {
+        power_preference: .HighPerformance,
+    })?
+    assert adapter.get_info().backend == .Metal
+    let pair = adapter.request_device(DeviceDescriptor { label: .Some("primary-device") })?
+    let dev = pair.0
+    let queue = pair.1
+    assert dev.limits().max_bind_groups == 4
+    assert dev.poll(true)? == .QueueEmpty
+    assert queue.on_submitted_work_done() == 0
+
+    dev.push_error_scope(.Validation)
+    dev.record_error(ERR_VALIDATION)
+    assert dev.pop_error_scope() == ERR_VALIDATION
+
+    dev.destroy()
+    assert dev.destroyed
+}
+
+test "buffer_write_copy_map_readback_roundtrip" {
+    let inst = Instance.default()
+    let adapter = inst.request_adapter(RequestAdapterOptions {})?
+    let pair = adapter.request_device(DeviceDescriptor {})?
+    let dev = pair.0
+    let queue = pair.1
+
+    let src = dev.create_buffer(BufferDescriptor {
+        label: .Some("src"),
+        size: 16,
+        usage: wgpu_types_core.BufferUsages {
+            bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC | wgpu_types_core.BUFFER_USAGE_COPY_DST,
+        },
+    })?
+    let dst = dev.create_buffer(BufferDescriptor {
+        label: .Some("dst"),
+        size: 16,
+        usage: wgpu_types_core.BufferUsages {
+            bits: wgpu_types_core.BUFFER_USAGE_COPY_DST | wgpu_types_core.BUFFER_USAGE_MAP_READ,
+        },
+    })?
+
+    let payload: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    queue.write_buffer(mut src, 0, payload)?
+    dst.copy_from(src, 0, 0, 16)?
+
+    let enc = dev.create_command_encoder(CommandEncoderDescriptor {})?
+    enc.copy_buffer_to_buffer(src, 0, dst, 0, 16)?
+    let cb = enc.finish()?
+    assert queue.submit([cb]) == 1
+
+    dst.map_async(MAP_MODE_READ)?
+    let mapped = dst.get_mapped_range(0, 16)?
+    assert mapped.len() == 16 && mapped[0] == 1 && mapped[15] == 16
+    dst.unmap()?
+    assert dst.map_state() == .Unmapped
+}
+
+test "buffer_and_sampler_validation_negative_cases" {
+    let lim = wgpu_types_core.default_limits()
+    let r1 = try {
+        validate_buffer_descriptor(BufferDescriptor {
+            size: 64, usage: wgpu_types_core.BufferUsages { bits: 0 },
+        }, lim)?
+        true
+    } catch { WgpuError { .. } => false }
+    assert !r1
+
+    let r2 = try {
+        validate_buffer_descriptor(BufferDescriptor {
+            size: 64,
+            usage: wgpu_types_core.BufferUsages {
+                bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_MAP_WRITE,
+            },
+        }, lim)?
+        true
+    } catch { WgpuError { .. } => false }
+    assert !r2
+
+    let r3 = try {
+        validate_buffer_descriptor(BufferDescriptor {
+            size: 6,
+            usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC },
+            mapped_at_creation: true,
+        }, lim)?
+        true
+    } catch { WgpuError { .. } => false }
+    assert !r3
+
+    // Anisotropic sampler with Nearest filter must fail
+    let r4 = try {
+        validate_sampler_descriptor(SamplerDescriptor {
+            mag_filter: .Nearest,
+            min_filter: .Nearest,
+            mipmap_filter: .Nearest,
+            anisotropy_clamp: 4,
+        })?
+        true
+    } catch { WgpuError { .. } => false }
+    assert !r4
+}
+
+test "texture_query_bundle_render_and_compute_passes" {
+    let inst = Instance.default()
+    let adapter = inst.request_adapter(RequestAdapterOptions {})?
+    let pair = adapter.request_device(DeviceDescriptor {})?
+    let dev = pair.0
+    let queue = pair.1
+
+    let tex = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+        mip_level_count: 9,
+        sample_count: 1,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages {
+            bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING | wgpu_types_core.TEXTURE_USAGE_COPY_DST,
+        },
+    })?
+    let view = tex.create_view(TextureViewDescriptor { base_mip_level: 0, mip_level_count: .Some(1) })?
+    let qs = dev.create_query_set(QuerySetDescriptor { ty: .Timestamp, count: 4 })?
+    let shader = dev.create_shader_module(ShaderModuleDescriptor {
+        source: .Wgsl { source: "@compute @workgroup_size(64)\nfn main() {}\n" },
+    })?
+    let rp_pipe = dev.create_render_pipeline(RenderPipelineDescriptor {
+        vertex: VertexState { module_id: shader.id },
+        fragment: .Some(FragmentState {
+            module_id: shader.id,
+            targets: [ColorTargetState { format: .Rgba8Unorm }],
+        }),
+    })?
+    let cp_pipe = dev.create_compute_pipeline(ComputePipelineDescriptor { module_id: shader.id })?
+
+    let rbe = dev.create_render_bundle_encoder(RenderBundleEncoderDescriptor {
+        color_formats: [.Rgba8Unorm],
+    })?
+    rbe.set_pipeline(rp_pipe.id)?
+    rbe.draw(3, 1, 0, 0)?
+    let rb = rbe.finish()?
+
+    let enc = dev.create_command_encoder(CommandEncoderDescriptor {})?
+    enc.write_timestamp(qs, 0)?
+    let cp = enc.begin_compute_pass(ComputePassDescriptor {})?
+    cp.set_pipeline(cp_pipe.id)?
+    cp.dispatch_workgroups(8, 1, 1)?
+    cp.end(mut enc)?
+
+    let rp = enc.begin_render_pass(RenderPassDescriptor {
+        color_attachments: [RenderPassColorAttachment { view_id: view.id }],
+    })?
+    rp.set_pipeline(rp_pipe.id)?
+    rp.draw_batch(10, 3, 1)?
+    rp.execute_bundles([rb])?
+    rp.end(mut enc)?
+
+    let cb = enc.finish()?
+    assert cb.draw_count == 11 && cb.dispatch_count == 1
+    assert queue.submit([cb]) == 1
+}
+
+test "webgpu_cabi_extended_roundtrip" {
+    let inst = wgpu_create_instance(BACKEND_BIT_ALL, 0)
+    assert inst != 0 && wgpu_version() == 31
+    assert FULL_TEXTURE_FORMAT_COUNT == 118 && VERTEX_FORMAT_COUNT == 46
+    let adapter = wgpu_instance_request_adapter(inst, 2, 0)
+    assert adapter != 0
+    let dev = wgpu_adapter_request_device(adapter, 0)
+    assert dev != 0
+    let queue = wgpu_device_get_queue(dev)
+    assert queue != 0
+
+    assert wgpu_device_push_error_scope(dev, 0) == ERR_OK
+    assert wgpu_device_create_buffer(dev, WgpuBufferDescriptorC { size: 16, usage: 0, mapped_at_creation: 0 }) == 0
+    assert wgpu_device_pop_error_scope(dev) == ERR_VALIDATION
+
+    let qs = wgpu_device_create_query_set(dev, 1, 4)
+    assert qs != 0 && wgpu_query_set_get_count(qs) == 4
+    assert wgpu_query_set_release(qs) == 1
+    assert wgpu_queue_release(queue) == 1
+    assert wgpu_device_release(dev) == 1
+    assert wgpu_adapter_release(adapter) == 1
+    assert wgpu_instance_release(inst) == 1
+}
+
+test "ndjson_differential_protocol_extended" {
+    provide { std.sys.Clock.Fixed } {
+        let input = "{\"op\":\"dump_limits\"}\n{\"op\":\"dump_all_118_formats\"}\n{\"op\":\"dump_vertex_formats\"}\n{\"op\":\"validate_sampler\",\"lod_min_clamp\":0.0,\"lod_max_clamp\":32.0,\"anisotropy_clamp\":4,\"linear\":true}\n{\"op\":\"validate_sampler\",\"lod_min_clamp\":0.0,\"lod_max_clamp\":32.0,\"anisotropy_clamp\":4,\"linear\":false}\n{\"op\":\"validate_clear_buffer\",\"buf_size\":64,\"buf_usage\":8,\"offset\":0,\"clear_size\":64}\n{\"op\":\"validate_clear_buffer\",\"buf_size\":64,\"buf_usage\":8,\"offset\":2,\"clear_size\":4}\n"
+        let out = run_protocol_ndjson(input)
+        let lines = out.lines()
+        assert lines.len() == 7
+        assert lines[0].contains("\"max_bind_groups\":4")
+        assert lines[1].contains("Astc12x12Hdr")
+        assert lines[2].contains("Snorm10_10_10_2")
+        assert lines[3] == "{\"ok\":true}"
+        assert lines[4].contains("\"ok\":false")
+        assert lines[5] == "{\"ok\":true}"
+        assert lines[6].contains("\"ok\":false")
+    }
+}

@@ -1,0 +1,561 @@
+/// Exhaustive positive & negative specification validation tests for
+/// `validation.blood` and `binding_model.blood`.
+namespace wgpu_core
+
+priv fn make_basic_shader_module(stage: naga_ir_core.ShaderStage, name: str, wx: u32, wy: u32, wz: u32) -> naga_ir_core.Module {
+    let ep = naga_ir_core.EntryPoint {
+        name: name.clone(),
+        stage: stage,
+        workgroup_size_x: wx,
+        workgroup_size_y: wy,
+        workgroup_size_z: wz,
+        function: naga_ir_core.Function {
+            name: .None,
+            arguments: [],
+            result: .None,
+            local_variables: [],
+            expressions: [],
+            body: [],
+        },
+    }
+    naga_ir_core.Module {
+        types: [],
+        global_variables: [],
+        functions: [],
+        entry_points: [move ep],
+    }
+}
+
+test "validation_device_limits_positive_and_negative" {
+    let def = wgpu_types_core.default_limits()
+    validate_limits(def, def)?
+
+    let stricter_req = wgpu_types_core.default_limits()
+    stricter_req.max_bind_groups = 8u32
+    assert (try validate_limits(stricter_req, def)) is .Err(.LimitExceeded { limit_id: 5u32, .. })
+
+    let bad_align = wgpu_types_core.default_limits()
+    bad_align.min_uniform_buffer_offset_alignment = 128u32
+    assert (try validate_limits(bad_align, def)) is .Err(.LimitExceeded { limit_id: 17u32, .. })
+
+    let non_pow2 = wgpu_types_core.default_limits()
+    non_pow2.min_storage_buffer_offset_alignment = 300u32
+    assert (try validate_limits(non_pow2, def)) is .Err(.AlignmentLimitNotPowerOfTwo { limit_id: 18u32, .. })
+}
+
+test "validation_buffer_creation_and_mapping" {
+    let lim = wgpu_types_core.default_limits()
+    validate_buffer_descriptor(BufferDescriptor {
+        label: "vb",
+        size: 1024u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_VERTEX | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: true,
+    }, lim)?
+
+    assert (try validate_buffer_descriptor(BufferDescriptor {
+        label: "bad",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: 0u32 },
+        mapped_at_creation: false,
+    }, lim)) is .Err(.BufferEmptyUsage)
+
+    assert (try validate_buffer_descriptor(BufferDescriptor {
+        label: "bad_mr",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_VERTEX },
+        mapped_at_creation: false,
+    }, lim)) is .Err(.BufferMapReadInvalidCombination { .. })
+
+    validate_buffer_descriptor(BufferDescriptor {
+        label: "good_mr",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }, lim)?
+
+    assert (try validate_buffer_descriptor(BufferDescriptor {
+        label: "bad_mw",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_WRITE | wgpu_types_core.BUFFER_USAGE_UNIFORM },
+        mapped_at_creation: false,
+    }, lim)) is .Err(.BufferMapWriteInvalidCombination { .. })
+
+    assert (try validate_buffer_descriptor(BufferDescriptor {
+        label: "unaligned",
+        size: 13u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: true,
+    }, lim)) is .Err(.BufferMappedAtCreationUnaligned { .. })
+
+    assert (try validate_buffer_descriptor(BufferDescriptor {
+        label: "huge",
+        size: lim.max_buffer_size + 4u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    }, lim)) is .Err(.BufferSizeExceedsLimit { .. })
+
+    let g = Global.new()
+    let bid = g.create_buffer(BufferDescriptor {
+        label: "readback",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_MAP_READ | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    })?
+    assert bid.is_valid()
+
+    assert (try g.buffer_map(bid, .Read, 4u64, 16u64)) is .Err(.Validation { err: .BufferMapOffsetUnaligned { .. } })
+    assert (try g.buffer_map(bid, .Write, 0u64, 16u64)) is .Err(.Validation { err: .BufferMissingMapUsage { .. } })
+
+    g.buffer_map(bid, .Read, 8u64, 16u64)?
+    assert (try g.buffer_map(bid, .Read, 0u64, 8u64)) is .Err(.Validation { err: .BufferAlreadyMapped })
+    g.buffer_unmap(bid)?
+    assert (try g.buffer_unmap(bid)) is .Err(.Validation { err: .BufferNotMapped })
+}
+
+test "validation_texture_and_view_rules" {
+    let lim = wgpu_types_core.default_limits()
+    let good_tex = TextureDescriptor {
+        label: "albedo",
+        size: wgpu_types_core.Extent3d { width: 256u32, height: 256u32, depth_or_array_layers: 6u32 },
+        mip_level_count: 9u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING | wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_DST },
+        view_formats: [.Rgba8UnormSrgb],
+    }
+    validate_texture_descriptor(good_tex, lim)?
+
+    let bad_mips = TextureDescriptor {
+        label: "bad_mips",
+        size: wgpu_types_core.Extent3d { width: 256u32, height: 256u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 10u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING },
+        view_formats: [],
+    }
+    assert (try validate_texture_descriptor(bad_mips, lim)) is .Err(.TextureInvalidMipLevelCount { .. })
+
+    let bad_ms = TextureDescriptor {
+        label: "bad_ms",
+        size: wgpu_types_core.Extent3d { width: 64u32, height: 64u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 4u32,
+        dimension: .D2,
+        format: .Rgba32Float,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    }
+    assert (try validate_texture_descriptor(bad_ms, lim)) is .Err(.TextureMultisampleUnsupportedFormat { .. })
+
+    let bad_st = TextureDescriptor {
+        label: "bad_st",
+        size: wgpu_types_core.Extent3d { width: 64u32, height: 64u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8UnormSrgb,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_STORAGE_BINDING },
+        view_formats: [],
+    }
+    assert (try validate_texture_descriptor(bad_st, lim)) is .Err(.TextureFormatNotStorageCompatible { .. })
+
+    let g = Global.new()
+    let tid = g.create_texture(good_tex)?
+    assert tid.is_valid()
+    let cube_v = g.create_texture_view(tid, TextureViewDescriptor {
+        label: "cube",
+        format: .Some(.Rgba8UnormSrgb),
+        dimension: .Some(.Cube),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(6u32),
+    })?
+    assert cube_v.is_valid()
+
+    assert (try g.create_texture_view(tid, TextureViewDescriptor {
+        label: "bad_cube",
+        format: .None,
+        dimension: .Some(.Cube),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(5u32),
+    })) is .Err(.Validation { err: .TextureViewInvalidLayerCountForDimension { .. } })
+
+    assert (try g.create_texture_view(tid, TextureViewDescriptor {
+        label: "bad_aspect",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .DepthOnly,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })) is .Err(.Validation { err: .TextureViewInvalidAspect { .. } })
+}
+
+test "validation_binding_model_and_dynamic_offsets" {
+    let g = Global.new()
+    assert (try g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "bad_v",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+            ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })) is .Err(.Binding { err: .WritableStorageBufferInVertexStage { .. } })
+
+    assert (try g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "dup",
+        entries: [
+            BindGroupLayoutEntry { binding: 2u32, visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT }, ty: .Sampler { ty: .Filtering } },
+            BindGroupLayoutEntry { binding: 2u32, visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT }, ty: .Sampler { ty: .Filtering } },
+        ],
+    })) is .Err(.Binding { err: .DuplicateBinding { binding: 2u32 } })
+
+    let bgl = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "main_bgl",
+        entries: [
+            BindGroupLayoutEntry {
+                binding: 0u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX | wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: true, min_binding_size: 64u64 },
+            },
+            BindGroupLayoutEntry {
+                binding: 1u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Sampler { ty: .Filtering },
+            },
+        ],
+    })?
+    assert bgl.is_valid()
+
+    let ubo = g.create_buffer(BufferDescriptor {
+        label: "ubo",
+        size: 512u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_UNIFORM | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    })?
+
+    let samp = g.create_sampler(SamplerDescriptor {
+        label: "lin",
+        address_mode_u: .ClampToEdge,
+        address_mode_v: .ClampToEdge,
+        address_mode_w: .ClampToEdge,
+        mag_filter: .Linear,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_clamp: 0.0f32,
+        lod_max_clamp: 32.0f32,
+        compare: .None,
+        max_anisotropy: 1u16,
+    })?
+
+    assert (try g.create_bind_group(BindGroupDescriptor {
+        label: "bad_bg",
+        layout: bgl,
+        entries: [
+            BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: ubo, offset: 128u64, size: 64u64 } } },
+            BindGroupEntry { binding: 1u32, resource: .Sampler { sampler: samp } },
+        ],
+    })) is .Err(.Binding { err: .UnalignedBufferOffset { .. } })
+
+    assert (try g.create_bind_group(BindGroupDescriptor {
+        label: "small_bg",
+        layout: bgl,
+        entries: [
+            BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: ubo, offset: 0u64, size: 32u64 } } },
+            BindGroupEntry { binding: 1u32, resource: .Sampler { sampler: samp } },
+        ],
+    })) is .Err(.Binding { err: .BufferBindingSizeBelowMin { .. } })
+
+    let bg = g.create_bind_group(BindGroupDescriptor {
+        label: "good_bg",
+        layout: bgl,
+        entries: [
+            BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: ubo, offset: 0u64, size: 64u64 } } },
+            BindGroupEntry { binding: 1u32, resource: .Sampler { sampler: samp } },
+        ],
+    })?
+    assert bg.is_valid()
+
+    let bg_slot = g.hub.bind_groups.validate_alive(bg.to_raw_id())?
+    let .Some(bg_val) = g.hub.bind_groups.slots[bg_slot].value else {
+        assert false
+        return
+    }
+    let ok_dyn: [u32] = [256u32]
+    validate_dynamic_offsets(bg_val, ok_dyn, g.limits, g.hub.buffers)?
+
+    let bad_dyn_align: [u32] = [128u32]
+    assert (try validate_dynamic_offsets(bg_val, bad_dyn_align, g.limits, g.hub.buffers)) is .Err(.DynamicOffsetUnaligned { .. })
+
+    let bad_dyn_oob: [u32] = [512u32]
+    assert (try validate_dynamic_offsets(bg_val, bad_dyn_oob, g.limits, g.hub.buffers)) is .Err(.DynamicOffsetOutOfBounds { .. })
+}
+
+test "validation_shader_interface_and_pipelines" {
+    let g = Global.new()
+    let comp_mod = naga_ir_core.Module {
+        types: [naga_ir_core.Type {
+            name: .Some("f32"),
+            inner: .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 4u8 } },
+        }],
+        global_variables: [naga_ir_core.GlobalVariable {
+            name: .Some("buf"),
+            space: .Storage { access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE },
+            binding: .Some(naga_ir_core.ResourceBinding { group: 0u32, binding: 0u32 }),
+            ty: naga_ir_core.Handle { index: 0u32 },
+            init: .None,
+        }],
+        functions: [],
+        entry_points: [naga_ir_core.EntryPoint {
+            name: "cs_main",
+            stage: .Compute,
+            workgroup_size_x: 64u32,
+            workgroup_size_y: 1u32,
+            workgroup_size_z: 1u32,
+            function: naga_ir_core.Function {
+                name: .None,
+                arguments: [],
+                result: .None,
+                local_variables: [],
+                expressions: [],
+                body: [],
+            },
+        }],
+    }
+    let cs_id = g.create_shader_module("cs", move comp_mod)
+
+    let ro_bgl = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "ro_bgl",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+            ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })?
+    let ro_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "ro_pl", bind_group_layouts: [ro_bgl] })?
+
+    assert (try g.create_compute_pipeline(ComputePipelineDescriptor {
+        label: "bad_cp",
+        layout: ro_pl,
+        module: cs_id,
+        entry_point: "cs_main",
+    })) is .Err(.Validation { err: .ShaderBindingBufferAccessMismatch { .. } })
+
+    let rw_bgl = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "rw_bgl",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+            ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })?
+    let rw_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "rw_pl", bind_group_layouts: [rw_bgl] })?
+    let cp_id = g.create_compute_pipeline(ComputePipelineDescriptor {
+        label: "good_cp",
+        layout: rw_pl,
+        module: cs_id,
+        entry_point: "cs_main",
+    })?
+    assert cp_id.is_valid()
+
+    let big_wg_mod = make_basic_shader_module(.Compute, "big", 16u32, 16u32, 2u32)
+    let big_sm = g.create_shader_module("big_cs", move big_wg_mod)
+    let empty_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "empty_pl", bind_group_layouts: [] })?
+    assert (try g.create_compute_pipeline(ComputePipelineDescriptor {
+        label: "big_cp",
+        layout: empty_pl,
+        module: big_sm,
+        entry_point: "big",
+    })) is .Err(.Validation { err: .WorkgroupInvocationsExceeded { .. } })
+
+    let vs_sm = g.create_shader_module("vs", make_basic_shader_module(.Vertex, "vs_main", 1u32, 1u32, 1u32))
+    let fs_sm = g.create_shader_module("fs", make_basic_shader_module(.Fragment, "fs_main", 1u32, 1u32, 1u32))
+
+    assert (try g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "bad_strip",
+        layout: empty_pl,
+        vertex: VertexState { module: vs_sm, entry_point: "vs_main", buffers: [] },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .Some(.Uint16), front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs_sm,
+            entry_point: "fs_main",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })) is .Err(.Validation { err: .StripIndexFormatOnNonStripTopology })
+
+    assert (try g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "bad_blend",
+        layout: empty_pl,
+        vertex: VertexState { module: vs_sm, entry_point: "vs_main", buffers: [] },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs_sm,
+            entry_point: "fs_main",
+            targets: [.Some(ColorTargetState {
+                format: .Rgba8Uint,
+                blend: .Some(BlendState {
+                    color: BlendComponent { src_factor: .One, dst_factor: .Zero, operation: .Add },
+                    alpha: BlendComponent { src_factor: .One, dst_factor: .Zero, operation: .Add },
+                }),
+                write_mask: 0xFu32,
+            })],
+        }),
+    })) is .Err(.Validation { err: .ColorTargetNotBlendable { .. } })
+}
+
+test "validation_sampler_queryset_vertex_interface_and_bgl_compat" {
+    let g = Global.new()
+
+    assert (try g.create_sampler(SamplerDescriptor {
+        label: "bad_lod",
+        address_mode_u: .ClampToEdge,
+        address_mode_v: .ClampToEdge,
+        address_mode_w: .ClampToEdge,
+        mag_filter: .Linear,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_clamp: 5.0f32,
+        lod_max_clamp: 2.0f32,
+        compare: .None,
+        max_anisotropy: 1u16,
+    })) is .Err(.Validation { err: .SamplerInvalidLodClamp })
+
+    assert (try g.create_sampler(SamplerDescriptor {
+        label: "bad_aniso",
+        address_mode_u: .ClampToEdge,
+        address_mode_v: .ClampToEdge,
+        address_mode_w: .ClampToEdge,
+        mag_filter: .Nearest,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_clamp: 0.0f32,
+        lod_max_clamp: 32.0f32,
+        compare: .None,
+        max_anisotropy: 4u16,
+    })) is .Err(.Validation { err: .SamplerAnisotropyRequiresLinearFiltering })
+
+    assert (try g.create_query_set(QuerySetDescriptor { label: "q0", ty: .Occlusion, count: 0u32 })) is .Err(.Validation { err: .QuerySetCountOutOfRange { .. } })
+    assert (try g.create_query_set(QuerySetDescriptor { label: "qbig", ty: .Timestamp, count: 5000u32 })) is .Err(.Validation { err: .QuerySetCountOutOfRange { .. } })
+
+    let bgl_a = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "a",
+        entries: [
+            BindGroupLayoutEntry {
+                binding: 0u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: 16u64 },
+            },
+            BindGroupLayoutEntry {
+                binding: 1u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Sampler { ty: .Filtering },
+            },
+        ],
+    })?
+    let bgl_b = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "b",
+        entries: [
+            BindGroupLayoutEntry {
+                binding: 1u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Sampler { ty: .Filtering },
+            },
+            BindGroupLayoutEntry {
+                binding: 0u32,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: 16u64 },
+            },
+        ],
+    })?
+    let ia = g.hub.bind_group_layouts.validate_alive(bgl_a.to_raw_id())?
+    let ib = g.hub.bind_group_layouts.validate_alive(bgl_b.to_raw_id())?
+    let .Some(va) = g.hub.bind_group_layouts.slots[ia].value else {
+        assert false
+        return
+    }
+    let .Some(vb) = g.hub.bind_group_layouts.slots[ib].value else {
+        assert false
+        return
+    }
+    assert bgl_is_compatible(va, vb)
+
+    let vs_with_loc = naga_ir_core.Module {
+        types: [naga_ir_core.Type {
+            name: .Some("vec4f"),
+            inner: .Vector { size: .Quad, scalar: naga_ir_core.Scalar { kind: .Float, width: 4u8 } },
+        }],
+        global_variables: [],
+        functions: [],
+        entry_points: [naga_ir_core.EntryPoint {
+            name: "vs_loc",
+            stage: .Vertex,
+            workgroup_size_x: 1u32,
+            workgroup_size_y: 1u32,
+            workgroup_size_z: 1u32,
+            function: naga_ir_core.Function {
+                name: .None,
+                arguments: [naga_ir_core.FunctionArgument {
+                    name: .Some("pos"),
+                    ty: naga_ir_core.Handle { index: 0u32 },
+                    binding: .Some(.Location { location: 0u32 }),
+                }],
+                result: .None,
+                local_variables: [],
+                expressions: [],
+                body: [],
+            },
+        }],
+    }
+    let vs_id = g.create_shader_module("vs_loc", move vs_with_loc)
+    let fs_id = g.create_shader_module("fs_loc", make_basic_shader_module(.Fragment, "fs", 1u32, 1u32, 1u32))
+    let empty_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "epl", bind_group_layouts: [] })?
+
+    assert (try g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "missing_loc",
+        layout: empty_pl,
+        vertex: VertexState { module: vs_id, entry_point: "vs_loc", buffers: [] },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs_id,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })) is .Err(.Validation { err: .MissingVertexInputLocation { location: 0u32 } })
+
+    assert (try g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "kind_mismatch",
+        layout: empty_pl,
+        vertex: VertexState {
+            module: vs_id,
+            entry_point: "vs_loc",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Uint32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs_id,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })) is .Err(.Validation { err: .VertexInputKindMismatch { location: 0u32 } })
+}

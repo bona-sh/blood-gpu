@@ -1,0 +1,283 @@
+/// Exhaustive tests for `Typifier`, `resolve_expression`, and `compare_types`.
+namespace naga_ir
+
+test "typifier_access_load_splat_swizzle_and_pointers" {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m3x4 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_arr = m.types.insert(Type { name: .None, inner: .Array { base: t_v4f, size: .Constant { count: 4 }, stride: 16 } }, SPAN_UNDEFINED)
+    let t_atom = m.types.insert(Type { name: .None, inner: .Atomic { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_st = m.types.insert(
+        Type {
+            name: .Some("Buf"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("mat"), ty: t_m3x4, offset: 0 },
+                    StructMember { name: .Some("arr"), ty: t_arr, offset: 48 },
+                    StructMember { name: .Some("counter"), ty: t_atom, offset: 112 },
+                ],
+                span: 128,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    let gv = m.global_variables.append(
+        GlobalVariable {
+            name: .Some("buf"),
+            space: .Storage { access: STORAGE_ACCESS_LOAD | STORAGE_ACCESS_STORE | STORAGE_ACCESS_ATOMIC },
+            binding: .Some(ResourceBinding { group: 0, binding: 0 }),
+            ty: t_st,
+            init: .None,
+        },
+        SPAN_UNDEFINED,
+    )
+
+    let f = Function.new(.Some("test_fn"))
+    let e_gv = f.expressions.append(.GlobalVariable { handle: gv }, SPAN_UNDEFINED)
+    let e_mat_ptr = f.expressions.append(.AccessIndex { base: e_gv, index: 0 }, SPAN_UNDEFINED)
+    let e_col_ptr = f.expressions.append(.AccessIndex { base: e_mat_ptr, index: 2 }, SPAN_UNDEFINED)
+    let e_elem_ptr = f.expressions.append(.AccessIndex { base: e_col_ptr, index: 1 }, SPAN_UNDEFINED)
+    let e_elem = f.expressions.append(.Load { pointer: e_elem_ptr }, SPAN_UNDEFINED)
+    let e_splat = f.expressions.append(.Splat { size: .Tri, value: e_elem }, SPAN_UNDEFINED)
+    let e_swiz = f.expressions.append(
+        .Swizzle { size: .Bi, vector: e_splat, pattern: [.Z, .X, .X, .X] },
+        SPAN_UNDEFINED,
+    )
+    let e_atom_ptr = f.expressions.append(.AccessIndex { base: e_gv, index: 2 }, SPAN_UNDEFINED)
+    let e_atom_val = f.expressions.append(.Load { pointer: e_atom_ptr }, SPAN_UNDEFINED)
+    let e_arr_ptr = f.expressions.append(.AccessIndex { base: e_gv, index: 1 }, SPAN_UNDEFINED)
+    let e_idx = f.expressions.append(.Literal { value: .U32 { v: 1 } }, SPAN_UNDEFINED)
+    let e_arr_elem_ptr = f.expressions.append(.Access { base: e_arr_ptr, index: e_idx }, SPAN_UNDEFINED)
+    let e_arr_elem = f.expressions.append(.Load { pointer: e_arr_elem_ptr }, SPAN_UNDEFINED)
+
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, f)?
+
+    let space = AddressSpace.Storage { access: STORAGE_ACCESS_LOAD | STORAGE_ACCESS_STORE | STORAGE_ACCESS_ATOMIC }
+    assert typ.get(e_gv) == .Value { inner: .Pointer { base: t_st, space } }
+    assert typ.get(e_mat_ptr) == .Value { inner: .Pointer { base: t_m3x4, space } }
+    assert typ.get(e_col_ptr) == .Value { inner: .ValuePointer { size: .Some(.Quad), scalar: SCALAR_F32, space } }
+    assert typ.get(e_elem_ptr) == .Value { inner: .ValuePointer { size: .None, scalar: SCALAR_F32, space } }
+    assert typ.get(e_elem) == .Value { inner: .Scalar { scalar: SCALAR_F32 } }
+    assert typ.get(e_splat) == .Value { inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }
+    assert typ.get(e_swiz) == .Value { inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }
+    assert typ.get(e_atom_val) == .Value { inner: .Scalar { scalar: SCALAR_U32 } }
+    assert typ.get(e_arr_elem_ptr) == .Value { inner: .Pointer { base: t_v4f, space } }
+    assert typ.get(e_arr_elem) == .Handle { handle: t_v4f }
+
+    // compare_types: Pointer(f32) == ValuePointer(None, f32)
+    let p_f32 = TypeResolution.Value { inner: .Pointer { base: t_f32, space } }
+    assert compare_types(p_f32, typ.get(e_elem_ptr), m.types)
+
+    // Distinct structs with identical members are NOT equal
+    let t_st2 = m.types.insert(
+        Type {
+            name: .Some("Buf2"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("mat"), ty: t_m3x4, offset: 0 },
+                    StructMember { name: .Some("arr"), ty: t_arr, offset: 48 },
+                    StructMember { name: .Some("counter"), ty: t_atom, offset: 112 },
+                ],
+                span: 128,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    assert !compare_types(.Handle { handle: t_st }, .Handle { handle: t_st2 }, m.types)
+    assert compare_types(.Handle { handle: t_st }, .Handle { handle: t_st }, m.types)
+}
+
+test "typifier_binary_matrix_relational_math_and_images" {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m4x3 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x4 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_img2d = m.types.insert(
+        Type { name: .None, inner: .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } } },
+        SPAN_UNDEFINED,
+    )
+    let t_depth = m.types.insert(
+        Type { name: .None, inner: .Image { dim: .D2, arrayed: false, class: .Depth { multi: false } } },
+        SPAN_UNDEFINED,
+    )
+    let t_samp = m.types.insert(Type { name: .None, inner: .Sampler { comparison: false } }, SPAN_UNDEFINED)
+    let modf_ty = m.generate_predeclared_type(.ModfResult { size: .Some(.Tri), scalar: SCALAR_F32 })
+
+    let g_img = m.global_variables.append(
+        GlobalVariable { name: .Some("tex"), space: .Handle, binding: .None, ty: t_img2d, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let g_depth = m.global_variables.append(
+        GlobalVariable { name: .Some("dtex"), space: .Handle, binding: .None, ty: t_depth, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let g_samp = m.global_variables.append(
+        GlobalVariable { name: .Some("samp"), space: .Handle, binding: .None, ty: t_samp, init: .None },
+        SPAN_UNDEFINED,
+    )
+
+    let f = Function.new(.Some("math_fn"))
+    f.arguments.push(FunctionArgument { name: .Some("a"), ty: t_m4x3 })
+    f.arguments.push(FunctionArgument { name: .Some("b"), ty: t_m2x4 })
+    f.arguments.push(FunctionArgument { name: .Some("v4"), ty: t_v4f })
+    f.arguments.push(FunctionArgument { name: .Some("v3"), ty: t_v3f })
+    f.arguments.push(FunctionArgument { name: .Some("v2"), ty: t_v2f })
+
+    let ea = f.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let eb = f.expressions.append(.FunctionArgument { index: 1 }, SPAN_UNDEFINED)
+    let ev4 = f.expressions.append(.FunctionArgument { index: 2 }, SPAN_UNDEFINED)
+    let ev3 = f.expressions.append(.FunctionArgument { index: 3 }, SPAN_UNDEFINED)
+    let ev2 = f.expressions.append(.FunctionArgument { index: 4 }, SPAN_UNDEFINED)
+
+    // mat4x3 * mat2x4 -> mat2x3
+    let e_mm = f.expressions.append(.Binary { op: .Multiply, left: ea, right: eb }, SPAN_UNDEFINED)
+    // mat4x3 * vec4 -> vec3
+    let e_mv = f.expressions.append(.Binary { op: .Multiply, left: ea, right: ev4 }, SPAN_UNDEFINED)
+    // vec3 * mat4x3 -> vec4
+    let e_vm = f.expressions.append(.Binary { op: .Multiply, left: ev3, right: ea }, SPAN_UNDEFINED)
+    // vec3 < vec3 -> vec3<bool>
+    let e_cmp = f.expressions.append(.Binary { op: .Less, left: ev3, right: ev3 }, SPAN_UNDEFINED)
+    // all(vec3<bool>) -> bool
+    let e_all = f.expressions.append(.Relational { fun: .All, argument: e_cmp }, SPAN_UNDEFINED)
+    // isNan(vec3<f32>) -> vec3<bool>
+    let e_nan = f.expressions.append(.Relational { fun: .IsNan, argument: ev3 }, SPAN_UNDEFINED)
+    // dot(vec3, vec3) -> f32
+    let e_dot = f.expressions.append(.Math { fun: .Dot, arg: ev3, arg1: .Some(ev3) }, SPAN_UNDEFINED)
+    // outer(vec3, vec2) -> mat3x2<f32>
+    let e_outer = f.expressions.append(.Math { fun: .Outer, arg: ev3, arg1: .Some(ev2) }, SPAN_UNDEFINED)
+    // transpose(mat4x3) -> mat3x4<f32>
+    let e_trans = f.expressions.append(.Math { fun: .Transpose, arg: ea }, SPAN_UNDEFINED)
+    // pack4x8unorm(vec4) -> u32
+    let e_pack = f.expressions.append(.Math { fun: .Pack4x8unorm, arg: ev4 }, SPAN_UNDEFINED)
+    // unpack4x8unorm(u32) -> vec4<f32>
+    let e_unpack = f.expressions.append(.Math { fun: .Unpack4x8unorm, arg: e_pack }, SPAN_UNDEFINED)
+    // modf(vec3) -> predeclared struct
+    let e_modf = f.expressions.append(.Math { fun: .Modf, arg: ev3 }, SPAN_UNDEFINED)
+    // As: vec3<f32> -> vec3<i32>
+    let e_as = f.expressions.append(.As { expr: ev3, target: SCALAR_I32 }, SPAN_UNDEFINED)
+    // Image sample & query
+    let e_img = f.expressions.append(.GlobalVariable { handle: g_img }, SPAN_UNDEFINED)
+    let e_dimg = f.expressions.append(.GlobalVariable { handle: g_depth }, SPAN_UNDEFINED)
+    let e_samp = f.expressions.append(.GlobalVariable { handle: g_samp }, SPAN_UNDEFINED)
+    let e_sample = f.expressions.append(
+        .ImageSample { image: e_img, sampler: e_samp, coordinate: ev2 },
+        SPAN_UNDEFINED,
+    )
+    let e_dsample = f.expressions.append(
+        .ImageSample { image: e_dimg, sampler: e_samp, coordinate: ev2 },
+        SPAN_UNDEFINED,
+    )
+    let e_qsize = f.expressions.append(.ImageQuery { image: e_img, query: .Size { level: .None } }, SPAN_UNDEFINED)
+    let e_qlvls = f.expressions.append(.ImageQuery { image: e_img, query: .NumLevels }, SPAN_UNDEFINED)
+    let e_ballot = f.expressions.append(.SubgroupBallotResult, SPAN_UNDEFINED)
+    let _ = t_f32
+
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, f)?
+
+    assert typ.get(e_mm) == .Value { inner: .Matrix { columns: .Bi, rows: .Tri, scalar: SCALAR_F32 } }
+    assert typ.get(e_mv) == .Value { inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }
+    assert typ.get(e_vm) == .Value { inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }
+    assert typ.get(e_cmp) == .Value { inner: .Vector { size: .Tri, scalar: SCALAR_BOOL } }
+    assert typ.get(e_all) == .Value { inner: .Scalar { scalar: SCALAR_BOOL } }
+    assert typ.get(e_nan) == .Value { inner: .Vector { size: .Tri, scalar: SCALAR_BOOL } }
+    assert typ.get(e_dot) == .Value { inner: .Scalar { scalar: SCALAR_F32 } }
+    assert typ.get(e_outer) == .Value { inner: .Matrix { columns: .Tri, rows: .Bi, scalar: SCALAR_F32 } }
+    assert typ.get(e_trans) == .Value { inner: .Matrix { columns: .Tri, rows: .Quad, scalar: SCALAR_F32 } }
+    assert typ.get(e_pack) == .Value { inner: .Scalar { scalar: SCALAR_U32 } }
+    assert typ.get(e_unpack) == .Value { inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }
+    assert typ.get(e_modf) == .Handle { handle: modf_ty }
+    assert typ.get(e_as) == .Value { inner: .Vector { size: .Tri, scalar: SCALAR_I32 } }
+    assert typ.get(e_sample) == .Value { inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }
+    assert typ.get(e_dsample) == .Value { inner: .Scalar { scalar: SCALAR_F32 } }
+    assert typ.get(e_qsize) == .Value { inner: .Vector { size: .Bi, scalar: SCALAR_U32 } }
+    assert typ.get(e_qlvls) == .Value { inner: .Scalar { scalar: SCALAR_U32 } }
+    assert typ.get(e_ballot) == .Value { inner: .Vector { size: .Quad, scalar: SCALAR_U32 } }
+}
+
+test "typifier_error_paths" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let f = Function.new(.Some("err_fn"))
+    f.arguments.push(FunctionArgument { name: .Some("v"), ty: t_v2f })
+    let ev = f.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let _ = f.expressions.append(.AccessIndex { base: ev, index: 5 }, SPAN_UNDEFINED)
+
+    let typ = Typifier.new()
+    let oob = try typ.resolve_all_function(m, f)
+    assert oob is .Err(.OutOfBoundsIndex { index: 5, .. })
+}
+
+test "typifier_ray_query_hit_object_and_cooperative_matrix" {
+    let m = Module.new()
+    let t_f16 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F16 } }, SPAN_UNDEFINED)
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_inter = m.types.insert(
+        Type {
+            name: .Some("RayIntersection"),
+            inner: .Struct {
+                members: [StructMember { name: .Some("kind"), ty: t_u32, offset: 0 }],
+                span: 4,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    m.special_types.ray_intersection = .Some(t_inter)
+
+    let g_buf = m.global_variables.append(
+        GlobalVariable {
+            name: .Some("mat_buf"),
+            space: .Storage { access: STORAGE_ACCESS_LOAD },
+            binding: .None,
+            ty: t_f16,
+            init: .None,
+        },
+        SPAN_UNDEFINED,
+    )
+
+    let f = Function.new(.Some("rt_coop"))
+    let e_ptr = f.expressions.append(.GlobalVariable { handle: g_buf }, SPAN_UNDEFINED)
+    let e_stride = f.expressions.append(.Literal { value: .U32 { v: 16 } }, SPAN_UNDEFINED)
+    let e_rq_proc = f.expressions.append(.RayQueryProceedResult, SPAN_UNDEFINED)
+    let e_rq_int = f.expressions.append(
+        .RayQueryGetIntersection { query: e_ptr, committed: true },
+        SPAN_UNDEFINED,
+    )
+    let e_ho_hit = f.expressions.append(
+        .HitObjectQuery { hit_object: e_ptr, query: .IsHit },
+        SPAN_UNDEFINED,
+    )
+    let e_ho_int = f.expressions.append(
+        .HitObjectQuery { hit_object: e_ptr, query: .Intersection },
+        SPAN_UNDEFINED,
+    )
+    let e_coop = f.expressions.append(
+        .CooperativeLoad {
+            columns: .Eight,
+            rows: .Eight,
+            role: .A,
+            data: CooperativeData { pointer: e_ptr, stride: e_stride, row_major: true },
+        },
+        SPAN_UNDEFINED,
+    )
+    let e_cma = f.expressions.append(
+        .CooperativeMultiplyAdd { a: e_coop, b: e_coop, c: e_coop },
+        SPAN_UNDEFINED,
+    )
+
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, f)?
+    assert typ.get(e_rq_proc) == .Value { inner: .Scalar { scalar: SCALAR_BOOL } }
+    assert typ.get(e_rq_int) == .Handle { handle: t_inter }
+    assert typ.get(e_ho_hit) == .Value { inner: .Scalar { scalar: SCALAR_BOOL } }
+    assert typ.get(e_ho_int) == .Handle { handle: t_inter }
+    assert typ.get(e_coop) == .Value {
+        inner: .CooperativeMatrix { columns: .Eight, rows: .Eight, scalar: SCALAR_F16, role: .A },
+    }
+    assert typ.get(e_cma) == typ.get(e_coop)
+}

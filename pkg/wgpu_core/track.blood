@@ -1,0 +1,1881 @@
+/// High-performance WebGPU resource state tracker & zero-init tracker mirroring
+/// wgpu-core 31.0.1 `track/{mod,buffer,texture,range}.rs` and `init_tracker/`.
+///
+/// Architecture:
+/// - `BufferTracker` uses flat dense arrays with an absent sentinel (`0xFFFF_FFFF`)
+///   and `@cold` growth slow paths for ~1-2 ns buffer transitions.
+/// - `TextureTracker` / `DeviceTextureTracker` / `TextureUsageScope` use a 3-tier
+///   representation per texture:
+///     1. Simple uniform state (`MODE_SIMPLE`): O(1) single-u32 fast path.
+///     2. Flat contiguous subresource slab (`MODE_FLAT`, for `mips * layers <= 256`):
+///        zero-allocation O(1) indexed access with single-subresource fast path and
+///        in-loop layer run coalescing.
+///     3. Sparse `RangedStates` (`MODE_RANGED`, for huge texture arrays `> 256`
+///        subresources): O(ranges) memory with exact `isolate`/`coalesce`.
+namespace wgpu_core
+
+// ---------------------------------------------------------------------------
+// BufferUses bitflags (exact parity with wgpu-types 31.0.1)
+// ---------------------------------------------------------------------------
+
+pub const BUFFER_USE_EMPTY: u32 = 0u32
+pub const BUFFER_USE_MAP_READ: u32 = 1u32
+pub const BUFFER_USE_MAP_WRITE: u32 = 2u32
+pub const BUFFER_USE_COPY_SRC: u32 = 4u32
+pub const BUFFER_USE_COPY_DST: u32 = 8u32
+pub const BUFFER_USE_INDEX: u32 = 16u32
+pub const BUFFER_USE_VERTEX: u32 = 32u32
+pub const BUFFER_USE_UNIFORM: u32 = 64u32
+pub const BUFFER_USE_STORAGE_READ_ONLY: u32 = 128u32
+pub const BUFFER_USE_STORAGE_READ_WRITE: u32 = 256u32
+pub const BUFFER_USE_INDIRECT: u32 = 512u32
+pub const BUFFER_USE_QUERY_RESOLVE: u32 = 1024u32
+pub const BUFFER_USE_AS_SCRATCH: u32 = 2048u32
+pub const BUFFER_USE_BLAS_INPUT: u32 = 4096u32
+pub const BUFFER_USE_TLAS_INPUT: u32 = 8192u32
+pub const BUFFER_USE_AS_QUERY: u32 = 16384u32
+pub const BUFFER_USE_RT_SHADER_DATA: u32 = 32768u32
+
+pub const BUFFER_USE_INCLUSIVE: u32 = 1u32 | 4u32 | 16u32 | 32u32 | 64u32 | 128u32 | 512u32 | 4096u32 | 8192u32 | 32768u32
+pub const BUFFER_USE_EXCLUSIVE: u32 = 2u32 | 8u32 | 256u32 | 2048u32
+pub const BUFFER_USE_DEFAULT_ORDERED: u32 = BUFFER_USE_INCLUSIVE
+
+priv const BUFFER_TRACK_ABSENT: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// TextureUses bitflags (exact parity with wgpu-types 31.0.1)
+// ---------------------------------------------------------------------------
+
+pub const TEXTURE_USE_EMPTY: u32 = 0u32
+pub const TEXTURE_USE_UNINITIALIZED: u32 = 1u32
+pub const TEXTURE_USE_PRESENT: u32 = 2u32
+pub const TEXTURE_USE_COPY_SRC: u32 = 4u32
+pub const TEXTURE_USE_COPY_DST: u32 = 8u32
+pub const TEXTURE_USE_RESOURCE: u32 = 16u32
+pub const TEXTURE_USE_COLOR_TARGET: u32 = 32u32
+pub const TEXTURE_USE_DEPTH_READ: u32 = 64u32
+pub const TEXTURE_USE_DEPTH_WRITE: u32 = 128u32
+pub const TEXTURE_USE_STENCIL_READ: u32 = 256u32
+pub const TEXTURE_USE_STENCIL_WRITE: u32 = 512u32
+pub const TEXTURE_USE_STORAGE_READ_ONLY: u32 = 1024u32
+pub const TEXTURE_USE_STORAGE_WRITE_ONLY: u32 = 2048u32
+pub const TEXTURE_USE_STORAGE_READ_WRITE: u32 = 4096u32
+pub const TEXTURE_USE_STORAGE_ATOMIC: u32 = 8192u32
+pub const TEXTURE_USE_TRANSIENT: u32 = 16384u32
+pub const TEXTURE_USE_COMPLEX: u32 = 32768u32
+pub const TEXTURE_USE_UNKNOWN: u32 = 65536u32
+pub const TEXTURE_USE_DEPTH_SAMPLED: u32 = 131072u32
+pub const TEXTURE_USE_STENCIL_SAMPLED: u32 = 262144u32
+
+pub const TEXTURE_USE_INCLUSIVE: u32 = 4u32 | 16u32 | 64u32 | 256u32 | 1024u32
+pub const TEXTURE_USE_EXCLUSIVE: u32 = 8u32 | 32u32 | 2048u32 | 4096u32 | 8192u32 | 2u32
+pub const TEXTURE_USE_ASPECT_SAMPLED: u32 = TEXTURE_USE_DEPTH_SAMPLED | TEXTURE_USE_STENCIL_SAMPLED
+pub const TEXTURE_USE_DEFAULT_ORDERED: u32 = TEXTURE_USE_INCLUSIVE
+
+priv const TEXTURE_USE_CLEAR_ASPECT_MASK: u32 = 0xFFFF_FFFFu32 ^ TEXTURE_USE_ASPECT_SAMPLED
+
+/// Textures with `mip_count * layer_count <= TEXTURE_FLAT_SUBRESOURCE_LIMIT` use
+/// the zero-allocation contiguous flat subresource slab. Larger arrays use `RangedStates`.
+pub const TEXTURE_FLAT_SUBRESOURCE_LIMIT: u32 = 256u32
+
+priv const TEX_MODE_ABSENT: u8 = 0u8
+priv const TEX_MODE_SIMPLE: u8 = 1u8
+priv const TEX_MODE_FLAT: u8 = 2u8
+priv const TEX_MODE_RANGED: u8 = 3u8
+
+/// Fast SWAR popcount for u32.
+@inline
+pub fn popcount_u32(v: u32) -> u32 {
+    let x = v - ((v >> 1u32) & 0x5555_5555u32)
+    let y = (x & 0x3333_3333u32) + ((x >> 2u32) & 0x3333_3333u32)
+    let z = (y + (y >> 4u32)) & 0x0F0F_0F0Fu32
+    let w = z + (z >> 8u32)
+    (w + (w >> 16u32)) & 0x3Fu32
+}
+
+/// Returns true if `bits` violates the WebGPU buffer usage-scope rule:
+/// any(inclusive) XOR one(exclusive).
+@inline
+pub fn buffer_uses_is_invalid(bits: u32) -> bool {
+    let any_excl = (bits & BUFFER_USE_EXCLUSIVE) != 0u32
+    any_excl && (bits & (bits - 1u32)) != 0u32
+}
+
+/// Returns true if `bits` matches one of the 7 valid combined depth-stencil
+/// texture usage combinations in wgpu-core 31.0.1.
+@inline
+pub fn texture_uses_is_valid_ds_combo(bits: u32) -> bool {
+    let c1 = TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE
+    let c2 = TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_READ
+    let c3 = TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_DEPTH_READ
+    let c4 = TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_STENCIL_READ
+    let c5 = TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_READ
+    let c6 = TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_STENCIL_READ | TEXTURE_USE_STENCIL_SAMPLED
+    let c7 = TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_READ | TEXTURE_USE_DEPTH_SAMPLED
+    bits == c1 || bits == c2 || bits == c3 || bits == c4 || bits == c5 || bits == c6 || bits == c7
+}
+
+/// Returns true if `bits` violates the WebGPU texture usage-scope rule,
+/// mirroring `wgpu-core 31.0.1/src/track/texture.rs`.
+@inline
+pub fn texture_uses_is_invalid(bits: u32) -> bool {
+    if bits == 0u32 {
+        return false
+    }
+    let more_than_one = (bits & (bits - 1u32)) != 0u32
+    if !more_than_one {
+        return false
+    }
+    if (bits & TEXTURE_USE_EXCLUSIVE) != 0u32 {
+        return true
+    }
+    let has_ds_write = (bits & (TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE)) != 0u32
+    has_ds_write && !texture_uses_is_valid_ds_combo(bits)
+}
+
+/// Returns true if transitioning a buffer from `old_state` to `new_state`
+/// does not require a pipeline barrier.
+@inline
+pub fn skip_buffer_barrier(old_state: u32, ordered_mask: u32, new_state: u32) -> bool {
+    old_state == new_state && (old_state & ordered_mask) == old_state
+}
+
+/// Returns true if transitioning a texture subresource from `old_state` to `new_state`
+/// does not require a pipeline barrier (ignoring `DEPTH_SAMPLED | STENCIL_SAMPLED` flags).
+@inline
+pub fn skip_texture_barrier(old_state: u32, ordered_mask: u32, new_state: u32) -> bool {
+    let old_clean = old_state & TEXTURE_USE_CLEAR_ASPECT_MASK
+    let new_clean = new_state & TEXTURE_USE_CLEAR_ASPECT_MASK
+    old_clean == new_clean && (old_clean & ordered_mask) == old_clean
+}
+
+// ---------------------------------------------------------------------------
+// Subresource Selectors, Barriers, and Errors
+// ---------------------------------------------------------------------------
+
+/// Half-open subresource range `[mips_start..mips_end) x [layers_start..layers_end)`.
+@derive(Copy, Eq, Hash)
+pub struct TextureSelector {
+    pub mips_start: u32
+    pub mips_end: u32
+    pub layers_start: u32
+    pub layers_end: u32
+}
+
+pub fn TextureSelector.new(mips_start: u32, mips_end: u32, layers_start: u32, layers_end: u32) -> TextureSelector {
+    TextureSelector {
+        mips_start: mips_start,
+        mips_end: mips_end,
+        layers_start: layers_start,
+        layers_end: layers_end,
+    }
+}
+
+pub fn TextureSelector.full(mip_count: u32, layer_count: u32) -> TextureSelector {
+    TextureSelector {
+        mips_start: 0u32,
+        mips_end: mip_count,
+        layers_start: 0u32,
+        layers_end: layer_count,
+    }
+}
+
+@inline
+pub fn TextureSelector.is_full(sel: TextureSelector, mip_count: u32, layer_count: u32) -> bool {
+    sel.mips_start == 0u32 && sel.mips_end == mip_count && sel.layers_start == 0u32 && sel.layers_end == layer_count
+}
+
+@inline
+pub fn TextureSelector.is_empty(sel: TextureSelector) -> bool {
+    sel.mips_start >= sel.mips_end || sel.layers_start >= sel.layers_end
+}
+
+@inline
+pub fn TextureSelector.in_bounds(sel: TextureSelector, mip_count: u32, layer_count: u32) -> bool {
+    sel.mips_start < sel.mips_end && sel.mips_end <= mip_count && sel.layers_start < sel.layers_end && sel.layers_end <= layer_count
+}
+
+/// Synthesized buffer pipeline barrier.
+@derive(Copy, Eq, Hash)
+pub struct BufferBarrier {
+    pub buffer: BufferId
+    pub from: u32
+    pub to: u32
+}
+
+/// Synthesized texture subresource pipeline barrier.
+@derive(Copy, Eq, Hash)
+pub struct TextureBarrier {
+    pub texture: TextureId
+    pub selector: TextureSelector
+    pub from: u32
+    pub to: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TrackError {
+    BufferUsageConflict { buffer: BufferId, current: u32, requested: u32 }
+    TextureUsageConflict { texture: TextureId, selector: TextureSelector, current: u32, requested: u32 }
+    InvalidBufferUsage { buffer: BufferId, usage: u32 }
+    InvalidTextureUsage { texture: TextureId, selector: TextureSelector, usage: u32 }
+    OutOfBoundsSubresource { texture: TextureId, selector: TextureSelector, mip_count: u32, layer_count: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// RangedStates & ComplexTextureState (exact mirror of track/range.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct RangedEntry {
+    pub start: u32
+    pub end: u32
+    pub state: u32
+}
+
+/// Non-intersecting, sorted list of `[start..end) -> state` layer ranges for one mip level.
+pub struct RangedStates {
+    pub ranges: Vec<RangedEntry>
+}
+
+pub fn RangedStates.from_range(start: u32, end: u32, state: u32) -> RangedStates {
+    let rs: Vec<RangedEntry> = [RangedEntry { start: start, end: end, state: state }]
+    RangedStates { ranges: move rs }
+}
+
+pub fn RangedStates.clone_rs(rs: RangedStates) -> RangedStates {
+    let out = Vec.with_capacity<RangedEntry>(rs.ranges.len())
+    let i: u64 = 0u64
+    let n = rs.ranges.len()
+    while i < n {
+        out.push(rs.ranges[i])
+        i += 1u64
+    }
+    RangedStates { ranges: move out }
+}
+
+/// Merge adjacent ranges that share the same state.
+pub fn RangedStates.coalesce(mut rs: RangedStates) {
+    let n = rs.ranges.len()
+    if n <= 1u64 {
+        return
+    }
+    let write_idx: u64 = 0u64
+    let read_idx: u64 = 1u64
+    while read_idx < n {
+        let cur = rs.ranges[write_idx]
+        let nxt = rs.ranges[read_idx]
+        if cur.end == nxt.start && cur.state == nxt.state {
+            rs.ranges[write_idx] = RangedEntry { start: cur.start, end: nxt.end, state: cur.state }
+        } else {
+            write_idx += 1u64
+            if write_idx != read_idx {
+                rs.ranges[write_idx] = nxt
+            }
+        }
+        read_idx += 1u64
+    }
+    let new_len = write_idx + 1u64
+    while rs.ranges.len() > new_len {
+        let _ = rs.ranges.pop() catch { NotFound => RangedEntry { start: 0u32, end: 0u32, state: 0u32 } }
+    }
+}
+
+priv fn vec_insert_ranged(mut v: Vec<RangedEntry>, pos: u64, entry: RangedEntry) {
+    let n = v.len()
+    v.push(entry)
+    let k = n
+    while k > pos {
+        v[k] = v[k - 1u64]
+        k -= 1u64
+    }
+    v[pos] = entry
+}
+
+/// Split `rs.ranges` so that a contiguous slice `[start_pos..end_pos)` covers
+/// exactly `[req_start..req_end)`. Gaps are filled with `default_state`.
+pub fn RangedStates.isolate(mut rs: RangedStates, req_start: u32, req_end: u32, default_state: u32) -> (u64, u64) {
+    if req_start >= req_end {
+        return (0u64, 0u64)
+    }
+    let n = rs.ranges.len()
+    let found: bool = false
+    let start_pos: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < n {
+        if rs.ranges[scan].end > req_start {
+            start_pos = scan
+            found = true
+            break
+        }
+        scan += 1u64
+    }
+    if !found {
+        let pos = rs.ranges.len()
+        rs.ranges.push(RangedEntry { start: req_start, end: req_end, state: default_state })
+        return (pos, pos + 1u64)
+    }
+    let first = rs.ranges[start_pos]
+    if first.start < req_start {
+        rs.ranges[start_pos] = RangedEntry { start: req_start, end: first.end, state: first.state }
+        vec_insert_ranged(mut rs.ranges, start_pos, RangedEntry { start: first.start, end: req_start, state: first.state })
+        start_pos += 1u64
+    }
+    let pos = start_pos
+    let range_pos = req_start
+    loop {
+        let cur = rs.ranges[pos]
+        if cur.start >= req_end {
+            vec_insert_ranged(mut rs.ranges, pos, RangedEntry { start: range_pos, end: req_end, state: default_state })
+            pos += 1u64
+            break
+        }
+        if cur.start > range_pos {
+            vec_insert_ranged(mut rs.ranges, pos, RangedEntry { start: range_pos, end: cur.start, state: default_state })
+            pos += 1u64
+            range_pos = cur.start
+        }
+        let cur2 = rs.ranges[pos]
+        if cur2.end >= req_end {
+            if cur2.end != req_end {
+                rs.ranges[pos] = RangedEntry { start: req_end, end: cur2.end, state: cur2.state }
+                vec_insert_ranged(mut rs.ranges, pos, RangedEntry { start: range_pos, end: req_end, state: cur2.state })
+            }
+            pos += 1u64
+            break
+        }
+        pos += 1u64
+        range_pos = cur2.end
+        if pos == rs.ranges.len() {
+            rs.ranges.push(RangedEntry { start: range_pos, end: req_end, state: default_state })
+            pos += 1u64
+            break
+        }
+    }
+    (start_pos, pos)
+}
+
+/// Sparse per-mip, per-layer subresource state used for huge texture arrays (`> 256` subresources).
+pub struct ComplexTextureState {
+    pub mip_count: u32
+    pub layer_count: u32
+    pub mips: Vec<RangedStates>
+}
+
+pub fn ComplexTextureState.new(mip_count: u32, layer_count: u32, init_state: u32) -> ComplexTextureState {
+    let mips = Vec.with_capacity<RangedStates>(mip_count.to_u64())
+    let m: u32 = 0u32
+    while m < mip_count {
+        mips.push(RangedStates.from_range(0u32, layer_count, init_state))
+        m += 1u32
+    }
+    ComplexTextureState {
+        mip_count: mip_count,
+        layer_count: layer_count,
+        mips: move mips,
+    }
+}
+
+pub fn ComplexTextureState.clone_state(cs: ComplexTextureState) -> ComplexTextureState {
+    let mips = Vec.with_capacity<RangedStates>(cs.mips.len())
+    let i: u64 = 0u64
+    let n = cs.mips.len()
+    while i < n {
+        mips.push(RangedStates.clone_rs(cs.mips[i]))
+        i += 1u64
+    }
+    ComplexTextureState {
+        mip_count: cs.mip_count,
+        layer_count: cs.layer_count,
+        mips: move mips,
+    }
+}
+
+pub fn ComplexTextureState.try_simplify(mut cs: ComplexTextureState) -> Option<u32> {
+    if cs.mip_count == 0u32 {
+        return .None
+    }
+    let m: u64 = 0u64
+    let n = cs.mips.len()
+    let uniform: bool = true
+    let common_state: u32 = 0u32
+    while m < n {
+        cs.mips[m].coalesce()
+        if cs.mips[m].ranges.len() != 1u64 {
+            uniform = false
+        } else {
+            let e = cs.mips[m].ranges[0u64]
+            if e.start != 0u32 || e.end != cs.layer_count {
+                uniform = false
+            } else if m == 0u64 {
+                common_state = e.state
+            } else if e.state != common_state {
+                uniform = false
+            }
+        }
+        m += 1u64
+    }
+    if uniform && common_state != TEXTURE_USE_UNKNOWN && common_state != TEXTURE_USE_COMPLEX {
+        .Some(common_state)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BufferUsageScope (O(1) per-buffer conflict check, O(active) clear)
+// ---------------------------------------------------------------------------
+
+pub struct BufferUsageScope {
+    pub states: Vec<u32>
+    pub ids: Vec<BufferId>
+    pub active_indices: Vec<u32>
+}
+
+pub fn BufferUsageScope.new() -> BufferUsageScope {
+    BufferUsageScope {
+        states: [],
+        ids: [],
+        active_indices: [],
+    }
+}
+
+@cold
+priv fn grow_buffer_scope(mut s: BufferUsageScope, idx: u64) {
+    while s.states.len() <= idx {
+        s.states.push(BUFFER_TRACK_ABSENT)
+        s.ids.push(BufferId.invalid())
+    }
+}
+
+pub fn BufferUsageScope.clear(mut s: BufferUsageScope) {
+    let i: u64 = 0u64
+    let n = s.active_indices.len()
+    while i < n {
+        let idx = s.active_indices[i].to_u64()
+        s.states[idx] = BUFFER_TRACK_ABSENT
+        i += 1u64
+    }
+    s.active_indices.clear()
+}
+
+@inline
+pub fn BufferUsageScope.merge_single(mut s: BufferUsageScope, id: BufferId, usage: u32) fails { TrackError } {
+    if buffer_uses_is_invalid(usage) {
+        fail .InvalidBufferUsage { buffer: id, usage: usage }
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.states.len() {
+        grow_buffer_scope(mut s, idx)
+    }
+    let cur = s.states[idx]
+    if cur == BUFFER_TRACK_ABSENT {
+        s.ids[idx] = id
+        s.states[idx] = usage
+        s.active_indices.push(id.index)
+        return
+    }
+    let merged = cur | usage
+    if buffer_uses_is_invalid(merged) {
+        fail .BufferUsageConflict { buffer: id, current: cur, requested: usage }
+    }
+    s.states[idx] = merged
+}
+
+pub fn BufferUsageScope.merge_scope(mut s: BufferUsageScope, other: BufferUsageScope) fails { TrackError } {
+    let i: u64 = 0u64
+    let n = other.active_indices.len()
+    while i < n {
+        let idx = other.active_indices[i].to_u64()
+        s.merge_single(other.ids[idx], other.states[idx])?
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextureUsageScope (3-tier: Simple + Flat Slab + RangedStates)
+// ---------------------------------------------------------------------------
+
+pub struct TextureUsageScope {
+    pub modes: Vec<u8>
+    pub simple: Vec<u32>
+    pub flat_offsets: Vec<u32>
+    pub flat_states: Vec<u32>
+    pub complex: Vec<Option<ComplexTextureState>>
+    pub ids: Vec<TextureId>
+    pub mip_counts: Vec<u32>
+    pub layer_counts: Vec<u32>
+    pub active_indices: Vec<u32>
+}
+
+pub fn TextureUsageScope.new() -> TextureUsageScope {
+    TextureUsageScope {
+        modes: [],
+        simple: [],
+        flat_offsets: [],
+        flat_states: [],
+        complex: [],
+        ids: [],
+        mip_counts: [],
+        layer_counts: [],
+        active_indices: [],
+    }
+}
+
+@cold
+priv fn grow_texture_scope(mut s: TextureUsageScope, idx: u64) {
+    while s.modes.len() <= idx {
+        s.modes.push(TEX_MODE_ABSENT)
+        s.simple.push(TEXTURE_USE_EMPTY)
+        s.flat_offsets.push(0u32)
+        s.complex.push(.None)
+        s.ids.push(TextureId.invalid())
+        s.mip_counts.push(0u32)
+        s.layer_counts.push(0u32)
+    }
+}
+
+pub fn TextureUsageScope.clear(mut s: TextureUsageScope) {
+    let i: u64 = 0u64
+    let n = s.active_indices.len()
+    while i < n {
+        let idx = s.active_indices[i].to_u64()
+        if s.modes[idx] == TEX_MODE_RANGED {
+            s.complex[idx] = .None
+        }
+        s.modes[idx] = TEX_MODE_ABSENT
+        s.simple[idx] = TEXTURE_USE_EMPTY
+        i += 1u64
+    }
+    s.active_indices.clear()
+    s.flat_states.clear()
+}
+
+priv fn scope_alloc_flat(mut s: TextureUsageScope, idx: u64, total: u32, init_state: u32) -> u64 {
+    let base = s.flat_states.len()
+    s.flat_offsets[idx] = base.to_u32()
+    s.modes[idx] = TEX_MODE_FLAT
+    s.simple[idx] = TEXTURE_USE_COMPLEX
+    let k: u32 = 0u32
+    while k < total {
+        s.flat_states.push(init_state)
+        k += 1u32
+    }
+    base
+}
+
+pub fn TextureUsageScope.merge_single(
+    mut s: TextureUsageScope,
+    id: TextureId,
+    selector: TextureSelector,
+    mip_count: u32,
+    layer_count: u32,
+    usage: u32,
+) fails { TrackError } {
+    if !selector.in_bounds(mip_count, layer_count) {
+        fail .OutOfBoundsSubresource {
+            texture: id,
+            selector: selector,
+            mip_count: mip_count,
+            layer_count: layer_count,
+        }
+    }
+    if texture_uses_is_invalid(usage) {
+        fail .InvalidTextureUsage { texture: id, selector: selector, usage: usage }
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.modes.len() {
+        grow_texture_scope(mut s, idx)
+    }
+    let is_full = selector.is_full(mip_count, layer_count)
+    let mode = s.modes[idx]
+
+    if mode == TEX_MODE_ABSENT {
+        s.ids[idx] = id
+        s.mip_counts[idx] = mip_count
+        s.layer_counts[idx] = layer_count
+        s.active_indices.push(id.index)
+        if is_full {
+            s.modes[idx] = TEX_MODE_SIMPLE
+            s.simple[idx] = usage
+            return
+        }
+        let total = mip_count * layer_count
+        if total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT {
+            let base = scope_alloc_flat(mut s, idx, total, TEXTURE_USE_UNKNOWN)
+            let m = selector.mips_start
+            while m < selector.mips_end {
+                let row = base + (m * layer_count).to_u64()
+                let l = selector.layers_start
+                while l < selector.layers_end {
+                    s.flat_states[row + l.to_u64()] = usage
+                    l += 1u32
+                }
+                m += 1u32
+            }
+            return
+        }
+        let cs = ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNKNOWN)
+        let m = selector.mips_start
+        while m < selector.mips_end {
+            let (sp, ep) = cs.mips[m.to_u64()].isolate(selector.layers_start, selector.layers_end, TEXTURE_USE_UNKNOWN)
+            let k = sp
+            while k < ep {
+                let e = cs.mips[m.to_u64()].ranges[k]
+                cs.mips[m.to_u64()].ranges[k] = RangedEntry { start: e.start, end: e.end, state: usage }
+                k += 1u64
+            }
+            cs.mips[m.to_u64()].coalesce()
+            m += 1u32
+        }
+        s.modes[idx] = TEX_MODE_RANGED
+        s.simple[idx] = TEXTURE_USE_COMPLEX
+        s.complex[idx] = .Some(move cs)
+        return
+    }
+
+    // Simple + full fast path.
+    if mode == TEX_MODE_SIMPLE && is_full {
+        let cur = s.simple[idx]
+        let merged = cur | usage
+        if texture_uses_is_invalid(merged) {
+            fail .TextureUsageConflict { texture: id, selector: selector, current: cur, requested: usage }
+        }
+        s.simple[idx] = merged
+        return
+    }
+
+    // Flat slab path (or promote simple -> flat).
+    let total = mip_count * layer_count
+    if mode == TEX_MODE_FLAT || (mode == TEX_MODE_SIMPLE && total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT) {
+        let base = if mode == TEX_MODE_SIMPLE {
+            scope_alloc_flat(mut s, idx, total, s.simple[idx])
+        } else {
+            s.flat_offsets[idx].to_u64()
+        }
+        let m = selector.mips_start
+        while m < selector.mips_end {
+            let row = base + (m * layer_count).to_u64()
+            let l = selector.layers_start
+            while l < selector.layers_end {
+                let pos = row + l.to_u64()
+                let cur = s.flat_states[pos]
+                if cur == TEXTURE_USE_UNKNOWN {
+                    s.flat_states[pos] = usage
+                } else {
+                    let merged = cur | usage
+                    if texture_uses_is_invalid(merged) {
+                        // Extend conflict range across contiguous layers sharing `cur` for exact error parity.
+                        let end_l = l + 1u32
+                        while end_l < selector.layers_end && s.flat_states[row + end_l.to_u64()] == cur {
+                            end_l += 1u32
+                        }
+                        fail .TextureUsageConflict {
+                            texture: id,
+                            selector: TextureSelector.new(m, m + 1u32, l, end_l),
+                            current: cur,
+                            requested: usage,
+                        }
+                    }
+                    s.flat_states[pos] = merged
+                }
+                l += 1u32
+            }
+            m += 1u32
+        }
+        return
+    }
+
+    // RangedStates path for huge texture arrays (> 256 subresources).
+    let cs = if mode == TEX_MODE_SIMPLE {
+        s.modes[idx] = TEX_MODE_RANGED
+        s.simple[idx] = TEXTURE_USE_COMPLEX
+        ComplexTextureState.new(mip_count, layer_count, s.simple[idx])
+    } else {
+        match std.mem.replace(mut s.complex[idx], .None) {
+            .Some(c) => c
+            .None => ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNKNOWN)
+        }
+    }
+    let m = selector.mips_start
+    while m < selector.mips_end {
+        let m_idx = m.to_u64()
+        let (sp, ep) = cs.mips[m_idx].isolate(selector.layers_start, selector.layers_end, TEXTURE_USE_UNKNOWN)
+        let k = sp
+        while k < ep {
+            let e = cs.mips[m_idx].ranges[k]
+            if e.state == TEXTURE_USE_UNKNOWN {
+                cs.mips[m_idx].ranges[k] = RangedEntry { start: e.start, end: e.end, state: usage }
+            } else {
+                let merged = e.state | usage
+                if texture_uses_is_invalid(merged) {
+                    let conflict_sel = TextureSelector.new(m, m + 1u32, e.start, e.end)
+                    let cur_st = e.state
+                    s.complex[idx] = .Some(move cs)
+                    fail .TextureUsageConflict {
+                        texture: id,
+                        selector: conflict_sel,
+                        current: cur_st,
+                        requested: usage,
+                    }
+                }
+                cs.mips[m_idx].ranges[k] = RangedEntry { start: e.start, end: e.end, state: merged }
+            }
+            k += 1u64
+        }
+        cs.mips[m_idx].coalesce()
+        m += 1u32
+    }
+    s.complex[idx] = .Some(move cs)
+}
+
+pub fn TextureUsageScope.merge_scope(mut s: TextureUsageScope, other: TextureUsageScope) fails { TrackError } {
+    let i: u64 = 0u64
+    let n = other.active_indices.len()
+    while i < n {
+        let idx = other.active_indices[i].to_u64()
+        let id = other.ids[idx]
+        let mc = other.mip_counts[idx]
+        let lc = other.layer_counts[idx]
+        let mode = other.modes[idx]
+        if mode == TEX_MODE_SIMPLE {
+            s.merge_single(id, TextureSelector.full(mc, lc), mc, lc, other.simple[idx])?
+        } else if mode == TEX_MODE_FLAT {
+            let base = other.flat_offsets[idx].to_u64()
+            let m: u32 = 0u32
+            while m < mc {
+                let row = base + (m * lc).to_u64()
+                let l: u32 = 0u32
+                while l < lc {
+                    let st = other.flat_states[row + l.to_u64()]
+                    let end_l = l + 1u32
+                    while end_l < lc && other.flat_states[row + end_l.to_u64()] == st {
+                        end_l += 1u32
+                    }
+                    if st != TEXTURE_USE_UNKNOWN {
+                        s.merge_single(id, TextureSelector.new(m, m + 1u32, l, end_l), mc, lc, st)?
+                    }
+                    l = end_l
+                }
+                m += 1u32
+            }
+        } else if mode == TEX_MODE_RANGED {
+            if other.complex[idx] is .Some(cs) {
+                let m: u32 = 0u32
+                while m < mc {
+                    let m_u64 = m.to_u64()
+                    let r_idx: u64 = 0u64
+                    let r_len = cs.mips[m_u64].ranges.len()
+                    while r_idx < r_len {
+                        let e = cs.mips[m_u64].ranges[r_idx]
+                        if e.state != TEXTURE_USE_UNKNOWN {
+                            s.merge_single(id, TextureSelector.new(m, m + 1u32, e.start, e.end), mc, lc, e.state)?
+                        }
+                        r_idx += 1u64
+                    }
+                    m += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BufferTracker (double-sided command-buffer tracker) & DeviceBufferTracker
+// ---------------------------------------------------------------------------
+
+pub struct BufferTracker {
+    pub start: Vec<u32>
+    pub end: Vec<u32>
+    pub ids: Vec<BufferId>
+    pub active_indices: Vec<u32>
+    pub barriers: Vec<BufferBarrier>
+    pub ordered_uses_mask: u32
+}
+
+pub fn BufferTracker.new(ordered_uses_mask: u32) -> BufferTracker {
+    BufferTracker {
+        start: [],
+        end: [],
+        ids: [],
+        active_indices: [],
+        barriers: [],
+        ordered_uses_mask: ordered_uses_mask,
+    }
+}
+
+@cold
+priv fn grow_buffer_tracker(mut tr: BufferTracker, idx: u64) {
+    while tr.end.len() <= idx {
+        tr.start.push(BUFFER_TRACK_ABSENT)
+        tr.end.push(BUFFER_TRACK_ABSENT)
+        tr.ids.push(BufferId.invalid())
+    }
+}
+
+/// Transition a single buffer inside a command buffer with zero allocations on hot path.
+@inline
+pub fn BufferTracker.set_single(mut tr: BufferTracker, id: BufferId, new_state: u32) {
+    let idx = id.index.to_u64()
+    if idx >= tr.end.len() {
+        grow_buffer_tracker(mut tr, idx)
+    }
+    let cur = tr.end[idx]
+    if cur == BUFFER_TRACK_ABSENT {
+        tr.ids[idx] = id
+        tr.start[idx] = new_state
+        tr.end[idx] = new_state
+        tr.active_indices.push(id.index)
+        return
+    }
+    if cur != new_state || (cur & tr.ordered_uses_mask) != cur {
+        tr.barriers.push(BufferBarrier { buffer: id, from: cur, to: new_state })
+    }
+    tr.end[idx] = new_state
+}
+
+pub fn BufferTracker.merge_scope(mut tr: BufferTracker, scope: BufferUsageScope) {
+    let i: u64 = 0u64
+    let n = scope.active_indices.len()
+    while i < n {
+        let idx = scope.active_indices[i].to_u64()
+        tr.set_single(scope.ids[idx], scope.states[idx])
+        i += 1u64
+    }
+}
+
+pub fn BufferTracker.drain_barriers(mut tr: BufferTracker) -> Vec<BufferBarrier> {
+    std.mem.replace(mut tr.barriers, [])
+}
+
+pub struct DeviceBufferTracker {
+    pub states: Vec<u32>
+    pub ordered_uses_mask: u32
+}
+
+pub fn DeviceBufferTracker.new(ordered_uses_mask: u32) -> DeviceBufferTracker {
+    DeviceBufferTracker {
+        states: [],
+        ordered_uses_mask: ordered_uses_mask,
+    }
+}
+
+@cold
+priv fn grow_device_buffer_tracker(mut dt: DeviceBufferTracker, idx: u64) {
+    let need = idx + 1u64
+    if need > dt.states.len() {
+        dt.states.reserve(need - dt.states.len())
+        while dt.states.len() < need {
+            dt.states.push(BUFFER_TRACK_ABSENT)
+        }
+    }
+}
+
+pub fn DeviceBufferTracker.insert_single(mut dt: DeviceBufferTracker, id: BufferId, initial_state: u32) {
+    let idx = id.index.to_u64()
+    if idx >= dt.states.len() {
+        grow_device_buffer_tracker(mut dt, idx)
+    }
+    dt.states[idx] = initial_state
+}
+
+pub fn DeviceBufferTracker.remove_single(mut dt: DeviceBufferTracker, id: BufferId) {
+    let idx = id.index.to_u64()
+    if idx < dt.states.len() {
+        dt.states[idx] = BUFFER_TRACK_ABSENT
+    }
+}
+
+@inline
+pub fn DeviceBufferTracker.transition_single(mut dt: DeviceBufferTracker, id: BufferId, new_state: u32) -> Option<BufferBarrier> {
+    let idx = id.index.to_u64()
+    if idx >= dt.states.len() {
+        grow_device_buffer_tracker(mut dt, idx)
+    }
+    let old = dt.states[idx]
+    dt.states[idx] = new_state
+    if old == BUFFER_TRACK_ABSENT || old == BUFFER_USE_EMPTY {
+        return .None
+    }
+    if skip_buffer_barrier(old, dt.ordered_uses_mask, new_state) {
+        return .None
+    }
+    .Some(BufferBarrier { buffer: id, from: old, to: new_state })
+}
+
+pub fn DeviceBufferTracker.merge_command_tracker(
+    mut dt: DeviceBufferTracker,
+    ct: BufferTracker,
+    mut out_barriers: Vec<BufferBarrier>,
+) {
+    let i: u64 = 0u64
+    let n = ct.active_indices.len()
+    while i < n {
+        let idx = ct.active_indices[i].to_u64()
+        let id = ct.ids[idx]
+        let cmd_start = ct.start[idx]
+        let cmd_end = ct.end[idx]
+        if idx >= dt.states.len() {
+            grow_device_buffer_tracker(mut dt, idx)
+        }
+        let dev_state = dt.states[idx]
+        if dev_state != BUFFER_TRACK_ABSENT && dev_state != BUFFER_USE_EMPTY {
+            if !skip_buffer_barrier(dev_state, dt.ordered_uses_mask, cmd_start) {
+                out_barriers.push(BufferBarrier { buffer: id, from: dev_state, to: cmd_start })
+            }
+        }
+        dt.states[idx] = cmd_end
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextureTracker (3-tier double-sided command-buffer tracker)
+// ---------------------------------------------------------------------------
+
+pub struct TextureTracker {
+    pub modes: Vec<u8>
+    pub start_simple: Vec<u32>
+    pub end_simple: Vec<u32>
+    pub flat_offsets: Vec<u32>
+    pub flat_start: Vec<u32>
+    pub flat_end: Vec<u32>
+    pub start_complex: Vec<Option<ComplexTextureState>>
+    pub end_complex: Vec<Option<ComplexTextureState>>
+    pub ids: Vec<TextureId>
+    pub mip_counts: Vec<u32>
+    pub layer_counts: Vec<u32>
+    pub active_indices: Vec<u32>
+    pub barriers: Vec<TextureBarrier>
+    pub ordered_uses_mask: u32
+}
+
+pub fn TextureTracker.new(ordered_uses_mask: u32) -> TextureTracker {
+    TextureTracker {
+        modes: [],
+        start_simple: [],
+        end_simple: [],
+        flat_offsets: [],
+        flat_start: [],
+        flat_end: [],
+        start_complex: [],
+        end_complex: [],
+        ids: [],
+        mip_counts: [],
+        layer_counts: [],
+        active_indices: [],
+        barriers: [],
+        ordered_uses_mask: ordered_uses_mask,
+    }
+}
+
+@cold
+priv fn grow_texture_tracker(mut tr: TextureTracker, idx: u64) {
+    while tr.modes.len() <= idx {
+        tr.modes.push(TEX_MODE_ABSENT)
+        tr.start_simple.push(TEXTURE_USE_UNINITIALIZED)
+        tr.end_simple.push(TEXTURE_USE_UNINITIALIZED)
+        tr.flat_offsets.push(0u32)
+        tr.start_complex.push(.None)
+        tr.end_complex.push(.None)
+        tr.ids.push(TextureId.invalid())
+        tr.mip_counts.push(0u32)
+        tr.layer_counts.push(0u32)
+    }
+}
+
+@cold
+priv fn tracker_alloc_flat(mut tr: TextureTracker, idx: u64, total: u32, start_init: u32, end_init: u32) -> u64 {
+    let base = tr.flat_end.len()
+    tr.flat_offsets[idx] = base.to_u32()
+    tr.modes[idx] = TEX_MODE_FLAT
+    tr.start_simple[idx] = TEXTURE_USE_COMPLEX
+    tr.end_simple[idx] = TEXTURE_USE_COMPLEX
+    let k: u32 = 0u32
+    while k < total {
+        tr.flat_start.push(start_init)
+        tr.flat_end.push(end_init)
+        k += 1u32
+    }
+    base
+}
+
+@cold
+priv fn tracker_set_single_ranged(
+    mut tr: TextureTracker,
+    idx: u64,
+    id: TextureId,
+    selector: TextureSelector,
+    mip_count: u32,
+    layer_count: u32,
+    new_state: u32,
+) {
+    let mode = tr.modes[idx]
+    if mode == TEX_MODE_ABSENT {
+        let cs = ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNKNOWN)
+        let m = selector.mips_start
+        while m < selector.mips_end {
+            let (sp, ep) = cs.mips[m.to_u64()].isolate(selector.layers_start, selector.layers_end, TEXTURE_USE_UNKNOWN)
+            let k = sp
+            while k < ep {
+                let e = cs.mips[m.to_u64()].ranges[k]
+                cs.mips[m.to_u64()].ranges[k] = RangedEntry { start: e.start, end: e.end, state: new_state }
+                k += 1u64
+            }
+            cs.mips[m.to_u64()].coalesce()
+            m += 1u32
+        }
+        let cs_end = ComplexTextureState.clone_state(cs)
+        tr.modes[idx] = TEX_MODE_RANGED
+        tr.start_simple[idx] = TEXTURE_USE_COMPLEX
+        tr.start_complex[idx] = .Some(move cs)
+        tr.end_simple[idx] = TEXTURE_USE_COMPLEX
+        tr.end_complex[idx] = .Some(move cs_end)
+        return
+    }
+    let end_cs = if mode == TEX_MODE_SIMPLE {
+        ComplexTextureState.new(mip_count, layer_count, tr.end_simple[idx])
+    } else {
+        match std.mem.replace(mut tr.end_complex[idx], .None) {
+            .Some(c) => c
+            .None => ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNKNOWN)
+        }
+    }
+    let start_cs = if mode == TEX_MODE_SIMPLE {
+        ComplexTextureState.new(mip_count, layer_count, tr.start_simple[idx])
+    } else {
+        match std.mem.replace(mut tr.start_complex[idx], .None) {
+            .Some(c) => c
+            .None => ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNKNOWN)
+        }
+    }
+    let m = selector.mips_start
+    while m < selector.mips_end {
+        let m_u64 = m.to_u64()
+        let (sp, ep) = end_cs.mips[m_u64].isolate(selector.layers_start, selector.layers_end, TEXTURE_USE_UNKNOWN)
+        let k = sp
+        while k < ep {
+            let e = end_cs.mips[m_u64].ranges[k]
+            if e.state == TEXTURE_USE_UNKNOWN {
+                let (ssp, sep) = start_cs.mips[m_u64].isolate(e.start, e.end, TEXTURE_USE_UNKNOWN)
+                let sk = ssp
+                while sk < sep {
+                    let se = start_cs.mips[m_u64].ranges[sk]
+                    if se.state == TEXTURE_USE_UNKNOWN {
+                        start_cs.mips[m_u64].ranges[sk] = RangedEntry { start: se.start, end: se.end, state: new_state }
+                    }
+                    sk += 1u64
+                }
+                start_cs.mips[m_u64].coalesce()
+            } else if !skip_texture_barrier(e.state, tr.ordered_uses_mask, new_state) {
+                tr.barriers.push(TextureBarrier {
+                    texture: id,
+                    selector: TextureSelector.new(m, m + 1u32, e.start, e.end),
+                    from: e.state,
+                    to: new_state,
+                })
+            }
+            end_cs.mips[m_u64].ranges[k] = RangedEntry { start: e.start, end: e.end, state: new_state }
+            k += 1u64
+        }
+        end_cs.mips[m_u64].coalesce()
+        m += 1u32
+    }
+    tr.modes[idx] = TEX_MODE_RANGED
+    tr.start_simple[idx] = TEXTURE_USE_COMPLEX
+    tr.start_complex[idx] = .Some(move start_cs)
+    tr.end_simple[idx] = TEXTURE_USE_COMPLEX
+    tr.end_complex[idx] = .Some(move end_cs)
+}
+
+/// Transition a texture subresource range inside a command buffer.
+/// Hot paths (simple uniform & single-subresource flat slab) execute in O(1) with zero allocations.
+@inline
+pub fn TextureTracker.set_single(
+    mut tr: TextureTracker,
+    id: TextureId,
+    selector: TextureSelector,
+    mip_count: u32,
+    layer_count: u32,
+    new_state: u32,
+) {
+    let idx = id.index.to_u64()
+    if idx >= tr.modes.len() {
+        grow_texture_tracker(mut tr, idx)
+    }
+    let mode = tr.modes[idx]
+
+    // Hot path 1: Already in flat complex slab mode!
+    if mode == TEX_MODE_FLAT {
+        let base = tr.flat_offsets[idx].to_u64()
+        // Ultra-fast path for single mip, single layer (the dominant subresource transition).
+        if selector.mips_end == selector.mips_start + 1u32 && selector.layers_end == selector.layers_start + 1u32 {
+            let pos = base + (selector.mips_start * layer_count + selector.layers_start).to_u64()
+            let old = tr.flat_end[pos]
+            if old == TEXTURE_USE_UNKNOWN {
+                tr.flat_start[pos] = new_state
+                tr.flat_end[pos] = new_state
+                return
+            }
+            let old_clean = old & TEXTURE_USE_CLEAR_ASPECT_MASK
+            let new_clean = new_state & TEXTURE_USE_CLEAR_ASPECT_MASK
+            if old_clean != new_clean || (old_clean & tr.ordered_uses_mask) != old_clean {
+                tr.barriers.push(TextureBarrier {
+                    texture: id,
+                    selector: selector,
+                    from: old,
+                    to: new_state,
+                })
+            }
+            tr.flat_end[pos] = new_state
+            return
+        }
+        // Multi-mip / multi-layer flat slab path with in-loop layer run coalescing.
+        let m = selector.mips_start
+        while m < selector.mips_end {
+            let row = base + (m * layer_count).to_u64()
+            let l = selector.layers_start
+            while l < selector.layers_end {
+                let first_state = tr.flat_end[row + l.to_u64()]
+                let end_l = l + 1u32
+                while end_l < selector.layers_end && tr.flat_end[row + end_l.to_u64()] == first_state {
+                    end_l += 1u32
+                }
+                if first_state == TEXTURE_USE_UNKNOWN {
+                    let k = l
+                    while k < end_l {
+                        tr.flat_start[row + k.to_u64()] = new_state
+                        tr.flat_end[row + k.to_u64()] = new_state
+                        k += 1u32
+                    }
+                } else {
+                    if !skip_texture_barrier(first_state, tr.ordered_uses_mask, new_state) {
+                        tr.barriers.push(TextureBarrier {
+                            texture: id,
+                            selector: TextureSelector.new(m, m + 1u32, l, end_l),
+                            from: first_state,
+                            to: new_state,
+                        })
+                    }
+                    let k = l
+                    while k < end_l {
+                        tr.flat_end[row + k.to_u64()] = new_state
+                        k += 1u32
+                    }
+                }
+                l = end_l
+            }
+            m += 1u32
+        }
+        return
+    }
+
+    let is_full = selector.is_full(mip_count, layer_count)
+
+    // Hot path 2: Already simple and transitioning full texture.
+    if mode == TEX_MODE_SIMPLE && is_full {
+        let cur_end = tr.end_simple[idx]
+        if !skip_texture_barrier(cur_end, tr.ordered_uses_mask, new_state) {
+            tr.barriers.push(TextureBarrier {
+                texture: id,
+                selector: selector,
+                from: cur_end,
+                to: new_state,
+            })
+        }
+        tr.end_simple[idx] = new_state
+        return
+    }
+
+    // First touch of this texture in this command buffer.
+    if mode == TEX_MODE_ABSENT {
+        tr.ids[idx] = id
+        tr.mip_counts[idx] = mip_count
+        tr.layer_counts[idx] = layer_count
+        tr.active_indices.push(id.index)
+        if is_full {
+            tr.modes[idx] = TEX_MODE_SIMPLE
+            tr.start_simple[idx] = new_state
+            tr.end_simple[idx] = new_state
+            return
+        }
+        let total = mip_count * layer_count
+        if total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT {
+            let base = tracker_alloc_flat(mut tr, idx, total, TEXTURE_USE_UNKNOWN, TEXTURE_USE_UNKNOWN)
+            let m = selector.mips_start
+            while m < selector.mips_end {
+                let row = base + (m * layer_count).to_u64()
+                let l = selector.layers_start
+                while l < selector.layers_end {
+                    tr.flat_start[row + l.to_u64()] = new_state
+                    tr.flat_end[row + l.to_u64()] = new_state
+                    l += 1u32
+                }
+                m += 1u32
+            }
+            return
+        }
+        tracker_set_single_ranged(mut tr, idx, id, selector, mip_count, layer_count, new_state)
+        return
+    }
+
+    // Promote SIMPLE -> FLAT if small enough, else RANGED.
+    if mode == TEX_MODE_SIMPLE {
+        let total = mip_count * layer_count
+        if total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT {
+            let prev_start = tr.start_simple[idx]
+            let prev_end = tr.end_simple[idx]
+            let base = tracker_alloc_flat(mut tr, idx, total, prev_start, prev_end)
+            let m = selector.mips_start
+            while m < selector.mips_end {
+                if !skip_texture_barrier(prev_end, tr.ordered_uses_mask, new_state) {
+                    tr.barriers.push(TextureBarrier {
+                        texture: id,
+                        selector: TextureSelector.new(m, m + 1u32, selector.layers_start, selector.layers_end),
+                        from: prev_end,
+                        to: new_state,
+                    })
+                }
+                let row = base + (m * layer_count).to_u64()
+                let l = selector.layers_start
+                while l < selector.layers_end {
+                    tr.flat_end[row + l.to_u64()] = new_state
+                    l += 1u32
+                }
+                m += 1u32
+            }
+            return
+        }
+    }
+
+    tracker_set_single_ranged(mut tr, idx, id, selector, mip_count, layer_count, new_state)
+}
+
+pub fn TextureTracker.merge_scope(mut tr: TextureTracker, scope: TextureUsageScope) {
+    let i: u64 = 0u64
+    let n = scope.active_indices.len()
+    while i < n {
+        let idx = scope.active_indices[i].to_u64()
+        let id = scope.ids[idx]
+        let mc = scope.mip_counts[idx]
+        let lc = scope.layer_counts[idx]
+        let mode = scope.modes[idx]
+        if mode == TEX_MODE_SIMPLE {
+            tr.set_single(id, TextureSelector.full(mc, lc), mc, lc, scope.simple[idx])
+        } else if mode == TEX_MODE_FLAT {
+            let base = scope.flat_offsets[idx].to_u64()
+            let m: u32 = 0u32
+            while m < mc {
+                let row = base + (m * lc).to_u64()
+                let l: u32 = 0u32
+                while l < lc {
+                    let st = scope.flat_states[row + l.to_u64()]
+                    let end_l = l + 1u32
+                    while end_l < lc && scope.flat_states[row + end_l.to_u64()] == st {
+                        end_l += 1u32
+                    }
+                    if st != TEXTURE_USE_UNKNOWN {
+                        tr.set_single(id, TextureSelector.new(m, m + 1u32, l, end_l), mc, lc, st)
+                    }
+                    l = end_l
+                }
+                m += 1u32
+            }
+        } else if mode == TEX_MODE_RANGED {
+            if scope.complex[idx] is .Some(cs) {
+                let m: u32 = 0u32
+                while m < mc {
+                    let m_u64 = m.to_u64()
+                    let r_idx: u64 = 0u64
+                    let r_len = cs.mips[m_u64].ranges.len()
+                    while r_idx < r_len {
+                        let e = cs.mips[m_u64].ranges[r_idx]
+                        if e.state != TEXTURE_USE_UNKNOWN {
+                            tr.set_single(id, TextureSelector.new(m, m + 1u32, e.start, e.end), mc, lc, e.state)
+                        }
+                        r_idx += 1u64
+                    }
+                    m += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn TextureTracker.drain_barriers(mut tr: TextureTracker) -> Vec<TextureBarrier> {
+    std.mem.replace(mut tr.barriers, [])
+}
+
+// ---------------------------------------------------------------------------
+// DeviceTextureTracker (3-tier persistent device tracker across submissions)
+// ---------------------------------------------------------------------------
+
+pub struct DeviceTextureTracker {
+    pub modes: Vec<u8>
+    pub simple: Vec<u32>
+    pub flat_offsets: Vec<u32>
+    pub flat_states: Vec<u32>
+    pub complex: Vec<Option<ComplexTextureState>>
+    pub mip_counts: Vec<u32>
+    pub layer_counts: Vec<u32>
+    pub ordered_uses_mask: u32
+}
+
+pub fn DeviceTextureTracker.new(ordered_uses_mask: u32) -> DeviceTextureTracker {
+    DeviceTextureTracker {
+        modes: [],
+        simple: [],
+        flat_offsets: [],
+        flat_states: [],
+        complex: [],
+        mip_counts: [],
+        layer_counts: [],
+        ordered_uses_mask: ordered_uses_mask,
+    }
+}
+
+@cold
+priv fn grow_device_texture_tracker(mut dt: DeviceTextureTracker, idx: u64) {
+    while dt.modes.len() <= idx {
+        dt.modes.push(TEX_MODE_ABSENT)
+        dt.simple.push(TEXTURE_USE_UNINITIALIZED)
+        dt.flat_offsets.push(0u32)
+        dt.complex.push(.None)
+        dt.mip_counts.push(0u32)
+        dt.layer_counts.push(0u32)
+    }
+}
+
+priv fn device_alloc_flat(mut dt: DeviceTextureTracker, idx: u64, total: u32, init_state: u32) -> u64 {
+    let base = dt.flat_states.len()
+    dt.flat_offsets[idx] = base.to_u32()
+    dt.modes[idx] = TEX_MODE_FLAT
+    dt.simple[idx] = TEXTURE_USE_COMPLEX
+    let k: u32 = 0u32
+    while k < total {
+        dt.flat_states.push(init_state)
+        k += 1u32
+    }
+    base
+}
+
+priv fn flat_is_uniform(states: [u32], base: u64, total: u32) -> Option<u32> {
+    if total == 0u32 {
+        return .None
+    }
+    let first = states[base]
+    if first == TEXTURE_USE_UNKNOWN || first == TEXTURE_USE_COMPLEX {
+        return .None
+    }
+    let k: u32 = 1u32
+    while k < total {
+        if states[base + k.to_u64()] != first {
+            return .None
+        }
+        k += 1u32
+    }
+    .Some(first)
+}
+
+pub fn DeviceTextureTracker.insert_single(
+    mut dt: DeviceTextureTracker,
+    id: TextureId,
+    mip_count: u32,
+    layer_count: u32,
+    initial_state: u32,
+) {
+    let idx = id.index.to_u64()
+    if idx >= dt.modes.len() {
+        grow_device_texture_tracker(mut dt, idx)
+    }
+    dt.modes[idx] = TEX_MODE_SIMPLE
+    dt.simple[idx] = initial_state
+    dt.complex[idx] = .None
+    dt.mip_counts[idx] = mip_count
+    dt.layer_counts[idx] = layer_count
+}
+
+pub fn DeviceTextureTracker.remove_single(mut dt: DeviceTextureTracker, id: TextureId) {
+    let idx = id.index.to_u64()
+    if idx < dt.modes.len() {
+        dt.modes[idx] = TEX_MODE_ABSENT
+        dt.simple[idx] = TEXTURE_USE_UNINITIALIZED
+        dt.complex[idx] = .None
+    }
+}
+
+pub fn DeviceTextureTracker.transition_single(
+    mut dt: DeviceTextureTracker,
+    id: TextureId,
+    selector: TextureSelector,
+    mip_count: u32,
+    layer_count: u32,
+    new_state: u32,
+    mut out_barriers: Vec<TextureBarrier>,
+) {
+    let idx = id.index.to_u64()
+    if idx >= dt.modes.len() {
+        grow_device_texture_tracker(mut dt, idx)
+    }
+    if dt.modes[idx] == TEX_MODE_ABSENT {
+        dt.insert_single(id, mip_count, layer_count, TEXTURE_USE_UNINITIALIZED)
+    }
+    let is_full = selector.is_full(mip_count, layer_count)
+    let mode = dt.modes[idx]
+    if mode == TEX_MODE_SIMPLE && is_full {
+        let cur = dt.simple[idx]
+        if !skip_texture_barrier(cur, dt.ordered_uses_mask, new_state) {
+            out_barriers.push(TextureBarrier { texture: id, selector: selector, from: cur, to: new_state })
+        }
+        dt.simple[idx] = new_state
+        return
+    }
+    let total = mip_count * layer_count
+    if mode == TEX_MODE_FLAT || (mode == TEX_MODE_SIMPLE && total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT) {
+        let base = if mode == TEX_MODE_SIMPLE {
+            device_alloc_flat(mut dt, idx, total, dt.simple[idx])
+        } else {
+            dt.flat_offsets[idx].to_u64()
+        }
+        let m = selector.mips_start
+        while m < selector.mips_end {
+            let row = base + (m * layer_count).to_u64()
+            let l = selector.layers_start
+            while l < selector.layers_end {
+                let first_state = dt.flat_states[row + l.to_u64()]
+                let end_l = l + 1u32
+                while end_l < selector.layers_end && dt.flat_states[row + end_l.to_u64()] == first_state {
+                    end_l += 1u32
+                }
+                if !skip_texture_barrier(first_state, dt.ordered_uses_mask, new_state) {
+                    out_barriers.push(TextureBarrier {
+                        texture: id,
+                        selector: TextureSelector.new(m, m + 1u32, l, end_l),
+                        from: first_state,
+                        to: new_state,
+                    })
+                }
+                let k = l
+                while k < end_l {
+                    dt.flat_states[row + k.to_u64()] = new_state
+                    k += 1u32
+                }
+                l = end_l
+            }
+            m += 1u32
+        }
+        if is_full {
+            dt.modes[idx] = TEX_MODE_SIMPLE
+            dt.simple[idx] = new_state
+        }
+        return
+    }
+    // RangedStates path for huge textures.
+    let cs = if mode == TEX_MODE_SIMPLE {
+        ComplexTextureState.new(mip_count, layer_count, dt.simple[idx])
+    } else {
+        match std.mem.replace(mut dt.complex[idx], .None) {
+            .Some(c) => c
+            .None => ComplexTextureState.new(mip_count, layer_count, TEXTURE_USE_UNINITIALIZED)
+        }
+    }
+    let m = selector.mips_start
+    while m < selector.mips_end {
+        let m_u64 = m.to_u64()
+        let (sp, ep) = cs.mips[m_u64].isolate(selector.layers_start, selector.layers_end, TEXTURE_USE_UNINITIALIZED)
+        let k = sp
+        while k < ep {
+            let e = cs.mips[m_u64].ranges[k]
+            if !skip_texture_barrier(e.state, dt.ordered_uses_mask, new_state) {
+                out_barriers.push(TextureBarrier {
+                    texture: id,
+                    selector: TextureSelector.new(m, m + 1u32, e.start, e.end),
+                    from: e.state,
+                    to: new_state,
+                })
+            }
+            cs.mips[m_u64].ranges[k] = RangedEntry { start: e.start, end: e.end, state: new_state }
+            k += 1u64
+        }
+        cs.mips[m_u64].coalesce()
+        m += 1u32
+    }
+    if cs.try_simplify() is .Some(st) {
+        dt.modes[idx] = TEX_MODE_SIMPLE
+        dt.simple[idx] = st
+        dt.complex[idx] = .None
+    } else {
+        dt.modes[idx] = TEX_MODE_RANGED
+        dt.simple[idx] = TEXTURE_USE_COMPLEX
+        dt.complex[idx] = .Some(move cs)
+    }
+}
+
+pub fn DeviceTextureTracker.merge_command_tracker(
+    mut dt: DeviceTextureTracker,
+    ct: TextureTracker,
+    mut out_barriers: Vec<TextureBarrier>,
+) {
+    let i: u64 = 0u64
+    let n = ct.active_indices.len()
+    while i < n {
+        let idx = ct.active_indices[i].to_u64()
+        let id = ct.ids[idx]
+        let mc = ct.mip_counts[idx]
+        let lc = ct.layer_counts[idx]
+        if idx >= dt.modes.len() {
+            grow_device_texture_tracker(mut dt, idx)
+        }
+        if dt.modes[idx] == TEX_MODE_ABSENT {
+            dt.insert_single(id, mc, lc, TEXTURE_USE_UNINITIALIZED)
+        }
+        let dev_mode = dt.modes[idx]
+        let cmd_mode = ct.modes[idx]
+
+        // Case 1: Both device and command buffer are simple.
+        if dev_mode == TEX_MODE_SIMPLE && cmd_mode == TEX_MODE_SIMPLE {
+            let dev_s = dt.simple[idx]
+            let cmd_start = ct.start_simple[idx]
+            let cmd_end = ct.end_simple[idx]
+            if !skip_texture_barrier(dev_s, dt.ordered_uses_mask, cmd_start) {
+                out_barriers.push(TextureBarrier {
+                    texture: id,
+                    selector: TextureSelector.full(mc, lc),
+                    from: dev_s,
+                    to: cmd_start,
+                })
+            }
+            dt.simple[idx] = cmd_end
+            i += 1u64
+            continue
+        }
+
+        // Case 2: Flat slab fast merge for normal textures (`mc * lc <= 256`).
+        let total = mc * lc
+        if total <= TEXTURE_FLAT_SUBRESOURCE_LIMIT && dev_mode != TEX_MODE_RANGED && cmd_mode != TEX_MODE_RANGED {
+            let dev_base = if dev_mode == TEX_MODE_SIMPLE {
+                device_alloc_flat(mut dt, idx, total, dt.simple[idx])
+            } else {
+                dt.flat_offsets[idx].to_u64()
+            }
+            if cmd_mode == TEX_MODE_SIMPLE {
+                let cmd_start = ct.start_simple[idx]
+                let cmd_end = ct.end_simple[idx]
+                let m: u32 = 0u32
+                while m < mc {
+                    let row = dev_base + (m * lc).to_u64()
+                    let l: u32 = 0u32
+                    while l < lc {
+                        let ds = dt.flat_states[row + l.to_u64()]
+                        let end_l = l + 1u32
+                        while end_l < lc && dt.flat_states[row + end_l.to_u64()] == ds {
+                            end_l += 1u32
+                        }
+                        if !skip_texture_barrier(ds, dt.ordered_uses_mask, cmd_start) {
+                            out_barriers.push(TextureBarrier {
+                                texture: id,
+                                selector: TextureSelector.new(m, m + 1u32, l, end_l),
+                                from: ds,
+                                to: cmd_start,
+                            })
+                        }
+                        l = end_l
+                    }
+                    m += 1u32
+                }
+                dt.modes[idx] = TEX_MODE_SIMPLE
+                dt.simple[idx] = cmd_end
+            } else {
+                let cmd_base = ct.flat_offsets[idx].to_u64()
+                let m: u32 = 0u32
+                while m < mc {
+                    let d_row = dev_base + (m * lc).to_u64()
+                    let c_row = cmd_base + (m * lc).to_u64()
+                    let l: u32 = 0u32
+                    while l < lc {
+                        let ds = dt.flat_states[d_row + l.to_u64()]
+                        let cs_start = ct.flat_start[c_row + l.to_u64()]
+                        let end_l = l + 1u32
+                        while end_l < lc && dt.flat_states[d_row + end_l.to_u64()] == ds && ct.flat_start[c_row + end_l.to_u64()] == cs_start {
+                            end_l += 1u32
+                        }
+                        if cs_start != TEXTURE_USE_UNKNOWN && !skip_texture_barrier(ds, dt.ordered_uses_mask, cs_start) {
+                            out_barriers.push(TextureBarrier {
+                                texture: id,
+                                selector: TextureSelector.new(m, m + 1u32, l, end_l),
+                                from: ds,
+                                to: cs_start,
+                            })
+                        }
+                        let k = l
+                        while k < end_l {
+                            let ce = ct.flat_end[c_row + k.to_u64()]
+                            if ce != TEXTURE_USE_UNKNOWN {
+                                dt.flat_states[d_row + k.to_u64()] = ce
+                            }
+                            k += 1u32
+                        }
+                        l = end_l
+                    }
+                    m += 1u32
+                }
+                if flat_is_uniform(dt.flat_states, dev_base, total) is .Some(u) {
+                    dt.modes[idx] = TEX_MODE_SIMPLE
+                    dt.simple[idx] = u
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        // Case 3: General RangedStates path for huge textures (> 256 subresources).
+        let dev_cs = if dev_mode == TEX_MODE_SIMPLE {
+            ComplexTextureState.new(mc, lc, dt.simple[idx])
+        } else {
+            match std.mem.replace(mut dt.complex[idx], .None) {
+                .Some(c) => c
+                .None => ComplexTextureState.new(mc, lc, TEXTURE_USE_UNINITIALIZED)
+            }
+        }
+        if cmd_mode == TEX_MODE_SIMPLE {
+            let cmd_start = ct.start_simple[idx]
+            let m: u32 = 0u32
+            while m < mc {
+                let m_u64 = m.to_u64()
+                let r_idx: u64 = 0u64
+                let r_len = dev_cs.mips[m_u64].ranges.len()
+                while r_idx < r_len {
+                    let e = dev_cs.mips[m_u64].ranges[r_idx]
+                    if !skip_texture_barrier(e.state, dt.ordered_uses_mask, cmd_start) {
+                        out_barriers.push(TextureBarrier {
+                            texture: id,
+                            selector: TextureSelector.new(m, m + 1u32, e.start, e.end),
+                            from: e.state,
+                            to: cmd_start,
+                        })
+                    }
+                    r_idx += 1u64
+                }
+                m += 1u32
+            }
+            dt.modes[idx] = TEX_MODE_SIMPLE
+            dt.simple[idx] = ct.end_simple[idx]
+            dt.complex[idx] = .None
+        } else {
+            if ct.start_complex[idx] is .Some(start_cs) {
+                let m: u32 = 0u32
+                while m < mc {
+                    let m_u64 = m.to_u64()
+                    let r_idx: u64 = 0u64
+                    let r_len = start_cs.mips[m_u64].ranges.len()
+                    while r_idx < r_len {
+                        let se = start_cs.mips[m_u64].ranges[r_idx]
+                        if se.state != TEXTURE_USE_UNKNOWN {
+                            let (sp, ep) = dev_cs.mips[m_u64].isolate(se.start, se.end, TEXTURE_USE_UNINITIALIZED)
+                            let k = sp
+                            while k < ep {
+                                let de = dev_cs.mips[m_u64].ranges[k]
+                                if !skip_texture_barrier(de.state, dt.ordered_uses_mask, se.state) {
+                                    out_barriers.push(TextureBarrier {
+                                        texture: id,
+                                        selector: TextureSelector.new(m, m + 1u32, de.start, de.end),
+                                        from: de.state,
+                                        to: se.state,
+                                    })
+                                }
+                                k += 1u64
+                            }
+                        }
+                        r_idx += 1u64
+                    }
+                    m += 1u32
+                }
+            }
+            if ct.end_complex[idx] is .Some(end_cs) {
+                let m: u32 = 0u32
+                while m < mc {
+                    let m_u64 = m.to_u64()
+                    let r_idx: u64 = 0u64
+                    let r_len = end_cs.mips[m_u64].ranges.len()
+                    while r_idx < r_len {
+                        let ee = end_cs.mips[m_u64].ranges[r_idx]
+                        if ee.state != TEXTURE_USE_UNKNOWN {
+                            let (sp, ep) = dev_cs.mips[m_u64].isolate(ee.start, ee.end, TEXTURE_USE_UNINITIALIZED)
+                            let k = sp
+                            while k < ep {
+                                let de = dev_cs.mips[m_u64].ranges[k]
+                                dev_cs.mips[m_u64].ranges[k] = RangedEntry { start: de.start, end: de.end, state: ee.state }
+                                k += 1u64
+                            }
+                        }
+                        r_idx += 1u64
+                    }
+                    dev_cs.mips[m_u64].coalesce()
+                    m += 1u32
+                }
+            }
+            if dev_cs.try_simplify() is .Some(st) {
+                dt.modes[idx] = TEX_MODE_SIMPLE
+                dt.simple[idx] = st
+                dt.complex[idx] = .None
+            } else {
+                dt.modes[idx] = TEX_MODE_RANGED
+                dt.simple[idx] = TEXTURE_USE_COMPLEX
+                dt.complex[idx] = .Some(move dev_cs)
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Init Memory Initialization Trackers (mirroring wgpu-core init_tracker/)
+// ---------------------------------------------------------------------------
+
+/// Byte-range zero-initialization tracker for a single WebGPU buffer.
+/// Stores disjoint sorted uninitialized ranges `[start..end)`.
+@derive(Copy, Eq, Hash)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct BufferInitTracker {
+    pub uninit_ranges: Vec<ByteRange>
+}
+
+pub fn BufferInitTracker.new(size: u64, initially_initialized: bool) -> BufferInitTracker {
+    if initially_initialized || size == 0u64 {
+        BufferInitTracker { uninit_ranges: [] }
+    } else {
+        BufferInitTracker { uninit_ranges: [ByteRange { start: 0u64, end: size }] }
+    }
+}
+
+pub fn BufferInitTracker.is_fully_initialized(t: BufferInitTracker) -> bool {
+    t.uninit_ranges.is_empty()
+}
+
+/// Mark `[drain_start..drain_end)` as initialized and return the exact sub-ranges
+/// within `[drain_start..drain_end)` that were previously uninitialized and must be zero-cleared.
+pub fn BufferInitTracker.drain(mut t: BufferInitTracker, drain_start: u64, drain_end: u64) -> Vec<ByteRange> {
+    if drain_start >= drain_end || t.uninit_ranges.is_empty() {
+        return []
+    }
+    let cleared: Vec<ByteRange> = []
+    let remaining: Vec<ByteRange> = []
+    let i: u64 = 0u64
+    let n = t.uninit_ranges.len()
+    while i < n {
+        let r = t.uninit_ranges[i]
+        if r.end <= drain_start || r.start >= drain_end {
+            remaining.push(r)
+        } else {
+            if r.start < drain_start {
+                remaining.push(ByteRange { start: r.start, end: drain_start })
+            }
+            let ov_s = std.num.max(r.start, drain_start)
+            let ov_e = std.num.min(r.end, drain_end)
+            cleared.push(ByteRange { start: ov_s, end: ov_e })
+            if r.end > drain_end {
+                remaining.push(ByteRange { start: drain_end, end: r.end })
+            }
+        }
+        i += 1u64
+    }
+    t.uninit_ranges = move remaining
+    cleared
+}
+
+/// Per-mip/per-layer zero-initialization tracker for a WebGPU texture.
+pub struct TextureInitTracker {
+    pub mip_count: u32
+    pub layer_count: u32
+    pub initialized: Vec<bool>
+}
+
+pub fn TextureInitTracker.new(mip_count: u32, layer_count: u32) -> TextureInitTracker {
+    let total = (mip_count * layer_count).to_u64()
+    let flags = Vec.with_capacity<bool>(total)
+    let k: u64 = 0u64
+    while k < total {
+        flags.push(false)
+        k += 1u64
+    }
+    TextureInitTracker {
+        mip_count: mip_count,
+        layer_count: layer_count,
+        initialized: move flags,
+    }
+}
+
+/// Mark a selector range as initialized and return the list of subresource selectors
+/// that were uninitialized prior to this call.
+pub fn TextureInitTracker.drain(mut t: TextureInitTracker, sel: TextureSelector) -> Vec<TextureSelector> {
+    let out: Vec<TextureSelector> = []
+    let m = sel.mips_start
+    while m < sel.mips_end && m < t.mip_count {
+        let l = sel.layers_start
+        while l < sel.layers_end && l < t.layer_count {
+            let idx = (m * t.layer_count + l).to_u64()
+            if !t.initialized[idx] {
+                let run_start = l
+                while l < sel.layers_end && l < t.layer_count && !t.initialized[(m * t.layer_count + l).to_u64()] {
+                    t.initialized[(m * t.layer_count + l).to_u64()] = true
+                    l += 1u32
+                }
+                out.push(TextureSelector.new(m, m + 1u32, run_start, l))
+            } else {
+                l += 1u32
+            }
+        }
+        m += 1u32
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Combined Trackers
+// ---------------------------------------------------------------------------
+
+pub struct DeviceTracker {
+    pub buffers: DeviceBufferTracker
+    pub textures: DeviceTextureTracker
+}
+
+pub fn DeviceTracker.new() -> DeviceTracker {
+    DeviceTracker {
+        buffers: DeviceBufferTracker.new(BUFFER_USE_DEFAULT_ORDERED),
+        textures: DeviceTextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED),
+    }
+}
+
+pub struct CommandTracker {
+    pub buffers: BufferTracker
+    pub textures: TextureTracker
+}
+
+pub fn CommandTracker.new() -> CommandTracker {
+    CommandTracker {
+        buffers: BufferTracker.new(BUFFER_USE_DEFAULT_ORDERED),
+        textures: TextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED),
+    }
+}
+
+pub struct UsageScope {
+    pub buffers: BufferUsageScope
+    pub textures: TextureUsageScope
+}
+
+pub fn UsageScope.new() -> UsageScope {
+    UsageScope {
+        buffers: BufferUsageScope.new(),
+        textures: TextureUsageScope.new(),
+    }
+}
+
+pub fn UsageScope.clear(mut s: UsageScope) {
+    s.buffers.clear()
+    s.textures.clear()
+}

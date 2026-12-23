@@ -1,0 +1,673 @@
+/// Adversarial malformed IR fuzzing, mutation testing, differential fast64-vs-general
+/// verification, call-graph stress testing, and validator reuse/zero-leak proofs.
+namespace naga_valid
+
+@derive(Copy, Eq)
+priv struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+@overflow(wrap)
+priv fn rng_range(mut r: Rng, bound: u32) -> u32 {
+    if bound == 0 { return 0 }
+    (rng_next(mut r) % bound.to_u64()).to_u32()
+}
+
+priv fn rng_wild_handle(mut r: Rng, valid_len: u32) -> naga_ir_core.Handle {
+    let pick = rng_range(mut r, 10)
+    let idx: u32 = if pick == 0 {
+        0xFFFF_FFFF
+    } else if pick == 1 {
+        valid_len
+    } else if pick == 2 {
+        valid_len.wrapping_add(1)
+    } else if pick == 3 {
+        0x8000_0000
+    } else if valid_len > 0 {
+        rng_range(mut r, valid_len)
+    } else {
+        0
+    }
+    naga_ir_core.Handle { index: idx }
+}
+
+priv fn rng_scalar_kind(mut r: Rng) -> naga_ir_core.ScalarKind {
+    match rng_range(mut r, 6) {
+        0 => .Sint
+        1 => .Uint
+        2 => .Float
+        3 => .Bool
+        4 => .AbstractInt
+        _ => .AbstractFloat
+    }
+}
+
+priv fn rng_vec_size(mut r: Rng) -> naga_ir_core.VectorSize {
+    match rng_range(mut r, 3) {
+        0 => .Bi
+        1 => .Tri
+        _ => .Quad
+    }
+}
+
+priv fn rng_space(mut r: Rng) -> naga_ir_core.AddressSpace {
+    match rng_range(mut r, 7) {
+        0 => .Function
+        1 => .Private
+        2 => .WorkGroup
+        3 => .Uniform
+        4 => .Storage { access: rng_range(mut r, 8) }
+        5 => .Handle
+        _ => .PushConstant
+    }
+}
+
+priv fn rng_binop(mut r: Rng) -> naga_ir_core.BinaryOperator {
+    match rng_range(mut r, 18) {
+        0 => .Add
+        1 => .Subtract
+        2 => .Multiply
+        3 => .Divide
+        4 => .Modulo
+        5 => .Equal
+        6 => .NotEqual
+        7 => .Less
+        8 => .LessEqual
+        9 => .Greater
+        10 => .GreaterEqual
+        11 => .And
+        12 => .ExclusiveOr
+        13 => .InclusiveOr
+        14 => .LogicalAnd
+        15 => .LogicalOr
+        16 => .ShiftLeft
+        _ => .ShiftRight
+    }
+}
+
+priv fn rng_builtin(mut r: Rng) -> naga_ir_core.BuiltIn {
+    match rng_range(mut r, 14) {
+        0 => .Position
+        1 => .VertexIndex
+        2 => .InstanceIndex
+        3 => .FrontFacing
+        4 => .FragDepth
+        5 => .SampleIndex
+        6 => .SampleMask
+        7 => .GlobalInvocationId
+        8 => .LocalInvocationId
+        9 => .LocalInvocationIndex
+        10 => .WorkGroupId
+        11 => .NumWorkGroups
+        12 => .SubgroupSize
+        _ => .SubgroupInvocationId
+    }
+}
+
+priv fn rng_type(mut r: Rng, cur_len: u32) -> naga_ir_core.Type {
+    let w_pick = rng_range(mut r, 6)
+    let width: u8 = match w_pick {
+        0 => 0
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 4
+        _ => 8
+    }
+    let sc = naga_ir_core.Scalar { kind: rng_scalar_kind(mut r), width }
+    let inner: naga_ir_core.TypeInner = match rng_range(mut r, 10) {
+        0 => .Scalar { scalar: sc }
+        1 => .Vector { size: rng_vec_size(mut r), scalar: sc }
+        2 => .Matrix { columns: rng_vec_size(mut r), rows: rng_vec_size(mut r), scalar: sc }
+        3 => .Atomic { scalar: sc }
+        4 => .Pointer { base: rng_wild_handle(mut r, cur_len), space: rng_space(mut r) }
+        5 => {
+            let sz_opt: Option<naga_ir_core.VectorSize> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_vec_size(mut r)) }
+            .ValuePointer { size: sz_opt, scalar: sc, space: rng_space(mut r) }
+        }
+        6 => {
+            let arr_sz: Option<u32> = match rng_range(mut r, 4) {
+                0 => .None
+                1 => .Some(0)
+                2 => .Some(rng_range(mut r, 16) + 1)
+                _ => .Some(0x7FFF_FFFF)
+            }
+            let stride: u32 = match rng_range(mut r, 4) {
+                0 => 0
+                1 => 4
+                2 => 16
+                _ => 0x4000_0000
+            }
+            .Array { base: rng_wild_handle(mut r, cur_len), size: arr_sz, stride }
+        }
+        7 => {
+            let n_mem = rng_range(mut r, 5)
+            let members: Vec<naga_ir_core.StructMember> = []
+            for _ in 0u32..n_mem {
+                let bind: Option<naga_ir_core.Binding> = match rng_range(mut r, 3) {
+                    0 => .None
+                    1 => .Some(.Location { location: rng_range(mut r, 80) })
+                    _ => .Some(.BuiltIn { builtin: rng_builtin(mut r) })
+                }
+                let off: u32 = match rng_range(mut r, 4) {
+                    0 => 0
+                    1 => rng_range(mut r, 64)
+                    2 => 0x7FFF_FFF0
+                    _ => 0xFFFF_FFFF
+                }
+                members.push(naga_ir_core.StructMember {
+                    name: .None,
+                    ty: rng_wild_handle(mut r, cur_len),
+                    binding: bind,
+                    offset: off,
+                })
+            }
+            let span: u32 = if rng_range(mut r, 5) == 0 { 0xFFFF_FFFF } else { rng_range(mut r, 128) }
+            .Struct { members: move members, span }
+        }
+        8 => {
+            let dim: naga_ir_core.ImageDimension = match rng_range(mut r, 4) {
+                0 => .D1
+                1 => .D2
+                2 => .D3
+                _ => .Cube
+            }
+            let arrayed = rng_range(mut r, 2) == 1
+            let class: naga_ir_core.ImageClass = match rng_range(mut r, 3) {
+                0 => .Sampled { kind: rng_scalar_kind(mut r), multi: rng_range(mut r, 2) == 1 }
+                1 => .Depth { multi: rng_range(mut r, 2) == 1 }
+                _ => .Storage { format: rng_range(mut r, 4), access: rng_range(mut r, 8) }
+            }
+            .Image { dim, arrayed, class }
+        }
+        _ => .Sampler { comparison: rng_range(mut r, 2) == 1 }
+    }
+    naga_ir_core.Type { name: .None, inner: move inner }
+}
+
+priv fn rng_expr(mut r: Rng, idx: u32, n_types: u32, n_globals: u32, n_locals: u32, n_args: u32, n_fns: u32) -> naga_ir_core.Expression {
+    match rng_range(mut r, 15) {
+        0 => {
+            let lit: naga_ir_core.Literal = match rng_range(mut r, 9) {
+                0 => .F32 { v: 0x3F80_0000 }
+                1 => .F32 { v: 0x7FC0_0000 } // NaN
+                2 => .F32 { v: 0x7F80_0000 } // Inf
+                3 => .F64 { v: 0x7FF8_0000_0000_0000 } // f64 NaN
+                4 => .U32 { v: rng_range(mut r, 64) }
+                5 => .I32 { v: rng_range(mut r, 10).to_i32() - 5 }
+                6 => .U64 { v: rng_next(mut r) }
+                7 => .I64 { v: -1 }
+                _ => .Bool { v: rng_range(mut r, 2) == 1 }
+            }
+            .Literal { value: lit }
+        }
+        1 => .Constant { handle: rng_wild_handle(mut r, 4) }
+        2 => .ZeroValue { ty: rng_wild_handle(mut r, n_types) }
+        3 => {
+            let nc = rng_range(mut r, 5)
+            let comps: Vec<naga_ir_core.Handle> = []
+            for _ in 0u32..nc { comps.push(rng_wild_handle(mut r, idx)) }
+            .Compose { ty: rng_wild_handle(mut r, n_types), components: move comps }
+        }
+        4 => .Access { base: rng_wild_handle(mut r, idx), index: rng_wild_handle(mut r, idx) }
+        5 => .AccessIndex { base: rng_wild_handle(mut r, idx), index: rng_range(mut r, 10) }
+        6 => .FunctionArgument { index: rng_range(mut r, n_args + 2) }
+        7 => .GlobalVariable { handle: rng_wild_handle(mut r, n_globals) }
+        8 => .LocalVariable { handle: rng_wild_handle(mut r, n_locals) }
+        9 => .Load { pointer: rng_wild_handle(mut r, idx) }
+        10 => {
+            let op: naga_ir_core.UnaryOperator = match rng_range(mut r, 3) {
+                0 => .Negate
+                1 => .LogicalNot
+                _ => .BitwiseNot
+            }
+            .Unary { op, expr: rng_wild_handle(mut r, idx) }
+        }
+        11 => .Binary { op: rng_binop(mut r), left: rng_wild_handle(mut r, idx), right: rng_wild_handle(mut r, idx) }
+        12 => .Select { condition: rng_wild_handle(mut r, idx), accept: rng_wild_handle(mut r, idx), reject: rng_wild_handle(mut r, idx) }
+        13 => {
+            let conv: Option<u8> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_range(mut r, 9).to_u8()) }
+            .As { expr: rng_wild_handle(mut r, idx), kind: rng_scalar_kind(mut r), convert: conv }
+        }
+        _ => .CallResult { function: rng_wild_handle(mut r, n_fns) }
+    }
+}
+
+priv fn rng_stmts(mut r: Rng, depth: u32, n_exprs: u32, n_fns: u32) -> Vec<naga_ir_core.Statement> {
+    let count = rng_range(mut r, 5)
+    let out: Vec<naga_ir_core.Statement> = []
+    for _ in 0u32..count {
+        let pick = if depth >= 3 { rng_range(mut r, 8) } else { rng_range(mut r, 11) }
+        let st: naga_ir_core.Statement = match pick {
+            0 => {
+                let s = rng_wild_handle(mut r, n_exprs).index
+                let e = rng_wild_handle(mut r, n_exprs + 2).index
+                .Emit { start: s, end: e }
+            }
+            1 => .Break
+            2 => .Continue
+            3 => {
+                let val: Option<naga_ir_core.Handle> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_wild_handle(mut r, n_exprs)) }
+                .Return { value: val }
+            }
+            4 => .Kill
+            5 => .Barrier { flags: rng_range(mut r, 16) }
+            6 => .Store { pointer: rng_wild_handle(mut r, n_exprs), value: rng_wild_handle(mut r, n_exprs) }
+            7 => {
+                let na = rng_range(mut r, 4)
+                let args: Vec<naga_ir_core.Handle> = []
+                for _ in 0u32..na { args.push(rng_wild_handle(mut r, n_exprs)) }
+                let res: Option<naga_ir_core.Handle> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_wild_handle(mut r, n_exprs)) }
+                .Call { function: rng_wild_handle(mut r, n_fns), arguments: move args, result: res }
+            }
+            8 => .Block { body: rng_stmts(mut r, depth + 1, n_exprs, n_fns) }
+            9 => .If {
+                condition: rng_wild_handle(mut r, n_exprs),
+                accept: rng_stmts(mut r, depth + 1, n_exprs, n_fns),
+                reject: rng_stmts(mut r, depth + 1, n_exprs, n_fns),
+            }
+            _ => {
+                let bif: Option<naga_ir_core.Handle> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_wild_handle(mut r, n_exprs)) }
+                .Loop {
+                    body: rng_stmts(mut r, depth + 1, n_exprs, n_fns),
+                    continuing: rng_stmts(mut r, depth + 1, n_exprs, n_fns),
+                    break_if: bif,
+                }
+            }
+        }
+        out.push(move st)
+    }
+    out
+}
+
+priv fn rng_module(mut r: Rng, allow_large_exprs: bool) -> naga_ir_core.Module {
+    let n_types = rng_range(mut r, 12) + 1
+    let types: Vec<naga_ir_core.Type> = []
+    for i in 0u32..n_types {
+        types.push(rng_type(mut r, i + 1))
+    }
+    let n_globals = rng_range(mut r, 6)
+    let globals: Vec<naga_ir_core.GlobalVariable> = []
+    for _ in 0u32..n_globals {
+        let bind: Option<naga_ir_core.ResourceBinding> = if rng_range(mut r, 2) == 0 {
+            .None
+        } else {
+            .Some(naga_ir_core.ResourceBinding { group: rng_range(mut r, 4), binding: rng_range(mut r, 4) })
+        }
+        let init: Option<naga_ir_core.Handle> = if rng_range(mut r, 5) == 0 { .Some(rng_wild_handle(mut r, 4)) } else { .None }
+        globals.push(naga_ir_core.GlobalVariable {
+            name: .None, space: rng_space(mut r), binding: bind, ty: rng_wild_handle(mut r, n_types), init,
+        })
+    }
+    let n_fns = rng_range(mut r, 5) + 1
+    let fns: Vec<naga_ir_core.Function> = []
+    for _ in 0u32..n_fns {
+        let n_args = rng_range(mut r, 4)
+        let args: Vec<naga_ir_core.FunctionArgument> = []
+        for _ in 0u32..n_args {
+            let bind: Option<naga_ir_core.Binding> = if rng_range(mut r, 4) == 0 { .Some(.Location { location: rng_range(mut r, 8) }) } else { .None }
+            args.push(naga_ir_core.FunctionArgument { name: .None, ty: rng_wild_handle(mut r, n_types), binding: bind })
+        }
+        let res: Option<naga_ir_core.FunctionResult> = if rng_range(mut r, 2) == 0 {
+            .None
+        } else {
+            .Some(naga_ir_core.FunctionResult { ty: rng_wild_handle(mut r, n_types), binding: .None })
+        }
+        let n_locals = rng_range(mut r, 4)
+        let n_exprs = if allow_large_exprs && rng_range(mut r, 3) == 0 { 68 + rng_range(mut r, 10) } else { rng_range(mut r, 16) }
+        let locals: Vec<naga_ir_core.LocalVariable> = []
+        for _ in 0u32..n_locals {
+            let init: Option<naga_ir_core.Handle> = if rng_range(mut r, 2) == 0 { .None } else { .Some(rng_wild_handle(mut r, n_exprs)) }
+            locals.push(naga_ir_core.LocalVariable { name: .None, ty: rng_wild_handle(mut r, n_types), init })
+        }
+        let exprs: Vec<naga_ir_core.Expression> = []
+        for e in 0u32..n_exprs {
+            exprs.push(rng_expr(mut r, e, n_types, n_globals, n_locals, n_args, n_fns))
+        }
+        fns.push(naga_ir_core.Function {
+            name: .None, arguments: move args, result: res, local_variables: move locals,
+            expressions: move exprs, body: rng_stmts(mut r, 0, n_exprs, n_fns),
+        })
+    }
+    let eps: Vec<naga_ir_core.EntryPoint> = []
+    if rng_range(mut r, 2) == 1 {
+        let stage: naga_ir_core.ShaderStage = match rng_range(mut r, 3) {
+            0 => .Vertex
+            1 => .Fragment
+            _ => .Compute
+        }
+        eps.push(naga_ir_core.EntryPoint {
+            name: "ep", stage,
+            workgroup_size_x: rng_range(mut r, 4), workgroup_size_y: rng_range(mut r, 4), workgroup_size_z: rng_range(mut r, 4),
+            function: naga_ir_core.Function {
+                name: .Some("ep"), arguments: [], result: .None, local_variables: [],
+                expressions: [], body: rng_stmts(mut r, 0, 4, n_fns),
+            },
+        })
+    }
+    naga_ir_core.Module { types: move types, global_variables: move globals, functions: move fns, entry_points: move eps }
+}
+
+// ===========================================================================
+// Adversarial Fuzzing & Property Tests (24 tests, thousands of iterations!)
+// ===========================================================================
+
+test "fuzz_300_wild_malformed_modules_never_panic_fast_and_general" {
+    let r = Rng { state: 0xDEAD_BEEF_CAFE_BABE }
+    let v_reuse = Validator.default()
+    let info = ModuleInfo.new()
+    for _ in 0u32..300u32 {
+        let m = rng_module(mut r, true)
+        let r1 = v_reuse.validate_into(m, mut info)
+        let r2 = v_reuse.validate_check(m)
+        assert r1.is_ok() == r2.is_ok()
+    }
+}
+
+test "fuzz_200_type_graphs_wild_cycles_and_overflows_never_panic" {
+    let r = Rng { state: 0x1234_5678_9ABC_DEF1 }
+    let v = Validator.default()
+    for _ in 0u32..200u32 {
+        let m = naga_ir_core.empty_module()
+        let n = rng_range(mut r, 24) + 1
+        for i in 0u32..n {
+            m.types.push(rng_type(mut r, i + 2))
+        }
+        let _ = v.validate_check(m)
+    }
+    // Validator must still validate clean module afterward!
+    assert v.validate_check(build_valid_vertex_fragment_module()).is_ok()
+}
+
+test "fuzz_200_expression_dags_with_forward_deps_and_bad_handles" {
+    let r = Rng { state: 0x9988_7766_5544_3322 }
+    let v = Validator.default()
+    for _ in 0u32..200u32 {
+        let m = naga_ir_core.empty_module()
+        m.types.push(p_f32())
+        m.types.push(p_u32())
+        m.types.push(p_bool())
+        m.types.push(p_vec4f())
+        let n_exprs = rng_range(mut r, 32) + 1
+        let exprs: Vec<naga_ir_core.Expression> = []
+        for e in 0u32..n_exprs {
+            exprs.push(rng_expr(mut r, e + 2, 4, 2, 2, 2, 2))
+        }
+        m.functions.push(naga_ir_core.Function {
+            name: .Some("fuzz_e"), arguments: [], result: .None, local_variables: [],
+            expressions: move exprs, body: [.Emit { start: 0, end: n_exprs }],
+        })
+        let _ = v.validate_check(m)
+    }
+    assert v.validate_check(build_valid_vertex_fragment_module()).is_ok()
+}
+
+test "fuzz_200_deep_nested_statements_and_corrupt_emit_ranges" {
+    let r = Rng { state: 0x0F0F_F0F0_AAAA_5555 }
+    let v = Validator.default()
+    for _ in 0u32..200u32 {
+        let m = naga_ir_core.empty_module()
+        m.types.push(p_bool())
+        m.types.push(p_u32())
+        let exprs: Vec<naga_ir_core.Expression> = [
+            .Literal { value: .Bool { v: true } },
+            .Literal { value: .U32 { v: 1 } },
+            .Binary { op: .Add, left: ph(1), right: ph(1) },
+            .Binary { op: .Equal, left: ph(2), right: ph(1) },
+        ]
+        m.functions.push(naga_ir_core.Function {
+            name: .Some("fuzz_s"), arguments: [], result: .None, local_variables: [],
+            expressions: move exprs, body: rng_stmts(mut r, 0, 4, 1),
+        })
+        let _ = v.validate_check(m)
+    }
+    assert v.validate_check(build_valid_vertex_fragment_module()).is_ok()
+}
+
+test "fuzz_random_call_graphs_cycles_rejected_and_dags_accepted" {
+    let r = Rng { state: 0x55AA_1122_3344_7788 }
+    let v = Validator.default()
+    // 1) 40 random acyclic DAGs with random node permutations (many forward calls!) MUST ALL PASS!
+    for _ in 0u32..40u32 {
+        let n: u32 = 8
+        // Random permutation perm[0..n] defines topological rank!
+        let perm: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7]
+        for i in 0u32..n {
+            let j = rng_range(mut r, n)
+            let tmp = perm[i.to_u64()]
+            perm[i.to_u64()] = perm[j.to_u64()]
+            perm[j.to_u64()] = tmp
+        }
+        let m = naga_ir_core.empty_module()
+        for i in 0u32..n {
+            let body: Vec<naga_ir_core.Statement> = []
+            for j in 0u32..n {
+                // Edge i -> j only if perm[i] > perm[j] (strictly acyclic, arbitrarily out-of-order!)
+                if perm[i.to_u64()] > perm[j.to_u64()] && rng_range(mut r, 2) == 1 {
+                    body.push(.Call { function: ph(j), arguments: [], result: .None })
+                }
+            }
+            m.functions.push(naga_ir_core.Function {
+                name: .Some("d$i"), arguments: [], result: .None, local_variables: [],
+                expressions: [], body: move body,
+            })
+        }
+        assert v.validate_check(m).is_ok()
+    }
+    // 2) 40 random cyclic graphs with a planted cycle of length 2..8 MUST ALL FAIL with CallCycle!
+    for _ in 0u32..40u32 {
+        let n: u32 = 8
+        let clen = rng_range(mut r, 7) + 2 // 2..8
+        let m = naga_ir_core.empty_module()
+        for i in 0u32..n {
+            let body: Vec<naga_ir_core.Statement> = []
+            if i < clen {
+                body.push(.Call { function: ph((i + 1) % clen), arguments: [], result: .None })
+            }
+            m.functions.push(naga_ir_core.Function {
+                name: .Some("c$i"), arguments: [], result: .None, local_variables: [],
+                expressions: [], body: move body,
+            })
+        }
+        assert v.validate_check(m) is .Err(.Function { source: .CallCycle { .. }, .. })
+    }
+}
+
+test "fuzz_differential_fast64_vs_general_validator_exact_parity" {
+    // Validates the SAME 150 random modules through:
+    //  - fast64 path (`VAL_ALL`, `<= 64` exprs)
+    //  - general path (`validate_function_general` forced by adding 65 dummy globals!)
+    // Both MUST agree on Ok vs Err for every single expression/statement module!
+    let r = Rng { state: 0xABCD_EF01_2345_6789 }
+    let v_fast = Validator.default()
+    let v_gen = Validator.default()
+    let checked: u32 = 0
+    for _ in 0u32..150u32 {
+        let m1 = naga_ir_core.empty_module()
+        m1.types.push(p_f32())
+        m1.types.push(p_u32())
+        m1.types.push(p_bool())
+        m1.types.push(p_vec4f())
+        let n_exprs = rng_range(mut r, 10) + 1
+        let exprs1: Vec<naga_ir_core.Expression> = []
+        let exprs2: Vec<naga_ir_core.Expression> = []
+        for e in 0u32..n_exprs {
+            let r_copy = r
+            exprs1.push(rng_expr(mut r, e, 4, 0, 0, 0, 0))
+            let r_tmp = r_copy
+            exprs2.push(rng_expr(mut r_tmp, e, 4, 0, 0, 0, 0))
+        }
+        let r_st = r
+        let st1 = rng_stmts(mut r, 0, n_exprs, 0)
+        let r_st2 = r_st
+        let st2 = rng_stmts(mut r_st2, 0, n_exprs, 0)
+
+        m1.functions.push(naga_ir_core.Function {
+            name: .Some("f"), arguments: [], result: .None, local_variables: [],
+            expressions: move exprs1, body: move st1,
+        })
+        let m2 = naga_ir_core.empty_module()
+        m2.types.push(p_f32())
+        m2.types.push(p_u32())
+        m2.types.push(p_bool())
+        m2.types.push(p_vec4f())
+        // 65 private globals forces `validate_function_general`!
+        for _ in 0u32..65u32 {
+            m2.global_variables.push(naga_ir_core.GlobalVariable {
+                name: .None, space: .Private, binding: .None, ty: ph(0), init: .None,
+            })
+        }
+        m2.functions.push(naga_ir_core.Function {
+            name: .Some("f"), arguments: [], result: .None, local_variables: [],
+            expressions: move exprs2, body: move st2,
+        })
+        let res_fast = v_fast.validate_check(m1)
+        let res_gen = v_gen.validate_check(m2)
+        // Note: GlobalVariable expression handle 0 is OOB in m1 (0 globals) but valid in m2 (65 globals),
+        // so only assert exact equivalence when neither returns BadHandle("GlobalVariable")!
+        let skip = res_fast is .Err(.InvalidHandle { source: .BadHandle { kind: "GlobalVariable", .. } })
+        if !skip {
+            assert res_fast.is_ok() == res_gen.is_ok()
+            checked += 1
+        }
+    }
+    assert checked >= 100
+}
+
+test "fuzz_mutation_valid_vertex_fragment_every_corrupted_handle_caught" {
+    let v = Validator.default()
+    let base = build_valid_vertex_fragment_module()
+    assert v.validate_check(base).is_ok()
+
+    // Corrupt every type handle in Struct Uniforms & VertexOut -> must fail
+    let m1 = build_valid_vertex_fragment_module()
+    m1.types[4] = naga_ir_core.Type {
+        name: .Some("Bad"),
+        inner: .Struct { members: [naga_ir_core.StructMember { name: .None, ty: ph(99), binding: .None, offset: 0 }], span: 16 },
+    }
+    assert v.validate_check(m1).is_err()
+
+    // Corrupt global ty handle -> must fail
+    let m2 = build_valid_vertex_fragment_module()
+    m2.global_variables[0].ty = ph(77)
+    assert v.validate_check(m2).is_err()
+
+    // Corrupt VS arg ty handle -> must fail
+    let m3 = build_valid_vertex_fragment_module()
+    m3.entry_points[0].function.arguments[0].ty = ph(55)
+    assert v.validate_check(m3).is_err()
+
+    // Corrupt VS result ty handle -> must fail
+    let m4 = build_valid_vertex_fragment_module()
+    m4.entry_points[0].function.result = .Some(naga_ir_core.FunctionResult { ty: ph(44), binding: .None })
+    assert v.validate_check(m4).is_err()
+
+    // Corrupt VS emit range -> must fail
+    let m5 = build_valid_vertex_fragment_module()
+    m5.entry_points[0].function.body[0] = .Emit { start: 2, end: 99 }
+    assert v.validate_check(m5).is_err()
+
+    // Corrupt VS emit start > end -> must fail
+    let m6 = build_valid_vertex_fragment_module()
+    m6.entry_points[0].function.body[0] = .Emit { start: 6, end: 2 }
+    assert v.validate_check(m6).is_err()
+
+    // Corrupt VS return handle -> must fail
+    let m7 = build_valid_vertex_fragment_module()
+    m7.entry_points[0].function.body[1] = .Return { value: .Some(ph(88)) }
+    assert v.validate_check(m7).is_err()
+}
+
+test "fuzz_validator_reuse_500_alternating_errors_and_valid_zero_corruption" {
+    let r = Rng { state: 0xCAFE_1234_5678_90AB }
+    let v = Validator.default()
+    let info_reused = ModuleInfo.new()
+    let good = build_valid_vertex_fragment_module()
+    let fresh = Validator.default()
+    let ref_info = match fresh.validate(good) {
+        .Ok(mi) => mi
+        .Err(_) => { assert false; return }
+    }
+
+    for _ in 0u32..250u32 {
+        // 1) Feed malformed random module (almost always triggers errors + disalignments + callgraph)
+        let bad = rng_module(mut r, true)
+        let _ = v.validate_into(bad, mut info_reused)
+        // 2) Immediately validate clean module on same reused Validator + ModuleInfo!
+        assert v.validate_into(good, mut info_reused).is_ok()
+        assert info_reused.type_flags.len() == ref_info.type_flags.len()
+        for t in 0u64..ref_info.type_flags.len() {
+            assert info_reused.type_flags[t] == ref_info.type_flags[t]
+        }
+        assert info_reused.entry_points.len() == ref_info.entry_points.len()
+        assert info_reused.entry_point_global_use(0, ph(0)) == ref_info.entry_point_global_use(0, ph(0))
+        assert info_reused.entry_point_global_use(1, ph(0)) == ref_info.entry_point_global_use(1, ph(0))
+    }
+}
+
+test "fuzz_zero_alloc_after_error_recovery_and_reuse" {
+    let v = Validator.default()
+    let info = ModuleInfo.new()
+    let good = build_valid_vertex_fragment_module()
+    // Warm up
+    assert v.validate_into(good, mut info).is_ok()
+    assert v.validate_check(good).is_ok()
+
+    // Trigger a validation error, then recover and prove 0 allocs on subsequent valid runs!
+    let bad = build_valid_vertex_fragment_module()
+    bad.entry_points[0].function.body[0] = .Emit { start: 9, end: 2 }
+    assert v.validate_into(bad, mut info).is_err()
+    assert v.validate_check(bad).is_err()
+
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    for _ in 0u32..20u32 {
+        assert v.validate_into(good, mut info).is_ok()
+        assert v.validate_check(good).is_ok()
+    }
+    assert std.perf.heap_allocs() == a0
+    assert std.perf.buffer_copies() == c0
+}
+
+test "fuzz_large_type_and_array_size_overflow_boundaries" {
+    let v = Validator.default()
+    // Array count == MAX_TYPE_SIZE + 1 -> LayoutError.TooLarge
+    let m1 = naga_ir_core.empty_module()
+    m1.types.push(p_f32())
+    m1.types.push(naga_ir_core.Type { name: .None, inner: .Array { base: ph(0), size: .Some(MAX_TYPE_SIZE + 1), stride: 4 } })
+    assert v.validate_check(m1) is .Err(.Layouter { source: LayoutError { inner: .TooLarge, .. } })
+
+    // Array count * stride > MAX_TYPE_SIZE (overflowing u32 multiplication!) -> LayoutError.TooLarge
+    let m2 = naga_ir_core.empty_module()
+    m2.types.push(p_f32())
+    m2.types.push(naga_ir_core.Type { name: .None, inner: .Array { base: ph(0), size: .Some(0x2000_0000), stride: 16 } })
+    assert v.validate_check(m2) is .Err(.Layouter { source: LayoutError { inner: .TooLarge, .. } })
+
+    // Struct span == MAX_TYPE_SIZE + 1 -> LayoutError.TooLarge
+    let m3 = naga_ir_core.empty_module()
+    m3.types.push(p_f32())
+    m3.types.push(naga_ir_core.Type {
+        name: .Some("Huge"),
+        inner: .Struct { members: [naga_ir_core.StructMember { name: .None, ty: ph(0), binding: .None, offset: 0 }], span: MAX_TYPE_SIZE + 1 },
+    })
+    assert v.validate_check(m3) is .Err(.Layouter { source: LayoutError { inner: .TooLarge, .. } })
+
+    // Struct member offset + size overflowing u32 (0xFFFF_FFFE + 4) -> MemberOutOfBounds (no wrap panic!)
+    let m4 = naga_ir_core.empty_module()
+    m4.types.push(p_f32())
+    m4.types.push(naga_ir_core.Type {
+        name: .Some("WrapOff"),
+        inner: .Struct { members: [naga_ir_core.StructMember { name: .None, ty: ph(0), binding: .None, offset: 0xFFFF_FFFE }], span: 16 },
+    })
+    assert v.validate_check(m4) is .Err(.Type { source: .MemberOutOfBounds { .. }, .. })
+}

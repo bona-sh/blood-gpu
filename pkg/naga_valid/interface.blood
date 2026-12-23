@@ -1,0 +1,652 @@
+/// Zero-allocation, zero-sret global variable, varying, entry-point, and
+/// inter-stage pipeline interface validation matching naga 31.0.1 (`interface.rs`).
+namespace naga_valid
+
+@inline
+priv fn storage_global_usage(access: u32) -> GlobalUse {
+    let bits: u8 = GU_QUERY
+    if (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0 { bits |= GU_READ }
+    if (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0 { bits |= GU_WRITE }
+    if (access & naga_ir_core.STORAGE_ACCESS_ATOMIC) != 0 { bits |= GU_ATOMIC }
+    GlobalUse { bits }
+}
+
+@cold
+priv fn fail_global(mut v: Validator, idx: u32, var: naga_ir_core.GlobalVariable, source: GlobalVariableError) -> bool {
+    let name = match var.name {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+    validator_fail(mut v, .GlobalVariable {
+        handle: naga_ir_core.Handle { index: idx },
+        name,
+        source,
+    })
+}
+
+@cold
+priv fn fail_global_align(mut v: Validator, idx: u32, var: naga_ir_core.GlobalVariable, dis_p1: u16) -> bool {
+    let rec = v.disalignments[(dis_p1 - 1).to_u64()]
+    fail_global(mut v, idx, var, .Alignment { space: var.space, ty: rec.ty, disalignment: rec.disalignment })
+}
+
+@cold
+priv fn fail_global_imm(mut v: Validator, idx: u32, var: naga_ir_core.GlobalVariable, imm_code: u8) -> bool {
+    let imm_err = match imm_code {
+        1 => ImmediateError.InvalidArray
+        2 => ImmediateError.InvalidScalar { scalar: naga_ir_core.Scalar { kind: .Sint, width: 2 } }
+        _ => ImmediateError.InvalidScalar { scalar: naga_ir_core.Scalar { kind: .Uint, width: 2 } }
+    }
+    fail_global(mut v, idx, var, .InvalidImmediateType { source: imm_err })
+}
+
+@cold
+priv fn fail_global_flags(mut v: Validator, idx: u32, var: naga_ir_core.GlobalVariable, req: u8, seen: u8) -> bool {
+    fail_global(mut v, idx, var, .MissingTypeFlags {
+        required: TypeFlags { bits: req },
+        seen: TypeFlags { bits: seen },
+    })
+}
+
+@cold
+priv fn fail_ep(mut v: Validator, ep: naga_ir_core.EntryPoint, move source: EntryPointError) -> bool {
+    validator_fail(mut v, .EntryPoint {
+        stage: ep.stage,
+        name: ep.name.clone(),
+        source: move source,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Global variable validation (zero-alloc, reads read-only CompactType slice!)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn validate_global_var(
+    mut v: Validator,
+    types: [CompactType],
+    idx: u32,
+    var: naga_ir_core.GlobalVariable,
+) -> bool {
+    let t_idx = var.ty.index.to_u64()
+    if t_idx >= types.len() {
+        return fail_bad_handle(mut v, "Type", var.ty.index)
+    }
+    let ct = types[t_idx]
+    let required_flags: u8 = TF_NONE
+    let is_resource = false
+
+    match var.space {
+        .Function => return fail_global(mut v, idx, var, .InvalidUsage { space: var.space })
+        .Storage { access } => {
+            if v.flags.contains(VAL_STRUCT_LAYOUTS) && ct.s_disalign_p1 != 0 {
+                return fail_global_align(mut v, idx, var, ct.s_disalign_p1)
+            }
+            if access == naga_ir_core.STORAGE_ACCESS_STORE || access == 0 {
+                return fail_global(mut v, idx, var, .StorageAddressSpaceWriteOnlyNotSupported)
+            }
+            required_flags = TF_DATA | TF_HOST_SHAREABLE | TF_CREATION_RESOLVED
+            is_resource = true
+        }
+        .Uniform => {
+            if v.flags.contains(VAL_STRUCT_LAYOUTS) && ct.u_disalign_p1 != 0 {
+                return fail_global_align(mut v, idx, var, ct.u_disalign_p1)
+            }
+            required_flags = TF_DATA | TF_COPY | TF_SIZED | TF_HOST_SHAREABLE | TF_CREATION_RESOLVED
+            is_resource = true
+        }
+        .Handle => {
+            let tag = pt_tag(ct.packed)
+            if tag != PT_IMAGE && tag != PT_SAMPLER {
+                return fail_global(mut v, idx, var, .InvalidType { space: var.space })
+            }
+            required_flags = TF_NONE
+            is_resource = true
+        }
+        .Private => {
+            required_flags = TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED
+            is_resource = false
+        }
+        .WorkGroup => {
+            required_flags = TF_DATA | TF_SIZED
+            is_resource = false
+        }
+        .PushConstant => {
+            if !v.capabilities.contains(CAP_IMMEDIATES) {
+                return fail_global(mut v, idx, var, .UnsupportedCapability { capability: Capabilities { bits: CAP_IMMEDIATES } })
+            }
+            if ct.imm_code != 0 {
+                return fail_global_imm(mut v, idx, var, ct.imm_code)
+            }
+            required_flags = TF_DATA | TF_COPY | TF_HOST_SHAREABLE | TF_SIZED
+            is_resource = false
+        }
+    }
+
+    if (ct.flags & required_flags) != required_flags {
+        return fail_global_flags(mut v, idx, var, required_flags, ct.flags)
+    }
+
+    let has_binding = var.binding is .Some(_)
+    if is_resource != has_binding {
+        if v.flags.contains(VAL_BINDINGS) {
+            return fail_global(mut v, idx, var, .InvalidBinding)
+        }
+    }
+
+    if var.init is .Some(_) {
+        match var.space {
+            .Private => return fail_global(mut v, idx, var, .InitializerExprType)
+            _ => return fail_global(mut v, idx, var, .InitializerNotAllowed { space: var.space })
+        }
+    }
+
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bitmask-accelerated Varying validation (zero hash tables, zero alloc!)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn builtin_bit(b: naga_ir_core.BuiltIn) -> u32 {
+    match b {
+        .Position => 1 << 0
+        .VertexIndex => 1 << 1
+        .InstanceIndex => 1 << 2
+        .FrontFacing => 1 << 3
+        .FragDepth => 1 << 4
+        .SampleIndex => 1 << 5
+        .SampleMask => 1 << 6
+        .GlobalInvocationId => 1 << 7
+        .LocalInvocationId => 1 << 8
+        .LocalInvocationIndex => 1 << 9
+        .WorkGroupId => 1 << 10
+        .NumWorkGroups => 1 << 11
+        .SubgroupSize => 1 << 12
+        .SubgroupInvocationId => 1 << 13
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn insert_location(location: u32, mut loc_mask: u64, mut loc_overflow: Vec<u32>) -> bool {
+    if location < 64 {
+        let bit: u64 = 1u64 << location
+        if (loc_mask & bit) != 0 { return false }
+        loc_mask |= bit
+        true
+    } else {
+        for i in 0u64..loc_overflow.len() {
+            if loc_overflow[i] == location { return false }
+        }
+        loc_overflow.push(location)
+        true
+    }
+}
+
+@derive(Copy, Eq)
+priv struct VaryingState {
+    loc_mask: u64
+    built_in_mask: u32
+    err: VaryingError
+}
+
+@inline
+@overflow(wrap)
+priv fn validate_varying_binding(
+    mut v: Validator,
+    mut vs: VaryingState,
+    types: [CompactType],
+    ep: naga_ir_core.EntryPoint,
+    output: bool,
+    ty: naga_ir_core.Handle,
+    binding: naga_ir_core.Binding,
+) -> bool {
+    let ct = types[ty.index.to_u64()]
+    match binding {
+        .BuiltIn { builtin } => {
+            let bit = builtin_bit(builtin)
+            if (vs.built_in_mask & bit) != 0 {
+                vs.err = .DuplicateBuiltIn { builtin }
+                return false
+            }
+            vs.built_in_mask |= bit
+
+            let required: u64 = match builtin {
+                .SampleIndex => CAP_MULTISAMPLED_SHADING
+                .SubgroupSize | .SubgroupInvocationId => CAP_SUBGROUP
+                _ => CAP_NONE
+            }
+            if !v.capabilities.contains(required) {
+                vs.err = .UnsupportedCapability { capability: Capabilities { bits: required } }
+                return false
+            }
+
+            if (builtin is .SubgroupInvocationId) && (ep.workgroup_size_y > 1 || ep.workgroup_size_z > 1) {
+                vs.err = .InvalidMultiDimensionalSubgroupBuiltIn
+                return false
+            }
+
+            let visible = false
+            let expected_pt: u64 = 0
+            match builtin {
+                .VertexIndex | .InstanceIndex => {
+                    visible = (ep.stage is .Vertex) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .Position => {
+                    visible = match ep.stage {
+                        .Vertex => output
+                        .Fragment => !output
+                        .Compute => false
+                    }
+                    expected_pt = pack_vector(3, SK_FLOAT, 4)
+                }
+                .FragDepth => {
+                    visible = (ep.stage is .Fragment) && output
+                    expected_pt = pack_scalar(SK_FLOAT, 4)
+                }
+                .FrontFacing => {
+                    visible = (ep.stage is .Fragment) && !output
+                    expected_pt = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                }
+                .SampleIndex => {
+                    visible = (ep.stage is .Fragment) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .SampleMask => {
+                    visible = ep.stage is .Fragment
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .LocalInvocationIndex => {
+                    visible = (ep.stage is .Compute) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .GlobalInvocationId | .LocalInvocationId | .WorkGroupId | .NumWorkGroups => {
+                    visible = (ep.stage is .Compute) && !output
+                    expected_pt = pack_vector(2, SK_UINT, 4)
+                }
+                .SubgroupSize | .SubgroupInvocationId => {
+                    visible = match ep.stage {
+                        .Compute | .Fragment => !output
+                        .Vertex => false
+                    }
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+            }
+
+            if !visible {
+                vs.err = .InvalidBuiltInStage { builtin }
+                return false
+            }
+            if ct.packed != expected_pt {
+                vs.err = .InvalidBuiltInType { builtin, ty }
+                return false
+            }
+            true
+        }
+        .Location { location } => {
+            if (ct.flags & TF_IO_SHAREABLE) == 0 {
+                vs.err = .NotIOShareableType { ty }
+                return false
+            }
+            if v.flags.contains(VAL_BINDINGS) {
+                if !insert_location(location, mut vs.loc_mask, mut v.loc_overflow) {
+                    vs.err = .BindingCollision { location }
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn validate_varying(
+    mut v: Validator,
+    mut vs: VaryingState,
+    types: [CompactType],
+    ep: naga_ir_core.EntryPoint,
+    output: bool,
+    ty: naga_ir_core.Handle,
+    binding: Option<naga_ir_core.Binding>,
+    module: naga_ir_core.Module,
+) -> bool {
+    match binding {
+        .Some(b) => validate_varying_binding(mut v, mut vs, types, ep, output, ty, b)
+        .None => match module.types[ty.index.to_u64()].inner {
+            .Struct { members, span: _ } => {
+                for i in 0u64..members.len() {
+                    let member = members[i]
+                    match member.binding {
+                        .None => {
+                            if v.flags.contains(VAL_BINDINGS) {
+                                vs.err = .MemberMissingBinding { index: i.to_u32() }
+                                return false
+                            }
+                        }
+                        .Some(mb) => {
+                            if !validate_varying_binding(mut v, mut vs, types, ep, output, member.ty, mb) {
+                                return false
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ => {
+                if v.flags.contains(VAL_BINDINGS) {
+                    vs.err = .MissingBinding
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point validation (zero-alloc, zero-sret, bitmask-accelerated!)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn check_used_global_entry(
+    mut v: Validator,
+    types: [CompactType],
+    ep: naga_ir_core.EntryPoint,
+    module: naga_ir_core.Module,
+    g_idx: u32,
+    usage: GlobalUse,
+    check_bindings: bool,
+    mut used_immediates: u32,
+) -> bool {
+    let var_handle = naga_ir_core.Handle { index: g_idx }
+    let var = module.global_variables[g_idx.to_u64()]
+
+    if var.space is .PushConstant {
+        used_immediates += 1
+        if used_immediates > 1 {
+            return fail_ep(mut v, ep, .MoreThanOneImmediateUsed)
+        }
+    }
+
+    let allowed = match var.space {
+        .Function => GlobalUse.empty()
+        .Uniform => GlobalUse { bits: GU_READ | GU_QUERY }
+        .Storage { access } => storage_global_usage(access)
+        .Handle => {
+            let pt = types[var.ty.index.to_u64()].packed
+            if pt_tag(pt) == PT_IMAGE && ((pt >> 7) & 3) == 2 {
+                storage_global_usage(((pt >> 16) & 0xFF).to_u32())
+            } else {
+                GlobalUse { bits: GU_READ | GU_QUERY }
+            }
+        }
+        .Private | .WorkGroup => GlobalUse { bits: GU_READ | GU_WRITE | GU_QUERY }
+        .PushConstant => GlobalUse { bits: GU_READ }
+    }
+    if !allowed.contains(usage) {
+        return fail_ep(mut v, ep, .InvalidGlobalUsage { handle: var_handle, usage })
+    }
+
+    if check_bindings {
+        if var.binding is .Some(bind) {
+            let packed: u64 = (bind.group.to_u64() << 32) | bind.binding.to_u64()
+            for b_idx in 0u64..v.ep_bindings.len() {
+                if v.ep_bindings[b_idx] == packed {
+                    return fail_ep(mut v, ep, .BindingCollision { handle: var_handle })
+                }
+            }
+            v.ep_bindings.push(packed)
+        }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn validate_entry_point(
+    mut v: Validator,
+    mut out: ModuleInfo,
+    mut expr_pool: Vec<ExpressionInfo>,
+    mut expr_cursor: u32,
+    types: [CompactType],
+    ep: naga_ir_core.EntryPoint,
+    module: naga_ir_core.Module,
+    keep_expr_history: bool,
+    fast_module: bool,
+    mut out_summary: FunctionSummary,
+) -> bool {
+    if ep.stage is .Compute {
+        if ep.workgroup_size_x == 0 || ep.workgroup_size_x > MAX_WORKGROUP_SIZE
+            || ep.workgroup_size_y == 0 || ep.workgroup_size_y > MAX_WORKGROUP_SIZE
+            || ep.workgroup_size_z == 0 || ep.workgroup_size_z > MAX_WORKGROUP_SIZE
+        {
+            return fail_ep(mut v, ep, .OutOfRangeWorkgroupSize)
+        }
+    } else if ep.workgroup_size_x != 0 || ep.workgroup_size_y != 0 || ep.workgroup_size_z != 0 {
+        return fail_ep(mut v, ep, .UnexpectedWorkgroupSize)
+    }
+
+    let ep_e_len = ep.function.expressions.len()
+    let fn_ok = if fast_module && ep_e_len <= 64 {
+        let expr_base: u32 = if keep_expr_history { expr_cursor } else { 0 }
+        let need = expr_base.to_u64() + ep_e_len
+        if expr_pool.len() < need {
+            grow_expr_pool(mut expr_pool, need)
+        }
+        let expr_slice: [ExpressionInfo] = expr_pool.items.slice_mut(expr_base.to_u64(), need)
+        let meta: u64 = ((expr_base & 0x3FFF_FFFF).to_u64() << 32) | (1u64 << 63)
+        let fn_slice: [FunctionSummary] = out.functions.items.slice_mut(0, out.functions.len())
+        let rc = validate_function_fast64(mut v, mut expr_slice, types, mut fn_slice, ep.function, module, meta, mut out_summary)
+        if rc == 1 {
+            if keep_expr_history { expr_cursor = need.to_u32() }
+            true
+        } else {
+            false
+        }
+    } else {
+        let saw_forward = false
+        validate_function_dispatch(mut v, mut out, mut expr_pool, mut expr_cursor, types, ep.function, module, true, 0, keep_expr_history, false, mut saw_forward, mut out_summary)
+    }
+    if !fn_ok {
+        if std.mem.replace(mut v.last_error, .None) is .Some(.EntryPoint { source, .. }) {
+            v.last_error = .Some(.EntryPoint { stage: ep.stage, name: ep.name.clone(), source })
+        }
+        return false
+    }
+
+    let stage_mask = ShaderStages.from_stage(ep.stage).bits
+    if !out_summary.available_stages.contains(stage_mask) {
+        return fail_ep(mut v, ep, .ForbiddenStageOperations)
+    }
+
+    let arg_vs = VaryingState { loc_mask: 0, built_in_mask: 0, err: .MissingBinding }
+    if !v.loc_overflow.is_empty() { v.loc_overflow.clear() }
+    for i in 0u64..ep.function.arguments.len() {
+        let fa = ep.function.arguments[i]
+        if !validate_varying(mut v, mut arg_vs, types, ep, false, fa.ty, fa.binding, module) {
+            return fail_ep(mut v, ep, .Argument { index: i.to_u32(), source: arg_vs.err })
+        }
+        if ep.stage is .Compute {
+            if fa.binding is .Some(.Location { .. }) {
+                return fail_ep(mut v, ep, .Argument {
+                    index: i.to_u32(),
+                    source: .InvalidAttributeInStage { stage: ep.stage },
+                })
+            }
+            if module.types[fa.ty.index.to_u64()].inner is .Struct { members, .. } {
+                for m in 0u64..members.len() {
+                    if members[m].binding is .Some(.Location { .. }) {
+                        return fail_ep(mut v, ep, .Argument {
+                            index: i.to_u32(),
+                            source: .InvalidAttributeInStage { stage: ep.stage },
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let res_vs = VaryingState { loc_mask: 0, built_in_mask: 0, err: .MissingBinding }
+    if !v.loc_overflow.is_empty() { v.loc_overflow.clear() }
+    match ep.function.result {
+        .Some(fr) => {
+            if ep.stage is .Compute {
+                return fail_ep(mut v, ep, .UnexpectedComputeShaderEntryResult)
+            }
+            if !validate_varying(mut v, mut res_vs, types, ep, true, fr.ty, fr.binding, module) {
+                return fail_ep(mut v, ep, .Result { source: res_vs.err })
+            }
+            if ep.stage is .Vertex && (res_vs.built_in_mask & builtin_bit(.Position)) == 0 {
+                return fail_ep(mut v, ep, .MissingVertexOutputPosition)
+            }
+        }
+        .None => {
+            if ep.stage is .Vertex {
+                return fail_ep(mut v, ep, .MissingVertexOutputPosition)
+            }
+        }
+    }
+
+    let used_mask: u64 = out_summary.read_mask | out_summary.write_mask | out_summary.query_mask | out_summary.atomic_mask
+    if used_mask != 0 || out_summary.overflow_globals_len > 0 {
+        let used_immediates: u32 = 0
+        let check_bindings = v.flags.contains(VAL_BINDINGS)
+        if !v.ep_bindings.is_empty() { v.ep_bindings.clear() }
+
+        while used_mask != 0 {
+            let g_idx = std.u64.trailing_zeros(used_mask).to_u32()
+            let bit: u64 = 1u64 << g_idx
+            used_mask &= used_mask - 1
+            let bits: u8 = 0
+            if (out_summary.read_mask & bit) != 0 { bits |= GU_READ }
+            if (out_summary.write_mask & bit) != 0 { bits |= GU_WRITE }
+            if (out_summary.query_mask & bit) != 0 { bits |= GU_QUERY }
+            if (out_summary.atomic_mask & bit) != 0 { bits |= GU_ATOMIC }
+            if !check_used_global_entry(mut v, types, ep, module, g_idx, GlobalUse { bits }, check_bindings, mut used_immediates) {
+                return false
+            }
+        }
+
+        if out_summary.overflow_globals_len > 0 {
+            for i in 0u32..out_summary.overflow_globals_len {
+                let usage = out.global_uses_overflow[(out_summary.overflow_globals_offset + i).to_u64()]
+                if !usage.is_empty() {
+                    if !check_used_global_entry(mut v, types, ep, module, 64 + i, usage, check_bindings, mut used_immediates) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Inter-stage pipeline interface validation (Vertex output -> Fragment input)
+// ---------------------------------------------------------------------------
+
+priv fn io_types_compatible(a: naga_ir_core.TypeInner, b: naga_ir_core.TypeInner) -> bool {
+    match a {
+        .Scalar { scalar: s1 } => match b {
+            .Scalar { scalar: s2 } => s1 == s2
+            _ => false
+        }
+        .Vector { size: sz1, scalar: s1 } => match b {
+            .Vector { size: sz2, scalar: s2 } => sz1 == sz2 && s1 == s2
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn find_vertex_output_location(
+    vs_ep: naga_ir_core.EntryPoint,
+    module: naga_ir_core.Module,
+    location: u32,
+) -> Option<naga_ir_core.Handle> {
+    let .Some(fr) = vs_ep.function.result else {
+        return .None
+    }
+    match fr.binding {
+        .Some(.Location { location: l }) if l == location => .Some(fr.ty)
+        .Some(_) => .None
+        .None => match module.types[fr.ty.index.to_u64()].inner {
+            .Struct { members, .. } => {
+                for m in 0u64..members.len() {
+                    if members[m].binding is .Some(.Location { location: l }) && l == location {
+                        return .Some(members[m].ty)
+                    }
+                }
+                .None
+            }
+            _ => .None
+        }
+    }
+}
+
+priv fn check_fragment_input_location(
+    vs_ep: naga_ir_core.EntryPoint,
+    module: naga_ir_core.Module,
+    location: u32,
+    frag_ty: naga_ir_core.Handle,
+) -> Result<(), PipelineInterfaceError> {
+    let .Some(vert_ty) = find_vertex_output_location(vs_ep, module, location) else {
+        return .Err(.MissingVertexOutputLocation { location })
+    }
+    if !io_types_compatible(module.types[vert_ty.index.to_u64()].inner, module.types[frag_ty.index.to_u64()].inner) {
+        return .Err(.LocationTypeMismatch { location, vertex_ty: vert_ty, fragment_ty: frag_ty })
+    }
+    .Ok(())
+}
+
+/// Validates inter-stage `@location` compatibility between a Vertex entry point
+/// and a Fragment entry point in a validated `Module`.
+pub fn validate_pipeline_interface(
+    module: naga_ir_core.Module,
+    vertex_ep_index: u32,
+    fragment_ep_index: u32,
+) -> Result<(), PipelineInterfaceError> {
+    let n_eps = module.entry_points.len()
+    if vertex_ep_index.to_u64() >= n_eps {
+        return .Err(.InvalidEntryPointIndex { index: vertex_ep_index })
+    }
+    if fragment_ep_index.to_u64() >= n_eps {
+        return .Err(.InvalidEntryPointIndex { index: fragment_ep_index })
+    }
+    let vs = module.entry_points[vertex_ep_index.to_u64()]
+    let fs = module.entry_points[fragment_ep_index.to_u64()]
+    if !(vs.stage is .Vertex) {
+        return .Err(.WrongStage { expected: .Vertex, actual: vs.stage })
+    }
+    if !(fs.stage is .Fragment) {
+        return .Err(.WrongStage { expected: .Fragment, actual: fs.stage })
+    }
+
+    for i in 0u64..fs.function.arguments.len() {
+        let arg = fs.function.arguments[i]
+        match arg.binding {
+            .Some(.Location { location }) => {
+                check_fragment_input_location(vs, module, location, arg.ty)?
+            }
+            .Some(_) => ()
+            .None => {
+                if module.types[arg.ty.index.to_u64()].inner is .Struct { members, .. } {
+                    for m in 0u64..members.len() {
+                        if members[m].binding is .Some(.Location { location }) {
+                            check_fragment_input_location(vs, module, location, members[m].ty)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}

@@ -1,0 +1,571 @@
+/// Zero-clone, single-pass WGSL / std140 / std430 / MSL type layout solver.
+/// `Layouter` matches `naga::proc::Layouter` (31.0.1) byte-for-byte with zero heap allocations on reuse.
+namespace naga_ir
+
+/// Power-of-two memory alignment mirroring `naga::proc::Alignment`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Alignment {
+    pub value: u32
+}
+
+pub const ALIGN_ONE: Alignment = Alignment { value: 1 }
+pub const ALIGN_TWO: Alignment = Alignment { value: 2 }
+pub const ALIGN_FOUR: Alignment = Alignment { value: 4 }
+pub const ALIGN_EIGHT: Alignment = Alignment { value: 8 }
+pub const ALIGN_SIXTEEN: Alignment = Alignment { value: 16 }
+pub const ALIGN_MIN_UNIFORM: Alignment = ALIGN_SIXTEEN
+
+@inline
+pub fn is_power_of_two_u32(n: u32) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+@inline
+pub fn Alignment.new(n: u32) -> Option<Alignment> {
+    if is_power_of_two_u32(n) {
+        .Some(Alignment { value: n })
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn Alignment.from_width(width: u8) -> Option<Alignment> {
+    Alignment.new(width.to_u32())
+}
+
+@inline
+pub fn Alignment.from_vector_size(sz: VectorSize) -> Alignment {
+    match sz {
+        .Bi => ALIGN_TWO
+        .Tri | .Quad => ALIGN_FOUR
+    }
+}
+
+@inline
+pub fn Alignment.from_cooperative_size(sz: CooperativeSize) -> Alignment {
+    Alignment { value: sz.count() }
+}
+
+@inline
+pub fn Alignment.is_aligned(a: Alignment, n: u32) -> bool {
+    (n & (a.value - 1)) == 0
+}
+
+/// Round `n` up to the nearest multiple of `a`.
+@inline
+pub fn Alignment.round_up(a: Alignment, n: u32) -> u32 {
+    let mask = a.value - 1
+    (n + mask) & ~mask
+}
+
+@inline
+pub fn Alignment.mul_u32(a: Alignment, rhs: u32) -> u32 {
+    a.value * rhs
+}
+
+@inline
+pub fn Alignment.mul_align(a: Alignment, rhs: Alignment) -> Alignment {
+    Alignment { value: a.value * rhs.value }
+}
+
+@inline
+pub fn Alignment.max_align(a: Alignment, other: Alignment) -> Alignment {
+    if a.value >= other.value { a } else { other }
+}
+
+/// Size and alignment information for a type mirroring `naga::proc::TypeLayout`.
+@derive(Copy, Eq, Hash)
+pub struct TypeLayout {
+    pub size: u32
+    pub alignment: Alignment
+}
+
+/// Produce the element stride when this type is the base of an array.
+@inline
+pub fn TypeLayout.to_stride(l: TypeLayout) -> u32 {
+    l.alignment.round_up(l.size)
+}
+
+/// Layout rule set for cross-backend memory layout computation.
+@derive(Copy, Eq, Hash, Ord)
+pub enum LayoutRule {
+    /// WGSL default layout rules (matches `naga::proc::Layouter` byte-for-byte).
+    Wgsl
+    /// GLSL/SPIR-V `std140` uniform block layout rules (16-byte min array/struct/matrix column alignment).
+    Std140
+    /// GLSL/SPIR-V `std430` storage buffer layout rules.
+    Std430
+    /// Metal Shading Language (`MSL`) layout rules (`vec3` padded to `4 * scalar.width`).
+    Msl
+}
+
+/// Result of laying out a struct's members under a `LayoutRule`.
+@derive(Eq)
+pub struct StructLayout {
+    pub offsets: Vec<u32>
+    pub size: u32
+    pub alignment: Alignment
+}
+
+/// Inner error cause matching `naga::proc::LayoutErrorInner`.
+@derive(Copy, Eq, Hash)
+pub enum LayoutErrorInner {
+    InvalidArrayElementType { base: Handle }
+    InvalidStructMemberType { member_index: u32, ty: Handle }
+    NonPowerOfTwoWidth
+    TooLarge
+}
+
+/// Layout error matching `naga::proc::LayoutError`.
+@derive(Copy, Eq, Hash)
+pub struct LayoutError {
+    pub ty: Handle
+    pub inner: LayoutErrorInner
+}
+
+/// Resolve an `ArraySize` to a known element count, `1` for dynamic, or `0` for unresolved pending.
+/// Mirrors `naga::ArraySize::resolve` + `TypeInner::try_size`.
+@inline
+priv fn resolve_array_count(size: ArraySize, module: Module) -> u32 {
+    match size {
+        .Constant { count } => count
+        .Dynamic => 1
+        .Pending { handle } => {
+            let idx = handle.index.to_u64()
+            if idx >= module.overrides.data.len() {
+                return 0
+            }
+            match module.overrides.data[idx].init {
+                .None => 0
+                .Some(expr_h) => {
+                    let eidx = expr_h.index.to_u64()
+                    if eidx >= module.global_expressions.data.len() {
+                        return 0
+                    }
+                    match module.global_expressions.data[eidx] {
+                        .Literal { value } => match value {
+                            .U32 { v } => v
+                            .I32 { v } => if v >= 0 { v.to_u32() } else { 0 }
+                            .U16 { v } => v.to_u32()
+                            .I16 { v } => if v >= 0 { v.to_u32() } else { 0 }
+                            .AbstractInt { v } => {
+                                if v >= 0 && v <= MAX_TYPE_SIZE.to_i64() { v.to_u32() } else { 0 }
+                            }
+                            _ => 0
+                        }
+                        _ => 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calculate byte size of `inner`, returning `.None` if size exceeds `MAX_TYPE_SIZE`.
+/// Matches `naga::TypeInner::try_size` byte-for-byte.
+pub fn type_inner_try_size(inner: TypeInner, module: Module) -> Option<u32> {
+    match inner {
+        .Scalar { scalar } | .Atomic { scalar } => .Some(scalar.width.to_u32())
+        .Vector { size, scalar } => .Some(size.count() * scalar.width.to_u32())
+        .Matrix { columns, rows, scalar } => {
+            let col_align = Alignment.from_vector_size(rows)
+            .Some(col_align.mul_u32(scalar.width.to_u32()) * columns.count())
+        }
+        .CooperativeMatrix { columns, rows, scalar, .. } => {
+            .Some(columns.count() * rows.count() * scalar.width.to_u32())
+        }
+        .Pointer { .. } | .ValuePointer { .. } => .Some(POINTER_SPAN)
+        .Array { size, stride, .. } => {
+            let count = resolve_array_count(size, module)
+            if count > MAX_TYPE_SIZE {
+                return .None
+            }
+            let prod = count.to_u64() * stride.to_u64()
+            if prod > MAX_TYPE_SIZE.to_u64() {
+                .None
+            } else {
+                .Some(prod.to_u32())
+            }
+        }
+        .Struct { span, .. } => .Some(span)
+        .Image { .. }
+        | .Sampler { .. }
+        | .AccelerationStructure { .. }
+        | .RayQuery { .. }
+        | .HitObject
+        | .BindingArray { .. } => .Some(0)
+    }
+}
+
+/// Incremental type layout cache matching `naga::proc::Layouter`.
+pub struct Layouter {
+    pub layouts: Vec<TypeLayout>
+}
+
+pub fn Layouter.new() -> Layouter {
+    Layouter { layouts: [] }
+}
+
+pub fn Layouter.with_capacity(cap: u64) -> Layouter {
+    Layouter { layouts: Vec.with_capacity(cap) }
+}
+
+@inline
+pub fn Layouter.clear(mut l: Layouter) {
+    l.layouts.clear()
+}
+
+@inline
+pub fn Layouter.len(l: Layouter) -> u32 {
+    l.layouts.len().to_u32()
+}
+
+@inline
+pub fn Layouter.get(l: Layouter, h: Handle) -> TypeLayout {
+    l.layouts[h.index.to_u64()]
+}
+
+@inline
+pub fn Layouter.try_get(l: Layouter, h: Handle) -> Option<TypeLayout> {
+    let idx = h.index.to_u64()
+    if idx < l.layouts.len() {
+        .Some(l.layouts[idx])
+    } else {
+        .None
+    }
+}
+
+@cold
+priv fn fail_non_pow2(ty: Handle) -> TypeLayout fails { LayoutError } {
+    fail LayoutError { ty, inner: .NonPowerOfTwoWidth }
+}
+
+@cold
+priv fn fail_too_large(ty: Handle) -> TypeLayout fails { LayoutError } {
+    fail LayoutError { ty, inner: .TooLarge }
+}
+
+@cold
+priv fn fail_bad_array(ty: Handle, base: Handle) -> TypeLayout fails { LayoutError } {
+    fail LayoutError { ty, inner: .InvalidArrayElementType { base } }
+}
+
+@cold
+priv fn fail_bad_struct(ty: Handle, member_index: u32, m_ty: Handle) -> TypeLayout fails { LayoutError } {
+    fail LayoutError { ty, inner: .InvalidStructMemberType { member_index, ty: m_ty } }
+}
+
+/// Extend `l` with `TypeLayout` entries for every newly added type in `module.types`.
+/// Zero-clone, single-pass, and zero-allocation when `l` already has sufficient capacity.
+/// Matches `naga::proc::Layouter::update` byte-for-byte.
+pub fn Layouter.update(mut l: Layouter, module: Module) fails { LayoutError } {
+    let start = l.layouts.len()
+    let types_slice: [Type] = module.types.data
+    let total = types_slice.len()
+    if start >= total {
+        return
+    }
+    l.layouts.reserve(total - start)
+    for i in start..total {
+        let ty_handle = Handle.from_u64(i)
+        let layout: TypeLayout = match types_slice[i].inner {
+            .Scalar { scalar } | .Atomic { scalar } => {
+                let w = scalar.width.to_u32()
+                if w != 0 && (w & (w - 1)) == 0 {
+                    TypeLayout { size: w, alignment: Alignment { value: w } }
+                } else {
+                    fail_non_pow2(ty_handle)?
+                }
+            }
+            .Vector { size: vec_size, scalar } => {
+                let w = scalar.width.to_u32()
+                if w != 0 && (w & (w - 1)) == 0 {
+                    let align_mult: u32 = if vec_size == .Bi { 2 } else { 4 }
+                    let count: u32 = match vec_size {
+                        .Bi => 2
+                        .Tri => 3
+                        .Quad => 4
+                    }
+                    TypeLayout {
+                        size: count * w,
+                        alignment: Alignment { value: align_mult * w },
+                    }
+                } else {
+                    fail_non_pow2(ty_handle)?
+                }
+            }
+            .Matrix { columns, rows, scalar } => {
+                let w = scalar.width.to_u32()
+                if w != 0 && (w & (w - 1)) == 0 {
+                    let align_mult: u32 = if rows == .Bi { 2 } else { 4 }
+                    let col_align = align_mult * w
+                    let cols: u32 = match columns {
+                        .Bi => 2
+                        .Tri => 3
+                        .Quad => 4
+                    }
+                    TypeLayout {
+                        size: col_align * cols,
+                        alignment: Alignment { value: col_align },
+                    }
+                } else {
+                    fail_non_pow2(ty_handle)?
+                }
+            }
+            .CooperativeMatrix { columns, rows, scalar, .. } => {
+                let w = scalar.width.to_u32()
+                if w != 0 && (w & (w - 1)) == 0 {
+                    let rc = rows.count()
+                    TypeLayout {
+                        size: columns.count() * rc * w,
+                        alignment: Alignment { value: rc * w },
+                    }
+                } else {
+                    fail_non_pow2(ty_handle)?
+                }
+            }
+            .Pointer { .. } | .ValuePointer { .. } => {
+                TypeLayout { size: POINTER_SPAN, alignment: ALIGN_ONE }
+            }
+            .Array { base, size, stride } => {
+                if base.index >= ty_handle.index {
+                    fail_bad_array(ty_handle, base)?
+                } else {
+                    let count: u32 = match size {
+                        .Constant { count } => count
+                        .Dynamic => 1
+                        .Pending { .. } => resolve_array_count(size, module)
+                    }
+                    if count > MAX_TYPE_SIZE {
+                        fail_too_large(ty_handle)?
+                    } else {
+                        let prod = count.to_u64() * stride.to_u64()
+                        if prod > MAX_TYPE_SIZE.to_u64() {
+                            fail_too_large(ty_handle)?
+                        } else {
+                            TypeLayout {
+                                size: prod.to_u32(),
+                                alignment: l.layouts[base.index.to_u64()].alignment,
+                            }
+                        }
+                    }
+                }
+            }
+            .Struct { members, span } => {
+                let max_align: u32 = 1
+                let ms: [StructMember] = members
+                for mi in 0..ms.len() {
+                    let m_ty = ms[mi].ty
+                    if m_ty.index >= ty_handle.index {
+                        let _ = fail_bad_struct(ty_handle, mi.to_u32(), m_ty)?
+                    }
+                    let ma = l.layouts[m_ty.index.to_u64()].alignment.value
+                    if ma > max_align {
+                        max_align = ma
+                    }
+                }
+                TypeLayout { size: span, alignment: Alignment { value: max_align } }
+            }
+            .Image { .. }
+            | .Sampler { .. }
+            | .AccelerationStructure { .. }
+            | .RayQuery { .. }
+            | .HitObject
+            | .BindingArray { .. } => TypeLayout { size: 0, alignment: ALIGN_ONE }
+        }
+        l.layouts.push(layout)
+    }
+}
+
+/// Compute array element stride under the specified `LayoutRule`.
+@inline
+pub fn array_stride_for_rule(elem: TypeLayout, rule: LayoutRule) -> u32 {
+    match rule {
+        .Std140 => {
+            let align = elem.alignment.max_align(ALIGN_SIXTEEN)
+            align.round_up(elem.size)
+        }
+        .Wgsl | .Std430 | .Msl => elem.to_stride()
+    }
+}
+
+/// Incrementally update `l` under a specific `LayoutRule` (WGSL, std140, std430, or MSL)
+/// with zero clones of `TypeInner`.
+pub fn Layouter.update_with_rule(
+    mut l: Layouter,
+    module: Module,
+    rule: LayoutRule,
+) fails { LayoutError } {
+    if rule == .Wgsl {
+        l.update(module)?
+        return
+    }
+    let start = l.layouts.len()
+    let total = module.types.data.len()
+    if start >= total {
+        return
+    }
+    l.layouts.reserve(total - start)
+    for i in start..total {
+        let ty_handle = Handle.from_u64(i)
+        let layout: TypeLayout = match module.types.data[i].inner {
+            .Scalar { scalar } | .Atomic { scalar } => {
+                let w = scalar.width.to_u32()
+                if !is_power_of_two_u32(w) {
+                    fail LayoutError { ty: ty_handle, inner: .NonPowerOfTwoWidth }
+                }
+                TypeLayout { size: w, alignment: Alignment { value: w } }
+            }
+            .Vector { size: vec_size, scalar } => {
+                let w = scalar.width.to_u32()
+                if !is_power_of_two_u32(w) {
+                    fail LayoutError { ty: ty_handle, inner: .NonPowerOfTwoWidth }
+                }
+                let align = Alignment.from_vector_size(vec_size).value * w
+                let sz = if rule == .Msl && vec_size == .Tri {
+                    4 * w
+                } else {
+                    vec_size.count() * w
+                }
+                TypeLayout { size: sz, alignment: Alignment { value: align } }
+            }
+            .Matrix { columns, rows, scalar } => {
+                let w = scalar.width.to_u32()
+                if !is_power_of_two_u32(w) {
+                    fail LayoutError { ty: ty_handle, inner: .NonPowerOfTwoWidth }
+                }
+                let base_col_align = Alignment.from_vector_size(rows).value * w
+                let col_align = if rule == .Std140 && base_col_align < 16 {
+                    16
+                } else {
+                    base_col_align
+                }
+                let col_size = Alignment { value: col_align }.round_up(rows.count() * w)
+                TypeLayout {
+                    size: col_size * columns.count(),
+                    alignment: Alignment { value: col_align },
+                }
+            }
+            .CooperativeMatrix { columns, rows, scalar, .. } => {
+                let w = scalar.width.to_u32()
+                if !is_power_of_two_u32(w) {
+                    fail LayoutError { ty: ty_handle, inner: .NonPowerOfTwoWidth }
+                }
+                TypeLayout {
+                    size: columns.count() * rows.count() * w,
+                    alignment: Alignment { value: rows.count() * w },
+                }
+            }
+            .Pointer { .. } | .ValuePointer { .. } => {
+                TypeLayout { size: POINTER_SPAN, alignment: ALIGN_ONE }
+            }
+            .Array { base, size, stride } => {
+                if base.index >= ty_handle.index {
+                    fail LayoutError {
+                        ty: ty_handle,
+                        inner: .InvalidArrayElementType { base },
+                    }
+                }
+                let elem = l.layouts[base.index.to_u64()]
+                let alignment = if rule == .Std140 {
+                    elem.alignment.max_align(ALIGN_SIXTEEN)
+                } else {
+                    elem.alignment
+                }
+                let effective_stride = if stride > 0 && rule != .Std140 && rule != .Msl {
+                    stride
+                } else {
+                    array_stride_for_rule(elem, rule)
+                }
+                let count = resolve_array_count(size, module)
+                if count > MAX_TYPE_SIZE {
+                    fail LayoutError { ty: ty_handle, inner: .TooLarge }
+                }
+                let prod = count.to_u64() * effective_stride.to_u64()
+                if prod > MAX_TYPE_SIZE.to_u64() {
+                    fail LayoutError { ty: ty_handle, inner: .TooLarge }
+                }
+                TypeLayout { size: prod.to_u32(), alignment }
+            }
+            .Struct { members, .. } => {
+                let max_align: u32 = if rule == .Std140 { 16 } else { 1 }
+                let cursor: u64 = 0
+                for mi in 0..members.len() {
+                    let m_ty = members[mi].ty
+                    if m_ty.index >= ty_handle.index {
+                        fail LayoutError {
+                            ty: ty_handle,
+                            inner: .InvalidStructMemberType {
+                                member_index: mi.to_u32(),
+                                ty: m_ty,
+                            },
+                        }
+                    }
+                    let ml = l.layouts[m_ty.index.to_u64()]
+                    if ml.alignment.value > max_align {
+                        max_align = ml.alignment.value
+                    }
+                    let aligned_off = ml.alignment.round_up(cursor.to_u32()).to_u64()
+                    let next = aligned_off + ml.size.to_u64()
+                    if next > MAX_TYPE_SIZE.to_u64() {
+                        fail LayoutError { ty: ty_handle, inner: .TooLarge }
+                    }
+                    cursor = next
+                }
+                let align = Alignment { value: max_align }
+                TypeLayout { size: align.round_up(cursor.to_u32()), alignment: align }
+            }
+            .Image { .. }
+            | .Sampler { .. }
+            | .AccelerationStructure { .. }
+            | .RayQuery { .. }
+            | .HitObject
+            | .BindingArray { .. } => TypeLayout { size: 0, alignment: ALIGN_ONE }
+        }
+        l.layouts.push(layout)
+    }
+}
+
+/// Compute layout for every type in `module.types` under a specific `LayoutRule`.
+pub fn layout_module_with_rule(module: Module, rule: LayoutRule) -> Vec<TypeLayout> fails { LayoutError } {
+    let layouter = Layouter.with_capacity(module.types.data.len())
+    layouter.update_with_rule(module, rule)?
+    layouter.layouts
+}
+
+/// Compute exact member offsets, span, and alignment for a struct with `member_types`
+/// under `rule` (WGSL, std140, std430, or MSL).
+pub fn compute_struct_layout(
+    module: Module,
+    member_types: [Handle],
+    rule: LayoutRule,
+) -> StructLayout fails { LayoutError } {
+    let layouts = layout_module_with_rule(module, rule)?
+    let alignment = match rule {
+        .Std140 => ALIGN_SIXTEEN
+        .Wgsl | .Std430 | .Msl => ALIGN_ONE
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(member_types.len())
+    let cursor: u64 = 0
+    for mi in 0..member_types.len() {
+        let m_ty = member_types[mi]
+        if m_ty.index.to_u64() >= layouts.len() {
+            fail LayoutError {
+                ty: m_ty,
+                inner: .InvalidStructMemberType { member_index: mi.to_u32(), ty: m_ty },
+            }
+        }
+        let ml = layouts[m_ty.index.to_u64()]
+        alignment = alignment.max_align(ml.alignment)
+        let off = ml.alignment.round_up(cursor.to_u32())
+        offsets.push(off)
+        let next = off.to_u64() + ml.size.to_u64()
+        if next > MAX_TYPE_SIZE.to_u64() {
+            fail LayoutError { ty: m_ty, inner: .TooLarge }
+        }
+        cursor = next
+    }
+    let span = alignment.round_up(cursor.to_u32())
+    StructLayout { offsets: move offsets, size: span, alignment }
+}

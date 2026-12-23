@@ -1,0 +1,715 @@
+/// End-to-end command encoding, barrier synthesis, HalOp tape verification,
+/// negative validation, and seeded randomized state-machine tests for
+/// `command.blood` and `global.blood`.
+namespace wgpu_core
+
+@overflow(wrap)
+priv fn cmd_lcg(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1u64
+}
+
+priv fn make_ep_module(stage: naga_ir_core.ShaderStage, name: str, wx: u32) -> naga_ir_core.Module {
+    naga_ir_core.Module {
+        types: [],
+        global_variables: [],
+        functions: [],
+        entry_points: [naga_ir_core.EntryPoint {
+            name: name.clone(),
+            stage: stage,
+            workgroup_size_x: wx,
+            workgroup_size_y: 1u32,
+            workgroup_size_z: 1u32,
+            function: naga_ir_core.Function {
+                name: .None,
+                arguments: [],
+                result: .None,
+                local_variables: [],
+                expressions: [],
+                body: [],
+            },
+        }],
+    }
+}
+
+test "command_end_to_end_render_pass_and_hal_tape" {
+    let g = Global.new()
+    let staging = g.create_buffer(BufferDescriptor {
+        label: "staging",
+        size: 256u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC },
+        mapped_at_creation: false,
+    })?
+    let vb = g.create_buffer(BufferDescriptor {
+        label: "vb",
+        size: 256u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_VERTEX | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    })?
+    let ib = g.create_buffer(BufferDescriptor {
+        label: "ib",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_INDEX | wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    })?
+
+    let color_tex = g.create_texture(TextureDescriptor {
+        label: "color",
+        size: wgpu_types_core.Extent3d { width: 128u32, height: 128u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC },
+        view_formats: [],
+    })?
+    let color_view = g.create_texture_view(color_tex, TextureViewDescriptor {
+        label: "color_view",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+
+    let empty_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", make_ep_module(.Vertex, "vs", 1u32))
+    let fs = g.create_shader_module("fs", make_ep_module(.Fragment, "fs", 1u32))
+    let rp = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp",
+        layout: empty_pl,
+        vertex: VertexState {
+            module: vs,
+            entry_point: "vs",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Float32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .Some(.Back) },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    let enc = g.create_command_encoder("main_enc")
+    g.encoder_copy_buffer_to_buffer(enc, staging, 0u64, vb, 0u64, 96u64)?
+    g.begin_render_pass(enc, RenderPassDescriptor {
+        label: "rp_pass",
+        color_attachments: [.Some(RenderPassColorAttachment {
+            view: color_view,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    })?
+    g.render_pass_set_pipeline(enc, rp)?
+    g.render_pass_set_vertex_buffer(enc, 0u32, vb, 0u64, 96u64)?
+    g.render_pass_set_index_buffer(enc, ib, .Uint32, 0u64, 24u64)?
+    g.render_pass_set_viewport(enc, 0.0f32, 0.0f32, 128.0f32, 128.0f32, 0.0f32, 1.0f32)?
+    g.render_pass_set_scissor_rect(enc, 0u32, 0u32, 128u32, 128u32)?
+    g.render_pass_draw(enc, 6u32, 1u32, 0u32, 0u32)?
+    g.render_pass_draw_indexed(enc, 6u32, 1u32, 0u32, 0i32, 0u32)?
+    g.end_render_pass(enc)?
+
+    let cb = g.finish_encoder(enc)?
+    assert cb.is_valid()
+    g.queue_submit([cb])?
+
+    let tape = g.drain_hal_tape()
+    let found_tex_bar: bool = false
+    let found_vb_bar: bool = false
+    let found_draw: bool = false
+    let found_draw_idx: bool = false
+    let i: u64 = 0u64
+    while i < tape.len() {
+        match tape[i] {
+            .TextureBarrier { texture: t, from: f, to: to_st, .. } => {
+                if t == color_tex && f == TEXTURE_USE_UNINITIALIZED && to_st == TEXTURE_USE_COLOR_TARGET {
+                    found_tex_bar = true
+                }
+            }
+            .BufferBarrier { buffer: b, from: f, to: to_st } => {
+                if b == vb && f == BUFFER_USE_COPY_DST && to_st == BUFFER_USE_VERTEX {
+                    found_vb_bar = true
+                }
+            }
+            .Draw { vertex_count: 6u32, .. } => { found_draw = true }
+            .DrawIndexed { index_count: 6u32, .. } => { found_draw_idx = true }
+            _ => {}
+        }
+        i += 1u64
+    }
+    assert found_tex_bar && found_vb_bar && found_draw && found_draw_idx
+    let formatted = format_hal_tape(tape)
+    assert formatted.contains("BeginRenderPass(128x128") && formatted.contains("Draw(6, 1, 0, 0)") && formatted.contains("EndRenderPass")
+}
+
+test "command_compute_pass_per_dispatch_barriers" {
+    let g = Global.new()
+    let storage_buf = g.create_buffer(BufferDescriptor {
+        label: "ssbo",
+        size: 1024u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE | wgpu_types_core.BUFFER_USAGE_COPY_SRC },
+        mapped_at_creation: false,
+    })?
+
+    let bgl_rw = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "bgl_rw",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+            ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })?
+    let bgl_ro = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "bgl_ro",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+            ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })?
+
+    let pl_rw = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl_rw", bind_group_layouts: [bgl_rw] })?
+    let pl_ro = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl_ro", bind_group_layouts: [bgl_ro] })?
+    let cs = g.create_shader_module("cs", make_ep_module(.Compute, "main", 64u32))
+    let cp_rw = g.create_compute_pipeline(ComputePipelineDescriptor { label: "cp_rw", layout: pl_rw, module: cs, entry_point: "main" })?
+    let cp_ro = g.create_compute_pipeline(ComputePipelineDescriptor { label: "cp_ro", layout: pl_ro, module: cs, entry_point: "main" })?
+
+    let bg_rw = g.create_bind_group(BindGroupDescriptor {
+        label: "bg_rw",
+        layout: bgl_rw,
+        entries: [BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: storage_buf, offset: 0u64, size: 1024u64 } } }],
+    })?
+    let bg_ro = g.create_bind_group(BindGroupDescriptor {
+        label: "bg_ro",
+        layout: bgl_ro,
+        entries: [BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: storage_buf, offset: 0u64, size: 1024u64 } } }],
+    })?
+
+    let enc = g.create_command_encoder("comp_enc")
+    g.begin_compute_pass(enc, ComputePassDescriptor { label: "cpass" })?
+    g.compute_pass_set_pipeline(enc, cp_rw)?
+    g.compute_pass_set_bind_group(enc, 0u32, bg_rw, [])?
+    g.compute_pass_dispatch_workgroups(enc, 4u32, 1u32, 1u32)?
+
+    g.compute_pass_set_pipeline(enc, cp_ro)?
+    g.compute_pass_set_bind_group(enc, 0u32, bg_ro, [])?
+    g.compute_pass_dispatch_workgroups(enc, 4u32, 1u32, 1u32)?
+
+    assert (try g.compute_pass_dispatch_workgroups(enc, 65536u32, 1u32, 1u32)) is .Err(.Command { err: .DispatchWorkgroupsExceedsLimit { .. } })
+
+    g.end_compute_pass(enc)?
+    let cb = g.finish_encoder(enc)?
+    g.queue_submit([cb])?
+
+    let tape = g.drain_hal_tape()
+    let found_rw_to_ro: bool = false
+    let i: u64 = 0u64
+    while i < tape.len() {
+        if tape[i] is .BufferBarrier { buffer: b, from: f, to: t } {
+            if b == storage_buf && f == BUFFER_USE_STORAGE_READ_WRITE && t == BUFFER_USE_STORAGE_READ_ONLY {
+                found_rw_to_ro = true
+            }
+        }
+        i += 1u64
+    }
+    assert found_rw_to_ro
+}
+
+test "command_negative_transfers_draws_and_conflicts" {
+    let g = Global.new()
+    let b1 = g.create_buffer(BufferDescriptor {
+        label: "b1",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC | wgpu_types_core.BUFFER_USAGE_COPY_DST | wgpu_types_core.BUFFER_USAGE_VERTEX | wgpu_types_core.BUFFER_USAGE_INDEX },
+        mapped_at_creation: false,
+    })?
+    let b2 = g.create_buffer(BufferDescriptor {
+        label: "b2",
+        size: 64u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_DST },
+        mapped_at_creation: false,
+    })?
+
+    let enc = g.create_command_encoder("neg_enc")
+    assert (try g.encoder_copy_buffer_to_buffer(enc, b1, 0u64, b1, 16u64, 16u64)) is .Err(.Command { err: .SameSourceDestinationBuffer })
+    assert (try g.encoder_copy_buffer_to_buffer(enc, b1, 2u64, b2, 0u64, 16u64)) is .Err(.Command { err: .UnalignedCopyOffset { .. } })
+    assert (try g.encoder_copy_buffer_to_buffer(enc, b1, 48u64, b2, 0u64, 32u64)) is .Err(.Command { err: .BufferCopyOverrun { .. } })
+
+    let tex = g.create_texture(TextureDescriptor {
+        label: "t",
+        size: wgpu_types_core.Extent3d { width: 32u32, height: 32u32, depth_or_array_layers: 2u32 },
+        mip_level_count: 2u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_COPY_SRC | wgpu_types_core.TEXTURE_USAGE_COPY_DST | wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING },
+        view_formats: [],
+    })?
+    assert (try g.encoder_copy_texture_to_texture(
+        enc,
+        TexelCopyTextureInfo { texture: tex, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        TexelCopyTextureInfo { texture: tex, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 1u32 },
+    )) is .Err(.Command { err: .TextureCopySameSubresourceOverlap })
+
+    g.encoder_copy_texture_to_texture(
+        enc,
+        TexelCopyTextureInfo { texture: tex, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        TexelCopyTextureInfo { texture: tex, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 1u32 }, aspect: .All },
+        wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 1u32 },
+    )?
+
+    let tv0 = g.create_texture_view(tex, TextureViewDescriptor {
+        label: "tv0",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+    let tex_bgl = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "tex_bgl",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+            ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false },
+        }],
+    })?
+    let tex_bg = g.create_bind_group(BindGroupDescriptor {
+        label: "tex_bg",
+        layout: tex_bgl,
+        entries: [BindGroupEntry { binding: 0u32, resource: .TextureView { view: tv0 } }],
+    })?
+
+    g.begin_render_pass(enc, RenderPassDescriptor {
+        label: "conflict_rp",
+        color_attachments: [.Some(RenderPassColorAttachment {
+            view: tv0,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    })?
+
+    assert (try g.render_pass_set_bind_group(enc, 0u32, tex_bg, [])) is .Err(.Command { err: .UsageScopeConflict { err: .TextureUsageConflict { .. } } })
+    assert (try g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32)) is .Err(.Command { err: .MissingPipeline })
+    assert (try g.render_pass_set_scissor_rect(enc, 16u32, 0u32, 32u32, 32u32)) is .Err(.Command { err: .InvalidScissorRect })
+
+    let empty_pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", make_ep_module(.Vertex, "vs", 1u32))
+    let fs = g.create_shader_module("fs", make_ep_module(.Fragment, "fs", 1u32))
+    let rp_id = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp",
+        layout: empty_pl,
+        vertex: VertexState {
+            module: vs,
+            entry_point: "vs",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Float32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    g.render_pass_set_pipeline(enc, rp_id)?
+    g.render_pass_set_vertex_buffer(enc, 0u32, b1, 0u64, 32u64)?
+    assert (try g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32)) is .Err(.Command { err: .VertexBeyondLimit { last_vertex: 3u64, limit: 2u64, slot: 0u32 } })
+
+    g.end_render_pass(enc)?
+    let cb = g.finish_encoder(enc)?
+
+    g.destroy_buffer(b1)?
+    assert (try g.queue_submit([cb])) is .Err(.Command { err: .InvalidOrDestroyedResource })
+}
+
+test "command_render_bundle_and_queries" {
+    let g = Global.new()
+    let vb = g.create_buffer(BufferDescriptor {
+        label: "vb",
+        size: 128u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_VERTEX },
+        mapped_at_creation: false,
+    })?
+    let qbuf = g.create_buffer(BufferDescriptor {
+        label: "qbuf",
+        size: 512u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_QUERY_RESOLVE },
+        mapped_at_creation: false,
+    })?
+    let qs = g.create_query_set(QuerySetDescriptor { label: "ts", ty: .Timestamp, count: 8u32 })?
+
+    let tex = g.create_texture(TextureDescriptor {
+        label: "rt",
+        size: wgpu_types_core.Extent3d { width: 64u32, height: 64u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Bgra8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    })?
+    let tv = g.create_texture_view(tex, TextureViewDescriptor {
+        label: "rtv",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+
+    let pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", make_ep_module(.Vertex, "vs", 1u32))
+    let fs = g.create_shader_module("fs", make_ep_module(.Fragment, "fs", 1u32))
+    let rp = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp",
+        layout: pl,
+        vertex: VertexState {
+            module: vs,
+            entry_point: "vs",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Float32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Bgra8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    let rbe = g.create_render_bundle_encoder(RenderBundleEncoderDescriptor {
+        label: "rbe",
+        color_formats: [.Some(.Bgra8Unorm)],
+        depth_stencil_format: .None,
+        sample_count: 1u32,
+        depth_read_only: false,
+        stencil_read_only: false,
+    })?
+    g.bundle_set_pipeline(mut rbe, rp)?
+    g.bundle_set_vertex_buffer(mut rbe, 0u32, vb, 0u64, 128u64)?
+    g.bundle_draw(mut rbe, 6u32, 1u32, 0u32, 0u32)?
+    let bundle_id = g.finish_render_bundle(move rbe)?
+    assert bundle_id.is_valid()
+
+    let enc = g.create_command_encoder("bundle_enc")
+    g.encoder_write_timestamp(enc, qs, 0u32)?
+    g.begin_render_pass(enc, RenderPassDescriptor {
+        label: "pass",
+        color_attachments: [.Some(RenderPassColorAttachment {
+            view: tv,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    })?
+    g.render_pass_execute_bundles(enc, [bundle_id])?
+    g.end_render_pass(enc)?
+    g.encoder_write_timestamp(enc, qs, 1u32)?
+    g.encoder_resolve_query_set(enc, qs, 0u32, 2u32, qbuf, 0u64)?
+
+    let cb = g.finish_encoder(enc)?
+    g.queue_submit([cb])?
+    let tape = g.drain_hal_tape()
+    assert format_hal_tape(tape).contains("ExecuteBundle") && format_hal_tape(tape).contains("ResolveQuerySet")
+
+    assert (try g.queue_submit([cb])) is .Err(.Command { err: .CommandBufferAlreadySubmitted })
+}
+
+test "command_fuzz_multi_submission_pipeline" (seed: u64) {
+    let g = Global.new()
+    let rng: u64 = seed ^ 0xCAFE_BABE_DEAD_BEEFu64
+
+    let bufs: Vec<BufferId> = []
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let b = g.create_buffer(BufferDescriptor {
+            label: "b",
+            size: 256u64,
+            usage: wgpu_types_core.BufferUsages {
+                bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC | wgpu_types_core.BUFFER_USAGE_COPY_DST | wgpu_types_core.BUFFER_USAGE_VERTEX | wgpu_types_core.BUFFER_USAGE_STORAGE,
+            },
+            mapped_at_creation: false,
+        })?
+        bufs.push(b)
+        i += 1u32
+    }
+
+    let rt = g.create_texture(TextureDescriptor {
+        label: "rt",
+        size: wgpu_types_core.Extent3d { width: 64u32, height: 64u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu_types_core.TEXTURE_USAGE_COPY_SRC | wgpu_types_core.TEXTURE_USAGE_COPY_DST },
+        view_formats: [],
+    })?
+    let rtv = g.create_texture_view(rt, TextureViewDescriptor {
+        label: "rtv",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+
+    let pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", make_ep_module(.Vertex, "vs", 1u32))
+    let fs = g.create_shader_module("fs", make_ep_module(.Fragment, "fs", 1u32))
+    let rp = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp",
+        layout: pl,
+        vertex: VertexState {
+            module: vs,
+            entry_point: "vs",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Float32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    let frame: u64 = 0u64
+    while frame < 20u64 {
+        let enc = g.create_command_encoder("f")
+        rng = cmd_lcg(rng)
+        let s_idx = (rng >> 32u64) % 4u64
+        let d_idx = (s_idx + 1u64 + ((rng >> 40u64) % 3u64)) % 4u64
+        g.encoder_copy_buffer_to_buffer(enc, bufs[s_idx], 0u64, bufs[d_idx], 0u64, 128u64)?
+
+        g.begin_render_pass(enc, RenderPassDescriptor {
+            label: "p",
+            color_attachments: [.Some(RenderPassColorAttachment {
+                view: rtv,
+                resolve_target: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            })],
+            depth_stencil_attachment: .None,
+        })?
+        g.render_pass_set_pipeline(enc, rp)?
+        g.render_pass_set_vertex_buffer(enc, 0u32, bufs[d_idx], 0u64, 128u64)?
+        let draws = 1u64 + ((rng >> 20u64) % 5u64)
+        let di: u64 = 0u64
+        while di < draws {
+            g.render_pass_draw(enc, 6u32, 1u32, 0u32, 0u32)?
+            di += 1u64
+        }
+        g.end_render_pass(enc)?
+
+        let cb = g.finish_encoder(enc)?
+        g.queue_submit([cb])?
+        let tape = g.drain_hal_tape()
+        assert tape.len() > 0u64
+        frame += 1u64
+    }
+    assert g.submission_count == 20u64
+}
+
+test "command_linear_texture_copies_msaa_resolve_depth_ro_and_indirect" {
+    let g = Global.new()
+    let upload = g.create_buffer(BufferDescriptor {
+        label: "upload",
+        size: 65536u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_COPY_SRC | wgpu_types_core.BUFFER_USAGE_COPY_DST | wgpu_types_core.BUFFER_USAGE_INDIRECT | wgpu_types_core.BUFFER_USAGE_INDEX },
+        mapped_at_creation: false,
+    })?
+    let tex2d = g.create_texture(TextureDescriptor {
+        label: "tex2d",
+        size: wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 2u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_COPY_DST | wgpu_types_core.TEXTURE_USAGE_COPY_SRC | wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    })?
+
+    let enc = g.create_command_encoder("ext_enc")
+
+    assert (try g.encoder_copy_buffer_to_texture(
+        enc,
+        TexelCopyBufferInfo { buffer: upload, layout: TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .None, rows_per_image: .None } },
+        TexelCopyTextureInfo { texture: tex2d, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        wgpu_types_core.Extent3d { width: 16u32, height: 4u32, depth_or_array_layers: 1u32 },
+    )) is .Err(.Command { err: .UnspecifiedBytesPerRow })
+
+    assert (try g.encoder_copy_buffer_to_texture(
+        enc,
+        TexelCopyBufferInfo { buffer: upload, layout: TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(64u32), rows_per_image: .None } },
+        TexelCopyTextureInfo { texture: tex2d, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        wgpu_types_core.Extent3d { width: 16u32, height: 4u32, depth_or_array_layers: 1u32 },
+    )) is .Err(.Command { err: .UnalignedBytesPerRow { .. } })
+
+    g.encoder_copy_buffer_to_texture(
+        enc,
+        TexelCopyBufferInfo { buffer: upload, layout: TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(256u32), rows_per_image: .Some(16u32) } },
+        TexelCopyTextureInfo { texture: tex2d, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 2u32 },
+    )?
+    g.encoder_copy_texture_to_buffer(
+        enc,
+        TexelCopyTextureInfo { texture: tex2d, mip_level: 0u32, origin: wgpu_types_core.Origin3d { x: 0u32, y: 0u32, z: 0u32 }, aspect: .All },
+        TexelCopyBufferInfo { buffer: upload, layout: TexelCopyBufferLayout { offset: 0u64, bytes_per_row: .Some(256u32), rows_per_image: .Some(16u32) } },
+        wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 1u32 },
+    )?
+
+    let ms_tex = g.create_texture(TextureDescriptor {
+        label: "ms4",
+        size: wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 4u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    })?
+    let ds_tex = g.create_texture(TextureDescriptor {
+        label: "ds4",
+        size: wgpu_types_core.Extent3d { width: 16u32, height: 16u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 4u32,
+        dimension: .D2,
+        format: .Depth32Float,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    })?
+
+    let ms_v = g.create_texture_view(ms_tex, TextureViewDescriptor { label: "msv", format: .None, dimension: .Some(.D2), aspect: .All, base_mip_level: 0u32, mip_level_count: .Some(1u32), base_array_layer: 0u32, array_layer_count: .Some(1u32) })?
+    let res_v = g.create_texture_view(tex2d, TextureViewDescriptor { label: "resv", format: .None, dimension: .Some(.D2), aspect: .All, base_mip_level: 0u32, mip_level_count: .Some(1u32), base_array_layer: 0u32, array_layer_count: .Some(1u32) })?
+    let ds_v = g.create_texture_view(ds_tex, TextureViewDescriptor { label: "dsv", format: .None, dimension: .Some(.D2), aspect: .All, base_mip_level: 0u32, mip_level_count: .Some(1u32), base_array_layer: 0u32, array_layer_count: .Some(1u32) })?
+
+    let pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", make_ep_module(.Vertex, "vs", 1u32))
+    let fs = g.create_shader_module("fs", make_ep_module(.Fragment, "fs", 1u32))
+
+    let rp_dw = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp_dw",
+        layout: pl,
+        vertex: VertexState { module: vs, entry_point: "vs", buffers: [] },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .Some(DepthStencilState { format: .Depth32Float, depth_write_enabled: true, depth_compare: .Less, stencil_read_mask: 0u32, stencil_write_mask: 0u32 }),
+        multisample: MultisampleState { count: 4u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    let rp_ro = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp_ro",
+        layout: pl,
+        vertex: VertexState { module: vs, entry_point: "vs", buffers: [] },
+        primitive: PrimitiveState { topology: .TriangleStrip, strip_index_format: .Some(.Uint16), front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .Some(DepthStencilState { format: .Depth32Float, depth_write_enabled: false, depth_compare: .Less, stencil_read_mask: 0u32, stencil_write_mask: 0u32 }),
+        multisample: MultisampleState { count: 4u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState {
+                format: .Rgba8Unorm,
+                blend: .Some(BlendState {
+                    color: BlendComponent { src_factor: .Constant, dst_factor: .OneMinusConstant, operation: .Add },
+                    alpha: BlendComponent { src_factor: .One, dst_factor: .Zero, operation: .Add },
+                }),
+                write_mask: 0xFu32,
+            })],
+        }),
+    })?
+
+    g.begin_render_pass(enc, RenderPassDescriptor {
+        label: "ms_pass",
+        color_attachments: [.Some(RenderPassColorAttachment {
+            view: ms_v,
+            resolve_target: .Some(res_v),
+            load_op: .Clear,
+            store_op: .Discard,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .Some(RenderPassDepthStencilAttachment {
+            view: ds_v,
+            depth_load_op: .None,
+            depth_store_op: .None,
+            depth_clear_value: 1.0f32,
+            depth_read_only: true,
+            stencil_load_op: .None,
+            stencil_store_op: .None,
+            stencil_clear_value: 0u32,
+            stencil_read_only: true,
+        }),
+    })?
+
+    assert (try g.render_pass_set_pipeline(enc, rp_dw)) is .Err(.Command { err: .IncompatibleDepthAccess })
+
+    g.render_pass_set_pipeline(enc, rp_ro)?
+    assert (try g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32)) is .Err(.Command { err: .MissingBlendConstant })
+
+    g.render_pass_set_blend_constant(enc, wgpu_types_core.Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 })?
+    g.render_pass_draw(enc, 3u32, 1u32, 0u32, 0u32)?
+
+    g.render_pass_set_index_buffer(enc, upload, .Uint32, 0u64, 64u64)?
+    assert (try g.render_pass_draw_indexed(enc, 3u32, 1u32, 0u32, 0i32, 0u32)) is .Err(.Command { err: .UnmatchedStripIndexFormat })
+
+    g.render_pass_set_index_buffer(enc, upload, .Uint16, 0u64, 64u64)?
+    g.render_pass_draw_indexed(enc, 3u32, 1u32, 0u32, 0i32, 0u32)?
+
+    assert (try g.render_pass_draw_indirect(enc, upload, 2u64, false)) is .Err(.Command { err: .UnalignedIndirectOffset { .. } })
+    g.render_pass_draw_indirect(enc, upload, 0u64, false)?
+    g.render_pass_draw_indirect(enc, upload, 0u64, true)?
+
+    g.render_pass_push_debug_group(enc, "grp")?
+    g.render_pass_insert_debug_marker(enc, "m1")?
+    g.render_pass_pop_debug_group(enc)?
+    assert (try g.render_pass_pop_debug_group(enc)) is .Err(.Command { err: .DebugGroupStackUnderflow })
+
+    g.end_render_pass(enc)?
+    let cb = g.finish_encoder(enc)?
+    g.queue_submit([cb])?
+    assert g.drain_hal_tape().len() > 0u64
+}

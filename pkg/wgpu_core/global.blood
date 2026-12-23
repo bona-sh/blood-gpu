@@ -1,0 +1,3150 @@
+/// `Hub` (all 14 generational resource storages) and `Global` context mirroring
+/// wgpu-core 31.0.1 `global.rs`, `hub.rs`, `device/queue.rs`, and zero-allocation
+/// direct-indexed command recording.
+namespace wgpu_core
+
+// ---------------------------------------------------------------------------
+// Hub: aggregates all 14 generational resource storages
+// ---------------------------------------------------------------------------
+
+pub struct Hub {
+    pub buffers: HubStorage<BufferResource>
+    pub textures: HubStorage<TextureResource>
+    pub texture_views: HubStorage<TextureViewResource>
+    pub samplers: HubStorage<SamplerResource>
+    pub bind_group_layouts: HubStorage<BindGroupLayout>
+    pub pipeline_layouts: HubStorage<PipelineLayout>
+    pub bind_groups: HubStorage<BindGroup>
+    pub shader_modules: HubStorage<ShaderModuleResource>
+    pub render_pipelines: HubStorage<RenderPipelineResource>
+    pub compute_pipelines: HubStorage<ComputePipelineResource>
+    pub command_encoders: HubStorage<CommandEncoderResource>
+    pub command_buffers: HubStorage<CommandBufferResource>
+    pub render_bundles: HubStorage<RenderBundleResource>
+    pub query_sets: HubStorage<QuerySetResource>
+}
+
+pub fn Hub.new() -> Hub {
+    Hub {
+        buffers: HubStorage.new<BufferResource>(),
+        textures: HubStorage.new<TextureResource>(),
+        texture_views: HubStorage.new<TextureViewResource>(),
+        samplers: HubStorage.new<SamplerResource>(),
+        bind_group_layouts: HubStorage.new<BindGroupLayout>(),
+        pipeline_layouts: HubStorage.new<PipelineLayout>(),
+        bind_groups: HubStorage.new<BindGroup>(),
+        shader_modules: HubStorage.new<ShaderModuleResource>(),
+        render_pipelines: HubStorage.new<RenderPipelineResource>(),
+        compute_pipelines: HubStorage.new<ComputePipelineResource>(),
+        command_encoders: HubStorage.new<CommandEncoderResource>(),
+        command_buffers: HubStorage.new<CommandBufferResource>(),
+        render_bundles: HubStorage.new<RenderBundleResource>(),
+        query_sets: HubStorage.new<QuerySetResource>(),
+    }
+}
+
+/// Flush all pending deferred destructions across all 14 resource storages.
+pub fn Hub.flush_deferred_all(mut h: Hub) -> u32 {
+    let total: u32 = 0u32
+    total += h.buffers.flush_deferred()
+    total += h.textures.flush_deferred()
+    total += h.texture_views.flush_deferred()
+    total += h.samplers.flush_deferred()
+    total += h.bind_group_layouts.flush_deferred()
+    total += h.pipeline_layouts.flush_deferred()
+    total += h.bind_groups.flush_deferred()
+    total += h.shader_modules.flush_deferred()
+    total += h.render_pipelines.flush_deferred()
+    total += h.compute_pipelines.flush_deferred()
+    total += h.command_encoders.flush_deferred()
+    total += h.command_buffers.flush_deferred()
+    total += h.render_bundles.flush_deferred()
+    total += h.query_sets.flush_deferred()
+    total
+}
+
+/// Count total live resources across all 14 storages.
+pub fn Hub.total_live_resources(h: Hub) -> u32 {
+    h.buffers.live_count +
+    h.textures.live_count +
+    h.texture_views.live_count +
+    h.samplers.live_count +
+    h.bind_group_layouts.live_count +
+    h.pipeline_layouts.live_count +
+    h.bind_groups.live_count +
+    h.shader_modules.live_count +
+    h.render_pipelines.live_count +
+    h.compute_pipelines.live_count +
+    h.command_encoders.live_count +
+    h.command_buffers.live_count +
+    h.render_bundles.live_count +
+    h.query_sets.live_count
+}
+
+// ---------------------------------------------------------------------------
+// Global Error Union
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub enum CoreError {
+    Hub { err: HubError }
+    Validation { err: ValidationError }
+    Binding { err: BindingModelError }
+    Command { err: CommandError }
+    Track { err: TrackError }
+}
+
+// ---------------------------------------------------------------------------
+// Global Context (with direct in-place pass storage for ~3-5 ns draw calls!)
+// ---------------------------------------------------------------------------
+
+pub struct Global {
+    pub limits: wgpu_types_core.Limits
+    pub hub: Hub
+    pub tracker: DeviceTracker
+    pub rp_hot: Vec<RenderPassHotState>
+    pub rp_cmds: Vec<Vec<RenderCmd>>
+    pub active_render_passes: Vec<ActiveRenderPass>
+    pub active_compute_passes: Vec<ActiveComputePass>
+    pub hal_tape: Vec<HalOp>
+    pub submission_count: u64
+    pub next_exclusive_tag: u64
+}
+
+pub fn Global.new() -> Global {
+    Global {
+        limits: wgpu_types_core.default_limits(),
+        hub: Hub.new(),
+        tracker: DeviceTracker.new(),
+        rp_hot: [],
+        rp_cmds: [],
+        active_render_passes: [],
+        active_compute_passes: [],
+        hal_tape: [],
+        submission_count: 0u64,
+        next_exclusive_tag: 1u64,
+    }
+}
+
+pub fn Global.with_limits(requested: wgpu_types_core.Limits, allowed: wgpu_types_core.Limits) -> Global fails { CoreError } {
+    validate_limits(requested, allowed) catch { e => fail .Validation { err: e } }
+    Global {
+        limits: requested,
+        hub: Hub.new(),
+        tracker: DeviceTracker.new(),
+        rp_hot: [],
+        rp_cmds: [],
+        active_render_passes: [],
+        active_compute_passes: [],
+        hal_tape: [],
+        submission_count: 0u64,
+        next_exclusive_tag: 1u64,
+    }
+}
+
+pub fn Global.drain_hal_tape(mut g: Global) -> Vec<HalOp> {
+    std.mem.replace(mut g.hal_tape, [])
+}
+
+pub fn Global.poll_maintain(mut g: Global) -> u32 {
+    g.hub.flush_deferred_all()
+}
+
+// ---------------------------------------------------------------------------
+// Resource Creation, Mapping, Queue Writes & Idempotent Destruction
+// ---------------------------------------------------------------------------
+
+pub fn Global.create_buffer(mut g: Global, desc: BufferDescriptor) -> BufferId fails { CoreError } {
+    validate_buffer_descriptor(desc, g.limits) catch { e => fail .Validation { err: e } }
+    let map_state: BufferMapState = if desc.mapped_at_creation {
+        .Mapped { mode: .Write, offset: 0u64, size: desc.size }
+    } else {
+        .Idle
+    }
+    let init_use = if desc.mapped_at_creation { BUFFER_USE_MAP_WRITE } else { BUFFER_USE_EMPTY }
+    let res = BufferResource {
+        label: desc.label.clone(),
+        size: desc.size,
+        usage: desc.usage,
+        map_state: map_state,
+        init_tracker: BufferInitTracker.new(desc.size, desc.mapped_at_creation),
+    }
+    let raw = g.hub.buffers.insert(move res)
+    let id = BufferId.from_raw_id(raw)
+    g.tracker.buffers.insert_single(id, init_use)
+    id
+}
+
+pub fn Global.buffer_map(mut g: Global, id: BufferId, mode: MapMode, offset: u64, size: u64) fails { CoreError } {
+    let idx = g.hub.buffers.validate_id(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let destroyed = g.hub.buffers.slots[idx].destroyed
+    let .Some(buf_val) = g.hub.buffers.slots[idx].value else {
+        fail .Hub { err: .SlotEmpty { index: id.index } }
+    }
+    validate_buffer_map(buf_val, destroyed, mode, offset, size) catch { e => fail .Validation { err: e } }
+    let new_use = match mode {
+        .Read => BUFFER_USE_MAP_READ
+        .Write => BUFFER_USE_MAP_WRITE
+    }
+    if g.tracker.buffers.transition_single(id, new_use) is .Some(bar) {
+        g.hal_tape.push(.BufferBarrier { buffer: bar.buffer, from: bar.from, to: bar.to })
+    }
+    let old_opt = std.mem.replace(mut g.hub.buffers.slots[idx].value, .None)
+    if old_opt is .Some(b) {
+        let cleared = b.init_tracker.drain(offset, offset + size)
+        let ci: u64 = 0u64
+        while ci < cleared.len() {
+            let r = cleared[ci]
+            g.hal_tape.push(.ClearBuffer { buffer: id, offset: r.start, size: r.end - r.start })
+            ci += 1u64
+        }
+        g.hub.buffers.slots[idx].value = .Some(BufferResource {
+            label: move b.label,
+            size: b.size,
+            usage: b.usage,
+            map_state: .Mapped { mode: mode, offset: offset, size: size },
+            init_tracker: move b.init_tracker,
+        })
+    }
+}
+
+pub fn Global.buffer_unmap(mut g: Global, id: BufferId) fails { CoreError } {
+    let idx = g.hub.buffers.validate_alive(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(b_view) = g.hub.buffers.slots[idx].value else {
+        fail .Hub { err: .SlotEmpty { index: id.index } }
+    }
+    if b_view.map_state == .Idle {
+        fail .Validation { err: .BufferNotMapped }
+    }
+    let old_opt = std.mem.replace(mut g.hub.buffers.slots[idx].value, .None)
+    if old_opt is .Some(b) {
+        g.hub.buffers.slots[idx].value = .Some(BufferResource {
+            label: move b.label,
+            size: b.size,
+            usage: b.usage,
+            map_state: .Idle,
+            init_tracker: move b.init_tracker,
+        })
+    }
+}
+
+/// WebGPU-spec idempotent buffer destroy: calling twice on the same buffer is a no-op.
+pub fn Global.destroy_buffer(mut g: Global, id: BufferId) fails { CoreError } {
+    let idx = g.hub.buffers.validate_id(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    if g.hub.buffers.slots[idx].destroyed {
+        return
+    }
+    g.hub.buffers.mark_destroyed(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let _ = g.hub.buffers.release_ref(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+}
+
+pub fn Global.create_texture(mut g: Global, desc: TextureDescriptor) -> TextureId fails { CoreError } {
+    validate_texture_descriptor(desc, g.limits) catch { e => fail .Validation { err: e } }
+    let layer_count = match desc.dimension {
+        .D2 => desc.size.depth_or_array_layers
+        _ => 1u32
+    }
+    let vfs = Vec.with_capacity<wgpu_types_core.TextureFormat>(desc.view_formats.len())
+    let i: u64 = 0u64
+    while i < desc.view_formats.len() {
+        vfs.push(desc.view_formats[i])
+        i += 1u64
+    }
+    let mip_count = desc.mip_level_count
+    let res = TextureResource {
+        label: desc.label.clone(),
+        size: desc.size,
+        mip_level_count: mip_count,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage: desc.usage,
+        view_formats: move vfs,
+        init_tracker: TextureInitTracker.new(mip_count, layer_count),
+    }
+    let raw = g.hub.textures.insert(move res)
+    let id = TextureId.from_raw_id(raw)
+    g.tracker.textures.insert_single(id, mip_count, layer_count, TEXTURE_USE_UNINITIALIZED)
+    id
+}
+
+/// WebGPU-spec idempotent texture destroy.
+pub fn Global.destroy_texture(mut g: Global, id: TextureId) fails { CoreError } {
+    let idx = g.hub.textures.validate_id(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    if g.hub.textures.slots[idx].destroyed {
+        return
+    }
+    g.hub.textures.mark_destroyed(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let _ = g.hub.textures.release_ref(id.to_raw_id()) catch { e => fail .Hub { err: e } }
+}
+
+pub fn Global.create_texture_view(mut g: Global, texture_id: TextureId, desc: TextureViewDescriptor) -> TextureViewId fails { CoreError } {
+    let tidx = g.hub.textures.validate_alive(texture_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(tex) = g.hub.textures.slots[tidx].value else {
+        fail .Hub { err: .SlotEmpty { index: texture_id.index } }
+    }
+    let (fmt, dim, mips, layers) = validate_texture_view_descriptor(tex, desc) catch { e => fail .Validation { err: e } }
+    let _ = g.hub.textures.add_ref(texture_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let sel = TextureSelector.new(
+        desc.base_mip_level,
+        desc.base_mip_level + mips,
+        desc.base_array_layer,
+        desc.base_array_layer + layers,
+    )
+    let res = TextureViewResource {
+        label: desc.label.clone(),
+        parent: texture_id,
+        format: fmt,
+        dimension: dim,
+        aspect: desc.aspect,
+        base_mip_level: desc.base_mip_level,
+        mip_level_count: mips,
+        base_array_layer: desc.base_array_layer,
+        array_layer_count: layers,
+        selector: sel,
+    }
+    TextureViewId.from_raw_id(g.hub.texture_views.insert(move res))
+}
+
+/// Drop a texture view, releasing its reference on its parent texture.
+pub fn Global.drop_texture_view(mut g: Global, view_id: TextureViewId) fails { CoreError } {
+    let vidx = g.hub.texture_views.validate_id(view_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(view) = g.hub.texture_views.slots[vidx].value else {
+        fail .Hub { err: .SlotEmpty { index: view_id.index } }
+    }
+    let parent_id = view.parent
+    let _ = try g.hub.textures.release_ref(parent_id.to_raw_id())
+    let _ = g.hub.texture_views.release_ref(view_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+}
+
+pub fn Global.create_sampler(mut g: Global, desc: SamplerDescriptor) -> SamplerId fails { CoreError } {
+    validate_sampler_descriptor(desc) catch { e => fail .Validation { err: e } }
+    let res = SamplerResource {
+        label: desc.label.clone(),
+        mag_filter: desc.mag_filter,
+        min_filter: desc.min_filter,
+        mipmap_filter: desc.mipmap_filter,
+        compare: desc.compare,
+        max_anisotropy: desc.max_anisotropy,
+    }
+    SamplerId.from_raw_id(g.hub.samplers.insert(move res))
+}
+
+pub fn Global.create_query_set(mut g: Global, desc: QuerySetDescriptor) -> QuerySetId fails { CoreError } {
+    validate_query_set_descriptor(desc) catch { e => fail .Validation { err: e } }
+    let res = QuerySetResource {
+        label: desc.label.clone(),
+        ty: desc.ty,
+        count: desc.count,
+    }
+    QuerySetId.from_raw_id(g.hub.query_sets.insert(move res))
+}
+
+pub fn Global.create_shader_module(mut g: Global, label: str, move module: naga_ir_core.Module) -> ShaderModuleId {
+    let res = ShaderModuleResource {
+        label: label.clone(),
+        module: move module,
+    }
+    ShaderModuleId.from_raw_id(g.hub.shader_modules.insert(move res))
+}
+
+pub fn Global.create_bind_group_layout(mut g: Global, desc: BindGroupLayoutDescriptor) -> BindGroupLayoutId fails { CoreError } {
+    let (dyn_u, dyn_s) = validate_bind_group_layout(desc, g.limits) catch { e => fail .Binding { err: e } }
+    let entries = Vec.with_capacity<BindGroupLayoutEntry>(desc.entries.len())
+    let i: u64 = 0u64
+    while i < desc.entries.len() {
+        entries.push(desc.entries[i])
+        i += 1u64
+    }
+    let bgl = BindGroupLayout {
+        label: desc.label.clone(),
+        entries: move entries,
+        dynamic_uniform_count: dyn_u,
+        dynamic_storage_count: dyn_s,
+        dynamic_count: dyn_u + dyn_s,
+        exclusive_pipeline_tag: 0u64,
+    }
+    BindGroupLayoutId.from_raw_id(g.hub.bind_group_layouts.insert(move bgl))
+}
+
+/// Create an exclusive-pipeline `BindGroupLayout` (mirroring wgpu-core auto-derived BGLs
+/// that cannot be reused across different pipelines).
+pub fn Global.create_exclusive_bind_group_layout(mut g: Global, desc: BindGroupLayoutDescriptor) -> BindGroupLayoutId fails { CoreError } {
+    let (dyn_u, dyn_s) = validate_bind_group_layout(desc, g.limits) catch { e => fail .Binding { err: e } }
+    let entries = Vec.with_capacity<BindGroupLayoutEntry>(desc.entries.len())
+    let i: u64 = 0u64
+    while i < desc.entries.len() {
+        entries.push(desc.entries[i])
+        i += 1u64
+    }
+    let tag = g.next_exclusive_tag
+    g.next_exclusive_tag += 1u64
+    let bgl = BindGroupLayout {
+        label: desc.label.clone(),
+        entries: move entries,
+        dynamic_uniform_count: dyn_u,
+        dynamic_storage_count: dyn_s,
+        dynamic_count: dyn_u + dyn_s,
+        exclusive_pipeline_tag: tag,
+    }
+    BindGroupLayoutId.from_raw_id(g.hub.bind_group_layouts.insert(move bgl))
+}
+
+priv fn clone_bgl(bgl: BindGroupLayout) -> BindGroupLayout {
+    let entries = Vec.with_capacity<BindGroupLayoutEntry>(bgl.entries.len())
+    let i: u64 = 0u64
+    while i < bgl.entries.len() {
+        entries.push(bgl.entries[i])
+        i += 1u64
+    }
+    BindGroupLayout {
+        label: bgl.label.clone(),
+        entries: move entries,
+        dynamic_uniform_count: bgl.dynamic_uniform_count,
+        dynamic_storage_count: bgl.dynamic_storage_count,
+        dynamic_count: bgl.dynamic_count,
+        exclusive_pipeline_tag: bgl.exclusive_pipeline_tag,
+    }
+}
+
+priv fn collect_pipeline_bgls(g: Global, bgl_ids: [BindGroupLayoutId]) -> Vec<BindGroupLayout> fails { CoreError } {
+    let out = Vec.with_capacity<BindGroupLayout>(bgl_ids.len)
+    let i: u64 = 0u64
+    while i < bgl_ids.len {
+        let idx = g.hub.bind_group_layouts.validate_alive(bgl_ids[i].to_raw_id()) catch { e => fail .Hub { err: e } }
+        let .Some(bgl) = g.hub.bind_group_layouts.slots[idx].value else {
+            fail .Hub { err: .SlotEmpty { index: bgl_ids[i].index } }
+        }
+        out.push(clone_bgl(bgl))
+        i += 1u64
+    }
+    out
+}
+
+pub fn Global.create_pipeline_layout(mut g: Global, desc: PipelineLayoutDescriptor) -> PipelineLayoutId fails { CoreError } {
+    g.create_pipeline_layout_with_immediates(desc, 0u32)?
+}
+
+/// Create a `PipelineLayout` with an explicit immediate/push-constant byte size (must be 4-byte aligned, <= 128).
+pub fn Global.create_pipeline_layout_with_immediates(
+    mut g: Global,
+    desc: PipelineLayoutDescriptor,
+    immediate_size: u32,
+) -> PipelineLayoutId fails { CoreError } {
+    if (immediate_size % 4u32) != 0u32 {
+        fail .Command { err: .ImmediateSizeUnaligned { size: immediate_size } }
+    }
+    if immediate_size > 128u32 {
+        fail .Command { err: .ImmediateRangeOutOfBounds { offset: 0u32, size: immediate_size, max: 128u32 } }
+    }
+    let bgls = collect_pipeline_bgls(g, desc.bind_group_layouts)?
+    let (dyn_u, dyn_s) = validate_pipeline_layout_bgls(bgls, g.limits) catch { e => fail .Binding { err: e } }
+    let ids = Vec.with_capacity<BindGroupLayoutId>(desc.bind_group_layouts.len())
+    let i: u64 = 0u64
+    while i < desc.bind_group_layouts.len() {
+        ids.push(desc.bind_group_layouts[i])
+        i += 1u64
+    }
+    let pl = PipelineLayout {
+        label: desc.label.clone(),
+        bind_group_layouts: move ids,
+        dynamic_uniform_count: dyn_u,
+        dynamic_storage_count: dyn_s,
+        immediate_size: immediate_size,
+    }
+    PipelineLayoutId.from_raw_id(g.hub.pipeline_layouts.insert(move pl))
+}
+
+pub fn Global.create_bind_group(mut g: Global, desc: BindGroupDescriptor) -> BindGroupId fails { CoreError } {
+    let lidx = g.hub.bind_group_layouts.validate_alive(desc.layout.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(bgl) = g.hub.bind_group_layouts.slots[lidx].value else {
+        fail .Hub { err: .SlotEmpty { index: desc.layout.index } }
+    }
+    let expected_count = bgl.entries.len()
+    if desc.entries.len() != expected_count {
+        fail .Binding { err: .EntryCountMismatch { expected: expected_count, actual: desc.entries.len() } }
+    }
+    let buf_uses: Vec<BindGroupBufferUse> = []
+    let tex_uses: Vec<BindGroupTextureUse> = []
+    let sampler_ids: Vec<SamplerId> = []
+    let dyn_indices: Vec<u64> = []
+    let copied_entries = Vec.with_capacity<BindGroupEntry>(desc.entries.len())
+
+    let bi: u64 = 0u64
+    while bi < expected_count {
+        let bgl_entry = bgl.entries[bi]
+        let match_idx: Option<u64> = .None
+        let ei: u64 = 0u64
+        while ei < desc.entries.len() {
+            if desc.entries[ei].binding == bgl_entry.binding {
+                if match_idx is .Some(_) {
+                    fail .Binding { err: .DuplicateBinding { binding: bgl_entry.binding } }
+                }
+                match_idx = .Some(ei)
+            }
+            ei += 1u64
+        }
+        let .Some(found_ei) = match_idx else {
+            fail .Binding { err: .MissingEntryForBinding { binding: bgl_entry.binding } }
+        }
+        let bg_entry = desc.entries[found_ei]
+        copied_entries.push(bg_entry)
+
+        match bgl_entry.ty {
+            .Buffer { ty: bt, has_dynamic_offset: dyn_off, min_binding_size: min_sz } => {
+                let .Buffer { binding: bb } = bg_entry.resource else {
+                    fail .Binding { err: .WrongResourceKind { binding: bgl_entry.binding } }
+                }
+                let b_slot = g.hub.buffers.validate_id(bb.buffer.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let b_dest = g.hub.buffers.slots[b_slot].destroyed
+                let .Some(buf_res) = g.hub.buffers.slots[b_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let (eff_sz, use_flag, is_u) = validate_buffer_binding_entry(
+                    bgl_entry.binding,
+                    bb,
+                    buf_res,
+                    b_dest,
+                    bt,
+                    min_sz,
+                    g.limits,
+                ) catch { e => fail .Binding { err: e } }
+                let bu_idx = buf_uses.len()
+                buf_uses.push(BindGroupBufferUse {
+                    buffer: bb.buffer,
+                    usage: use_flag,
+                    offset: bb.offset,
+                    size: eff_sz,
+                    has_dynamic_offset: dyn_off,
+                    is_uniform: is_u,
+                })
+                if dyn_off {
+                    dyn_indices.push(bu_idx)
+                }
+            }
+            .Texture { sample_type: st, view_dimension: vd, multisampled: ms } => {
+                let .TextureView { view: vid } = bg_entry.resource else {
+                    fail .Binding { err: .WrongResourceKind { binding: bgl_entry.binding } }
+                }
+                let v_slot = g.hub.texture_views.validate_alive(vid.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let .Some(view_res) = g.hub.texture_views.slots[v_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let t_slot = g.hub.textures.validate_id(view_res.parent.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let t_dest = g.hub.textures.slots[t_slot].destroyed
+                let .Some(tex_res) = g.hub.textures.slots[t_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let use_flag = validate_sampled_texture_binding_entry(
+                    bgl_entry.binding,
+                    view_res,
+                    tex_res,
+                    t_dest,
+                    st,
+                    vd,
+                    ms,
+                ) catch { e => fail .Binding { err: e } }
+                let total_layers = match tex_res.dimension {
+                    .D2 => tex_res.size.depth_or_array_layers
+                    _ => 1u32
+                }
+                tex_uses.push(BindGroupTextureUse {
+                    texture: view_res.parent,
+                    view: vid,
+                    selector: view_res.selector,
+                    mip_count: tex_res.mip_level_count,
+                    layer_count: total_layers,
+                    usage: use_flag,
+                })
+            }
+            .StorageTexture { access: acc, format: fmt, view_dimension: vd } => {
+                let .TextureView { view: vid } = bg_entry.resource else {
+                    fail .Binding { err: .WrongResourceKind { binding: bgl_entry.binding } }
+                }
+                let v_slot = g.hub.texture_views.validate_alive(vid.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let .Some(view_res) = g.hub.texture_views.slots[v_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let t_slot = g.hub.textures.validate_id(view_res.parent.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let t_dest = g.hub.textures.slots[t_slot].destroyed
+                let .Some(tex_res) = g.hub.textures.slots[t_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let use_flag = validate_storage_texture_binding_entry(
+                    bgl_entry.binding,
+                    view_res,
+                    tex_res,
+                    t_dest,
+                    acc,
+                    fmt,
+                    vd,
+                ) catch { e => fail .Binding { err: e } }
+                let total_layers = match tex_res.dimension {
+                    .D2 => tex_res.size.depth_or_array_layers
+                    _ => 1u32
+                }
+                tex_uses.push(BindGroupTextureUse {
+                    texture: view_res.parent,
+                    view: vid,
+                    selector: view_res.selector,
+                    mip_count: tex_res.mip_level_count,
+                    layer_count: total_layers,
+                    usage: use_flag,
+                })
+            }
+            .Sampler { ty: st } => {
+                let .Sampler { sampler: sid } = bg_entry.resource else {
+                    fail .Binding { err: .WrongResourceKind { binding: bgl_entry.binding } }
+                }
+                let s_slot = g.hub.samplers.validate_id(sid.to_raw_id()) catch {
+                    _ => fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                let s_dest = g.hub.samplers.slots[s_slot].destroyed
+                let .Some(samp_res) = g.hub.samplers.slots[s_slot].value else {
+                    fail .Binding { err: .ResourceInvalidOrDestroyed { binding: bgl_entry.binding } }
+                }
+                validate_sampler_binding_entry(bgl_entry.binding, samp_res, s_dest, st) catch { e => fail .Binding { err: e } }
+                sampler_ids.push(sid)
+            }
+        }
+        bi += 1u64
+    }
+
+    // Pin referenced resources so Hub deferred destruction keeps them until bind group drops.
+    let pi: u64 = 0u64
+    while pi < buf_uses.len() {
+        let _ = g.hub.buffers.add_ref(buf_uses[pi].buffer.to_raw_id()) catch { e => fail .Hub { err: e } }
+        pi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < tex_uses.len() {
+        let _ = g.hub.texture_views.add_ref(tex_uses[ti].view.to_raw_id()) catch { e => fail .Hub { err: e } }
+        ti += 1u64
+    }
+
+    let bg = BindGroup {
+        label: desc.label.clone(),
+        layout: desc.layout,
+        entries: move copied_entries,
+        buffer_uses: move buf_uses,
+        texture_uses: move tex_uses,
+        sampler_ids: move sampler_ids,
+        dynamic_binding_indices: move dyn_indices,
+    }
+    BindGroupId.from_raw_id(g.hub.bind_groups.insert(move bg))
+}
+
+/// Drop a bind group and release its pinned references on buffers and texture views.
+pub fn Global.drop_bind_group(mut g: Global, bg_id: BindGroupId) fails { CoreError } {
+    let idx = g.hub.bind_groups.validate_id(bg_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(bg) = g.hub.bind_groups.slots[idx].value else {
+        fail .Hub { err: .SlotEmpty { index: bg_id.index } }
+    }
+    let bufs: Vec<BufferId> = []
+    let i: u64 = 0u64
+    while i < bg.buffer_uses.len() {
+        bufs.push(bg.buffer_uses[i].buffer)
+        i += 1u64
+    }
+    let views: Vec<TextureViewId> = []
+    let j: u64 = 0u64
+    while j < bg.texture_uses.len() {
+        views.push(bg.texture_uses[j].view)
+        j += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < bufs.len() {
+        let _ = try g.hub.buffers.release_ref(bufs[bi].to_raw_id())
+        bi += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < views.len() {
+        let _ = try g.hub.texture_views.release_ref(views[vi].to_raw_id())
+        vi += 1u64
+    }
+    let _ = g.hub.bind_groups.release_ref(bg_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+}
+
+pub fn Global.create_render_pipeline(mut g: Global, desc: RenderPipelineDescriptor) -> RenderPipelineId fails { CoreError } {
+    let pl_idx = g.hub.pipeline_layouts.validate_alive(desc.layout.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(pl) = g.hub.pipeline_layouts.slots[pl_idx].value else {
+        fail .Hub { err: .SlotEmpty { index: desc.layout.index } }
+    }
+    let bgls = collect_pipeline_bgls(g, pl.bind_group_layouts)?
+
+    let vs_idx = g.hub.shader_modules.validate_alive(desc.vertex.module.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(vs_mod) = g.hub.shader_modules.slots[vs_idx].value else {
+        fail .Hub { err: .SlotEmpty { index: desc.vertex.module.index } }
+    }
+    let frag_mod_opt: Option<naga_ir_core.Module> = if desc.fragment is .Some(f) {
+        let fs_idx = g.hub.shader_modules.validate_alive(f.module.to_raw_id()) catch { e => fail .Hub { err: e } }
+        let .Some(fs_mod) = g.hub.shader_modules.slots[fs_idx].value else {
+            fail .Hub { err: .SlotEmpty { index: f.module.index } }
+        }
+        .Some(fs_mod.module.clone())
+    } else {
+        .None
+    }
+
+    let rp = validate_render_pipeline(desc, g.limits, bgls, vs_mod.module, frag_mod_opt) catch { e => fail .Validation { err: e } }
+    RenderPipelineId.from_raw_id(g.hub.render_pipelines.insert(move rp))
+}
+
+pub fn Global.create_compute_pipeline(mut g: Global, desc: ComputePipelineDescriptor) -> ComputePipelineId fails { CoreError } {
+    let pl_idx = g.hub.pipeline_layouts.validate_alive(desc.layout.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(pl) = g.hub.pipeline_layouts.slots[pl_idx].value else {
+        fail .Hub { err: .SlotEmpty { index: desc.layout.index } }
+    }
+    let bgls = collect_pipeline_bgls(g, pl.bind_group_layouts)?
+
+    let cs_idx = g.hub.shader_modules.validate_alive(desc.module.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(cs_mod) = g.hub.shader_modules.slots[cs_idx].value else {
+        fail .Hub { err: .SlotEmpty { index: desc.module.index } }
+    }
+    let cp = validate_compute_pipeline(desc, g.limits, bgls, cs_mod.module) catch { e => fail .Validation { err: e } }
+    ComputePipelineId.from_raw_id(g.hub.compute_pipelines.insert(move cp))
+}
+
+// ---------------------------------------------------------------------------
+// Immediate Queue Writes (`queue_write_buffer`, `queue_write_texture`)
+// ---------------------------------------------------------------------------
+
+pub fn Global.queue_write_buffer(mut g: Global, buffer: BufferId, offset: u64, size: u64) fails { CoreError } {
+    let idx = g.hub.buffers.validate_alive(buffer.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if buf.map_state != .Idle {
+        fail .Command { err: .BufferMappedCannotUse }
+    }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_DST, actual: buf.usage.bits } }
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0u64 {
+        fail .Command { err: .QueueWriteUnaligned { value: offset } }
+    }
+    if (size % COPY_BUFFER_ALIGNMENT) != 0u64 {
+        fail .Command { err: .QueueWriteUnaligned { value: size } }
+    }
+    if offset > buf.size || size > buf.size - offset {
+        fail .Command { err: .QueueWriteOutOfBounds { offset: offset, size: size, buffer_size: buf.size } }
+    }
+    if g.tracker.buffers.transition_single(buffer, BUFFER_USE_COPY_DST) is .Some(bar) {
+        g.hal_tape.push(.BufferBarrier { buffer: bar.buffer, from: bar.from, to: bar.to })
+    }
+    // Mark written byte range initialized in BufferInitTracker.
+    let old_opt = std.mem.replace(mut g.hub.buffers.slots[idx].value, .None)
+    if old_opt is .Some(b) {
+        let _ = b.init_tracker.drain(offset, offset + size)
+        g.hub.buffers.slots[idx].value = .Some(move b)
+    }
+    g.hal_tape.push(.WriteBuffer { buffer: buffer, offset: offset, size: size })
+}
+
+pub fn Global.queue_write_texture(
+    mut g: Global,
+    dst: TexelCopyTextureInfo,
+    data_size: u64,
+    layout: TexelCopyBufferLayout,
+    copy_size: wgpu_types_core.Extent3d,
+) fails { CoreError } {
+    let t_idx = g.hub.textures.validate_alive(dst.texture.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(tex) = g.hub.textures.slots[t_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0u32 {
+        fail .Command { err: .MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_COPY_DST, actual: tex.usage.bits } }
+    }
+    let (_, _, _) = validate_linear_texture_copy(
+        data_size,
+        layout,
+        tex,
+        dst.mip_level,
+        dst.origin,
+        dst.aspect,
+        copy_size,
+        true,
+    ) catch { e => fail .Command { err: e } }
+    let total_layers = match tex.dimension { .D2 => tex.size.depth_or_array_layers, _ => 1u32 }
+    let l0 = match tex.dimension { .D2 => dst.origin.z, _ => 0u32 }
+    let l1 = match tex.dimension { .D2 => dst.origin.z + std.num.max(1u32, copy_size.depth_or_array_layers), _ => 1u32 }
+    let sel = TextureSelector.new(dst.mip_level, dst.mip_level + 1u32, l0, l1)
+    let bars: Vec<TextureBarrier> = []
+    g.tracker.textures.transition_single(dst.texture, sel, tex.mip_level_count, total_layers, TEXTURE_USE_COPY_DST, mut bars)
+    let i: u64 = 0u64
+    while i < bars.len() {
+        let tb = bars[i]
+        g.hal_tape.push(.TextureBarrier { texture: tb.texture, selector: tb.selector, from: tb.from, to: tb.to })
+        i += 1u64
+    }
+    g.hal_tape.push(.WriteTexture { texture: dst.texture, mip_level: dst.mip_level, origin: dst.origin, size: copy_size })
+}
+
+// ---------------------------------------------------------------------------
+// Command Encoder Creation & Transfer / Clear / Transition Commands
+// ---------------------------------------------------------------------------
+
+pub fn Global.create_command_encoder(mut g: Global, label: str) -> CommandEncoderId {
+    let enc = CommandEncoderResource {
+        label: label.clone(),
+        state: .Open,
+        tracker: CommandTracker.new(),
+        ops: [],
+        used_buffers: [],
+        used_textures: [],
+        debug_depth: 0u32,
+        last_error: .None,
+    }
+    let id = CommandEncoderId.from_raw_id(g.hub.command_encoders.insert(move enc))
+    let idx = id.index.to_u64()
+    while g.rp_hot.len() <= idx {
+        g.rp_hot.push(RenderPassHotState.empty())
+        g.rp_cmds.push([])
+    }
+    while g.active_render_passes.len() <= idx {
+        g.active_render_passes.push(ActiveRenderPass.empty())
+    }
+    while g.active_compute_passes.len() <= idx {
+        g.active_compute_passes.push(ActiveComputePass.empty())
+    }
+    g.rp_hot[idx] = RenderPassHotState.empty()
+    g.rp_cmds[idx].clear()
+    g.active_render_passes[idx].active = false
+    g.active_render_passes[idx].encoder_epoch = id.epoch
+    g.active_compute_passes[idx].active = false
+    g.active_compute_passes[idx].encoder_epoch = id.epoch
+    id
+}
+
+/// Synchronize the 32-byte L1-hot `rp_hot[eidx]` cache from `active_render_passes[eidx]`.
+@inline
+priv fn sync_rp_hot(mut g: Global, eidx: u64) {
+    let flags: u64 = g.active_render_passes[eidx].encoder_epoch.to_u64()
+    let f1 = if g.active_render_passes[eidx].active { flags | RP_HOT_ACTIVE_BIT } else { flags }
+    let f2 = if g.active_render_passes[eidx].draw_ready { f1 | RP_HOT_DRAW_READY_BIT } else { f1 }
+    let f3 = if g.active_render_passes[eidx].draw_indexed_ready { f2 | RP_HOT_DRAW_INDEXED_READY_BIT } else { f2 }
+    g.rp_hot[eidx] = RenderPassHotState {
+        epoch_and_flags: f3,
+        cached_vertex_limit: g.active_render_passes[eidx].cached_vertex_limit,
+        cached_instance_limit: g.active_render_passes[eidx].cached_instance_limit,
+        cached_index_limit: g.active_render_passes[eidx].cached_index_limit,
+    }
+}
+
+pub fn Global.encoder_last_error(g: Global, enc_id: CommandEncoderId) -> Option<CommandError> fails { CoreError } {
+    let idx = g.hub.command_encoders.validate_id(enc_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let .Some(enc) = g.hub.command_encoders.slots[idx].value else {
+        fail .Hub { err: .SlotEmpty { index: enc_id.index } }
+    }
+    enc.last_error
+}
+
+priv fn take_open_encoder(mut g: Global, enc_id: CommandEncoderId) -> (u64, CommandEncoderResource) fails { CoreError } {
+    let idx = g.hub.command_encoders.validate_alive(enc_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    let opt = std.mem.replace(mut g.hub.command_encoders.slots[idx].value, .None)
+    let .Some(enc) = opt else {
+        fail .Hub { err: .SlotEmpty { index: enc_id.index } }
+    }
+    if enc.state != .Open {
+        let st = enc.state
+        g.hub.command_encoders.slots[idx].value = .Some(move enc)
+        match st {
+            .Ended => fail .Command { err: .EncoderAlreadyEnded }
+            _ => fail .Command { err: .EncoderLocked }
+        }
+    }
+    (idx, move enc)
+}
+
+priv fn flush_tracker_barriers_into_ops(mut tr: CommandTracker, mut ops: Vec<HalOp>) {
+    let b_bars = tr.buffers.drain_barriers()
+    let i: u64 = 0u64
+    while i < b_bars.len() {
+        let b = b_bars[i]
+        ops.push(.BufferBarrier { buffer: b.buffer, from: b.from, to: b.to })
+        i += 1u64
+    }
+    let t_bars = tr.textures.drain_barriers()
+    let j: u64 = 0u64
+    while j < t_bars.len() {
+        let t = t_bars[j]
+        ops.push(.TextureBarrier { texture: t.texture, selector: t.selector, from: t.from, to: t.to })
+        j += 1u64
+    }
+}
+
+pub fn Global.encoder_copy_buffer_to_buffer(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    src: BufferId,
+    src_offset: u64,
+    dst: BufferId,
+    dst_offset: u64,
+    size: u64,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        if src == dst {
+            fail CommandError.SameSourceDestinationBuffer
+        }
+        let s_idx = g.hub.buffers.validate_alive(src.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let d_idx = g.hub.buffers.validate_alive(dst.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(s_buf) = g.hub.buffers.slots[s_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        let .Some(d_buf) = g.hub.buffers.slots[d_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if s_buf.map_state != .Idle || d_buf.map_state != .Idle {
+            fail CommandError.BufferMappedCannotUse
+        }
+        if (s_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_SRC) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_SRC, actual: s_buf.usage.bits }
+        }
+        if (d_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_DST, actual: d_buf.usage.bits }
+        }
+        if (src_offset % COPY_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.UnalignedCopyOffset { offset: src_offset }
+        }
+        if (dst_offset % COPY_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.UnalignedCopyOffset { offset: dst_offset }
+        }
+        if (size % COPY_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.UnalignedCopySize { size: size }
+        }
+        if src_offset > s_buf.size || size > s_buf.size - src_offset {
+            fail CommandError.BufferCopyOverrun { offset: src_offset, size: size, buffer_size: s_buf.size }
+        }
+        if dst_offset > d_buf.size || size > d_buf.size - dst_offset {
+            fail CommandError.BufferCopyOverrun { offset: dst_offset, size: size, buffer_size: d_buf.size }
+        }
+        enc.tracker.buffers.set_single(src, BUFFER_USE_COPY_SRC)
+        enc.tracker.buffers.set_single(dst, BUFFER_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_buffers.push(src)
+        enc.used_buffers.push(dst)
+        enc.ops.push(.CopyBufferToBuffer { src: src, src_offset: src_offset, dst: dst, dst_offset: dst_offset, size: size })
+    }
+    if res is .Err(e) {
+        if enc.last_error is .None {
+            enc.last_error = .Some(e)
+        }
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_clear_buffer(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    buffer: BufferId,
+    offset: u64,
+    size: u64,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let b_idx = g.hub.buffers.validate_alive(buffer.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(b_buf) = g.hub.buffers.slots[b_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if b_buf.map_state != .Idle {
+            fail CommandError.BufferMappedCannotUse
+        }
+        if (b_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_DST, actual: b_buf.usage.bits }
+        }
+        if (offset % COPY_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.UnalignedCopyOffset { offset: offset }
+        }
+        if (size % COPY_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.UnalignedCopySize { size: size }
+        }
+        if offset > b_buf.size || size > b_buf.size - offset {
+            fail CommandError.BufferCopyOverrun { offset: offset, size: size, buffer_size: b_buf.size }
+        }
+        enc.tracker.buffers.set_single(buffer, BUFFER_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_buffers.push(buffer)
+        enc.ops.push(.ClearBuffer { buffer: buffer, offset: offset, size: size })
+    }
+    if res is .Err(e) {
+        if enc.last_error is .None { enc.last_error = .Some(e) }
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_clear_texture(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    texture: TextureId,
+    selector: TextureSelector,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let t_idx = g.hub.textures.validate_alive(texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(tex) = g.hub.textures.slots[t_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        let total_layers = match tex.dimension { .D2 => tex.size.depth_or_array_layers, _ => 1u32 }
+        if !selector.in_bounds(tex.mip_level_count, total_layers) {
+            fail CommandError.ClearTextureInvalidSubresource
+        }
+        enc.tracker.textures.set_single(texture, selector, tex.mip_level_count, total_layers, TEXTURE_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_textures.push(texture)
+        enc.ops.push(.ClearTexture { texture: texture, selector: selector })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+/// Explicit `CommandEncoder::transition_resources` (wgpu-core 31.0.1 API).
+pub fn Global.encoder_transition_resources(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    buffer_transitions: [BufferTransition],
+    texture_transitions: [TextureTransition],
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let bi: u64 = 0u64
+        while bi < buffer_transitions.len {
+            let bt = buffer_transitions[bi]
+            let _ = g.hub.buffers.validate_alive(bt.buffer.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+            if buffer_uses_is_invalid(bt.state) {
+                fail CommandError.UsageScopeConflict { err: .InvalidBufferUsage { buffer: bt.buffer, usage: bt.state } }
+            }
+            enc.tracker.buffers.set_single(bt.buffer, bt.state)
+            enc.used_buffers.push(bt.buffer)
+            bi += 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < texture_transitions.len {
+            let tt = texture_transitions[ti]
+            let t_idx = g.hub.textures.validate_alive(tt.texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+            let .Some(tex) = g.hub.textures.slots[t_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+            let total_layers = match tex.dimension { .D2 => tex.size.depth_or_array_layers, _ => 1u32 }
+            let sel = tt.selector ?? TextureSelector.full(tex.mip_level_count, total_layers)
+            if !sel.in_bounds(tex.mip_level_count, total_layers) {
+                fail CommandError.TextureCopyOutOfBounds
+            }
+            if texture_uses_is_invalid(tt.state) {
+                fail CommandError.UsageScopeConflict { err: .InvalidTextureUsage { texture: tt.texture, selector: sel, usage: tt.state } }
+            }
+            enc.tracker.textures.set_single(tt.texture, sel, tex.mip_level_count, total_layers, tt.state)
+            enc.used_textures.push(tt.texture)
+            ti += 1u64
+        }
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_copy_buffer_to_texture(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    src: TexelCopyBufferInfo,
+    dst: TexelCopyTextureInfo,
+    copy_size: wgpu_types_core.Extent3d,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let b_idx = g.hub.buffers.validate_alive(src.buffer.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let t_idx = g.hub.textures.validate_alive(dst.texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(b_buf) = g.hub.buffers.slots[b_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        let .Some(t_tex) = g.hub.textures.slots[t_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if b_buf.map_state != .Idle {
+            fail CommandError.BufferMappedCannotUse
+        }
+        if (b_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_SRC) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_SRC, actual: b_buf.usage.bits }
+        }
+        if (t_tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0u32 {
+            fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_COPY_DST, actual: t_tex.usage.bits }
+        }
+        let (eff_bpr, eff_rpi, _) = validate_linear_texture_copy(
+            b_buf.size,
+            src.layout,
+            t_tex,
+            dst.mip_level,
+            dst.origin,
+            dst.aspect,
+            copy_size,
+            true,
+        )?
+        let total_layers = match t_tex.dimension {
+            .D2 => t_tex.size.depth_or_array_layers
+            _ => 1u32
+        }
+        let sel_layers_start = match t_tex.dimension {
+            .D2 => dst.origin.z
+            _ => 0u32
+        }
+        let sel_layers_end = match t_tex.dimension {
+            .D2 => dst.origin.z + std.num.max(1u32, copy_size.depth_or_array_layers)
+            _ => 1u32
+        }
+        let sel = TextureSelector.new(dst.mip_level, dst.mip_level + 1u32, sel_layers_start, sel_layers_end)
+        enc.tracker.buffers.set_single(src.buffer, BUFFER_USE_COPY_SRC)
+        enc.tracker.textures.set_single(dst.texture, sel, t_tex.mip_level_count, total_layers, TEXTURE_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_buffers.push(src.buffer)
+        enc.used_textures.push(dst.texture)
+        enc.ops.push(.CopyBufferToTexture {
+            src: src.buffer,
+            src_offset: src.layout.offset,
+            bytes_per_row: eff_bpr,
+            rows_per_image: eff_rpi,
+            dst: dst.texture,
+            mip_level: dst.mip_level,
+            origin: dst.origin,
+            aspect: dst.aspect,
+            size: copy_size,
+        })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_copy_texture_to_buffer(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    src: TexelCopyTextureInfo,
+    dst: TexelCopyBufferInfo,
+    copy_size: wgpu_types_core.Extent3d,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let t_idx = g.hub.textures.validate_alive(src.texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let b_idx = g.hub.buffers.validate_alive(dst.buffer.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(t_tex) = g.hub.textures.slots[t_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        let .Some(b_buf) = g.hub.buffers.slots[b_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if b_buf.map_state != .Idle {
+            fail CommandError.BufferMappedCannotUse
+        }
+        if (t_tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_SRC) == 0u32 {
+            fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_COPY_SRC, actual: t_tex.usage.bits }
+        }
+        if (b_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_COPY_DST, actual: b_buf.usage.bits }
+        }
+        let (eff_bpr, eff_rpi, _) = validate_linear_texture_copy(
+            b_buf.size,
+            dst.layout,
+            t_tex,
+            src.mip_level,
+            src.origin,
+            src.aspect,
+            copy_size,
+            false,
+        )?
+        let total_layers = match t_tex.dimension {
+            .D2 => t_tex.size.depth_or_array_layers
+            _ => 1u32
+        }
+        let sel_layers_start = match t_tex.dimension {
+            .D2 => src.origin.z
+            _ => 0u32
+        }
+        let sel_layers_end = match t_tex.dimension {
+            .D2 => src.origin.z + std.num.max(1u32, copy_size.depth_or_array_layers)
+            _ => 1u32
+        }
+        let sel = TextureSelector.new(src.mip_level, src.mip_level + 1u32, sel_layers_start, sel_layers_end)
+        enc.tracker.textures.set_single(src.texture, sel, t_tex.mip_level_count, total_layers, TEXTURE_USE_COPY_SRC)
+        enc.tracker.buffers.set_single(dst.buffer, BUFFER_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_textures.push(src.texture)
+        enc.used_buffers.push(dst.buffer)
+        enc.ops.push(.CopyTextureToBuffer {
+            src: src.texture,
+            mip_level: src.mip_level,
+            origin: src.origin,
+            aspect: src.aspect,
+            dst: dst.buffer,
+            dst_offset: dst.layout.offset,
+            bytes_per_row: eff_bpr,
+            rows_per_image: eff_rpi,
+            size: copy_size,
+        })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_copy_texture_to_texture(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    src: TexelCopyTextureInfo,
+    dst: TexelCopyTextureInfo,
+    copy_size: wgpu_types_core.Extent3d,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let s_idx = g.hub.textures.validate_alive(src.texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let d_idx = g.hub.textures.validate_alive(dst.texture.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(s_tex) = g.hub.textures.slots[s_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        let .Some(d_tex) = g.hub.textures.slots[d_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if (s_tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_SRC) == 0u32 {
+            fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_COPY_SRC, actual: s_tex.usage.bits }
+        }
+        if (d_tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0u32 {
+            fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_COPY_DST, actual: d_tex.usage.bits }
+        }
+        if src.aspect != .All || dst.aspect != .All {
+            fail CommandError.TextureCopyInvalidAspect
+        }
+        if !formats_are_view_compatible(s_tex.format, d_tex.format) {
+            fail CommandError.TextureCopyFormatMismatch
+        }
+        if s_tex.sample_count != d_tex.sample_count {
+            fail CommandError.TextureCopySampleCountMismatch { src: s_tex.sample_count, dst: d_tex.sample_count }
+        }
+        if src.mip_level >= s_tex.mip_level_count {
+            fail CommandError.TextureCopyMipOutOfBounds { mip: src.mip_level, total: s_tex.mip_level_count }
+        }
+        if dst.mip_level >= d_tex.mip_level_count {
+            fail CommandError.TextureCopyMipOutOfBounds { mip: dst.mip_level, total: d_tex.mip_level_count }
+        }
+        let s_ext = mip_level_size(s_tex.dimension, s_tex.size, src.mip_level)
+        let d_ext = mip_level_size(d_tex.dimension, d_tex.size, dst.mip_level)
+        if src.origin.x.to_u64() + copy_size.width.to_u64() > s_ext.width.to_u64() || src.origin.y.to_u64() + copy_size.height.to_u64() > s_ext.height.to_u64() || src.origin.z.to_u64() + copy_size.depth_or_array_layers.to_u64() > s_ext.depth_or_array_layers.to_u64() {
+            fail CommandError.TextureCopyOutOfBounds
+        }
+        if dst.origin.x.to_u64() + copy_size.width.to_u64() > d_ext.width.to_u64() || dst.origin.y.to_u64() + copy_size.height.to_u64() > d_ext.height.to_u64() || dst.origin.z.to_u64() + copy_size.depth_or_array_layers.to_u64() > d_ext.depth_or_array_layers.to_u64() {
+            fail CommandError.TextureCopyOutOfBounds
+        }
+        if s_tex.sample_count > 1u32 {
+            if src.origin.x != 0u32 || src.origin.y != 0u32 || dst.origin.x != 0u32 || dst.origin.y != 0u32 || copy_size.width != s_ext.width || copy_size.height != s_ext.height {
+                fail CommandError.TextureCopyMultisampledPartialNotAllowed
+            }
+        }
+        let s_total_layers = match s_tex.dimension { .D2 => s_tex.size.depth_or_array_layers, _ => 1u32 }
+        let d_total_layers = match d_tex.dimension { .D2 => d_tex.size.depth_or_array_layers, _ => 1u32 }
+        let s_l0 = match s_tex.dimension { .D2 => src.origin.z, _ => 0u32 }
+        let s_l1 = match s_tex.dimension { .D2 => src.origin.z + std.num.max(1u32, copy_size.depth_or_array_layers), _ => 1u32 }
+        let d_l0 = match d_tex.dimension { .D2 => dst.origin.z, _ => 0u32 }
+        let d_l1 = match d_tex.dimension { .D2 => dst.origin.z + std.num.max(1u32, copy_size.depth_or_array_layers), _ => 1u32 }
+        if src.texture == dst.texture && src.mip_level == dst.mip_level && s_l0 < d_l1 && d_l0 < s_l1 {
+            fail CommandError.TextureCopySameSubresourceOverlap
+        }
+        let s_sel = TextureSelector.new(src.mip_level, src.mip_level + 1u32, s_l0, s_l1)
+        let d_sel = TextureSelector.new(dst.mip_level, dst.mip_level + 1u32, d_l0, d_l1)
+        enc.tracker.textures.set_single(src.texture, s_sel, s_tex.mip_level_count, s_total_layers, TEXTURE_USE_COPY_SRC)
+        enc.tracker.textures.set_single(dst.texture, d_sel, d_tex.mip_level_count, d_total_layers, TEXTURE_USE_COPY_DST)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_textures.push(src.texture)
+        enc.used_textures.push(dst.texture)
+        enc.ops.push(.CopyTextureToTexture {
+            src: src.texture,
+            src_mip: src.mip_level,
+            src_origin: src.origin,
+            dst: dst.texture,
+            dst_mip: dst.mip_level,
+            dst_origin: dst.origin,
+            size: copy_size,
+        })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_write_timestamp(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    query_set: QuerySetId,
+    query_index: u32,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let q_idx = g.hub.query_sets.validate_alive(query_set.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(qs) = g.hub.query_sets.slots[q_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if qs.ty != .Timestamp {
+            fail CommandError.QueryTypeMismatch
+        }
+        if query_index >= qs.count {
+            fail CommandError.QueryIndexOutOfBounds { index: query_index, count: qs.count }
+        }
+        enc.ops.push(.WriteTimestamp { query_set: query_set, query_index: query_index })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+pub fn Global.encoder_resolve_query_set(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    query_set: QuerySetId,
+    first_query: u32,
+    query_count: u32,
+    destination: BufferId,
+    destination_offset: u64,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let q_idx = g.hub.query_sets.validate_alive(query_set.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(qs) = g.hub.query_sets.slots[q_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if first_query.to_u64() + query_count.to_u64() > qs.count.to_u64() {
+            fail CommandError.QueryIndexOutOfBounds { index: first_query + query_count, count: qs.count }
+        }
+        let b_idx = g.hub.buffers.validate_alive(destination.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+        let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+        if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_QUERY_RESOLVE) == 0u32 {
+            fail CommandError.MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_QUERY_RESOLVE, actual: buf.usage.bits }
+        }
+        if (destination_offset % QUERY_RESOLVE_BUFFER_ALIGNMENT) != 0u64 {
+            fail CommandError.QueryResolveBufferUnaligned { offset: destination_offset }
+        }
+        let req_bytes = query_count.to_u64() * QUERY_SIZE
+        if destination_offset > buf.size || req_bytes > buf.size - destination_offset {
+            fail CommandError.QueryResolveBufferOverrun { offset: destination_offset, required: req_bytes, buffer_size: buf.size }
+        }
+        enc.tracker.buffers.set_single(destination, BUFFER_USE_QUERY_RESOLVE)
+        flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+        enc.used_buffers.push(destination)
+        enc.ops.push(.ResolveQuerySet {
+            query_set: query_set,
+            first_query: first_query,
+            query_count: query_count,
+            destination: destination,
+            destination_offset: destination_offset,
+        })
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct In-Place Render Pass Recording (~3-5 ns draw hot path!)
+// ---------------------------------------------------------------------------
+
+priv fn merge_bind_group_into_scope(
+    mut scope: UsageScope,
+    bg: BindGroup,
+    mut used_buffers: Vec<BufferId>,
+    mut used_textures: Vec<TextureId>,
+) fails { CommandError } {
+    let i: u64 = 0u64
+    let bn = bg.buffer_uses.len()
+    while i < bn {
+        let bu = bg.buffer_uses[i]
+        scope.buffers.merge_single(bu.buffer, bu.usage) catch { e => fail .UsageScopeConflict { err: e } }
+        used_buffers.push(bu.buffer)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let tn = bg.texture_uses.len()
+    while j < tn {
+        let tu = bg.texture_uses[j]
+        scope.textures.merge_single(tu.texture, tu.selector, tu.mip_count, tu.layer_count, tu.usage) catch {
+            e => fail .UsageScopeConflict { err: e }
+        }
+        used_textures.push(tu.texture)
+        j += 1u64
+    }
+}
+
+priv fn validate_bound_groups_for_pipeline(
+    g: Global,
+    pl_id: PipelineLayoutId,
+    bound: [BoundGroupSlot],
+) fails { CommandError } {
+    let pl_idx = g.hub.pipeline_layouts.validate_alive(pl_id.to_raw_id()) catch { _ => fail .InvalidOrDestroyedResource }
+    let .Some(pl) = g.hub.pipeline_layouts.slots[pl_idx].value else { fail .InvalidOrDestroyedResource }
+    let i: u64 = 0u64
+    let n = pl.bind_group_layouts.len()
+    while i < n {
+        if i >= bound.len || !bound[i].is_set {
+            fail .MissingBindGroup { index: i.to_u32() }
+        }
+        let expected_bgl_id = pl.bind_group_layouts[i]
+        let assigned_bgl_id = bound[i].layout
+        if expected_bgl_id != assigned_bgl_id {
+            let e_idx = g.hub.bind_group_layouts.validate_alive(expected_bgl_id.to_raw_id()) catch { _ => fail .InvalidOrDestroyedResource }
+            let a_idx = g.hub.bind_group_layouts.validate_alive(assigned_bgl_id.to_raw_id()) catch { _ => fail .InvalidOrDestroyedResource }
+            let .Some(e_bgl) = g.hub.bind_group_layouts.slots[e_idx].value else { fail .InvalidOrDestroyedResource }
+            let .Some(a_bgl) = g.hub.bind_group_layouts.slots[a_idx].value else { fail .InvalidOrDestroyedResource }
+            if !bgl_is_compatible(e_bgl, a_bgl) {
+                fail .IncompatibleBindGroupLayout { index: i.to_u32() }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_bgl_id_compatible(g: Global, expected_bgl_id: BindGroupLayoutId, assigned_bgl_id: BindGroupLayoutId) -> bool {
+    if expected_bgl_id == assigned_bgl_id {
+        return true
+    }
+    let .Ok(e_idx) = try g.hub.bind_group_layouts.validate_alive(expected_bgl_id.to_raw_id()) else { return false }
+    let .Ok(a_idx) = try g.hub.bind_group_layouts.validate_alive(assigned_bgl_id.to_raw_id()) else { return false }
+    let .Some(e_bgl) = g.hub.bind_group_layouts.slots[e_idx].value else { return false }
+    let .Some(a_bgl) = g.hub.bind_group_layouts.slots[a_idx].value else { return false }
+    bgl_is_compatible(e_bgl, a_bgl)
+}
+
+priv fn validate_pass_timestamp_writes(g: Global, tw: PassTimestampWrites) fails { CommandError } {
+    let q_idx = g.hub.query_sets.validate_alive(tw.query_set.to_raw_id()) catch { _ => fail .InvalidOrDestroyedResource }
+    let .Some(qs) = g.hub.query_sets.slots[q_idx].value else { fail .InvalidOrDestroyedResource }
+    if qs.ty != .Timestamp {
+        fail .QueryTypeMismatch
+    }
+    if tw.beginning_of_pass_write_index is .Some(b) {
+        if b >= qs.count {
+            fail .QueryIndexOutOfBounds { index: b, count: qs.count }
+        }
+    }
+    if tw.end_of_pass_write_index is .Some(e) {
+        if e >= qs.count {
+            fail .QueryIndexOutOfBounds { index: e, count: qs.count }
+        }
+    }
+}
+
+pub fn Global.begin_render_pass(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    desc: RenderPassDescriptor,
+) fails { CoreError } {
+    g.begin_render_pass_ex(enc_id, desc, .None, .None)?
+}
+
+/// Extended render pass begin supporting occlusion query sets and pass timestamp writes.
+pub fn Global.begin_render_pass_ex(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    desc: RenderPassDescriptor,
+    occlusion_query_set: Option<QuerySetId>,
+    timestamp_writes: Option<PassTimestampWrites>,
+) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        let occ_count: u32 = 0u32
+        if occlusion_query_set is .Some(oqs) {
+            let q_idx = g.hub.query_sets.validate_alive(oqs.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+            let .Some(qs) = g.hub.query_sets.slots[q_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+            if qs.ty != .Occlusion {
+                fail CommandError.QueryTypeMismatch
+            }
+            occ_count = qs.count
+        }
+        if timestamp_writes is .Some(tw) {
+            validate_pass_timestamp_writes(g, tw)?
+        }
+
+        let color_len = desc.color_attachments.len()
+        if color_len > g.limits.max_color_attachments.to_u64() {
+            fail CommandError.TooManyColorAttachments { count: color_len.to_u32(), max: g.limits.max_color_attachments }
+        }
+
+        let rp = std.mem.replace(mut g.active_render_passes[eidx], ActiveRenderPass.empty())
+        rp.scope.clear()
+        rp.color_formats.clear()
+        rp.cmds.clear()
+        rp.aux_ops.clear()
+        rp.pipeline_vertex_slots.clear()
+        rp.pipeline_bgl_ids.clear()
+        rp.used_occlusion_queries.clear()
+
+        let pass_w: u32 = 0u32
+        let pass_h: u32 = 0u32
+        let pass_samples: u32 = 0u32
+        let has_any: bool = false
+        let total_bps: u32 = 0u32
+        let color_count: u32 = 0u32
+
+        let i: u64 = 0u64
+        while i < color_len {
+            if desc.color_attachments[i] is .Some(att) {
+                let v_idx = g.hub.texture_views.validate_alive(att.view.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                let .Some(view) = g.hub.texture_views.slots[v_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+                let t_idx = g.hub.textures.validate_alive(view.parent.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                let .Some(tex) = g.hub.textures.slots[t_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+                if (tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) == 0u32 {
+                    fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT, actual: tex.usage.bits }
+                }
+                if view.dimension != .D2 {
+                    fail CommandError.AttachmentViewNot2D
+                }
+                if view.mip_level_count != 1u32 || view.array_layer_count != 1u32 {
+                    fail CommandError.AttachmentViewMultipleMipsOrLayers
+                }
+                let info = texture_format_info(view.format)
+                if !info.has_color || !info.renderable {
+                    fail CommandError.AttachmentFormatNotRenderable
+                }
+                let mext = mip_level_size(tex.dimension, tex.size, view.base_mip_level)
+                if !has_any {
+                    pass_w = mext.width
+                    pass_h = mext.height
+                    pass_samples = tex.sample_count
+                    has_any = true
+                } else {
+                    if mext.width != pass_w || mext.height != pass_h {
+                        fail CommandError.AttachmentDimensionMismatch
+                    }
+                    if tex.sample_count != pass_samples {
+                        fail CommandError.AttachmentSampleCountMismatch
+                    }
+                }
+                total_bps += info.target_pixel_byte_cost
+                let total_layers = match tex.dimension { .D2 => tex.size.depth_or_array_layers, _ => 1u32 }
+                rp.scope.textures.merge_single(view.parent, view.selector, tex.mip_level_count, total_layers, TEXTURE_USE_COLOR_TARGET) catch {
+                    e => fail CommandError.UsageScopeConflict { err: e }
+                }
+                enc.used_textures.push(view.parent)
+
+                if att.resolve_target is .Some(rt_id) {
+                    if tex.sample_count == 1u32 {
+                        fail CommandError.ResolveTargetRequiresMultisample
+                    }
+                    let rv_idx = g.hub.texture_views.validate_alive(rt_id.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                    let .Some(rview) = g.hub.texture_views.slots[rv_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+                    let rt_idx = g.hub.textures.validate_alive(rview.parent.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                    let .Some(rtex) = g.hub.textures.slots[rt_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+                    if (rtex.usage.bits & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) == 0u32 {
+                        fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT, actual: rtex.usage.bits }
+                    }
+                    if rtex.sample_count != 1u32 {
+                        fail CommandError.ResolveTargetMustBeSingleSample
+                    }
+                    if rview.dimension != .D2 || rview.mip_level_count != 1u32 || rview.array_layer_count != 1u32 {
+                        fail CommandError.AttachmentViewMultipleMipsOrLayers
+                    }
+                    if rview.format != view.format {
+                        fail CommandError.ResolveTargetFormatMismatch
+                    }
+                    if !info.resolvable {
+                        fail CommandError.ResolveTargetNotResolvable
+                    }
+                    let rext = mip_level_size(rtex.dimension, rtex.size, rview.base_mip_level)
+                    if rext.width != pass_w || rext.height != pass_h {
+                        fail CommandError.ResolveTargetDimensionMismatch
+                    }
+                    let r_layers = match rtex.dimension { .D2 => rtex.size.depth_or_array_layers, _ => 1u32 }
+                    rp.scope.textures.merge_single(rview.parent, rview.selector, rtex.mip_level_count, r_layers, TEXTURE_USE_COLOR_TARGET) catch {
+                        e => fail CommandError.UsageScopeConflict { err: e }
+                    }
+                    enc.used_textures.push(rview.parent)
+                }
+
+                rp.color_formats.push(.Some(view.format))
+                color_count += 1u32
+            } else {
+                rp.color_formats.push(.None)
+            }
+            i += 1u64
+        }
+        if total_bps > g.limits.max_color_attachment_bytes_per_sample {
+            fail CommandError.AttachmentColorBytesPerSampleExceeded { bytes: total_bps, max: g.limits.max_color_attachment_bytes_per_sample }
+        }
+
+        let ds_format: Option<wgpu_types_core.TextureFormat> = .None
+        let ds_depth_ro: bool = false
+        let ds_stencil_ro: bool = false
+        if desc.depth_stencil_attachment is .Some(dsa) {
+            let dv_idx = g.hub.texture_views.validate_alive(dsa.view.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+            let .Some(dview) = g.hub.texture_views.slots[dv_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+            let dt_idx = g.hub.textures.validate_alive(dview.parent.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+            let .Some(dtex) = g.hub.textures.slots[dt_idx].value else { fail CommandError.InvalidOrDestroyedResource }
+            if (dtex.usage.bits & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) == 0u32 {
+                fail CommandError.MissingTextureUsage { required: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT, actual: dtex.usage.bits }
+            }
+            if dview.dimension != .D2 || dview.mip_level_count != 1u32 || dview.array_layer_count != 1u32 {
+                fail CommandError.AttachmentViewMultipleMipsOrLayers
+            }
+            let dinfo = texture_format_info(dview.format)
+            if !dinfo.has_depth && !dinfo.has_stencil {
+                fail CommandError.DepthStencilViewMissingAspect
+            }
+            let dext = mip_level_size(dtex.dimension, dtex.size, dview.base_mip_level)
+            if !has_any {
+                pass_w = dext.width
+                pass_h = dext.height
+                pass_samples = dtex.sample_count
+                has_any = true
+            } else {
+                if dext.width != pass_w || dext.height != pass_h {
+                    fail CommandError.AttachmentDimensionMismatch
+                }
+                if dtex.sample_count != pass_samples {
+                    fail CommandError.AttachmentSampleCountMismatch
+                }
+            }
+            let ds_use: u32 = 0u32
+            if dinfo.has_depth {
+                if dsa.depth_read_only {
+                    if dsa.depth_load_op is .Some(_) || dsa.depth_store_op is .Some(_) {
+                        fail CommandError.DepthStencilReadOnlyWithOps
+                    }
+                    ds_use = ds_use | TEXTURE_USE_DEPTH_READ
+                } else {
+                    if dsa.depth_load_op is .None || dsa.depth_store_op is .None {
+                        fail CommandError.DepthStencilOpsMissing
+                    }
+                    ds_use = ds_use | TEXTURE_USE_DEPTH_WRITE
+                }
+            }
+            if dinfo.has_stencil {
+                if dsa.stencil_read_only {
+                    if dsa.stencil_load_op is .Some(_) || dsa.stencil_store_op is .Some(_) {
+                        fail CommandError.DepthStencilReadOnlyWithOps
+                    }
+                    ds_use = ds_use | TEXTURE_USE_STENCIL_READ
+                } else {
+                    if dsa.stencil_load_op is .None || dsa.stencil_store_op is .None {
+                        fail CommandError.DepthStencilOpsMissing
+                    }
+                    ds_use = ds_use | TEXTURE_USE_STENCIL_WRITE
+                }
+            }
+            let d_layers = match dtex.dimension { .D2 => dtex.size.depth_or_array_layers, _ => 1u32 }
+            rp.scope.textures.merge_single(dview.parent, dview.selector, dtex.mip_level_count, d_layers, ds_use) catch {
+                e => fail CommandError.UsageScopeConflict { err: e }
+            }
+            enc.used_textures.push(dview.parent)
+            ds_format = .Some(dview.format)
+            ds_depth_ro = dsa.depth_read_only
+            ds_stencil_ro = dsa.stencil_read_only
+        }
+
+        if !has_any {
+            fail CommandError.NoPassAttachments
+        }
+
+        rp.vertex_slots.clear()
+        let vi: u32 = 0u32
+        while vi < g.limits.max_vertex_buffers {
+            rp.vertex_slots.push(BoundVertexSlot.empty())
+            vi += 1u32
+        }
+        rp.bind_groups.clear()
+        let bi: u32 = 0u32
+        while bi < g.limits.max_bind_groups {
+            rp.bind_groups.push(BoundGroupSlot.empty())
+            bi += 1u32
+        }
+
+        rp.active = true
+        rp.encoder_epoch = enc_id.epoch
+        rp.width = pass_w
+        rp.height = pass_h
+        rp.color_count = color_count
+        rp.sample_count = pass_samples
+        rp.depth_stencil_format = ds_format
+        rp.depth_read_only = ds_depth_ro
+        rp.stencil_read_only = ds_stencil_ro
+        rp.pipeline = .None
+        rp.draw_ready = false
+        rp.draw_indexed_ready = false
+        rp.pipeline_uses_blend_const = false
+        rp.blend_constant_set = false
+        rp.pipeline_is_strip = false
+        rp.pipeline_strip_format = .None
+        rp.required_groups_mask = 0u32
+        rp.valid_groups_mask = 0u32
+        rp.required_vertex_mask = 0u32
+        rp.bound_vertex_mask = 0u32
+        rp.required_immediates_size = 0u32
+        rp.required_immediates_mask = 0u32
+        rp.immediates_set_mask = 0u32
+        rp.cached_vertex_limit = 0xFFFF_FFFF_FFFF_FFFFu64
+        rp.cached_instance_limit = 0xFFFF_FFFF_FFFF_FFFFu64
+        rp.cached_index_limit = 0u64
+        rp.index_buffer = BoundIndexBuffer.empty()
+        rp.occlusion_query_set = occlusion_query_set
+        rp.occlusion_query_count = occ_count
+        rp.occlusion_query_active = false
+        rp.timestamp_writes = timestamp_writes
+        rp.debug_depth = 0u32
+        g.active_render_passes[eidx] = move rp
+        g.rp_cmds[eidx].clear()
+        sync_rp_hot(mut g, eidx)
+        enc.state = .InRenderPass
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+@cold
+priv fn fail_render_pass_not_open(g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let _ = g.hub.command_encoders.validate_alive(enc_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    fail .Command { err: .PassNotOpen }
+}
+
+@inline
+priv fn check_active_render_pass(g: Global, enc_id: CommandEncoderId) -> u64 fails { CoreError } {
+    let idx = enc_id.index.to_u64()
+    if idx >= g.active_render_passes.len() || g.active_render_passes[idx].encoder_epoch != enc_id.epoch || !g.active_render_passes[idx].active {
+        fail_render_pass_not_open(g, enc_id)?
+    }
+    idx
+}
+
+priv fn push_rp_aux_op(mut g: Global, eidx: u64, op: HalOp) {
+    let aux_idx = g.active_render_passes[eidx].aux_ops.len().to_u32()
+    g.active_render_passes[eidx].aux_ops.push(op)
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_AUX_OP, a: aux_idx, b: 0u32, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+pub fn Global.render_pass_set_pipeline(mut g: Global, enc_id: CommandEncoderId, pipeline_id: RenderPipelineId) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let p_idx = g.hub.render_pipelines.validate_alive(pipeline_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pipe) = g.hub.render_pipelines.slots[p_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_pipeline_pass_compatibility(
+        pipe,
+        g.active_render_passes[eidx].color_formats,
+        g.active_render_passes[eidx].depth_stencil_format,
+        g.active_render_passes[eidx].sample_count,
+        DepthStencilAccess {
+            depth_read_only: g.active_render_passes[eidx].depth_read_only,
+            stencil_read_only: g.active_render_passes[eidx].stencil_read_only,
+        },
+    ) catch { e => fail .Command { err: e } }
+
+    let pl_idx = g.hub.pipeline_layouts.validate_alive(pipe.layout.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pl) = g.hub.pipeline_layouts.slots[pl_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+
+    let bgl_count = pl.bind_group_layouts.len()
+    let bgl_ids = Vec.with_capacity<BindGroupLayoutId>(bgl_count)
+    let req_groups_mask: u32 = 0u32
+    let valid_groups_mask: u32 = 0u32
+    let gi: u64 = 0u64
+    while gi < bgl_count {
+        let ebgl = pl.bind_group_layouts[gi]
+        bgl_ids.push(ebgl)
+        let bit = 1u32 << gi.to_u32()
+        req_groups_mask = req_groups_mask | bit
+        if gi < g.active_render_passes[eidx].bind_groups.len() && g.active_render_passes[eidx].bind_groups[gi].is_set {
+            if check_bgl_id_compatible(g, ebgl, g.active_render_passes[eidx].bind_groups[gi].layout) {
+                valid_groups_mask = valid_groups_mask | bit
+            }
+        }
+        gi += 1u64
+    }
+
+    let v_count = pipe.vertex_slots.len()
+    let p_vslots = Vec.with_capacity<PipelineVertexSlotInfo>(v_count)
+    let req_v_mask: u32 = 0u32
+    let vi: u64 = 0u64
+    while vi < v_count {
+        p_vslots.push(pipe.vertex_slots[vi])
+        req_v_mask = req_v_mask | (1u32 << vi.to_u32())
+        vi += 1u64
+    }
+
+    let imm_sz = pl.immediate_size
+    let imm_words = imm_sz / 4u32
+    let req_imm_mask: u32 = if imm_words == 0u32 {
+        0u32
+    } else if imm_words >= 32u32 {
+        0xFFFF_FFFFu32
+    } else {
+        (1u32 << imm_words) - 1u32
+    }
+
+    let is_strip = pipe.topology == .LineStrip || pipe.topology == .TriangleStrip
+    let strip_fmt = pipe.strip_index_format
+    let uses_bc = pipe.uses_blend_constant
+
+    g.active_render_passes[eidx].pipeline = .Some(pipeline_id)
+    g.active_render_passes[eidx].pipeline_uses_blend_const = uses_bc
+    g.active_render_passes[eidx].pipeline_is_strip = is_strip
+    g.active_render_passes[eidx].pipeline_strip_format = strip_fmt
+    g.active_render_passes[eidx].required_groups_mask = req_groups_mask
+    g.active_render_passes[eidx].valid_groups_mask = valid_groups_mask
+    g.active_render_passes[eidx].required_vertex_mask = req_v_mask
+    g.active_render_passes[eidx].required_immediates_size = imm_sz
+    g.active_render_passes[eidx].required_immediates_mask = req_imm_mask
+    g.active_render_passes[eidx].pipeline_bgl_ids = move bgl_ids
+    g.active_render_passes[eidx].pipeline_vertex_slots = move p_vslots
+    g.active_render_passes[eidx].recompute_vertex_limits()
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    g.rp_cmds[eidx].push(RenderCmd {
+        tag: RCMD_SET_PIPELINE,
+        a: pipeline_id.index,
+        b: pipeline_id.epoch,
+        c: 0u32,
+        d: 0u32,
+        e: 0u32,
+    })
+}
+
+pub fn Global.render_pass_set_bind_group(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    index: u32,
+    bind_group_id: BindGroupId,
+    dynamic_offsets: [u32],
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if index >= g.limits.max_bind_groups {
+        fail .Command { err: .BindGroupIndexOutOfRange { index: index, max: g.limits.max_bind_groups } }
+    }
+    let bg_idx = g.hub.bind_groups.validate_alive(bind_group_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(bg) = g.hub.bind_groups.slots[bg_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_dynamic_offsets(bg, dynamic_offsets, g.limits, g.hub.buffers) catch {
+        e => fail .Command { err: .DynamicOffsetInvalid { err: e } }
+    }
+    // Merge into pass usage scope directly in-place.
+    let bi: u64 = 0u64
+    let bn = bg.buffer_uses.len()
+    while bi < bn {
+        let bu = bg.buffer_uses[bi]
+        g.active_render_passes[eidx].scope.buffers.merge_single(bu.buffer, bu.usage) catch {
+            e => fail .Command { err: .UsageScopeConflict { err: e } }
+        }
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    let tn = bg.texture_uses.len()
+    while ti < tn {
+        let tu = bg.texture_uses[ti]
+        g.active_render_passes[eidx].scope.textures.merge_single(tu.texture, tu.selector, tu.mip_count, tu.layer_count, tu.usage) catch {
+            e => fail .Command { err: .UsageScopeConflict { err: e } }
+        }
+        ti += 1u64
+    }
+    let assigned_layout = bg.layout
+    let idx_u64 = index.to_u64()
+    g.active_render_passes[eidx].bind_groups[idx_u64] = BoundGroupSlot {
+        is_set: true,
+        bind_group: bind_group_id,
+        layout: assigned_layout,
+    }
+    // Update pre-computed bind-group compatibility bit in O(1).
+    let bit = 1u32 << index
+    if idx_u64 < g.active_render_passes[eidx].pipeline_bgl_ids.len() {
+        let expected_bgl = g.active_render_passes[eidx].pipeline_bgl_ids[idx_u64]
+        if check_bgl_id_compatible(g, expected_bgl, assigned_layout) {
+            g.active_render_passes[eidx].valid_groups_mask = g.active_render_passes[eidx].valid_groups_mask | bit
+        } else {
+            g.active_render_passes[eidx].valid_groups_mask = g.active_render_passes[eidx].valid_groups_mask & (0xFFFF_FFFFu32 ^ bit)
+        }
+    }
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    g.rp_cmds[eidx].push(RenderCmd {
+        tag: RCMD_SET_BIND_GROUP,
+        a: index,
+        b: bind_group_id.index,
+        c: bind_group_id.epoch,
+        d: dynamic_offsets.len.to_u32(),
+        e: 0u32,
+    })
+}
+
+/// Unbind a bind group slot in a render pass (`set_bind_group(index, None)`).
+pub fn Global.render_pass_unbind_bind_group(mut g: Global, enc_id: CommandEncoderId, index: u32) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if index >= g.limits.max_bind_groups {
+        fail .Command { err: .BindGroupIndexOutOfRange { index: index, max: g.limits.max_bind_groups } }
+    }
+    g.active_render_passes[eidx].bind_groups[index.to_u64()] = BoundGroupSlot.empty()
+    let bit = 1u32 << index
+    g.active_render_passes[eidx].valid_groups_mask = g.active_render_passes[eidx].valid_groups_mask & (0xFFFF_FFFFu32 ^ bit)
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+}
+
+pub fn Global.render_pass_set_vertex_buffer(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    slot: u32,
+    buffer_id: BufferId,
+    offset: u64,
+    size: u64,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if slot >= g.limits.max_vertex_buffers {
+        fail .Command { err: .VertexBufferSlotOutOfRange { slot: slot, max: g.limits.max_vertex_buffers } }
+    }
+    let b_idx = g.hub.buffers.validate_alive(buffer_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_VERTEX) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_VERTEX, actual: buf.usage.bits } }
+    }
+    if (offset % VERTEX_ALIGNMENT) != 0u64 {
+        fail .Command { err: .UnalignedVertexBufferOffset { offset: offset } }
+    }
+    if offset > buf.size {
+        fail .Command { err: .VertexBufferRangeOutOfBounds { offset: offset, size: size, buffer_size: buf.size } }
+    }
+    let eff_size = if size == 0u64 { buf.size - offset } else { size }
+    if eff_size > buf.size - offset {
+        fail .Command { err: .VertexBufferRangeOutOfBounds { offset: offset, size: eff_size, buffer_size: buf.size } }
+    }
+    g.active_render_passes[eidx].scope.buffers.merge_single(buffer_id, BUFFER_USE_VERTEX) catch {
+        e => fail .Command { err: .UsageScopeConflict { err: e } }
+    }
+    g.active_render_passes[eidx].vertex_slots[slot.to_u64()] = BoundVertexSlot { is_set: true, buffer: buffer_id, offset: offset, size: eff_size }
+    g.active_render_passes[eidx].bound_vertex_mask = g.active_render_passes[eidx].bound_vertex_mask | (1u32 << slot)
+    g.active_render_passes[eidx].recompute_vertex_limits()
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    push_rp_aux_op(mut g, eidx, .SetVertexBuffer { slot: slot, buffer: buffer_id, offset: offset, size: eff_size })
+}
+
+/// Unbind a vertex buffer slot (`set_vertex_buffer(slot, None)`).
+pub fn Global.render_pass_unbind_vertex_buffer(mut g: Global, enc_id: CommandEncoderId, slot: u32) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if slot >= g.limits.max_vertex_buffers {
+        fail .Command { err: .VertexBufferSlotOutOfRange { slot: slot, max: g.limits.max_vertex_buffers } }
+    }
+    g.active_render_passes[eidx].vertex_slots[slot.to_u64()] = BoundVertexSlot.empty()
+    g.active_render_passes[eidx].bound_vertex_mask = g.active_render_passes[eidx].bound_vertex_mask & (0xFFFF_FFFFu32 ^ (1u32 << slot))
+    g.active_render_passes[eidx].recompute_vertex_limits()
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+}
+
+pub fn Global.render_pass_set_index_buffer(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    buffer_id: BufferId,
+    format: wgpu_types_core.IndexFormat,
+    offset: u64,
+    size: u64,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let b_idx = g.hub.buffers.validate_alive(buffer_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDEX) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_INDEX, actual: buf.usage.bits } }
+    }
+    let align: u64 = match format { .Uint16 => 2u64, .Uint32 => 4u64 }
+    let shift: u64 = match format { .Uint16 => 1u64, .Uint32 => 2u64 }
+    if (offset % align) != 0u64 {
+        fail .Command { err: .UnalignedIndexBufferOffset { offset: offset, alignment: align } }
+    }
+    if offset > buf.size {
+        fail .Command { err: .IndexBufferRangeOutOfBounds { offset: offset, size: size, buffer_size: buf.size } }
+    }
+    let eff_size = if size == 0u64 { buf.size - offset } else { size }
+    if eff_size > buf.size - offset {
+        fail .Command { err: .IndexBufferRangeOutOfBounds { offset: offset, size: eff_size, buffer_size: buf.size } }
+    }
+    g.active_render_passes[eidx].scope.buffers.merge_single(buffer_id, BUFFER_USE_INDEX) catch {
+        e => fail .Command { err: .UsageScopeConflict { err: e } }
+    }
+    g.active_render_passes[eidx].index_buffer = BoundIndexBuffer { is_set: true, buffer: buffer_id, format: format, offset: offset, size: eff_size }
+    g.active_render_passes[eidx].cached_index_limit = eff_size >> shift
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    push_rp_aux_op(mut g, eidx, .SetIndexBuffer { buffer: buffer_id, format: format, offset: offset, size: eff_size })
+}
+
+pub fn Global.render_pass_set_viewport(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let max_dim = g.limits.max_texture_dimension_2d.to_f32()
+    if width < 0.0f32 || height < 0.0f32 || width > max_dim || height > max_dim {
+        fail .Command { err: .InvalidViewport }
+    }
+    if min_depth < 0.0f32 || max_depth > 1.0f32 || min_depth > max_depth {
+        fail .Command { err: .InvalidViewport }
+    }
+    let min_pos = -2.0f32 * max_dim
+    let max_pos = 2.0f32 * max_dim - 1.0f32
+    if x < min_pos || y < min_pos || (x + width) > max_pos || (y + height) > max_pos {
+        fail .Command { err: .InvalidViewport }
+    }
+    push_rp_aux_op(mut g, eidx, .SetViewport { x: x, y: y, width: width, height: height, min_depth: min_depth, max_depth: max_depth })
+}
+
+pub fn Global.render_pass_set_scissor_rect(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if x.to_u64() + width.to_u64() > g.active_render_passes[eidx].width.to_u64() || y.to_u64() + height.to_u64() > g.active_render_passes[eidx].height.to_u64() {
+        fail .Command { err: .InvalidScissorRect }
+    }
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_SET_SCISSOR, a: x, b: y, c: width, d: height, e: 0u32 })
+}
+
+pub fn Global.render_pass_set_blend_constant(mut g: Global, enc_id: CommandEncoderId, color: wgpu_types_core.Color) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    g.active_render_passes[eidx].blend_constant_set = true
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    push_rp_aux_op(mut g, eidx, .SetBlendConstant { r: color.r, g: color.g, b: color.b, a: color.a })
+}
+
+pub fn Global.render_pass_set_stencil_reference(mut g: Global, enc_id: CommandEncoderId, reference: u32) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_SET_STENCIL_REF, a: reference, b: 0u32, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+/// Set immediate/push-constant bytes (wgpu-core 31.0.1 `set_immediates`).
+pub fn Global.render_pass_set_immediates(mut g: Global, enc_id: CommandEncoderId, offset: u32, size: u32) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if (offset % 4u32) != 0u32 {
+        fail .Command { err: .ImmediateOffsetUnaligned { offset: offset } }
+    }
+    if (size % 4u32) != 0u32 {
+        fail .Command { err: .ImmediateSizeUnaligned { size: size } }
+    }
+    let max_sz = g.active_render_passes[eidx].required_immediates_size
+    if offset > max_sz || size > max_sz - offset {
+        fail .Command { err: .ImmediateRangeOutOfBounds { offset: offset, size: size, max: max_sz } }
+    }
+    let start_word = offset / 4u32
+    let word_count = size / 4u32
+    let w: u32 = 0u32
+    while w < word_count {
+        g.active_render_passes[eidx].immediates_set_mask = g.active_render_passes[eidx].immediates_set_mask | (1u32 << (start_word + w))
+        w += 1u32
+    }
+    g.active_render_passes[eidx].refresh_ready()
+    sync_rp_hot(mut g, eidx)
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_SET_IMMEDIATES, a: offset, b: size, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+pub fn Global.render_pass_begin_occlusion_query(mut g: Global, enc_id: CommandEncoderId, query_index: u32) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if g.active_render_passes[eidx].occlusion_query_set is .None {
+        fail .Command { err: .MissingOcclusionQuerySet }
+    }
+    if g.active_render_passes[eidx].occlusion_query_active {
+        fail .Command { err: .OcclusionQueryAlreadyActive }
+    }
+    if query_index >= g.active_render_passes[eidx].occlusion_query_count {
+        fail .Command { err: .QueryIndexOutOfBounds { index: query_index, count: g.active_render_passes[eidx].occlusion_query_count } }
+    }
+    let i: u64 = 0u64
+    let n = g.active_render_passes[eidx].used_occlusion_queries.len()
+    while i < n {
+        if g.active_render_passes[eidx].used_occlusion_queries[i] == query_index {
+            fail .Command { err: .DuplicateOcclusionQueryIndex { index: query_index } }
+        }
+        i += 1u64
+    }
+    g.active_render_passes[eidx].used_occlusion_queries.push(query_index)
+    g.active_render_passes[eidx].occlusion_query_active = true
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_BEGIN_OCCLUSION, a: query_index, b: 0u32, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+pub fn Global.render_pass_end_occlusion_query(mut g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if !g.active_render_passes[eidx].occlusion_query_active {
+        fail .Command { err: .OcclusionQueryNotActive }
+    }
+    g.active_render_passes[eidx].occlusion_query_active = false
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_END_OCCLUSION, a: 0u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+// Cold error-diagnosis helpers keep `render_pass_draw` & `render_pass_draw_indexed` tiny & L1-hot!
+@cold
+priv fn diagnose_draw_not_ready(g: Global, eidx: u64, indexed: bool) fails { CoreError } {
+    let rp = g.active_render_passes[eidx]
+    if rp.pipeline is .None {
+        fail .Command { err: .MissingPipeline }
+    }
+    if rp.pipeline_uses_blend_const && !rp.blend_constant_set {
+        fail .Command { err: .MissingBlendConstant }
+    }
+    if (rp.immediates_set_mask & rp.required_immediates_mask) != rp.required_immediates_mask {
+        fail .Command { err: .MissingImmediateData }
+    }
+    if indexed {
+        if !rp.index_buffer.is_set {
+            fail .Command { err: .MissingIndexBuffer }
+        }
+        if rp.pipeline_is_strip && rp.pipeline_strip_format != .Some(rp.index_buffer.format) {
+            fail .Command { err: .UnmatchedStripIndexFormat }
+        }
+    }
+    // Check bind groups in slot order for exact error parity.
+    let gi: u64 = 0u64
+    let gn = rp.pipeline_bgl_ids.len()
+    while gi < gn {
+        if gi >= rp.bind_groups.len() || !rp.bind_groups[gi].is_set {
+            fail .Command { err: .MissingBindGroup { index: gi.to_u32() } }
+        }
+        let bit = 1u32 << gi.to_u32()
+        if (rp.valid_groups_mask & bit) == 0u32 {
+            fail .Command { err: .IncompatibleBindGroupLayout { index: gi.to_u32() } }
+        }
+        gi += 1u64
+    }
+    // Check vertex buffers in slot order.
+    let vi: u64 = 0u64
+    let vn = rp.pipeline_vertex_slots.len()
+    while vi < vn {
+        if vi >= rp.vertex_slots.len() || !rp.vertex_slots[vi].is_set {
+            fail .Command { err: .MissingVertexBuffer { slot: vi.to_u32() } }
+        }
+        vi += 1u64
+    }
+    fail .Command { err: .MissingPipeline }
+}
+
+@cold
+priv fn diagnose_vertex_limit_exceeded(g: Global, eidx: u64, last_val: u64, is_vertex: bool) fails { CoreError } {
+    let rp = g.active_render_passes[eidx]
+    let s: u64 = 0u64
+    let n = rp.pipeline_vertex_slots.len()
+    while s < n {
+        let vs = rp.pipeline_vertex_slots[s]
+        let bound = rp.vertex_slots[s]
+        let lim = compute_vertex_limit(bound.size, vs.array_stride, vs.last_attribute_end)
+        if is_vertex && vs.step_mode == .Vertex && last_val > lim {
+            fail .Command { err: .VertexBeyondLimit { last_vertex: last_val, limit: lim, slot: s.to_u32() } }
+        }
+        if !is_vertex && vs.step_mode == .Instance && last_val > lim {
+            fail .Command { err: .InstanceBeyondLimit { last_instance: last_val, limit: lim, slot: s.to_u32() } }
+        }
+        s += 1u64
+    }
+    if is_vertex {
+        fail .Command { err: .VertexBeyondLimit { last_vertex: last_val, limit: rp.cached_vertex_limit, slot: 0u32 } }
+    } else {
+        fail .Command { err: .InstanceBeyondLimit { last_instance: last_val, limit: rp.cached_instance_limit, slot: 0u32 } }
+    }
+}
+
+@cold
+priv fn fail_draw_slow(g: Global, enc_id: CommandEncoderId, indexed: bool) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    diagnose_draw_not_ready(g, eidx, indexed)?
+}
+
+@cold
+priv fn fail_draw_bounds_slow(g: Global, eidx: u64, last_v: u64, last_i: u64, hot: RenderPassHotState) fails { CoreError } {
+    if last_v > hot.cached_vertex_limit {
+        diagnose_vertex_limit_exceeded(g, eidx, last_v, true)?
+    }
+    diagnose_vertex_limit_exceeded(g, eidx, last_i, false)?
+}
+
+/// Ultra-fast validated `render_pass_draw`: single 32-byte L1-hot check, zero Hub lookups,
+/// zero divisions, zero allocations!
+@inline
+pub fn Global.render_pass_draw(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) fails { CoreError } {
+    let eidx = enc_id.index.to_u64()
+    if eidx >= g.rp_hot.len() {
+        fail_draw_slow(g, enc_id, false)?
+    }
+    let hot = g.rp_hot[eidx]
+    let want = enc_id.epoch.to_u64() | RP_HOT_ACTIVE_BIT | RP_HOT_DRAW_READY_BIT
+    if (hot.epoch_and_flags & RP_HOT_DRAW_MASK) != want {
+        fail_draw_slow(g, enc_id, false)?
+    }
+    if vertex_count > 0u32 && instance_count > 0u32 {
+        let last_v = first_vertex.to_u64().wrapping_add(vertex_count.to_u64())
+        let last_i = first_instance.to_u64().wrapping_add(instance_count.to_u64())
+        if last_v > hot.cached_vertex_limit || last_i > hot.cached_instance_limit {
+            fail_draw_bounds_slow(g, eidx, last_v, last_i, hot)?
+        }
+    }
+    g.rp_cmds[eidx].push(RenderCmd {
+        tag: RCMD_DRAW,
+        a: vertex_count,
+        b: instance_count,
+        c: first_vertex,
+        d: first_instance,
+        e: 0u32,
+    })
+}
+
+/// Ultra-fast validated `render_pass_draw_indexed`: single 32-byte L1-hot check, zero divisions!
+@inline
+pub fn Global.render_pass_draw_indexed(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) fails { CoreError } {
+    let eidx = enc_id.index.to_u64()
+    if eidx >= g.rp_hot.len() {
+        fail_draw_slow(g, enc_id, true)?
+    }
+    let hot = g.rp_hot[eidx]
+    let want = enc_id.epoch.to_u64() | RP_HOT_ACTIVE_BIT | RP_HOT_DRAW_INDEXED_READY_BIT
+    if (hot.epoch_and_flags & RP_HOT_DRAW_INDEXED_MASK) != want {
+        fail_draw_slow(g, enc_id, true)?
+    }
+    if index_count > 0u32 && instance_count > 0u32 {
+        let last_idx = first_index.to_u64().wrapping_add(index_count.to_u64())
+        if last_idx > hot.cached_index_limit {
+            fail .Command { err: .IndexBeyondLimit { last_index: last_idx, limit: hot.cached_index_limit } }
+        }
+        let last_i = first_instance.to_u64().wrapping_add(instance_count.to_u64())
+        if last_i > hot.cached_instance_limit {
+            diagnose_vertex_limit_exceeded(g, eidx, last_i, false)?
+        }
+    }
+    g.rp_cmds[eidx].push(RenderCmd {
+        tag: RCMD_DRAW_INDEXED,
+        a: index_count,
+        b: instance_count,
+        c: first_index,
+        d: base_vertex.to_u32(),
+        e: first_instance,
+    })
+}
+
+pub fn Global.render_pass_draw_indirect(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    indirect_buffer: BufferId,
+    indirect_offset: u64,
+    indexed: bool,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let ready = if indexed { g.active_render_passes[eidx].draw_indexed_ready } else { g.active_render_passes[eidx].draw_ready }
+    if !ready {
+        diagnose_draw_not_ready(g, eidx, indexed)?
+    }
+    let b_idx = g.hub.buffers.validate_alive(indirect_buffer.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_INDIRECT, actual: buf.usage.bits } }
+    }
+    if (indirect_offset % 4u64) != 0u64 {
+        fail .Command { err: .UnalignedIndirectOffset { offset: indirect_offset } }
+    }
+    let req_sz = if indexed { INDIRECT_DRAW_INDEXED_SIZE } else { INDIRECT_DRAW_SIZE }
+    if indirect_offset > buf.size || req_sz > buf.size - indirect_offset {
+        fail .Command { err: .IndirectBufferOverrun { offset: indirect_offset, required: req_sz, buffer_size: buf.size } }
+    }
+    g.active_render_passes[eidx].scope.buffers.merge_single(indirect_buffer, BUFFER_USE_INDIRECT) catch {
+        e => fail .Command { err: .UsageScopeConflict { err: e } }
+    }
+    if indexed {
+        push_rp_aux_op(mut g, eidx, .DrawIndexedIndirect { buffer: indirect_buffer, offset: indirect_offset })
+    } else {
+        push_rp_aux_op(mut g, eidx, .DrawIndirect { buffer: indirect_buffer, offset: indirect_offset })
+    }
+}
+
+pub fn Global.render_pass_multi_draw_indirect(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    indirect_buffer: BufferId,
+    indirect_offset: u64,
+    count: u32,
+    indexed: bool,
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let ready = if indexed { g.active_render_passes[eidx].draw_indexed_ready } else { g.active_render_passes[eidx].draw_ready }
+    if !ready {
+        diagnose_draw_not_ready(g, eidx, indexed)?
+    }
+    let b_idx = g.hub.buffers.validate_alive(indirect_buffer.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_INDIRECT, actual: buf.usage.bits } }
+    }
+    if (indirect_offset % 4u64) != 0u64 {
+        fail .Command { err: .UnalignedIndirectOffset { offset: indirect_offset } }
+    }
+    let stride = if indexed { INDIRECT_DRAW_INDEXED_SIZE } else { INDIRECT_DRAW_SIZE }
+    let req_sz = stride * count.to_u64()
+    if indirect_offset > buf.size || req_sz > buf.size - indirect_offset {
+        fail .Command { err: .IndirectBufferOverrun { offset: indirect_offset, required: req_sz, buffer_size: buf.size } }
+    }
+    g.active_render_passes[eidx].scope.buffers.merge_single(indirect_buffer, BUFFER_USE_INDIRECT) catch {
+        e => fail .Command { err: .UsageScopeConflict { err: e } }
+    }
+    if indexed {
+        push_rp_aux_op(mut g, eidx, .MultiDrawIndexedIndirect { buffer: indirect_buffer, offset: indirect_offset, count: count })
+    } else {
+        push_rp_aux_op(mut g, eidx, .MultiDrawIndirect { buffer: indirect_buffer, offset: indirect_offset, count: count })
+    }
+}
+
+pub fn Global.render_pass_execute_bundles(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    bundles: [RenderBundleId],
+) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    let i: u64 = 0u64
+    while i < bundles.len {
+        let bid = bundles[i]
+        let b_idx = g.hub.render_bundles.validate_alive(bid.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+        let .Some(bundle) = g.hub.render_bundles.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+        if bundle.sample_count != g.active_render_passes[eidx].sample_count || bundle.depth_stencil_format != g.active_render_passes[eidx].depth_stencil_format || bundle.color_formats.len() != g.active_render_passes[eidx].color_formats.len() {
+            fail .Command { err: .IncompatibleRenderBundle }
+        }
+        if g.active_render_passes[eidx].depth_read_only && !bundle.depth_read_only {
+            fail .Command { err: .IncompatibleDepthAccess }
+        }
+        if g.active_render_passes[eidx].stencil_read_only && !bundle.stencil_read_only {
+            fail .Command { err: .IncompatibleStencilAccess }
+        }
+        let ci: u64 = 0u64
+        while ci < bundle.color_formats.len() {
+            if bundle.color_formats[ci] != g.active_render_passes[eidx].color_formats[ci] {
+                fail .Command { err: .IncompatibleRenderBundle }
+            }
+            ci += 1u64
+        }
+        g.active_render_passes[eidx].scope.buffers.merge_scope(bundle.scope.buffers) catch {
+            e => fail .Command { err: .UsageScopeConflict { err: e } }
+        }
+        g.active_render_passes[eidx].scope.textures.merge_scope(bundle.scope.textures) catch {
+            e => fail .Command { err: .UsageScopeConflict { err: e } }
+        }
+        g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_EXECUTE_BUNDLE, a: bid.index, b: bid.epoch, c: 0u32, d: 0u32, e: 0u32 })
+        i += 1u64
+    }
+}
+
+pub fn Global.render_pass_push_debug_group(mut g: Global, enc_id: CommandEncoderId, label: str) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    g.active_render_passes[eidx].debug_depth += 1u32
+    push_rp_aux_op(mut g, eidx, .PushDebugGroup { label_hash: hash_label(label) })
+}
+
+pub fn Global.render_pass_pop_debug_group(mut g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if g.active_render_passes[eidx].debug_depth == 0u32 {
+        fail .Command { err: .DebugGroupStackUnderflow }
+    }
+    g.active_render_passes[eidx].debug_depth -= 1u32
+    g.rp_cmds[eidx].push(RenderCmd { tag: RCMD_POP_DEBUG, a: 0u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32 })
+}
+
+pub fn Global.render_pass_insert_debug_marker(mut g: Global, enc_id: CommandEncoderId, label: str) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    push_rp_aux_op(mut g, eidx, .InsertDebugMarker { label_hash: hash_label(label) })
+}
+
+pub fn Global.end_render_pass(mut g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let eidx = check_active_render_pass(g, enc_id)?
+    if g.active_render_passes[eidx].debug_depth > 0u32 {
+        fail .Command { err: .UnclosedDebugGroups { depth: g.active_render_passes[eidx].debug_depth } }
+    }
+    if g.active_render_passes[eidx].occlusion_query_active {
+        fail .Command { err: .UnclosedOcclusionQuery }
+    }
+    let enc_opt = std.mem.replace(mut g.hub.command_encoders.slots[eidx].value, .None)
+    let .Some(enc) = enc_opt else { fail .Hub { err: .SlotEmpty { index: enc_id.index } } }
+
+    // Record every buffer/texture from the pass UsageScope into enc.used_* and command tracker.
+    let bi: u64 = 0u64
+    let bn = g.active_render_passes[eidx].scope.buffers.active_indices.len()
+    while bi < bn {
+        let sidx = g.active_render_passes[eidx].scope.buffers.active_indices[bi].to_u64()
+        enc.used_buffers.push(g.active_render_passes[eidx].scope.buffers.ids[sidx])
+        bi += 1u64
+    }
+    let ti: u64 = 0u64
+    let tn = g.active_render_passes[eidx].scope.textures.active_indices.len()
+    while ti < tn {
+        let tidx = g.active_render_passes[eidx].scope.textures.active_indices[ti].to_u64()
+        enc.used_textures.push(g.active_render_passes[eidx].scope.textures.ids[tidx])
+        ti += 1u64
+    }
+
+    enc.tracker.buffers.merge_scope(g.active_render_passes[eidx].scope.buffers)
+    enc.tracker.textures.merge_scope(g.active_render_passes[eidx].scope.textures)
+    flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+
+    if g.active_render_passes[eidx].timestamp_writes is .Some(tw) {
+        if tw.beginning_of_pass_write_index is .Some(b_idx) {
+            enc.ops.push(.WriteTimestamp { query_set: tw.query_set, query_index: b_idx })
+        }
+    }
+    enc.ops.push(.BeginRenderPass {
+        width: g.active_render_passes[eidx].width,
+        height: g.active_render_passes[eidx].height,
+        color_count: g.active_render_passes[eidx].color_count,
+        has_depth_stencil: g.active_render_passes[eidx].depth_stencil_format is .Some(_),
+        sample_count: g.active_render_passes[eidx].sample_count,
+    })
+    expand_render_cmds(g.rp_cmds[eidx], g.active_render_passes[eidx].aux_ops, mut enc.ops)
+    enc.ops.push(.EndRenderPass)
+    if g.active_render_passes[eidx].timestamp_writes is .Some(tw) {
+        if tw.end_of_pass_write_index is .Some(e_idx) {
+            enc.ops.push(.WriteTimestamp { query_set: tw.query_set, query_index: e_idx })
+        }
+    }
+
+    g.active_render_passes[eidx].active = false
+    g.rp_hot[eidx] = RenderPassHotState.empty()
+    g.rp_cmds[eidx].clear()
+    enc.state = .Open
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+}
+
+// ---------------------------------------------------------------------------
+// Direct In-Place Compute Pass Recording & Per-Dispatch Barrier Synthesis
+// ---------------------------------------------------------------------------
+
+pub fn Global.begin_compute_pass(mut g: Global, enc_id: CommandEncoderId, desc: ComputePassDescriptor) fails { CoreError } {
+    g.begin_compute_pass_ex(enc_id, desc, .None)?
+}
+
+pub fn Global.begin_compute_pass_ex(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    desc: ComputePassDescriptor,
+    timestamp_writes: Option<PassTimestampWrites>,
+) fails { CoreError } {
+    let _ = desc.label
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    let res = try {
+        if timestamp_writes is .Some(tw) {
+            validate_pass_timestamp_writes(g, tw)?
+        }
+        let cp = std.mem.replace(mut g.active_compute_passes[eidx], ActiveComputePass.empty())
+        cp.ops.clear()
+        cp.dispatch_scope.clear()
+        cp.pass_tracker = CommandTracker.new()
+        cp.pipeline_bgl_ids.clear()
+        cp.bind_groups.clear()
+        let bi: u32 = 0u32
+        while bi < g.limits.max_bind_groups {
+            cp.bind_groups.push(BoundGroupSlot.empty())
+            bi += 1u32
+        }
+        cp.active = true
+        cp.encoder_epoch = enc_id.epoch
+        cp.pipeline = .None
+        cp.pipeline_layout = PipelineLayoutId.invalid()
+        cp.required_groups_mask = 0u32
+        cp.valid_groups_mask = 0u32
+        cp.required_immediates_size = 0u32
+        cp.required_immediates_mask = 0u32
+        cp.immediates_set_mask = 0u32
+        cp.dispatch_ready = false
+        cp.timestamp_writes = timestamp_writes
+        cp.debug_depth = 0u32
+        if timestamp_writes is .Some(tw) {
+            if tw.beginning_of_pass_write_index is .Some(b_idx) {
+                cp.ops.push(.WriteTimestamp { query_set: tw.query_set, query_index: b_idx })
+            }
+        }
+        cp.ops.push(.BeginComputePass)
+        g.active_compute_passes[eidx] = move cp
+        enc.state = .InComputePass
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail .Command { err: e }
+    }
+}
+
+@cold
+priv fn fail_compute_pass_not_open(g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let _ = g.hub.command_encoders.validate_alive(enc_id.to_raw_id()) catch { e => fail .Hub { err: e } }
+    fail .Command { err: .PassNotOpen }
+}
+
+@inline
+priv fn check_active_compute_pass(g: Global, enc_id: CommandEncoderId) -> u64 fails { CoreError } {
+    let idx = enc_id.index.to_u64()
+    if idx >= g.active_compute_passes.len() || g.active_compute_passes[idx].encoder_epoch != enc_id.epoch || !g.active_compute_passes[idx].active {
+        fail_compute_pass_not_open(g, enc_id)?
+    }
+    idx
+}
+
+pub fn Global.compute_pass_set_pipeline(mut g: Global, enc_id: CommandEncoderId, pipeline_id: ComputePipelineId) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    let p_idx = g.hub.compute_pipelines.validate_alive(pipeline_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pipe) = g.hub.compute_pipelines.slots[p_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    let pl_id = pipe.layout
+    let pl_idx = g.hub.pipeline_layouts.validate_alive(pl_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pl) = g.hub.pipeline_layouts.slots[pl_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+
+    let bgl_count = pl.bind_group_layouts.len()
+    let bgl_ids = Vec.with_capacity<BindGroupLayoutId>(bgl_count)
+    let req_mask: u32 = 0u32
+    let valid_mask: u32 = 0u32
+    let gi: u64 = 0u64
+    while gi < bgl_count {
+        let ebgl = pl.bind_group_layouts[gi]
+        bgl_ids.push(ebgl)
+        let bit = 1u32 << gi.to_u32()
+        req_mask = req_mask | bit
+        if gi < g.active_compute_passes[eidx].bind_groups.len() && g.active_compute_passes[eidx].bind_groups[gi].is_set {
+            if check_bgl_id_compatible(g, ebgl, g.active_compute_passes[eidx].bind_groups[gi].layout) {
+                valid_mask = valid_mask | bit
+            }
+        }
+        gi += 1u64
+    }
+    let imm_sz = pl.immediate_size
+    let imm_words = imm_sz / 4u32
+    let req_imm_mask: u32 = if imm_words == 0u32 {
+        0u32
+    } else if imm_words >= 32u32 {
+        0xFFFF_FFFFu32
+    } else {
+        (1u32 << imm_words) - 1u32
+    }
+
+    g.active_compute_passes[eidx].pipeline = .Some(pipeline_id)
+    g.active_compute_passes[eidx].pipeline_layout = pl_id
+    g.active_compute_passes[eidx].required_groups_mask = req_mask
+    g.active_compute_passes[eidx].valid_groups_mask = valid_mask
+    g.active_compute_passes[eidx].required_immediates_size = imm_sz
+    g.active_compute_passes[eidx].required_immediates_mask = req_imm_mask
+    g.active_compute_passes[eidx].pipeline_bgl_ids = move bgl_ids
+    g.active_compute_passes[eidx].refresh_ready()
+    g.active_compute_passes[eidx].ops.push(.SetComputePipeline { pipeline: pipeline_id })
+}
+
+pub fn Global.compute_pass_set_bind_group(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    index: u32,
+    bind_group_id: BindGroupId,
+    dynamic_offsets: [u32],
+) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    if index >= g.limits.max_bind_groups {
+        fail .Command { err: .BindGroupIndexOutOfRange { index: index, max: g.limits.max_bind_groups } }
+    }
+    let bg_idx = g.hub.bind_groups.validate_alive(bind_group_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(bg) = g.hub.bind_groups.slots[bg_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_dynamic_offsets(bg, dynamic_offsets, g.limits, g.hub.buffers) catch {
+        e => fail .Command { err: .DynamicOffsetInvalid { err: e } }
+    }
+    let assigned_layout = bg.layout
+    let idx_u64 = index.to_u64()
+    g.active_compute_passes[eidx].bind_groups[idx_u64] = BoundGroupSlot { is_set: true, bind_group: bind_group_id, layout: assigned_layout }
+    let bit = 1u32 << index
+    if idx_u64 < g.active_compute_passes[eidx].pipeline_bgl_ids.len() {
+        let ebgl = g.active_compute_passes[eidx].pipeline_bgl_ids[idx_u64]
+        if check_bgl_id_compatible(g, ebgl, assigned_layout) {
+            g.active_compute_passes[eidx].valid_groups_mask = g.active_compute_passes[eidx].valid_groups_mask | bit
+        } else {
+            g.active_compute_passes[eidx].valid_groups_mask = g.active_compute_passes[eidx].valid_groups_mask & (0xFFFF_FFFFu32 ^ bit)
+        }
+    }
+    g.active_compute_passes[eidx].refresh_ready()
+    g.active_compute_passes[eidx].ops.push(.SetBindGroup { index: index, bind_group: bind_group_id, dynamic_offset_count: dynamic_offsets.len.to_u32() })
+}
+
+pub fn Global.compute_pass_unbind_bind_group(mut g: Global, enc_id: CommandEncoderId, index: u32) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    if index >= g.limits.max_bind_groups {
+        fail .Command { err: .BindGroupIndexOutOfRange { index: index, max: g.limits.max_bind_groups } }
+    }
+    g.active_compute_passes[eidx].bind_groups[index.to_u64()] = BoundGroupSlot.empty()
+    let bit = 1u32 << index
+    g.active_compute_passes[eidx].valid_groups_mask = g.active_compute_passes[eidx].valid_groups_mask & (0xFFFF_FFFFu32 ^ bit)
+    g.active_compute_passes[eidx].refresh_ready()
+}
+
+pub fn Global.compute_pass_set_immediates(mut g: Global, enc_id: CommandEncoderId, offset: u32, size: u32) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    if (offset % 4u32) != 0u32 {
+        fail .Command { err: .ImmediateOffsetUnaligned { offset: offset } }
+    }
+    if (size % 4u32) != 0u32 {
+        fail .Command { err: .ImmediateSizeUnaligned { size: size } }
+    }
+    let max_sz = g.active_compute_passes[eidx].required_immediates_size
+    if offset > max_sz || size > max_sz - offset {
+        fail .Command { err: .ImmediateRangeOutOfBounds { offset: offset, size: size, max: max_sz } }
+    }
+    let start_word = offset / 4u32
+    let word_count = size / 4u32
+    let w: u32 = 0u32
+    while w < word_count {
+        g.active_compute_passes[eidx].immediates_set_mask = g.active_compute_passes[eidx].immediates_set_mask | (1u32 << (start_word + w))
+        w += 1u32
+    }
+    g.active_compute_passes[eidx].refresh_ready()
+    g.active_compute_passes[eidx].ops.push(.SetImmediates { offset: offset, size: size })
+}
+
+@cold
+priv fn diagnose_dispatch_not_ready(g: Global, eidx: u64) fails { CoreError } {
+    let cp = g.active_compute_passes[eidx]
+    if cp.pipeline is .None {
+        fail .Command { err: .MissingPipeline }
+    }
+    if (cp.immediates_set_mask & cp.required_immediates_mask) != cp.required_immediates_mask {
+        fail .Command { err: .MissingImmediateData }
+    }
+    let gi: u64 = 0u64
+    let gn = cp.pipeline_bgl_ids.len()
+    while gi < gn {
+        if gi >= cp.bind_groups.len() || !cp.bind_groups[gi].is_set {
+            fail .Command { err: .MissingBindGroup { index: gi.to_u32() } }
+        }
+        let bit = 1u32 << gi.to_u32()
+        if (cp.valid_groups_mask & bit) == 0u32 {
+            fail .Command { err: .IncompatibleBindGroupLayout { index: gi.to_u32() } }
+        }
+        gi += 1u64
+    }
+    fail .Command { err: .MissingPipeline }
+}
+
+priv fn sync_compute_dispatch_barriers(mut g: Global, eidx: u64, indirect_buf: Option<BufferId>) fails { CoreError } {
+    g.active_compute_passes[eidx].dispatch_scope.clear()
+    let gn = g.active_compute_passes[eidx].pipeline_bgl_ids.len()
+    let gi: u64 = 0u64
+    while gi < gn {
+        let bg_id = g.active_compute_passes[eidx].bind_groups[gi].bind_group
+        let bg_idx = g.hub.bind_groups.validate_alive(bg_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+        let .Some(bg) = g.hub.bind_groups.slots[bg_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+        let bi: u64 = 0u64
+        while bi < bg.buffer_uses.len() {
+            let bu = bg.buffer_uses[bi]
+            g.active_compute_passes[eidx].dispatch_scope.buffers.merge_single(bu.buffer, bu.usage) catch {
+                e => fail .Command { err: .UsageScopeConflict { err: e } }
+            }
+            bi += 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < bg.texture_uses.len() {
+            let tu = bg.texture_uses[ti]
+            g.active_compute_passes[eidx].dispatch_scope.textures.merge_single(tu.texture, tu.selector, tu.mip_count, tu.layer_count, tu.usage) catch {
+                e => fail .Command { err: .UsageScopeConflict { err: e } }
+            }
+            ti += 1u64
+        }
+        gi += 1u64
+    }
+    if indirect_buf is .Some(ib) {
+        g.active_compute_passes[eidx].dispatch_scope.buffers.merge_single(ib, BUFFER_USE_INDIRECT) catch {
+            e => fail .Command { err: .UsageScopeConflict { err: e } }
+        }
+    }
+    // Merge directly into pass-local tracker (zero Hub moves, zero per-dispatch allocs!).
+    g.active_compute_passes[eidx].pass_tracker.buffers.merge_scope(g.active_compute_passes[eidx].dispatch_scope.buffers)
+    g.active_compute_passes[eidx].pass_tracker.textures.merge_scope(g.active_compute_passes[eidx].dispatch_scope.textures)
+    let b_len = g.active_compute_passes[eidx].pass_tracker.buffers.barriers.len()
+    if b_len > 0u64 {
+        let bi2: u64 = 0u64
+        while bi2 < b_len {
+            let b = g.active_compute_passes[eidx].pass_tracker.buffers.barriers[bi2]
+            g.active_compute_passes[eidx].ops.push(.BufferBarrier { buffer: b.buffer, from: b.from, to: b.to })
+            bi2 += 1u64
+        }
+        g.active_compute_passes[eidx].pass_tracker.buffers.barriers.clear()
+    }
+    let t_len = g.active_compute_passes[eidx].pass_tracker.textures.barriers.len()
+    if t_len > 0u64 {
+        let ti2: u64 = 0u64
+        while ti2 < t_len {
+            let t = g.active_compute_passes[eidx].pass_tracker.textures.barriers[ti2]
+            g.active_compute_passes[eidx].ops.push(.TextureBarrier { texture: t.texture, selector: t.selector, from: t.from, to: t.to })
+            ti2 += 1u64
+        }
+        g.active_compute_passes[eidx].pass_tracker.textures.barriers.clear()
+    }
+}
+
+pub fn Global.compute_pass_dispatch_workgroups(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    x: u32,
+    y: u32,
+    z: u32,
+) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    if !g.active_compute_passes[eidx].dispatch_ready {
+        diagnose_dispatch_not_ready(g, eidx)?
+    }
+    let max_wg = g.limits.max_compute_workgroups_per_dimension
+    if x > max_wg || y > max_wg || z > max_wg {
+        fail .Command { err: .DispatchWorkgroupsExceedsLimit { x: x, y: y, z: z, max: max_wg } }
+    }
+    sync_compute_dispatch_barriers(mut g, eidx, .None)?
+    g.active_compute_passes[eidx].ops.push(.DispatchWorkgroups { x: x, y: y, z: z })
+}
+
+pub fn Global.compute_pass_dispatch_workgroups_indirect(
+    mut g: Global,
+    enc_id: CommandEncoderId,
+    indirect_buffer: BufferId,
+    indirect_offset: u64,
+) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    if !g.active_compute_passes[eidx].dispatch_ready {
+        diagnose_dispatch_not_ready(g, eidx)?
+    }
+    let b_idx = g.hub.buffers.validate_alive(indirect_buffer.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_INDIRECT, actual: buf.usage.bits } }
+    }
+    if (indirect_offset % 4u64) != 0u64 {
+        fail .Command { err: .UnalignedIndirectOffset { offset: indirect_offset } }
+    }
+    if indirect_offset > buf.size || INDIRECT_DISPATCH_SIZE > buf.size - indirect_offset {
+        fail .Command { err: .IndirectBufferOverrun { offset: indirect_offset, required: INDIRECT_DISPATCH_SIZE, buffer_size: buf.size } }
+    }
+    sync_compute_dispatch_barriers(mut g, eidx, .Some(indirect_buffer))?
+    g.active_compute_passes[eidx].ops.push(.DispatchWorkgroupsIndirect { buffer: indirect_buffer, offset: indirect_offset })
+}
+
+pub fn Global.end_compute_pass(mut g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let eidx = check_active_compute_pass(g, enc_id)?
+    let enc_opt = std.mem.replace(mut g.hub.command_encoders.slots[eidx].value, .None)
+    let .Some(enc) = enc_opt else { fail .Hub { err: .SlotEmpty { index: enc_id.index } } }
+
+    // Emit pre-pass barriers for resources transitioning from prior encoder commands into this compute pass,
+    // and update encoder end states to the compute pass's final states.
+    let pbi: u64 = 0u64
+    let pbn = g.active_compute_passes[eidx].pass_tracker.buffers.active_indices.len()
+    while pbi < pbn {
+        let idx = g.active_compute_passes[eidx].pass_tracker.buffers.active_indices[pbi].to_u64()
+        let bid = g.active_compute_passes[eidx].pass_tracker.buffers.ids[idx]
+        let p_start = g.active_compute_passes[eidx].pass_tracker.buffers.start[idx]
+        let p_end = g.active_compute_passes[eidx].pass_tracker.buffers.end[idx]
+        enc.used_buffers.push(bid)
+        enc.tracker.buffers.set_single(bid, p_start)
+        enc.tracker.buffers.end[idx] = p_end
+        pbi += 1u64
+    }
+    let pti: u64 = 0u64
+    let ptn = g.active_compute_passes[eidx].pass_tracker.textures.active_indices.len()
+    while pti < ptn {
+        let idx = g.active_compute_passes[eidx].pass_tracker.textures.active_indices[pti].to_u64()
+        let tid = g.active_compute_passes[eidx].pass_tracker.textures.ids[idx]
+        let mc = g.active_compute_passes[eidx].pass_tracker.textures.mip_counts[idx]
+        let lc = g.active_compute_passes[eidx].pass_tracker.textures.layer_counts[idx]
+        enc.used_textures.push(tid)
+        if g.active_compute_passes[eidx].pass_tracker.textures.modes[idx] == 1u8 {
+            let ps = g.active_compute_passes[eidx].pass_tracker.textures.start_simple[idx]
+            let pe = g.active_compute_passes[eidx].pass_tracker.textures.end_simple[idx]
+            enc.tracker.textures.set_single(tid, TextureSelector.full(mc, lc), mc, lc, ps)
+            if pe != ps {
+                enc.tracker.textures.end_simple[idx] = pe
+            }
+        } else {
+            let base = g.active_compute_passes[eidx].pass_tracker.textures.flat_offsets[idx].to_u64()
+            let m: u32 = 0u32
+            while m < mc {
+                let l: u32 = 0u32
+                while l < lc {
+                    let pos = base + (m * lc + l).to_u64()
+                    let ps = g.active_compute_passes[eidx].pass_tracker.textures.flat_start[pos]
+                    if ps != TEXTURE_USE_UNKNOWN {
+                        enc.tracker.textures.set_single(tid, TextureSelector.new(m, m + 1u32, l, l + 1u32), mc, lc, ps)
+                    }
+                    l += 1u32
+                }
+                m += 1u32
+            }
+        }
+        pti += 1u64
+    }
+    flush_tracker_barriers_into_ops(mut enc.tracker, mut enc.ops)
+
+    let i: u64 = 0u64
+    let n = g.active_compute_passes[eidx].ops.len()
+    while i < n {
+        enc.ops.push(g.active_compute_passes[eidx].ops[i])
+        i += 1u64
+    }
+    enc.ops.push(.EndComputePass)
+    if g.active_compute_passes[eidx].timestamp_writes is .Some(tw) {
+        if tw.end_of_pass_write_index is .Some(e_idx) {
+            enc.ops.push(.WriteTimestamp { query_set: tw.query_set, query_index: e_idx })
+        }
+    }
+    g.active_compute_passes[eidx].active = false
+    enc.state = .Open
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+}
+
+// ---------------------------------------------------------------------------
+// Render Bundle Recording
+// ---------------------------------------------------------------------------
+
+pub fn Global.create_render_bundle_encoder(g: Global, desc: RenderBundleEncoderDescriptor) -> RenderBundleEncoder fails { CoreError } {
+    if desc.color_formats.len() > g.limits.max_color_attachments.to_u64() {
+        fail .Command { err: .TooManyColorAttachments { count: desc.color_formats.len().to_u32(), max: g.limits.max_color_attachments } }
+    }
+    if desc.sample_count != 1u32 && desc.sample_count != 4u32 {
+        fail .Validation { err: .InvalidMultisampleCount { count: desc.sample_count } }
+    }
+    let cfs = Vec.with_capacity<Option<wgpu_types_core.TextureFormat>>(desc.color_formats.len())
+    let i: u64 = 0u64
+    while i < desc.color_formats.len() {
+        cfs.push(desc.color_formats[i])
+        i += 1u64
+    }
+    let vslots = Vec.with_capacity<BoundVertexSlot>(g.limits.max_vertex_buffers.to_u64())
+    let vi: u32 = 0u32
+    while vi < g.limits.max_vertex_buffers {
+        vslots.push(BoundVertexSlot.empty())
+        vi += 1u32
+    }
+    let bgslots = Vec.with_capacity<BoundGroupSlot>(g.limits.max_bind_groups.to_u64())
+    let bi: u32 = 0u32
+    while bi < g.limits.max_bind_groups {
+        bgslots.push(BoundGroupSlot.empty())
+        bi += 1u32
+    }
+    RenderBundleEncoder {
+        label: desc.label.clone(),
+        color_formats: move cfs,
+        depth_stencil_format: desc.depth_stencil_format,
+        sample_count: desc.sample_count,
+        depth_read_only: desc.depth_read_only,
+        stencil_read_only: desc.stencil_read_only,
+        scope: UsageScope.new(),
+        pipeline: .None,
+        blend_constant_set: false,
+        vertex_slots: move vslots,
+        index_buffer: BoundIndexBuffer.empty(),
+        bind_groups: move bgslots,
+        ops: [],
+        used_buffers: [],
+        used_textures: [],
+        ended: false,
+    }
+}
+
+pub fn Global.bundle_set_pipeline(g: Global, mut rbe: RenderBundleEncoder, pipeline_id: RenderPipelineId) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    let p_idx = g.hub.render_pipelines.validate_alive(pipeline_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pipe) = g.hub.render_pipelines.slots[p_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_pipeline_pass_compatibility(
+        pipe,
+        rbe.color_formats,
+        rbe.depth_stencil_format,
+        rbe.sample_count,
+        DepthStencilAccess { depth_read_only: rbe.depth_read_only, stencil_read_only: rbe.stencil_read_only },
+    ) catch { e => fail .Command { err: e } }
+    rbe.pipeline = .Some(pipeline_id)
+    rbe.ops.push(.SetRenderPipeline { pipeline: pipeline_id })
+}
+
+pub fn Global.bundle_set_bind_group(
+    g: Global,
+    mut rbe: RenderBundleEncoder,
+    index: u32,
+    bind_group_id: BindGroupId,
+    dynamic_offsets: [u32],
+) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    if index >= g.limits.max_bind_groups {
+        fail .Command { err: .BindGroupIndexOutOfRange { index: index, max: g.limits.max_bind_groups } }
+    }
+    let bg_idx = g.hub.bind_groups.validate_alive(bind_group_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(bg) = g.hub.bind_groups.slots[bg_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_dynamic_offsets(bg, dynamic_offsets, g.limits, g.hub.buffers) catch {
+        e => fail .Command { err: .DynamicOffsetInvalid { err: e } }
+    }
+    merge_bind_group_into_scope(mut rbe.scope, bg, mut rbe.used_buffers, mut rbe.used_textures) catch { e => fail .Command { err: e } }
+    rbe.bind_groups[index.to_u64()] = BoundGroupSlot { is_set: true, bind_group: bind_group_id, layout: bg.layout }
+    rbe.ops.push(.SetBindGroup { index: index, bind_group: bind_group_id, dynamic_offset_count: dynamic_offsets.len.to_u32() })
+}
+
+pub fn Global.bundle_set_vertex_buffer(
+    g: Global,
+    mut rbe: RenderBundleEncoder,
+    slot: u32,
+    buffer_id: BufferId,
+    offset: u64,
+    size: u64,
+) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    if slot >= g.limits.max_vertex_buffers {
+        fail .Command { err: .VertexBufferSlotOutOfRange { slot: slot, max: g.limits.max_vertex_buffers } }
+    }
+    let b_idx = g.hub.buffers.validate_alive(buffer_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_VERTEX) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_VERTEX, actual: buf.usage.bits } }
+    }
+    if (offset % VERTEX_ALIGNMENT) != 0u64 {
+        fail .Command { err: .UnalignedVertexBufferOffset { offset: offset } }
+    }
+    if offset > buf.size {
+        fail .Command { err: .VertexBufferRangeOutOfBounds { offset: offset, size: size, buffer_size: buf.size } }
+    }
+    let eff_size = if size == 0u64 { buf.size - offset } else { size }
+    if eff_size > buf.size - offset {
+        fail .Command { err: .VertexBufferRangeOutOfBounds { offset: offset, size: eff_size, buffer_size: buf.size } }
+    }
+    rbe.scope.buffers.merge_single(buffer_id, BUFFER_USE_VERTEX) catch { e => fail .Command { err: .UsageScopeConflict { err: e } } }
+    rbe.used_buffers.push(buffer_id)
+    rbe.vertex_slots[slot.to_u64()] = BoundVertexSlot { is_set: true, buffer: buffer_id, offset: offset, size: eff_size }
+    rbe.ops.push(.SetVertexBuffer { slot: slot, buffer: buffer_id, offset: offset, size: eff_size })
+}
+
+pub fn Global.bundle_set_index_buffer(
+    g: Global,
+    mut rbe: RenderBundleEncoder,
+    buffer_id: BufferId,
+    format: wgpu_types_core.IndexFormat,
+    offset: u64,
+    size: u64,
+) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    let b_idx = g.hub.buffers.validate_alive(buffer_id.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(buf) = g.hub.buffers.slots[b_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDEX) == 0u32 {
+        fail .Command { err: .MissingBufferUsage { required: wgpu_types_core.BUFFER_USAGE_INDEX, actual: buf.usage.bits } }
+    }
+    let align: u64 = match format { .Uint16 => 2u64, .Uint32 => 4u64 }
+    if (offset % align) != 0u64 {
+        fail .Command { err: .UnalignedIndexBufferOffset { offset: offset, alignment: align } }
+    }
+    if offset > buf.size {
+        fail .Command { err: .IndexBufferRangeOutOfBounds { offset: offset, size: size, buffer_size: buf.size } }
+    }
+    let eff_size = if size == 0u64 { buf.size - offset } else { size }
+    if eff_size > buf.size - offset {
+        fail .Command { err: .IndexBufferRangeOutOfBounds { offset: offset, size: eff_size, buffer_size: buf.size } }
+    }
+    rbe.scope.buffers.merge_single(buffer_id, BUFFER_USE_INDEX) catch { e => fail .Command { err: .UsageScopeConflict { err: e } } }
+    rbe.used_buffers.push(buffer_id)
+    rbe.index_buffer = BoundIndexBuffer { is_set: true, buffer: buffer_id, format: format, offset: offset, size: eff_size }
+    rbe.ops.push(.SetIndexBuffer { buffer: buffer_id, format: format, offset: offset, size: eff_size })
+}
+
+pub fn Global.bundle_draw(
+    g: Global,
+    mut rbe: RenderBundleEncoder,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    let .Some(pid) = rbe.pipeline else { fail .Command { err: .MissingPipeline } }
+    let p_idx = g.hub.render_pipelines.validate_alive(pid.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pipe) = g.hub.render_pipelines.slots[p_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    validate_bound_groups_for_pipeline(g, pipe.layout, rbe.bind_groups) catch { e => fail .Command { err: e } }
+    validate_vertex_bounds(pipe, rbe.vertex_slots, vertex_count, instance_count, first_vertex, first_instance, true) catch { e => fail .Command { err: e } }
+    rbe.ops.push(.Draw {
+        vertex_count: vertex_count,
+        instance_count: instance_count,
+        first_vertex: first_vertex,
+        first_instance: first_instance,
+    })
+}
+
+pub fn Global.bundle_draw_indexed(
+    g: Global,
+    mut rbe: RenderBundleEncoder,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    let .Some(pid) = rbe.pipeline else { fail .Command { err: .MissingPipeline } }
+    let p_idx = g.hub.render_pipelines.validate_alive(pid.to_raw_id()) catch { _ => fail .Command { err: .InvalidOrDestroyedResource } }
+    let .Some(pipe) = g.hub.render_pipelines.slots[p_idx].value else { fail .Command { err: .InvalidOrDestroyedResource } }
+    if !rbe.index_buffer.is_set { fail .Command { err: .MissingIndexBuffer } }
+    let is_strip = pipe.topology == .LineStrip || pipe.topology == .TriangleStrip
+    if is_strip && pipe.strip_index_format != .Some(rbe.index_buffer.format) {
+        fail .Command { err: .UnmatchedStripIndexFormat }
+    }
+    validate_bound_groups_for_pipeline(g, pipe.layout, rbe.bind_groups) catch { e => fail .Command { err: e } }
+    validate_vertex_bounds(pipe, rbe.vertex_slots, index_count, instance_count, 0u32, first_instance, false) catch { e => fail .Command { err: e } }
+    let shift: u64 = match rbe.index_buffer.format { .Uint16 => 1u64, .Uint32 => 2u64 }
+    let idx_lim = rbe.index_buffer.size >> shift
+    let last_idx = first_index.to_u64() + index_count.to_u64()
+    if index_count > 0u32 && instance_count > 0u32 && last_idx > idx_lim {
+        fail .Command { err: .IndexBeyondLimit { last_index: last_idx, limit: idx_lim } }
+    }
+    rbe.ops.push(.DrawIndexed {
+        index_count: index_count,
+        instance_count: instance_count,
+        first_index: first_index,
+        base_vertex: base_vertex,
+        first_instance: first_instance,
+    })
+}
+
+pub fn Global.finish_render_bundle(mut g: Global, move rbe: RenderBundleEncoder) -> RenderBundleId fails { CoreError } {
+    if rbe.ended { fail .Command { err: .PassAlreadyEnded } }
+    let bundle = RenderBundleResource {
+        label: move rbe.label,
+        color_formats: move rbe.color_formats,
+        depth_stencil_format: rbe.depth_stencil_format,
+        sample_count: rbe.sample_count,
+        depth_read_only: rbe.depth_read_only,
+        stencil_read_only: rbe.stencil_read_only,
+        scope: move rbe.scope,
+        ops: move rbe.ops,
+        used_buffers: move rbe.used_buffers,
+        used_textures: move rbe.used_textures,
+    }
+    RenderBundleId.from_raw_id(g.hub.render_bundles.insert(move bundle))
+}
+
+// ---------------------------------------------------------------------------
+// Encoder Debug Groups, Finish & Queue Submit
+// ---------------------------------------------------------------------------
+
+pub fn Global.encoder_push_debug_group(mut g: Global, enc_id: CommandEncoderId, label: str) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    enc.debug_depth += 1u32
+    enc.ops.push(.PushDebugGroup { label_hash: hash_label(label) })
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+}
+
+pub fn Global.encoder_pop_debug_group(mut g: Global, enc_id: CommandEncoderId) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    if enc.debug_depth == 0u32 {
+        g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+        fail .Command { err: .DebugGroupStackUnderflow }
+    }
+    enc.debug_depth -= 1u32
+    enc.ops.push(.PopDebugGroup)
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+}
+
+pub fn Global.encoder_insert_debug_marker(mut g: Global, enc_id: CommandEncoderId, label: str) fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    enc.ops.push(.InsertDebugMarker { label_hash: hash_label(label) })
+    g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+}
+
+pub fn Global.finish_encoder(mut g: Global, enc_id: CommandEncoderId) -> CommandBufferId fails { CoreError } {
+    let (eidx, enc) = take_open_encoder(mut g, enc_id)?
+    if enc.debug_depth > 0u32 {
+        let d = enc.debug_depth
+        g.hub.command_encoders.slots[eidx].value = .Some(move enc)
+        fail .Command { err: .UnclosedDebugGroups { depth: d } }
+    }
+    let cb = CommandBufferResource {
+        label: enc.label.clone(),
+        tracker: move enc.tracker,
+        ops: move enc.ops,
+        used_buffers: move enc.used_buffers,
+        used_textures: move enc.used_textures,
+        submitted: false,
+    }
+    let ended_enc = CommandEncoderResource {
+        label: move enc.label,
+        state: .Ended,
+        tracker: CommandTracker.new(),
+        ops: [],
+        used_buffers: [],
+        used_textures: [],
+        debug_depth: 0u32,
+        last_error: enc.last_error,
+    }
+    g.hub.command_encoders.slots[eidx].value = .Some(move ended_enc)
+    CommandBufferId.from_raw_id(g.hub.command_buffers.insert(move cb))
+}
+
+pub fn Global.queue_submit(mut g: Global, cmd_buffers: [CommandBufferId]) fails { CoreError } {
+    let i: u64 = 0u64
+    while i < cmd_buffers.len {
+        let cbid = cmd_buffers[i]
+        let c_idx = g.hub.command_buffers.validate_alive(cbid.to_raw_id()) catch { e => fail .Hub { err: e } }
+        let opt = std.mem.replace(mut g.hub.command_buffers.slots[c_idx].value, .None)
+        let .Some(cb) = opt else {
+            fail .Hub { err: .SlotEmpty { index: cbid.index } }
+        }
+        let check_res = try {
+            if cb.submitted {
+                fail CommandError.CommandBufferAlreadySubmitted
+            }
+            let bi: u64 = 0u64
+            while bi < cb.used_buffers.len() {
+                let bid = cb.used_buffers[bi]
+                let b_slot = g.hub.buffers.validate_alive(bid.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                let .Some(b_val) = g.hub.buffers.slots[b_slot].value else { fail CommandError.InvalidOrDestroyedResource }
+                if b_val.map_state != .Idle {
+                    fail CommandError.BufferMappedCannotUse
+                }
+                bi += 1u64
+            }
+            let ti: u64 = 0u64
+            while ti < cb.used_textures.len() {
+                let tid = cb.used_textures[ti]
+                let _ = g.hub.textures.validate_alive(tid.to_raw_id()) catch { _ => fail CommandError.InvalidOrDestroyedResource }
+                ti += 1u64
+            }
+            let b_bars: Vec<BufferBarrier> = []
+            let t_bars: Vec<TextureBarrier> = []
+            g.tracker.buffers.merge_command_tracker(cb.tracker.buffers, mut b_bars)
+            g.tracker.textures.merge_command_tracker(cb.tracker.textures, mut t_bars)
+            let bbi: u64 = 0u64
+            while bbi < b_bars.len() {
+                let b = b_bars[bbi]
+                g.hal_tape.push(.BufferBarrier { buffer: b.buffer, from: b.from, to: b.to })
+                bbi += 1u64
+            }
+            let tbi: u64 = 0u64
+            while tbi < t_bars.len() {
+                let t = t_bars[tbi]
+                g.hal_tape.push(.TextureBarrier { texture: t.texture, selector: t.selector, from: t.from, to: t.to })
+                tbi += 1u64
+            }
+            let oi: u64 = 0u64
+            let on = cb.ops.len()
+            while oi < on {
+                g.hal_tape.push(cb.ops[oi])
+                oi += 1u64
+            }
+            cb.submitted = true
+        }
+        g.hub.command_buffers.slots[c_idx].value = .Some(move cb)
+        match check_res {
+            .Ok(_) => {}
+            .Err(e) => fail .Command { err: e }
+        }
+        i += 1u64
+    }
+    g.submission_count += 1u64
+}

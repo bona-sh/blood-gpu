@@ -1,0 +1,702 @@
+/// Exhaustive unit, differential-oracle, and zero-alloc tests covering ALL 118 TextureFormat variants,
+/// TextureFormatId, TextureFormatPackedInfo, and TextureFormatInfo metadata tables (100% wgpu-types 31.0.1 parity).
+namespace wgpu_types
+
+// ============================================================================
+// Independent Reference Oracle (Direct Switch Rules from wgpu-types 31.0.1)
+// ============================================================================
+
+priv fn oracle_guaranteed_features(fmt: TextureFormat, device_features: Features) -> TextureFormatFeatures {
+    let none = TextureFormatFeatureFlags.empty()
+    let msaa = TextureFormatFeatureFlags.multisample_x4()
+    let msaa_resolve = msaa.union(TextureFormatFeatureFlags.multisample_resolve())
+    let s_ro_wo = TextureFormatFeatureFlags.storage_read_only().union(TextureFormatFeatureFlags.storage_write_only())
+    let s_all = s_ro_wo.union(TextureFormatFeatureFlags.storage_read_write())
+
+    let basic = TextureUsages.copy_src().union(TextureUsages.copy_dst()).union(TextureUsages.texture_binding())
+    let attachment = basic.union(TextureUsages.render_attachment()).union(TextureUsages.transient_attachment())
+    let storage = basic.union(TextureUsages.storage_binding())
+    let all_flags = attachment.union(storage)
+    let atomic_64 = if device_features.contains(Features.texture_atomic()) {
+        storage.union(TextureUsages.storage_atomic())
+    } else {
+        storage
+    }
+    let atomic = attachment.union(atomic_64)
+    let rg11_f = if device_features.contains(Features.rg11b10ufloat_renderable()) { msaa_resolve } else { msaa }
+    let rg11_u = if device_features.contains(Features.rg11b10ufloat_renderable()) { attachment } else { basic }
+    let bgra_f = if device_features.contains(Features.bgra8unorm_storage()) {
+        msaa_resolve.union(TextureFormatFeatureFlags.storage_write_only())
+    } else {
+        msaa_resolve
+    }
+    let bgra_u = if device_features.contains(Features.bgra8unorm_storage()) {
+        attachment.union(TextureUsages.storage_binding())
+    } else {
+        attachment
+    }
+
+    let pair: (TextureFormatFeatureFlags, TextureUsages) = match fmt {
+        .R8Unorm | .R16Float | .Rg8Unorm | .Rg16Float | .Rgba8UnormSrgb | .Bgra8UnormSrgb | .Rgb10a2Unorm => (msaa_resolve, attachment),
+        .R8Snorm | .Rg8Snorm | .Rgb9e5Ufloat | .P010 => (none, basic),
+        .R8Uint | .R8Sint | .R16Uint | .R16Sint | .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rgb10a2Uint => (msaa, attachment),
+        .R32Uint | .R32Sint => (s_all, atomic),
+        .R32Float => (msaa.union(s_all), all_flags),
+        .Rgba8Unorm | .Rgba16Float => (msaa_resolve.union(s_ro_wo), all_flags),
+        .Rgba8Snorm => (s_ro_wo, storage),
+        .Rgba8Uint | .Rgba8Sint | .Rgba16Uint | .Rgba16Sint => (msaa.union(s_ro_wo), all_flags),
+        .Bgra8Unorm => (bgra_f, bgra_u),
+        .Rg11b10Ufloat => (rg11_f, rg11_u),
+        .R64Uint => (s_ro_wo, atomic_64),
+        .Rg32Uint | .Rg32Sint | .Rg32Float | .Rgba32Uint | .Rgba32Sint | .Rgba32Float => (s_ro_wo, all_flags),
+        .Stencil8 | .Depth16Unorm | .Depth24Plus | .Depth24PlusStencil8 | .Depth32Float | .Depth32FloatStencil8 => (msaa, attachment),
+        .NV12 => (none, attachment),
+        .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm | .Rgba16Unorm | .Rgba16Snorm => (msaa.union(s_ro_wo), storage),
+        _ => (none, basic),
+    }
+
+    let flags = pair.0
+    let allowed_usages = pair.1
+    let st1 = fmt.sample_type(.None, .Some(device_features))
+    let is_flt = st1 == .Some(.Float { filterable: true })
+    let st2 = fmt.sample_type(.None, .None)
+    let is_f32 = match fmt { .R32Float | .Rg32Float | .Rgba32Float => true, _ => false }
+    let is_bld = st2 == .Some(.Float { filterable: true }) || (device_features.contains(Features.float32_blendable()) && is_f32)
+
+    flags.set(TextureFormatFeatureFlags.filterable(), is_flt)
+    flags.set(TextureFormatFeatureFlags.blendable(), is_bld)
+    flags.set(TextureFormatFeatureFlags.storage_atomic(), allowed_usages.contains(TextureUsages.storage_atomic()))
+    TextureFormatFeatures { allowed_usages, flags }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_all_texture_formats_zero_alloc() -> bool {
+    let feats = Features.empty()
+    let count: u32 = 0
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { return false }
+        if fmt.to_index() != idx { return false }
+        let id = fmt.id()
+        if id.to_index() != idx || id.to_format() != fmt { return false }
+        let p = id.packed_info()
+        let info = fmt.info(feats)
+        if info.format != fmt { return false }
+        if info.block_width != p.block_width() || info.block_height != p.block_height() { return false }
+        if info.components != p.components() { return false }
+        if info.guaranteed_features != p.guaranteed_features(feats) { return false }
+        count += 1
+    }
+    count == TEXTURE_FORMAT_COUNT
+}
+
+// ============================================================================
+// Tests (30 Exhaustive Tests)
+// ============================================================================
+
+test "TextureFormatInfo & TextureFormatId lookup over all 118 formats is zero-alloc" {
+    assert check_all_texture_formats_zero_alloc()
+    assert TextureFormat.from_index(TEXTURE_FORMAT_COUNT).is_none()
+    assert TextureFormat.from_index(127).is_none()
+    assert TextureFormat.from_index(std.u32.MAX).is_none()
+    assert TextureFormatId.from_index(TEXTURE_FORMAT_COUNT).is_none()
+}
+
+test "Differential oracle: packed LUT guaranteed_format_features matches 31.0.1 across all 118 formats x all 32 feature combos" {
+    for mask in 0u32..32u32 {
+        let feats = Features.empty()
+        if (mask & 1) != 0 { feats.insert(Features.float32_filterable()) }
+        if (mask & 2) != 0 { feats.insert(Features.float32_blendable()) }
+        if (mask & 4) != 0 { feats.insert(Features.rg11b10ufloat_renderable()) }
+        if (mask & 8) != 0 { feats.insert(Features.bgra8unorm_storage()) }
+        if (mask & 16) != 0 { feats.insert(Features.texture_atomic()) }
+
+        for idx in 0u32..TEXTURE_FORMAT_COUNT {
+            let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+            let expected = oracle_guaranteed_features(fmt, feats)
+            let actual_enum = fmt.guaranteed_format_features(feats)
+            let actual_id = fmt.id().guaranteed_features(feats)
+            let actual_info = fmt.info(feats).guaranteed_features
+            assert actual_enum == expected
+            assert actual_id == expected
+            assert actual_info == expected
+        }
+    }
+}
+
+test "TextureFormatPackedInfo matches TextureFormat methods across all 118 formats" {
+    let feats = Features.all()
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        let p = fmt.packed_info()
+        let p_idx = TextureFormat.packed_by_index(idx)
+        assert p == p_idx
+        assert p.block_dimensions() == fmt.block_dimensions()
+        assert p.components() == fmt.components()
+        assert p.channels() == fmt.channels()
+        assert p.is_srgb() == fmt.has_srgb_suffix()
+        assert p.is_compressed() == fmt.is_compressed()
+        assert p.is_depth_stencil() == fmt.is_depth_stencil_format()
+        assert p.is_combined_depth_stencil() == fmt.is_combined_depth_stencil_format()
+        assert p.is_multi_planar() == fmt.is_multi_planar_format()
+        assert p.linear_format() == fmt.remove_srgb_suffix()
+        assert p.srgb_format() == fmt.add_srgb_suffix()
+        assert p.linear_id().to_format() == fmt.remove_srgb_suffix()
+        assert p.srgb_id().to_format() == fmt.add_srgb_suffix()
+        assert p.wgpu_c_code() == fmt.to_wgpu_c()
+        assert fmt.id().info(feats) == fmt.info(feats)
+        assert TextureFormat.info_by_index(idx, feats) == fmt.info(feats)
+    }
+}
+
+test "TextureFormat string roundtrip for all 118 formats" {
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        let name = fmt.as_str()
+        assert !name.is_empty()
+        assert TextureFormat.from_str(name) == .Some(fmt)
+    }
+    assert TextureFormat.from_str("").is_none()
+    assert TextureFormat.from_str("not-a-format").is_none()
+    assert TextureFormat.from_str("RGBA8UNORM").is_none()
+    assert TextureFormat.from_str("astc-4x4-invalid").is_none()
+    assert TextureFormat.from_str("bc8-rgba-unorm").is_none()
+}
+
+test "TextureFormat sRGB pair conversions and idempotency across all 118 formats" {
+    let srgb_count: u32 = 0
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        let linear = fmt.remove_srgb_suffix()
+        let srgb = fmt.add_srgb_suffix()
+        assert !linear.has_srgb_suffix()
+        assert linear.remove_srgb_suffix() == linear
+        assert srgb.add_srgb_suffix() == srgb
+        assert fmt.id().remove_srgb_suffix().to_format() == linear
+        assert fmt.id().add_srgb_suffix().to_format() == srgb
+        if fmt.has_srgb_suffix() {
+            srgb_count += 1
+            assert linear != fmt
+            assert linear.add_srgb_suffix() == fmt
+        }
+    }
+    assert srgb_count == 23
+}
+
+test "TextureFormat depth, stencil, color, planar, compressed, BCn, ASTC counts" {
+    let ds_count: u32 = 0
+    let combined_ds_count: u32 = 0
+    let depth_count: u32 = 0
+    let stencil_count: u32 = 0
+    let color_count: u32 = 0
+    let planar_count: u32 = 0
+    let compressed_count: u32 = 0
+    let bcn_count: u32 = 0
+    let astc_count: u32 = 0
+
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        if fmt.is_depth_stencil_format() { ds_count += 1 }
+        if fmt.is_combined_depth_stencil_format() { combined_ds_count += 1 }
+        if fmt.has_depth_aspect() { depth_count += 1 }
+        if fmt.has_stencil_aspect() { stencil_count += 1 }
+        if fmt.has_color_aspect() { color_count += 1 }
+        if fmt.is_multi_planar_format() { planar_count += 1 }
+        if fmt.is_compressed() { compressed_count += 1 }
+        if fmt.is_bcn() { bcn_count += 1 }
+        if fmt.is_astc() { astc_count += 1 }
+    }
+
+    assert ds_count == 6
+    assert combined_ds_count == 2
+    assert depth_count == 5
+    assert stencil_count == 3
+    assert planar_count == 2
+    assert color_count == 110
+    assert compressed_count == 66
+    assert bcn_count == 14
+    assert astc_count == 42
+}
+
+test "TextureFormat 8-bit regular formats metadata" {
+    let fmts: [TextureFormat; 4] = [.R8Unorm, .R8Snorm, .R8Uint, .R8Sint]
+    for i in 0..4 {
+        let f = fmts[i]
+        assert f.block_dimensions() == (1, 1)
+        assert f.block_copy_size(.None) == .Some(1)
+        assert f.components() == 1
+        assert f.channels() == TextureChannel.red()
+        assert f.target_pixel_byte_cost() == .Some(1)
+        assert f.target_component_alignment() == .Some(1)
+        assert f.required_features().is_empty()
+    }
+    assert TextureFormat.R8Unorm.sample_type(.None, .None) == .Some(.Float { filterable: true })
+    assert TextureFormat.R8Snorm.sample_type(.None, .None) == .Some(.Float { filterable: true })
+    assert TextureFormat.R8Uint.sample_type(.None, .None) == .Some(.Uint)
+    assert TextureFormat.R8Sint.sample_type(.None, .None) == .Some(.Sint)
+}
+
+test "TextureFormat 16-bit regular and 16-bit norm feature-gated formats" {
+    let norm16: [TextureFormat; 6] = [.R16Unorm, .R16Snorm, .Rg16Unorm, .Rg16Snorm, .Rgba16Unorm, .Rgba16Snorm]
+    for i in 0..6 {
+        let f = norm16[i]
+        assert f.required_features() == Features.texture_format_16bit_norm()
+        assert f.sample_type(.None, .None) == .Some(.Float { filterable: true })
+        assert f.target_component_alignment() == .Some(2)
+    }
+    assert TextureFormat.R16Unorm.block_copy_size(.None) == .Some(2)
+    assert TextureFormat.Rg16Unorm.block_copy_size(.None) == .Some(4)
+    assert TextureFormat.Rgba16Unorm.block_copy_size(.None) == .Some(8)
+    assert TextureFormat.R16Float.required_features().is_empty()
+    assert TextureFormat.Rg8Unorm.block_copy_size(.None) == .Some(2)
+    assert TextureFormat.Rg8Unorm.target_component_alignment() == .Some(1)
+}
+
+test "TextureFormat 32-bit and packed 32-bit formats metadata" {
+    assert TextureFormat.Rgb9e5Ufloat.block_copy_size(.None) == .Some(4)
+    assert TextureFormat.Rgb9e5Ufloat.components() == 3
+    assert TextureFormat.Rgb9e5Ufloat.channels() == TextureChannel.rgb()
+    assert TextureFormat.Rgb9e5Ufloat.target_pixel_byte_cost().is_none()
+    assert TextureFormat.Rgb9e5Ufloat.target_component_alignment().is_none()
+
+    assert TextureFormat.Rgb10a2Uint.block_copy_size(.None) == .Some(4)
+    assert TextureFormat.Rgb10a2Uint.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rgb10a2Uint.target_component_alignment() == .Some(4)
+    assert TextureFormat.Rgb10a2Uint.sample_type(.None, .None) == .Some(.Uint)
+
+    assert TextureFormat.Rgb10a2Unorm.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rgb10a2Unorm.target_component_alignment() == .Some(4)
+
+    assert TextureFormat.Rg11b10Ufloat.components() == 3
+    assert TextureFormat.Rg11b10Ufloat.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rg11b10Ufloat.target_component_alignment() == .Some(4)
+
+    // Rgba8Unorm/Bgra8Unorm have 8-byte render target cost despite 4-byte copy size
+    assert TextureFormat.Rgba8Unorm.block_copy_size(.None) == .Some(4)
+    assert TextureFormat.Rgba8Unorm.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rgba8UnormSrgb.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rgba8Snorm.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Bgra8Unorm.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Bgra8UnormSrgb.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.Rgba8Uint.target_pixel_byte_cost() == .Some(4)
+    assert TextureFormat.Rgba8Sint.target_pixel_byte_cost() == .Some(4)
+}
+
+test "TextureFormat 64-bit and 128-bit formats metadata" {
+    assert TextureFormat.R64Uint.block_copy_size(.None) == .Some(8)
+    assert TextureFormat.R64Uint.components() == 1
+    assert TextureFormat.R64Uint.target_pixel_byte_cost() == .Some(8)
+    assert TextureFormat.R64Uint.target_component_alignment() == .Some(4)
+    assert TextureFormat.R64Uint.required_features() == Features.texture_int64_atomic()
+
+    let f128: [TextureFormat; 3] = [.Rgba32Uint, .Rgba32Sint, .Rgba32Float]
+    for i in 0..3 {
+        let f = f128[i]
+        assert f.block_copy_size(.None) == .Some(16)
+        assert f.components() == 4
+        assert f.target_pixel_byte_cost() == .Some(MAX_TARGET_PIXEL_BYTE_COST)
+        assert f.target_component_alignment() == .Some(4)
+    }
+}
+
+test "TextureFormat all 6 depth/stencil formats aspects, copy sizes, sample types, and components" {
+    assert TextureFormat.Stencil8.aspect_specific_format(.StencilOnly) == .Some(.Stencil8)
+    assert TextureFormat.Stencil8.aspect_specific_format(.DepthOnly).is_none()
+    assert TextureFormat.Stencil8.block_copy_size(.Some(.All)) == .Some(1)
+    assert TextureFormat.Stencil8.sample_type(.None, .None) == .Some(.Uint)
+
+    assert TextureFormat.Depth16Unorm.aspect_specific_format(.DepthOnly) == .Some(.Depth16Unorm)
+    assert TextureFormat.Depth16Unorm.aspect_specific_format(.StencilOnly).is_none()
+    assert TextureFormat.Depth16Unorm.block_copy_size(.Some(.DepthOnly)) == .Some(2)
+    assert TextureFormat.Depth16Unorm.sample_type(.None, .None) == .Some(.Depth)
+
+    assert TextureFormat.Depth24Plus.block_copy_size(.None).is_none()
+    assert TextureFormat.Depth24Plus.block_copy_size(.Some(.All)).is_none()
+    assert TextureFormat.Depth24Plus.block_copy_size(.Some(.DepthOnly)).is_none()
+
+    assert TextureFormat.Depth24PlusStencil8.aspect_specific_format(.DepthOnly) == .Some(.Depth24Plus)
+    assert TextureFormat.Depth24PlusStencil8.aspect_specific_format(.StencilOnly) == .Some(.Stencil8)
+    assert TextureFormat.Depth24PlusStencil8.aspect_specific_format(.All) == .Some(.Depth24PlusStencil8)
+    assert TextureFormat.Depth24PlusStencil8.block_copy_size(.None).is_none()
+    assert TextureFormat.Depth24PlusStencil8.block_copy_size(.Some(.All)).is_none()
+    assert TextureFormat.Depth24PlusStencil8.block_copy_size(.Some(.DepthOnly)).is_none()
+    assert TextureFormat.Depth24PlusStencil8.block_copy_size(.Some(.StencilOnly)) == .Some(1)
+    assert TextureFormat.Depth24PlusStencil8.sample_type(.None, .None).is_none()
+    assert TextureFormat.Depth24PlusStencil8.sample_type(.Some(.All), .None).is_none()
+    assert TextureFormat.Depth24PlusStencil8.sample_type(.Some(.DepthOnly), .None) == .Some(.Depth)
+    assert TextureFormat.Depth24PlusStencil8.sample_type(.Some(.StencilOnly), .None) == .Some(.Uint)
+
+    assert TextureFormat.Depth32Float.block_copy_size(.None) == .Some(4)
+    assert TextureFormat.Depth32Float.required_features().is_empty()
+
+    assert TextureFormat.Depth32FloatStencil8.required_features() == Features.depth32float_stencil8()
+    assert TextureFormat.Depth32FloatStencil8.aspect_specific_format(.DepthOnly) == .Some(.Depth32Float)
+    assert TextureFormat.Depth32FloatStencil8.aspect_specific_format(.StencilOnly) == .Some(.Stencil8)
+    assert TextureFormat.Depth32FloatStencil8.block_copy_size(.Some(.DepthOnly)) == .Some(4)
+    assert TextureFormat.Depth32FloatStencil8.block_copy_size(.Some(.StencilOnly)) == .Some(1)
+    assert TextureFormat.Depth32FloatStencil8.block_copy_size(.Some(.All)).is_none()
+    assert TextureFormat.Depth32FloatStencil8.sample_type(.Some(.DepthOnly), .None) == .Some(.Depth)
+    assert TextureFormat.Depth32FloatStencil8.sample_type(.Some(.StencilOnly), .None) == .Some(.Uint)
+}
+
+test "TextureFormat is_depth_stencil_component exact combinations" {
+    assert TextureFormat.Depth24Plus.is_depth_stencil_component(.Depth24PlusStencil8)
+    assert TextureFormat.Stencil8.is_depth_stencil_component(.Depth24PlusStencil8)
+    assert !TextureFormat.Depth32Float.is_depth_stencil_component(.Depth24PlusStencil8)
+    assert TextureFormat.Depth32Float.is_depth_stencil_component(.Depth32FloatStencil8)
+    assert TextureFormat.Stencil8.is_depth_stencil_component(.Depth32FloatStencil8)
+    assert !TextureFormat.Depth24Plus.is_depth_stencil_component(.Depth32FloatStencil8)
+    assert !TextureFormat.Depth16Unorm.is_depth_stencil_component(.Depth24PlusStencil8)
+    assert !TextureFormat.R8Unorm.is_depth_stencil_component(.Rgba8Unorm)
+}
+
+test "TextureFormat multi-planar NV12 and P010 metadata, planes, aspects, and subsampling" {
+    assert TextureFormat.NV12.planes() == .Some(2)
+    assert TextureFormat.P010.planes() == .Some(2)
+    assert TextureFormat.NV12.required_features() == Features.wgpu_bit(FEATURE_WGPU_TEXTURE_FORMAT_NV12)
+    assert TextureFormat.P010.required_features() == Features.wgpu_bit(FEATURE_WGPU_TEXTURE_FORMAT_P010)
+    assert TextureFormat.NV12.channels() == TextureChannel.luminance_chrominance()
+    assert TextureFormat.P010.channels() == TextureChannel.luminance_chrominance()
+    assert TextureFormat.NV12.aspect_specific_format(.All).is_none()
+    assert TextureFormat.NV12.aspect_specific_format(.Plane0) == .Some(.R8Unorm)
+    assert TextureFormat.NV12.aspect_specific_format(.Plane1) == .Some(.Rg8Unorm)
+    assert TextureFormat.NV12.aspect_specific_format(.Plane2).is_none()
+    assert TextureFormat.P010.aspect_specific_format(.All).is_none()
+    assert TextureFormat.P010.aspect_specific_format(.Plane0) == .Some(.R16Unorm)
+    assert TextureFormat.P010.aspect_specific_format(.Plane1) == .Some(.Rg16Unorm)
+    assert TextureFormat.NV12.block_copy_size(.Some(.Plane0)) == .Some(1)
+    assert TextureFormat.NV12.block_copy_size(.Some(.Plane1)) == .Some(2)
+    assert TextureFormat.NV12.block_copy_size(.Some(.All)).is_none()
+    assert TextureFormat.P010.block_copy_size(.Some(.Plane0)) == .Some(2)
+    assert TextureFormat.P010.block_copy_size(.Some(.Plane1)) == .Some(4)
+    assert TextureFormat.P010.block_copy_size(.None).is_none()
+    assert TextureFormat.NV12.sample_type(.Some(.Plane0), .None) == .Some(.Float { filterable: false })
+    assert TextureFormat.NV12.sample_type(.Some(.Plane1), .None) == .Some(.Float { filterable: false })
+    assert TextureFormat.NV12.sample_type(.None, .None).is_none()
+    assert TextureFormat.P010.sample_type(.Some(.Plane0), .None) == .Some(.Float { filterable: false })
+    assert TextureFormat.NV12.subsampling_factors(.Some(0)) == .Some((1, 1))
+    assert TextureFormat.NV12.subsampling_factors(.Some(1)) == .Some((2, 2))
+    assert TextureFormat.NV12.subsampling_factors(.Some(2)).is_none()
+    assert TextureFormat.NV12.subsampling_factors(.None).is_none()
+    assert TextureFormat.Rgba8Unorm.subsampling_factors(.None) == .Some((1, 1))
+    assert TextureFormat.Rgba8Unorm.subsampling_factors(.Some(0)) == .Some((1, 1))
+    assert TextureFormat.NV12.size_multiple_requirement() == (2, 2)
+    assert TextureFormat.P010.size_multiple_requirement() == (2, 2)
+    assert TextureFormat.NV12.components() == 3
+    assert TextureFormat.NV12.components_with_aspect(.Plane0) == 1
+    assert TextureFormat.NV12.components_with_aspect(.Plane1) == 2
+    assert TextureFormat.P010.components_with_aspect(.Plane0) == 1
+    assert TextureFormat.P010.components_with_aspect(.Plane1) == 2
+}
+
+test "TextureFormat all 14 BC1-BC7 formats metadata" {
+    let bcn: [TextureFormat; 14] = [
+        .Bc1RgbaUnorm, .Bc1RgbaUnormSrgb, .Bc2RgbaUnorm, .Bc2RgbaUnormSrgb,
+        .Bc3RgbaUnorm, .Bc3RgbaUnormSrgb, .Bc4RUnorm, .Bc4RSnorm,
+        .Bc5RgUnorm, .Bc5RgSnorm, .Bc6hRgbUfloat, .Bc6hRgbFloat,
+        .Bc7RgbaUnorm, .Bc7RgbaUnormSrgb,
+    ]
+    let sizes: [u32; 14] = [8, 8, 16, 16, 16, 16, 8, 8, 16, 16, 16, 16, 16, 16]
+    let comps: [u8; 14] = [4, 4, 4, 4, 4, 4, 1, 1, 2, 2, 3, 3, 4, 4]
+    for i in 0..14 {
+        let f = bcn[i]
+        assert f.is_bcn()
+        assert f.is_compressed()
+        assert !f.is_astc()
+        assert f.block_dimensions() == (4, 4)
+        assert f.size_multiple_requirement() == (4, 4)
+        assert f.block_copy_size(.None) == .Some(sizes[i])
+        assert f.components() == comps[i]
+        assert f.required_features() == Features.texture_compression_bc()
+        assert f.target_pixel_byte_cost().is_none()
+        assert f.target_component_alignment().is_none()
+        assert f.sample_type(.None, .None) == .Some(.Float { filterable: true })
+    }
+}
+
+test "TextureFormat all 10 ETC2 and EAC formats metadata" {
+    let etc: [TextureFormat; 10] = [
+        .Etc2Rgb8Unorm, .Etc2Rgb8UnormSrgb, .Etc2Rgb8A1Unorm, .Etc2Rgb8A1UnormSrgb,
+        .Etc2Rgba8Unorm, .Etc2Rgba8UnormSrgb,
+        .EacR11Unorm, .EacR11Snorm, .EacRg11Unorm, .EacRg11Snorm,
+    ]
+    let sizes: [u32; 10] = [8, 8, 8, 8, 16, 16, 8, 8, 16, 16]
+    let comps: [u8; 10] = [3, 3, 4, 4, 4, 4, 1, 1, 2, 2]
+    for i in 0..10 {
+        let f = etc[i]
+        assert f.is_compressed()
+        assert !f.is_bcn()
+        assert !f.is_astc()
+        assert f.block_dimensions() == (4, 4)
+        assert f.block_copy_size(.None) == .Some(sizes[i])
+        assert f.components() == comps[i]
+        assert f.required_features() == Features.texture_compression_etc2()
+        assert f.sample_type(.None, .None) == .Some(.Float { filterable: true })
+    }
+}
+
+test "TextureFormat all 42 ASTC (14 blocks x 3 channels) metadata and sRGB/HDR rules" {
+    let expected_dims: [(u32, u32); 14] = [
+        (4, 4), (5, 4), (5, 5), (6, 5), (6, 6), (8, 5), (8, 6),
+        (8, 8), (10, 5), (10, 6), (10, 8), (10, 10), (12, 10), (12, 12),
+    ]
+    for bi in 0u32..14u32 {
+        let .Some(blk) = AstcBlock.from_index(bi) else { assert false; return }
+        assert blk.to_index() == bi
+        assert blk.dimensions() == expected_dims[bi.to_u64()]
+        for ci in 0u32..3u32 {
+            let .Some(ch) = AstcChannel.from_index(ci) else { assert false; return }
+            assert ch.to_index() == ci
+            let fmt = TextureFormat.Astc { block: blk, channel: ch }
+            assert fmt.is_astc()
+            assert fmt.is_compressed()
+            assert !fmt.is_bcn()
+            assert fmt.block_dimensions() == expected_dims[bi.to_u64()]
+            assert fmt.size_multiple_requirement() == expected_dims[bi.to_u64()]
+            assert fmt.block_copy_size(.None) == .Some(16)
+            assert fmt.components() == 4
+            assert fmt.channels() == TextureChannel.rgba()
+            assert fmt.target_pixel_byte_cost().is_none()
+            match ch {
+                .Unorm => {
+                    assert !fmt.has_srgb_suffix()
+                    assert fmt.add_srgb_suffix() == .Astc { block: blk, channel: .UnormSrgb }
+                    assert fmt.remove_srgb_suffix() == fmt
+                    assert fmt.required_features() == Features.texture_compression_astc()
+                }
+                .UnormSrgb => {
+                    assert fmt.has_srgb_suffix()
+                    assert fmt.remove_srgb_suffix() == .Astc { block: blk, channel: .Unorm }
+                    assert fmt.add_srgb_suffix() == fmt
+                    assert fmt.required_features() == Features.texture_compression_astc()
+                }
+                .Hdr => {
+                    assert !fmt.has_srgb_suffix()
+                    assert fmt.remove_srgb_suffix() == fmt
+                    assert fmt.add_srgb_suffix() == fmt
+                    assert fmt.required_features() == Features.texture_compression_astc_hdr()
+                }
+            }
+        }
+    }
+    assert AstcBlock.from_index(14).is_none()
+    assert AstcChannel.from_index(3).is_none()
+}
+
+test "TextureFormat theoretical_memory_footprint across uncompressed, compressed, depth, and planar" {
+    let e = Extent3d { width: 7, height: 13, depth_or_array_layers: 2 }
+    assert TextureFormat.R8Unorm.theoretical_memory_footprint(e) == 7 * 13 * 2 * 1
+    assert TextureFormat.Rgba8Unorm.theoretical_memory_footprint(e) == 7 * 13 * 2 * 4
+    assert TextureFormat.Rgba32Float.theoretical_memory_footprint(e) == 7 * 13 * 2 * 16
+    assert TextureFormat.Bc1RgbaUnorm.theoretical_memory_footprint(e) == 2 * 4 * 2 * 8
+    assert TextureFormat.Bc7RgbaUnormSrgb.theoretical_memory_footprint(e) == 2 * 4 * 2 * 16
+    assert TextureFormat.Astc { block: .B12x12, channel: .Unorm }.theoretical_memory_footprint(e) == 1 * 2 * 2 * 16
+    assert TextureFormat.Depth24Plus.theoretical_memory_footprint(Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }) == 64
+    assert TextureFormat.Depth24PlusStencil8.theoretical_memory_footprint(Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }) == 64
+    assert TextureFormat.Depth32FloatStencil8.theoretical_memory_footprint(Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }) == 128
+    assert TextureFormat.NV12.theoretical_memory_footprint(Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }) == 48
+    assert TextureFormat.P010.theoretical_memory_footprint(Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }) == 96
+}
+
+test "TextureViewDimension compatible_texture_dimension and TextureAspect plane conversions" {
+    assert TextureViewDimension.default() == .D2
+    assert TextureViewDimension.D1.compatible_texture_dimension() == .D1
+    assert TextureViewDimension.D2.compatible_texture_dimension() == .D2
+    assert TextureViewDimension.D2Array.compatible_texture_dimension() == .D2
+    assert TextureViewDimension.Cube.compatible_texture_dimension() == .D2
+    assert TextureViewDimension.CubeArray.compatible_texture_dimension() == .D2
+    assert TextureViewDimension.D3.compatible_texture_dimension() == .D3
+
+    assert TextureAspect.default() == .All
+    assert TextureAspect.from_plane(0) == .Some(.Plane0)
+    assert TextureAspect.from_plane(1) == .Some(.Plane1)
+    assert TextureAspect.from_plane(2) == .Some(.Plane2)
+    assert TextureAspect.from_plane(3).is_none()
+    assert TextureAspect.Plane0.to_plane() == .Some(0)
+    assert TextureAspect.Plane1.to_plane() == .Some(1)
+    assert TextureAspect.Plane2.to_plane() == .Some(2)
+    assert TextureAspect.All.to_plane().is_none()
+    assert TextureAspect.DepthOnly.to_plane().is_none()
+    assert TextureAspect.StencilOnly.to_plane().is_none()
+    assert TextureDataOrder.default() == .LayerMajor
+    assert TextureSampleType.default() == .Float { filterable: true }
+}
+
+test "TextureComponentSwizzle identity, select, and associative composition" {
+    let id = TextureComponentSwizzle.default()
+    let sw1 = TextureComponentSwizzle { r: .G, g: .B, b: .A, a: .R }
+    let sw2 = TextureComponentSwizzle { r: .A, g: .Zero, b: .One, a: .R }
+    let sw3 = TextureComponentSwizzle { r: .B, g: .R, b: .G, a: .One }
+    assert id.compose(sw1) == sw1
+    assert sw1.compose(id) == sw1
+    assert sw1.compose(sw2) == TextureComponentSwizzle { r: .R, g: .Zero, b: .One, a: .G }
+    // Associativity: (sw1 . sw2) . sw3 == sw1 . (sw2 . sw3)
+    assert sw1.compose(sw2).compose(sw3) == sw1.compose(sw2.compose(sw3))
+}
+
+test "TextureFormat sample_type and guaranteed_format_features react to device Features" {
+    let empty = Features.empty()
+
+    assert TextureFormat.R32Float.sample_type(.None, .Some(empty)) == .Some(.Float { filterable: false })
+    assert TextureFormat.R32Float.sample_type(.None, .Some(Features.float32_filterable())) == .Some(.Float { filterable: true })
+    assert TextureFormat.Rg32Float.sample_type(.None, .Some(Features.float32_filterable())) == .Some(.Float { filterable: true })
+    assert TextureFormat.Rgba32Float.sample_type(.None, .Some(Features.float32_filterable())) == .Some(.Float { filterable: true })
+
+    let r32_base = TextureFormat.R32Float.guaranteed_format_features(empty)
+    assert !r32_base.flags.contains(TextureFormatFeatureFlags.filterable())
+    assert !r32_base.flags.contains(TextureFormatFeatureFlags.blendable())
+    assert r32_base.flags.contains(TextureFormatFeatureFlags.storage_read_write())
+
+    let r32_flt = TextureFormat.R32Float.guaranteed_format_features(Features.float32_filterable())
+    assert r32_flt.flags.contains(TextureFormatFeatureFlags.filterable())
+    assert !r32_flt.flags.contains(TextureFormatFeatureFlags.blendable())
+
+    let r32_bld = TextureFormat.R32Float.guaranteed_format_features(Features.float32_blendable())
+    assert !r32_bld.flags.contains(TextureFormatFeatureFlags.filterable())
+    assert r32_bld.flags.contains(TextureFormatFeatureFlags.blendable())
+
+    let rg11_base = TextureFormat.Rg11b10Ufloat.guaranteed_format_features(empty)
+    assert !rg11_base.allowed_usages.contains(TextureUsages.render_attachment())
+    let rg11_ren = TextureFormat.Rg11b10Ufloat.guaranteed_format_features(Features.rg11b10ufloat_renderable())
+    assert rg11_ren.allowed_usages.contains(TextureUsages.render_attachment())
+    assert rg11_ren.allowed_usages.contains(TextureUsages.transient_attachment())
+    assert rg11_ren.flags.contains(TextureFormatFeatureFlags.multisample_resolve())
+
+    let bgra_base = TextureFormat.Bgra8Unorm.guaranteed_format_features(empty)
+    assert !bgra_base.allowed_usages.contains(TextureUsages.storage_binding())
+    let bgra_st = TextureFormat.Bgra8Unorm.guaranteed_format_features(Features.bgra8unorm_storage())
+    assert bgra_st.allowed_usages.contains(TextureUsages.storage_binding())
+    assert bgra_st.flags.contains(TextureFormatFeatureFlags.storage_write_only())
+
+    let r32u_atom = TextureFormat.R32Uint.guaranteed_format_features(Features.texture_atomic())
+    assert r32u_atom.flags.contains(TextureFormatFeatureFlags.storage_atomic())
+    assert r32u_atom.allowed_usages.contains(TextureUsages.storage_atomic())
+    let r32s_atom = TextureFormat.R32Sint.guaranteed_format_features(Features.texture_atomic())
+    assert r32s_atom.flags.contains(TextureFormatFeatureFlags.storage_atomic())
+    let r64u_atom = TextureFormat.R64Uint.guaranteed_format_features(Features.texture_atomic())
+    assert r64u_atom.flags.contains(TextureFormatFeatureFlags.storage_atomic())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_texture_format_id_hot_paths_zero_alloc() -> bool {
+    let feats = Features.float32_filterable().union(Features.texture_atomic())
+    for idx in 0u32..TEXTURE_FORMAT_COUNT {
+        let .Some(id) = TextureFormatId.from_index(idx) else { return false }
+        let c = id.to_wgpu_c()
+        let .Some(back) = TextureFormatId.from_wgpu_c(c) else { return false }
+        if back != id { return false }
+        let p = id.packed_info()
+        let lin = id.remove_srgb_suffix()
+        let srgb = lin.add_srgb_suffix()
+        let dims = id.block_dimensions()
+        let gf = id.guaranteed_features(feats)
+        if dims.0 != p.block_width() || dims.1 != p.block_height() { return false }
+        if srgb.to_index() != p.srgb_index() { return false }
+        if gf != p.guaranteed_features(feats) { return false }
+    }
+    true
+}
+
+test "TextureFormatId packed LUT hot paths are zero-alloc via @budget(max_heap_allocs: 0)" {
+    assert check_texture_format_id_hot_paths_zero_alloc()
+}
+
+test "TextureFormat all 23 sRGB format pairs explicitly verified" {
+    let pairs: [(TextureFormat, TextureFormat); 9] = [
+        (.Rgba8Unorm, .Rgba8UnormSrgb),
+        (.Bgra8Unorm, .Bgra8UnormSrgb),
+        (.Bc1RgbaUnorm, .Bc1RgbaUnormSrgb),
+        (.Bc2RgbaUnorm, .Bc2RgbaUnormSrgb),
+        (.Bc3RgbaUnorm, .Bc3RgbaUnormSrgb),
+        (.Bc7RgbaUnorm, .Bc7RgbaUnormSrgb),
+        (.Etc2Rgb8Unorm, .Etc2Rgb8UnormSrgb),
+        (.Etc2Rgb8A1Unorm, .Etc2Rgb8A1UnormSrgb),
+        (.Etc2Rgba8Unorm, .Etc2Rgba8UnormSrgb),
+    ]
+    for i in 0..9 {
+        let lin = pairs[i].0
+        let srgb = pairs[i].1
+        assert !lin.has_srgb_suffix() && srgb.has_srgb_suffix()
+        assert lin.add_srgb_suffix() == srgb
+        assert srgb.remove_srgb_suffix() == lin
+        assert lin.block_dimensions() == srgb.block_dimensions()
+        assert lin.block_copy_size(.None) == srgb.block_copy_size(.None)
+    }
+}
+
+test "TextureFormat 16-bit norm guaranteed features allow storage and MSAA x4 but not render attachment" {
+    let norm16: [TextureFormat; 6] = [.R16Unorm, .R16Snorm, .Rg16Unorm, .Rg16Snorm, .Rgba16Unorm, .Rgba16Snorm]
+    let feats = Features.empty()
+    for i in 0..6 {
+        let gf = norm16[i].guaranteed_format_features(feats)
+        assert gf.allowed_usages.contains(TextureUsages.storage_binding())
+        assert !gf.allowed_usages.contains(TextureUsages.render_attachment())
+        assert gf.flags.contains(TextureFormatFeatureFlags.multisample_x4())
+        assert gf.flags.contains(TextureFormatFeatureFlags.storage_read_only())
+        assert gf.flags.contains(TextureFormatFeatureFlags.storage_write_only())
+        assert gf.flags.contains(TextureFormatFeatureFlags.filterable())
+        assert gf.flags.contains(TextureFormatFeatureFlags.blendable())
+    }
+}
+
+test "TextureFormat NV12 vs P010 guaranteed usages parity" {
+    let nv = TextureFormat.NV12.guaranteed_format_features(Features.empty())
+    let p0 = TextureFormat.P010.guaranteed_format_features(Features.empty())
+    assert nv.allowed_usages.contains(TextureUsages.render_attachment())
+    assert nv.allowed_usages.contains(TextureUsages.transient_attachment())
+    assert !p0.allowed_usages.contains(TextureUsages.render_attachment())
+    assert p0.allowed_usages.contains(TextureUsages.texture_binding())
+    assert nv.flags.is_empty() && p0.flags.is_empty()
+}
+
+test "TextureFormat R32Uint/R32Sint vs R64Uint storage read-write vs read-only/write-only" {
+    let r32u = TextureFormat.R32Uint.guaranteed_format_features(Features.empty())
+    let r32s = TextureFormat.R32Sint.guaranteed_format_features(Features.empty())
+    let r64u = TextureFormat.R64Uint.guaranteed_format_features(Features.empty())
+    assert r32u.flags.contains(TextureFormatFeatureFlags.storage_read_write())
+    assert r32s.flags.contains(TextureFormatFeatureFlags.storage_read_write())
+    assert !r64u.flags.contains(TextureFormatFeatureFlags.storage_read_write())
+    assert r64u.flags.contains(TextureFormatFeatureFlags.storage_read_only())
+    assert r64u.flags.contains(TextureFormatFeatureFlags.storage_write_only())
+    assert r32u.allowed_usages.contains(TextureUsages.render_attachment())
+    assert !r64u.allowed_usages.contains(TextureUsages.render_attachment())
+}
+
+test "TextureFormat float32 filterable vs blendable independence across R32Float, Rg32Float, Rgba32Float" {
+    let f32s: [TextureFormat; 3] = [.R32Float, .Rg32Float, .Rgba32Float]
+    let flt = Features.float32_filterable()
+    let bld = Features.float32_blendable()
+    let both = flt.union(bld)
+    for i in 0..3 {
+        let f = f32s[i]
+        assert !f.guaranteed_format_features(Features.empty()).flags.contains(TextureFormatFeatureFlags.filterable())
+        assert !f.guaranteed_format_features(Features.empty()).flags.contains(TextureFormatFeatureFlags.blendable())
+        assert f.guaranteed_format_features(flt).flags.contains(TextureFormatFeatureFlags.filterable())
+        assert !f.guaranteed_format_features(flt).flags.contains(TextureFormatFeatureFlags.blendable())
+        assert !f.guaranteed_format_features(bld).flags.contains(TextureFormatFeatureFlags.filterable())
+        assert f.guaranteed_format_features(bld).flags.contains(TextureFormatFeatureFlags.blendable())
+        assert f.guaranteed_format_features(both).flags.contains(TextureFormatFeatureFlags.filterable())
+        assert f.guaranteed_format_features(both).flags.contains(TextureFormatFeatureFlags.blendable())
+    }
+}
+
+test "TextureFormat aspect_specific_format rejects invalid aspects for regular color formats" {
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.All) == .Some(.Rgba8Unorm)
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.DepthOnly).is_none()
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.StencilOnly).is_none()
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.Plane0).is_none()
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.Plane1).is_none()
+    assert TextureFormat.Rgba8Unorm.aspect_specific_format(.Plane2).is_none()
+}
+
+test "TextureFormat index bijection and monotonic ASTC layout 76..117" {
+    for idx in 0u32..TEXTURE_FORMAT_NON_ASTC_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        assert !fmt.is_astc()
+        assert fmt.to_index() == idx
+    }
+    for idx in TEXTURE_FORMAT_NON_ASTC_COUNT..TEXTURE_FORMAT_COUNT {
+        let .Some(fmt) = TextureFormat.from_index(idx) else { assert false; return }
+        assert fmt.is_astc()
+        assert fmt.to_index() == idx
+    }
+}

@@ -1,0 +1,168 @@
+/// Unit tests and seeded state-machine fuzz tests for `id.blood` and `hub.blood`.
+namespace wgpu_core
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "id_all_14_types_roundtrip_and_invalid" {
+    let b = BufferId.new(7u32, 3u32)
+    assert b.is_valid() && BufferId.from_raw(b.raw()) == b && !BufferId.invalid().is_valid()
+    let t = TextureId.new(11u32, 5u32)
+    assert t.is_valid() && TextureId.from_raw(t.raw()) == t && !TextureId.invalid().is_valid()
+    let tv = TextureViewId.new(13u32, 2u32)
+    assert tv.is_valid() && TextureViewId.from_raw(tv.raw()) == tv && !TextureViewId.invalid().is_valid()
+    let s = SamplerId.new(17u32, 9u32)
+    assert s.is_valid() && SamplerId.from_raw(s.raw()) == s && !SamplerId.invalid().is_valid()
+    let bgl = BindGroupLayoutId.new(19u32, 4u32)
+    assert bgl.is_valid() && BindGroupLayoutId.from_raw(bgl.raw()) == bgl && !BindGroupLayoutId.invalid().is_valid()
+    let pl = PipelineLayoutId.new(23u32, 6u32)
+    assert pl.is_valid() && PipelineLayoutId.from_raw(pl.raw()) == pl && !PipelineLayoutId.invalid().is_valid()
+    let bg = BindGroupId.new(29u32, 8u32)
+    assert bg.is_valid() && BindGroupId.from_raw(bg.raw()) == bg && !BindGroupId.invalid().is_valid()
+    let sm = ShaderModuleId.new(31u32, 10u32)
+    assert sm.is_valid() && ShaderModuleId.from_raw(sm.raw()) == sm && !ShaderModuleId.invalid().is_valid()
+    let rp = RenderPipelineId.new(37u32, 12u32)
+    assert rp.is_valid() && RenderPipelineId.from_raw(rp.raw()) == rp && !RenderPipelineId.invalid().is_valid()
+    let cp = ComputePipelineId.new(41u32, 14u32)
+    assert cp.is_valid() && ComputePipelineId.from_raw(cp.raw()) == cp && !ComputePipelineId.invalid().is_valid()
+    let ce = CommandEncoderId.new(43u32, 16u32)
+    assert ce.is_valid() && CommandEncoderId.from_raw(ce.raw()) == ce && !CommandEncoderId.invalid().is_valid()
+    let cb = CommandBufferId.new(47u32, 18u32)
+    assert cb.is_valid() && CommandBufferId.from_raw(cb.raw()) == cb && !CommandBufferId.invalid().is_valid()
+    let rb = RenderBundleId.new(53u32, 20u32)
+    assert rb.is_valid() && RenderBundleId.from_raw(rb.raw()) == rb && !RenderBundleId.invalid().is_valid()
+    let qs = QuerySetId.new(59u32, 22u32)
+    assert qs.is_valid() && QuerySetId.from_raw(qs.raw()) == qs && !QuerySetId.invalid().is_valid()
+}
+
+test "id_next_epoch_wrap_skips_zero" {
+    assert next_epoch(0u32) == 1u32
+    assert next_epoch(1u32) == 2u32
+    assert next_epoch(0xFFFF_FFFEu32) == 0xFFFF_FFFFu32
+    assert next_epoch(0xFFFF_FFFFu32) == 1u32
+}
+
+test "hub_aba_protection_and_slot_recycling" {
+    let st = HubStorage.new<u64>()
+    let id1 = st.insert(100u64)
+    let id2 = st.insert(200u64)
+    assert id1.index == 0u32 && id1.epoch == 1u32
+    assert id2.index == 1u32 && id2.epoch == 1u32
+    assert st.live_count() == 2u32
+
+    let removed = st.remove(id1)?
+    assert removed == 100u64
+    assert st.live_count() == 1u32
+    assert !st.is_valid(id1)
+
+    let id3 = st.insert(300u64)
+    assert id3.index == 0u32 && id3.epoch == 2u32
+    assert st.is_valid(id3)
+    assert !st.is_valid(id1)
+
+    let stale_res = try st.validate_id(id1)
+    assert stale_res is .Err(.StaleEpoch { index: 0u32, expected: 2u32, actual: 1u32 })
+
+    let zero_res = try st.validate_id(RawId.invalid())
+    assert zero_res is .Err(.InvalidId { .. })
+
+    let oob_res = try st.validate_id(RawId.new(99u32, 1u32))
+    assert oob_res is .Err(.InvalidId { .. })
+}
+
+test "hub_refcount_and_deferred_destruction" {
+    let st = HubStorage.new<u64>()
+    let id = st.insert(42u64)
+    assert st.ref_count(id)? == 1u32
+
+    let rc2 = st.add_ref(id)?
+    assert rc2 == 2u32
+    st.mark_destroyed(id)?
+    assert st.is_valid(id)
+    assert !st.is_alive(id)
+    assert st.is_destroyed(id)
+
+    let alive_res = try st.validate_alive(id)
+    assert alive_res is .Err(.ResourceDestroyed { .. })
+
+    let r1 = st.release_ref(id)?
+    assert r1 == 1u32 && st.pending_free_count() == 0u64
+    assert st.flush_deferred() == 0u32
+
+    let r0 = st.release_ref(id)?
+    assert r0 == 0u32 && st.pending_free_count() == 1u64
+    assert st.live_count() == 1u32
+
+    let freed = st.flush_deferred()
+    assert freed == 1u32 && st.live_count() == 0u32 && st.pending_free_count() == 0u64
+    assert !st.is_valid(id)
+
+    let id_next = st.insert(99u64)
+    assert id_next.index == 0u32 && id_next.epoch == 2u32
+}
+
+test "hub_fuzz_state_machine" (seed: u64) {
+    let st = HubStorage.new<u64>()
+    let rng: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let live_ids: Vec<RawId> = []
+    let dead_ids: Vec<RawId> = []
+    let expected_live: u32 = 0u32
+
+    let step: u64 = 0u64
+    while step < 250u64 {
+        rng = lcg_next(rng)
+        let op = (rng >> 32u64) % 6u64
+        if op == 0u64 || op == 1u64 || live_ids.is_empty() {
+            let id = st.insert(step)
+            assert st.is_alive(id)
+            live_ids.push(id)
+            expected_live += 1u32
+        } else if op == 2u64 {
+            let pick = (rng >> 16u64) % live_ids.len()
+            let id = live_ids[pick]
+            let rc_before = st.ref_count(id)?
+            let rc_after = st.add_ref(id)?
+            assert rc_after == rc_before + 1u32
+        } else if op == 3u64 {
+            let pick = (rng >> 16u64) % live_ids.len()
+            let id = live_ids[pick]
+            let rc = st.ref_count(id)?
+            if rc > 0u32 {
+                let _ = st.release_ref(id)?
+            }
+        } else if op == 4u64 {
+            let pick = (rng >> 16u64) % live_ids.len()
+            let id = live_ids[pick]
+            let _ = st.remove(id)?
+            dead_ids.push(id)
+            let last = live_ids.len() - 1u64
+            live_ids[pick] = live_ids[last]
+            let _ = live_ids.pop()?
+            expected_live -= 1u32
+        } else {
+            let freed = st.flush_deferred()
+            expected_live -= freed
+            let k: u64 = 0u64
+            while k < live_ids.len() {
+                if !st.is_valid(live_ids[k]) {
+                    dead_ids.push(live_ids[k])
+                    let last = live_ids.len() - 1u64
+                    live_ids[k] = live_ids[last]
+                    let _ = live_ids.pop()?
+                } else {
+                    k += 1u64
+                }
+            }
+        }
+
+        assert st.live_count() == expected_live
+        let d: u64 = 0u64
+        while d < dead_ids.len() {
+            assert !st.is_valid(dead_ids[d])
+            d += 1u64
+        }
+        step += 1u64
+    }
+}

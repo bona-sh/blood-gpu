@@ -1,0 +1,852 @@
+/// Deep Naga 31.0.1 behavioral parity tests:
+/// - All 41 StorageFormats, all 16 Pack/Unpack builtins, Dot4I8/U8Packed
+/// - ExtractBits/InsertBits edge cases, Matrix 2x2/3x3/4x4 Inverse & Determinant, Outer
+/// - Hyperbolic inverses, Reflect/Refract/FaceForward/SmoothStep/Ldexp, domain errors
+/// - I16/U16/I64/U64/F16/F64/Abstract arithmetic & concretize_literal lossy checks
+/// - Compactor multi-hop call graphs, Task/Mesh/RayQuery/HitObject/Cooperative, >64-item arenas
+/// - Zero-allocation invariants on hot paths via `std.perf.heap_allocs()`
+namespace naga_ir
+
+priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+// ---------------------------------------------------------------------------
+// 1. StorageFormat complete 41-variant roundtrip & scalar parity
+// ---------------------------------------------------------------------------
+
+test "parity_all_41_storage_formats_code_and_scalar" {
+    for code in 0u32..41 {
+        let fmt = StorageFormat.from_code(code)
+        assert fmt.to_code() == code
+        let sc = fmt.scalar()
+        if fmt == .R64Uint {
+            assert sc == SCALAR_U64
+        } else {
+            assert sc.width == 4
+            assert sc.kind == .Float || sc.kind == .Sint || sc.kind == .Uint
+        }
+    }
+    assert StorageFormat.R8Uint.scalar() == SCALAR_U32
+    assert StorageFormat.R8Sint.scalar() == SCALAR_I32
+    assert StorageFormat.R8Unorm.scalar() == SCALAR_F32
+    assert StorageFormat.Rgba16Snorm.scalar() == SCALAR_F32
+    assert StorageFormat.Rgba32Sint.scalar() == SCALAR_I32
+    assert StorageFormat.Rgba32Uint.scalar() == SCALAR_U32
+    assert StorageFormat.Rgba32Float.scalar() == SCALAR_F32
+    assert StorageFormat.R64Uint.scalar() == SCALAR_U64
+}
+
+// ---------------------------------------------------------------------------
+// 2. All 16 Pack/Unpack builtins + Dot4I8Packed / Dot4U8Packed
+// ---------------------------------------------------------------------------
+
+test "parity_pack_unpack_4x8_snorm_and_unorm" {
+    let m = Module.new()
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let fm1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(-1.0) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let fm2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(-2.0) }, SPAN_UNDEFINED)?
+
+    // pack4x8unorm clamps to [0, 1] -> [0, 255, 0, 255] = 0xFF00FF00
+    let v_unorm = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [fm1, f1, f0, f2] }, SPAN_UNDEFINED)?
+    let p_unorm = const_eval_and_append(mut m, .Math { fun: .Pack4x8unorm, arg: v_unorm }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, p_unorm)? == 0xFF00_FF00
+
+    let up_unorm = const_eval_and_append(mut m, .Math { fun: .Unpack4x8unorm, arg: p_unorm }, SPAN_UNDEFINED)?
+    let u0 = const_eval_and_append(mut m, .AccessIndex { base: up_unorm, index: 0 }, SPAN_UNDEFINED)?
+    let u1 = const_eval_and_append(mut m, .AccessIndex { base: up_unorm, index: 1 }, SPAN_UNDEFINED)?
+    let u3 = const_eval_and_append(mut m, .AccessIndex { base: up_unorm, index: 3 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, u0)? == 0.0
+    assert eval_global_to_f32(m, u1)? == 1.0
+    assert eval_global_to_f32(m, u3)? == 1.0
+
+    // pack4x8snorm clamps to [-1, 1] -> [-127, 127, 0, -127] = [0x81, 0x7F, 0x00, 0x81]
+    let v_snorm = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [fm2, f1, f0, fm1] }, SPAN_UNDEFINED)?
+    let p_snorm = const_eval_and_append(mut m, .Math { fun: .Pack4x8snorm, arg: v_snorm }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, p_snorm)? == 0x8100_7F81
+
+    let up_snorm = const_eval_and_append(mut m, .Math { fun: .Unpack4x8snorm, arg: p_snorm }, SPAN_UNDEFINED)?
+    let s0 = const_eval_and_append(mut m, .AccessIndex { base: up_snorm, index: 0 }, SPAN_UNDEFINED)?
+    let s1 = const_eval_and_append(mut m, .AccessIndex { base: up_snorm, index: 1 }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, s0)?, -1.0, 1e-6)
+    assert approx_eq_f32(eval_global_to_f32(m, s1)?, 1.0, 1e-6)
+}
+
+test "parity_pack_unpack_2x16_and_i8_u8_and_dot4_packed" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4i = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_I32 } }, SPAN_UNDEFINED)
+    let t_v4u = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+
+    // pack2x16float / unpack2x16float
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.5) }, SPAN_UNDEFINED)?
+    let fm2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(-2.25) }, SPAN_UNDEFINED)?
+    let v2 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, fm2] }, SPAN_UNDEFINED)?
+    let p16f = const_eval_and_append(mut m, .Math { fun: .Pack2x16float, arg: v2 }, SPAN_UNDEFINED)?
+    let u16f = const_eval_and_append(mut m, .Math { fun: .Unpack2x16float, arg: p16f }, SPAN_UNDEFINED)?
+    let r0 = const_eval_and_append(mut m, .AccessIndex { base: u16f, index: 0 }, SPAN_UNDEFINED)?
+    let r1 = const_eval_and_append(mut m, .AccessIndex { base: u16f, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, r0)? == 1.5 && eval_global_to_f32(m, r1)? == -2.25
+
+    // pack2x16unorm & pack2x16snorm
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let fone = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let fmone = const_eval_and_append(mut m, .Literal { value: Literal.f32(-1.0) }, SPAN_UNDEFINED)?
+    let v2u = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f0, fone] }, SPAN_UNDEFINED)?
+    let p16u = const_eval_and_append(mut m, .Math { fun: .Pack2x16unorm, arg: v2u }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, p16u)? == 0xFFFF_0000
+    let u16u = const_eval_and_append(mut m, .Math { fun: .Unpack2x16unorm, arg: p16u }, SPAN_UNDEFINED)?
+    let uu1 = const_eval_and_append(mut m, .AccessIndex { base: u16u, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, uu1)? == 1.0
+
+    let v2s = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [fmone, fone] }, SPAN_UNDEFINED)?
+    let p16s = const_eval_and_append(mut m, .Math { fun: .Pack2x16snorm, arg: v2s }, SPAN_UNDEFINED)?
+    let u16s = const_eval_and_append(mut m, .Math { fun: .Unpack2x16snorm, arg: p16s }, SPAN_UNDEFINED)?
+    let us0 = const_eval_and_append(mut m, .AccessIndex { base: u16s, index: 0 }, SPAN_UNDEFINED)?
+    let us1 = const_eval_and_append(mut m, .AccessIndex { base: u16s, index: 1 }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, us0)?, -1.0, 1e-5)
+    assert approx_eq_f32(eval_global_to_f32(m, us1)?, 1.0, 1e-5)
+
+    // pack4xI8Clamp & unpack4xI8 & dot4I8Packed
+    let im200 = const_eval_and_append(mut m, .Literal { value: .I32 { v: -200 } }, SPAN_UNDEFINED)?
+    let i200 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 200 } }, SPAN_UNDEFINED)?
+    let i3 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 3 } }, SPAN_UNDEFINED)?
+    let im4 = const_eval_and_append(mut m, .Literal { value: .I32 { v: -4 } }, SPAN_UNDEFINED)?
+    let vi4 = const_eval_and_append(mut m, .Compose { ty: t_v4i, components: [im200, i200, i3, im4] }, SPAN_UNDEFINED)?
+    let pi_clamp = const_eval_and_append(mut m, .Math { fun: .Pack4xI8Clamp, arg: vi4 }, SPAN_UNDEFINED)?
+    let ui_back = const_eval_and_append(mut m, .Math { fun: .Unpack4xI8, arg: pi_clamp }, SPAN_UNDEFINED)?
+    let b0 = const_eval_and_append(mut m, .AccessIndex { base: ui_back, index: 0 }, SPAN_UNDEFINED)?
+    let b1 = const_eval_and_append(mut m, .AccessIndex { base: ui_back, index: 1 }, SPAN_UNDEFINED)?
+    let b2 = const_eval_and_append(mut m, .AccessIndex { base: ui_back, index: 2 }, SPAN_UNDEFINED)?
+    let b3 = const_eval_and_append(mut m, .AccessIndex { base: ui_back, index: 3 }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, b0)? == -128
+    assert eval_global_to_i32(m, b1)? == 127
+    assert eval_global_to_i32(m, b2)? == 3
+    assert eval_global_to_i32(m, b3)? == -4
+
+    // dot4I8Packed([-128, 127, 3, -4], [-128, 127, 3, -4]) = 16384 + 16129 + 9 + 16 = 32538
+    let di = const_eval_and_append(mut m, .Math { fun: .Dot4I8Packed, arg: pi_clamp, arg1: .Some(pi_clamp) }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, di)? == 32538
+
+    // pack4xU8Clamp & unpack4xU8 & dot4U8Packed
+    let u500 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 500 } }, SPAN_UNDEFINED)?
+    let u10 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 10 } }, SPAN_UNDEFINED)?
+    let u20 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 20 } }, SPAN_UNDEFINED)?
+    let u2 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 2 } }, SPAN_UNDEFINED)?
+    let vu4 = const_eval_and_append(mut m, .Compose { ty: t_v4u, components: [u500, u10, u20, u2] }, SPAN_UNDEFINED)?
+    let pu_clamp = const_eval_and_append(mut m, .Math { fun: .Pack4xU8Clamp, arg: vu4 }, SPAN_UNDEFINED)?
+    let uu_back = const_eval_and_append(mut m, .Math { fun: .Unpack4xU8, arg: pu_clamp }, SPAN_UNDEFINED)?
+    let ub0 = const_eval_and_append(mut m, .AccessIndex { base: uu_back, index: 0 }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, ub0)? == 255
+    // dot4U8Packed([255, 10, 20, 2], [255, 10, 20, 2]) = 65025 + 100 + 400 + 4 = 65529
+    let du = const_eval_and_append(mut m, .Math { fun: .Dot4U8Packed, arg: pu_clamp, arg1: .Some(pu_clamp) }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, du)? == 65529
+}
+
+// ---------------------------------------------------------------------------
+// 3. ExtractBits & InsertBits edge cases (WGSL exact bitfield rules)
+// ---------------------------------------------------------------------------
+
+test "parity_extract_and_insert_bits_edge_cases" {
+    let m = Module.new()
+    let u_val = const_eval_and_append(mut m, .Literal { value: .U32 { v: 0xDEAD_BEEF } }, SPAN_UNDEFINED)?
+    let i_val = const_eval_and_append(mut m, .Literal { value: .I32 { v: 0x0000_00F0 } }, SPAN_UNDEFINED)?
+    let u0 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 0 } }, SPAN_UNDEFINED)?
+    let u4 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 4 } }, SPAN_UNDEFINED)?
+    let u8 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 8 } }, SPAN_UNDEFINED)?
+    let u16 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 16 } }, SPAN_UNDEFINED)?
+    let u32_c = const_eval_and_append(mut m, .Literal { value: .U32 { v: 32 } }, SPAN_UNDEFINED)?
+    let u33 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 33 } }, SPAN_UNDEFINED)?
+
+    // Unsigned extract: bits [8..24) of 0xDEADBEEF == 0xADBE
+    let ex_u = const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: u_val, arg1: .Some(u8), arg2: .Some(u16) },
+        SPAN_UNDEFINED,
+    )?
+    assert eval_global_to_u32(m, ex_u)? == 0xADBE
+
+    // Signed extract with sign-bit 1: bits [4..8) of 0xF0 is 0b1111 -> sign-extended -1
+    let ex_s = const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: i_val, arg1: .Some(u4), arg2: .Some(u4) },
+        SPAN_UNDEFINED,
+    )?
+    assert eval_global_to_i32(m, ex_s)? == -1
+
+    // count == 0 with offset == 32 is valid and yields 0
+    let ex_zero = const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: u_val, arg1: .Some(u32_c), arg2: .Some(u0) },
+        SPAN_UNDEFINED,
+    )?
+    assert eval_global_to_u32(m, ex_zero)? == 0
+
+    // count == 32 with offset == 0 yields full value
+    let ex_full = const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: u_val, arg1: .Some(u0), arg2: .Some(u32_c) },
+        SPAN_UNDEFINED,
+    )?
+    assert eval_global_to_u32(m, ex_full)? == 0xDEAD_BEEF
+
+    // offset + count > 32 -> BitfieldRangeTooLarge
+    let bad_ex = try const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: u_val, arg1: .Some(u16), arg2: .Some(u32_c) },
+        SPAN_UNDEFINED,
+    )
+    assert bad_ex is .Err(.BitfieldRangeTooLarge)
+    let bad_ex2 = try const_eval_and_append(
+        mut m,
+        .Math { fun: .ExtractBits, arg: u_val, arg1: .Some(u33), arg2: .Some(u0) },
+        SPAN_UNDEFINED,
+    )
+    assert bad_ex2 is .Err(.BitfieldRangeTooLarge)
+
+    // insertBits: insert 0x1234 at offset 8, count 16 into 0xDEADBEEF -> 0xDE1234EF
+    let nb = const_eval_and_append(mut m, .Literal { value: .U32 { v: 0x1234 } }, SPAN_UNDEFINED)?
+    let ins = const_eval_and_append(
+        mut m,
+        .Math { fun: .InsertBits, arg: u_val, arg1: .Some(nb), arg2: .Some(u8), arg3: .Some(u16) },
+        SPAN_UNDEFINED,
+    )?
+    assert eval_global_to_u32(m, ins)? == 0xDE12_34EF
+}
+
+// ---------------------------------------------------------------------------
+// 4. Matrix 2x2, 3x3, 4x4 Inverse, Determinant, Outer Product & Singular Error
+// ---------------------------------------------------------------------------
+
+test "parity_matrix_inverse_2x2_3x3_4x4_and_outer" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x2 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m4x4 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let f3 = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let f4 = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+    let f5 = const_eval_and_append(mut m, .Literal { value: Literal.f32(5.0) }, SPAN_UNDEFINED)?
+
+    // 2x2: M * inverse(M) == I
+    let c0 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f4, f2] }, SPAN_UNDEFINED)?
+    let c1 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f3, f5] }, SPAN_UNDEFINED)?
+    let m2 = const_eval_and_append(mut m, .Compose { ty: t_m2x2, components: [c0, c1] }, SPAN_UNDEFINED)?
+    let m2_inv = const_eval_and_append(mut m, .Math { fun: .Inverse, arg: m2 }, SPAN_UNDEFINED)?
+    let id2 = const_eval_and_append(mut m, .Binary { op: .Multiply, left: m2, right: m2_inv }, SPAN_UNDEFINED)?
+    let ic0 = const_eval_and_append(mut m, .AccessIndex { base: id2, index: 0 }, SPAN_UNDEFINED)?
+    let ic1 = const_eval_and_append(mut m, .AccessIndex { base: id2, index: 1 }, SPAN_UNDEFINED)?
+    let e00 = const_eval_and_append(mut m, .AccessIndex { base: ic0, index: 0 }, SPAN_UNDEFINED)?
+    let e01 = const_eval_and_append(mut m, .AccessIndex { base: ic0, index: 1 }, SPAN_UNDEFINED)?
+    let e10 = const_eval_and_append(mut m, .AccessIndex { base: ic1, index: 0 }, SPAN_UNDEFINED)?
+    let e11 = const_eval_and_append(mut m, .AccessIndex { base: ic1, index: 1 }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, e00)?, 1.0, 1e-5)
+    assert approx_eq_f32(eval_global_to_f32(m, e01)?, 0.0, 1e-5)
+    assert approx_eq_f32(eval_global_to_f32(m, e10)?, 0.0, 1e-5)
+    assert approx_eq_f32(eval_global_to_f32(m, e11)?, 1.0, 1e-5)
+
+    // Singular matrix inverse fails with InvalidMathArgValue
+    let sc0 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, f2] }, SPAN_UNDEFINED)?
+    let sc1 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f2, f4] }, SPAN_UNDEFINED)?
+    let m_sing = const_eval_and_append(mut m, .Compose { ty: t_m2x2, components: [sc0, sc1] }, SPAN_UNDEFINED)?
+    let bad_inv = try const_eval_and_append(mut m, .Math { fun: .Inverse, arg: m_sing }, SPAN_UNDEFINED)
+    assert bad_inv is .Err(.InvalidMathArgValue)
+
+    // 4x4 affine transform (scale + translate) -> det = 2*3*4*1 = 24, M * inv(M) == I
+    let q0 = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [f2, f0, f0, f0] }, SPAN_UNDEFINED)?
+    let q1 = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [f0, f3, f0, f0] }, SPAN_UNDEFINED)?
+    let q2 = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [f0, f0, f4, f0] }, SPAN_UNDEFINED)?
+    let q3 = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [f5, f2, f1, f1] }, SPAN_UNDEFINED)?
+    let m4 = const_eval_and_append(mut m, .Compose { ty: t_m4x4, components: [q0, q1, q2, q3] }, SPAN_UNDEFINED)?
+    let det4 = const_eval_and_append(mut m, .Math { fun: .Determinant, arg: m4 }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, det4)?, 24.0, 1e-5)
+    let m4_inv = const_eval_and_append(mut m, .Math { fun: .Inverse, arg: m4 }, SPAN_UNDEFINED)?
+    let id4 = const_eval_and_append(mut m, .Binary { op: .Multiply, left: m4, right: m4_inv }, SPAN_UNDEFINED)?
+    for col in 0u32..4 {
+        let ch = const_eval_and_append(mut m, .AccessIndex { base: id4, index: col }, SPAN_UNDEFINED)?
+        for row in 0u32..4 {
+            let rh = const_eval_and_append(mut m, .AccessIndex { base: ch, index: row }, SPAN_UNDEFINED)?
+            let expected: f32 = if col == row { 1.0 } else { 0.0 }
+            assert approx_eq_f32(eval_global_to_f32(m, rh)?, expected, 1e-5)
+        }
+    }
+
+    // Outer product: vec3(1,2,3) x vec2(4,5) -> mat3x2 where col c = a[c] * b
+    let v3 = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f1, f2, f3] }, SPAN_UNDEFINED)?
+    let v2 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f4, f5] }, SPAN_UNDEFINED)?
+    let out_m = const_eval_and_append(mut m, .Math { fun: .Outer, arg: v3, arg1: .Some(v2) }, SPAN_UNDEFINED)?
+    let oc2 = const_eval_and_append(mut m, .AccessIndex { base: out_m, index: 2 }, SPAN_UNDEFINED)?
+    let oc2_r1 = const_eval_and_append(mut m, .AccessIndex { base: oc2, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, oc2_r1)? == 15.0
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hyperbolic, Reflect, Refract, FaceForward, SmoothStep, Ldexp, Concretize
+// ---------------------------------------------------------------------------
+
+test "parity_hyperbolic_geometry_ldexp_and_concretize" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let fm1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(-1.0) }, SPAN_UNDEFINED)?
+    let fhalf = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.5) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let i3 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 3 } }, SPAN_UNDEFINED)?
+
+    // asinh(sinh(0.5)) == 0.5, acosh(cosh(0.5)) == 0.5, atanh(tanh(0.5)) == 0.5
+    let sh = const_eval_and_append(mut m, .Math { fun: .Sinh, arg: fhalf }, SPAN_UNDEFINED)?
+    let ash = const_eval_and_append(mut m, .Math { fun: .Asinh, arg: sh }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, ash)?, 0.5, 1e-5)
+
+    let ch = const_eval_and_append(mut m, .Math { fun: .Cosh, arg: fhalf }, SPAN_UNDEFINED)?
+    let ach = const_eval_and_append(mut m, .Math { fun: .Acosh, arg: ch }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, ach)?, 0.5, 1e-5)
+
+    let th = const_eval_and_append(mut m, .Math { fun: .Tanh, arg: fhalf }, SPAN_UNDEFINED)?
+    let ath = const_eval_and_append(mut m, .Math { fun: .Atanh, arg: th }, SPAN_UNDEFINED)?
+    assert approx_eq_f32(eval_global_to_f32(m, ath)?, 0.5, 1e-5)
+
+    // Domain errors
+    assert (try const_eval_and_append(mut m, .Math { fun: .Acosh, arg: fhalf }, SPAN_UNDEFINED)) is .Err(.InvalidMathArgValue)
+    assert (try const_eval_and_append(mut m, .Math { fun: .Atanh, arg: f1 }, SPAN_UNDEFINED)) is .Err(.InvalidMathArgValue)
+    assert (try const_eval_and_append(mut m, .Math { fun: .Sqrt, arg: fm1 }, SPAN_UNDEFINED)) is .Err(.InvalidMathArgValue)
+    assert (try const_eval_and_append(mut m, .Math { fun: .Log, arg: f0 }, SPAN_UNDEFINED)) is .Err(.InvalidMathArgValue)
+
+    // ldexp(0.5, 3) == 4.0
+    let ld = const_eval_and_append(mut m, .Math { fun: .Ldexp, arg: fhalf, arg1: .Some(i3) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, ld)? == 4.0
+
+    // smoothstep(0.0, 1.0, 0.5) == 0.5
+    let ss = const_eval_and_append(mut m, .Math { fun: .SmoothStep, arg: f0, arg1: .Some(f1), arg2: .Some(fhalf) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, ss)? == 0.5
+
+    // reflect((1, -1), (0, 1)) == (1, 1)
+    let inc = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, fm1] }, SPAN_UNDEFINED)?
+    let nrm = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f0, f1] }, SPAN_UNDEFINED)?
+    let refl = const_eval_and_append(mut m, .Math { fun: .Reflect, arg: inc, arg1: .Some(nrm) }, SPAN_UNDEFINED)?
+    let rf0 = const_eval_and_append(mut m, .AccessIndex { base: refl, index: 0 }, SPAN_UNDEFINED)?
+    let rf1 = const_eval_and_append(mut m, .AccessIndex { base: refl, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, rf0)? == 1.0 && eval_global_to_f32(m, rf1)? == 1.0
+
+    // faceForward(nrm, inc, nrm): dot(inc, nrm) = -1 < 0 -> keeps nrm = (0, 1)
+    let ff = const_eval_and_append(mut m, .Math { fun: .FaceForward, arg: nrm, arg1: .Some(inc), arg2: .Some(nrm) }, SPAN_UNDEFINED)?
+    let ff1 = const_eval_and_append(mut m, .AccessIndex { base: ff, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, ff1)? == 1.0
+
+    // refract with total internal reflection (eta = 2.0, grazing angle) -> (0, 0)
+    let graz = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, f0] }, SPAN_UNDEFINED)?
+    let tir = const_eval_and_append(mut m, .Math { fun: .Refract, arg: graz, arg1: .Some(nrm), arg2: .Some(f2) }, SPAN_UNDEFINED)?
+    let tir0 = const_eval_and_append(mut m, .AccessIndex { base: tir, index: 0 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, tir0)? == 0.0
+
+    // concretize_literal lossy checks
+    assert concretize_literal(.AbstractInt { v: 100 }, SCALAR_U32)? == .U32 { v: 100 }
+    assert (try concretize_literal(.AbstractInt { v: -1 }, SCALAR_U32)) is .Err(.AutomaticConversionLossy)
+    assert (try concretize_literal(.AbstractInt { v: 70_000 }, SCALAR_I16)) is .Err(.AutomaticConversionLossy)
+    assert (try concretize_literal(Literal.abstract_float(1.0e40), SCALAR_F32)) is .Err(.AutomaticConversionLossy)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Compactor >64-handle arenas, multi-hop call graphs, Mesh/Task stages
+// ---------------------------------------------------------------------------
+
+test "parity_compact_over_64_items_and_multihop_call_graph" {
+    let m = Module.new()
+    // Insert 80 dead types BEFORE live types to exercise dense HandleMap (> 64 path)
+    for i in 0u32..80 {
+        let _ = m.types.insert(
+            Type { name: .Some("DeadType_$i"), inner: .Scalar { scalar: SCALAR_I16 } },
+            SPAN_UNDEFINED,
+        )
+    }
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_mesh_v = m.types.insert(
+        Type { name: .Some("MeshVert"), inner: .Struct { members: [StructMember { name: .Some("p"), ty: t_f32, offset: 0 }], span: 4 } },
+        SPAN_UNDEFINED,
+    )
+    let t_mesh_p = m.types.insert(
+        Type { name: .Some("MeshPrim"), inner: .Struct { members: [StructMember { name: .Some("id"), ty: t_u32, offset: 0 }], span: 4 } },
+        SPAN_UNDEFINED,
+    )
+    let g_out = m.global_variables.append(
+        GlobalVariable { name: .Some("mesh_out"), space: .WorkGroup, binding: .None, ty: t_mesh_v, init: .None },
+        SPAN_UNDEFINED,
+    )
+
+    // Chain: ep -> f3 -> f1 (with dead f0, f2, f4 interleaved)
+    let f0 = m.functions.append(Function.new(.Some("dead0")), SPAN_UNDEFINED)
+    let _ = f0
+    let fn1 = Function.new(.Some("leaf"))
+    fn1.result = .Some(FunctionResult { ty: t_f32 })
+    let l1 = fn1.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+    fn1.body.push(.Return { value: .Some(l1) }, SPAN_UNDEFINED)
+    let f1 = m.functions.append(move fn1, SPAN_UNDEFINED)
+
+    let _f2 = m.functions.append(Function.new(.Some("dead2")), SPAN_UNDEFINED)
+
+    let fn3 = Function.new(.Some("mid"))
+    fn3.result = .Some(FunctionResult { ty: t_f32 })
+    let r1 = fn3.expressions.append(.CallResult { function: f1 }, SPAN_UNDEFINED)
+    fn3.body.push(.Call { function: f1, arguments: [], result: .Some(r1) }, SPAN_UNDEFINED)
+    fn3.body.push(.Return { value: .Some(r1) }, SPAN_UNDEFINED)
+    let f3 = m.functions.append(move fn3, SPAN_UNDEFINED)
+
+    let _f4 = m.functions.append(Function.new(.Some("dead4")), SPAN_UNDEFINED)
+
+    let ep_fn = Function.new(.Some("mesh_main"))
+    // 70 dead expressions before 2 live expressions -> exercises >64 HandleMap in function arena!
+    for i in 0u32..70 {
+        let _ = ep_fn.expressions.append(.Literal { value: .U32 { v: i } }, SPAN_UNDEFINED)
+    }
+    let cr = ep_fn.expressions.append(.CallResult { function: f3 }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Emit { range: HandleRange.new(0, 70) }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Call { function: f3, arguments: [], result: .Some(cr) }, SPAN_UNDEFINED)
+
+    m.entry_points.push(EntryPoint {
+        name: "mesh_main",
+        stage: .Mesh,
+        workgroup_size: [1, 1, 1],
+        function: move ep_fn,
+        mesh_info: .Some(MeshStageInfo {
+            topology: .Triangles,
+            max_vertices: 64,
+            max_primitives: 32,
+            vertex_output_type: t_mesh_v,
+            primitive_output_type: t_mesh_p,
+            output_variable: g_out,
+        }),
+    })
+
+    compact(mut m, .No)
+    assert m.types.len() == 4
+    assert m.functions.len() == 2
+    assert m.functions.data[0].name == .Some("leaf")
+    assert m.functions.data[1].name == .Some("mid")
+    // mid calls leaf -> remapped to Handle(0)
+    assert m.functions.data[1].body.stmts[0] is .Call { function, .. } && function == Handle.new(0)
+    // ep calls mid -> remapped to Handle(1), and 70 dead expressions pruned to 1!
+    assert m.entry_points[0].function.expressions.len() == 1
+    assert m.entry_points[0].function.body.stmts[0] is .Emit { range } && range.is_empty()
+    assert m.entry_points[0].function.body.stmts[1] is .Call { function, .. } && function == Handle.new(1)
+
+    let lay = Layouter.new()
+    lay.update(m)?
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, m.functions.data[0])?
+    typ.resolve_all_function(m, m.functions.data[1])?
+    typ.resolve_all_function(m, m.entry_points[0].function)?
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-Allocation Hot-Path Proofs (`std.perf.heap_allocs()` delta == 0)
+// ---------------------------------------------------------------------------
+
+test "zero_alloc_layouter_update_on_reuse" {
+    let m = make_bench_types_module()
+    let layouter = Layouter.new()
+    layouter.update(m)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..50 {
+        layouter.clear()
+        layouter.update(m)?
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+test "zero_alloc_typifier_resolve_on_reuse" {
+    let (m, f) = make_bench_typifier_module()
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, f)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..50 {
+        typ.clear()
+        typ.resolve_all_function(m, f)?
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+test "zero_alloc_unique_arena_dedup_hit" {
+    let ua: UniqueArena<Type> = UniqueArena.new()
+    for i in 0u32..32 {
+        let _ = ua.insert(Type { name: .Some("Named_$i"), inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    }
+    let h_f32 = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let h_v4 = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 {
+        let a = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        let b = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        assert a == h_f32 && b == h_v4
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+test "zero_alloc_stack_const_eval_and_handle_map_64" {
+    let m = Module.new()
+    let a = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let b = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+    let s1 = const_eval_and_append(mut m, .Splat { size: .Quad, value: a }, SPAN_UNDEFINED)?
+    let s2 = const_eval_and_append(mut m, .Splat { size: .Quad, value: b }, SPAN_UNDEFINED)?
+
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 {
+        let cv = eval_expr_to_const_vec(m, .Binary { op: .Multiply, left: s1, right: s2 })?
+        assert cv.len == 4
+        let hs = HandleSet.for_len(64)
+        let _ = hs.insert(Handle.new(5))
+        let _ = hs.insert(Handle.new(42))
+        let hm = HandleMap.from_set(hs)
+        assert hm.adjust(Handle.new(42)) == Handle.new(1)
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+// ---------------------------------------------------------------------------
+// 8. Exhaustive Scalar Widths, Overflows, Typifier Errors & Full Statement Compaction
+// ---------------------------------------------------------------------------
+
+test "parity_i16_u16_i64_u64_f16_f64_arithmetic_and_shifts" {
+    let m = Module.new()
+    // i16 & u16 arithmetic, shifts, and overflow
+    let i16_a = const_eval_and_append(mut m, .Literal { value: .I16 { v: -32 } }, SPAN_UNDEFINED)?
+    let i16_b = const_eval_and_append(mut m, .Literal { value: .I16 { v: 7 } }, SPAN_UNDEFINED)?
+    let u16_2 = const_eval_and_append(mut m, .Literal { value: .U16 { v: 2 } }, SPAN_UNDEFINED)?
+    let u16_16 = const_eval_and_append(mut m, .Literal { value: .U16 { v: 16 } }, SPAN_UNDEFINED)?
+    let sum16 = const_eval_and_append(mut m, .Binary { op: .Add, left: i16_a, right: i16_b }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, sum16)? == -25
+    let shr16 = const_eval_and_append(mut m, .Binary { op: .ShiftRight, left: i16_a, right: u16_2 }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, shr16)? == -8
+    assert (try const_eval_and_append(mut m, .Binary { op: .ShiftLeft, left: i16_a, right: u16_16 }, SPAN_UNDEFINED)) is .Err(.ShiftedMoreThan32Bits)
+    let i16_min = const_eval_and_append(mut m, .Literal { value: .I16 { v: std.i16.MIN } }, SPAN_UNDEFINED)?
+    assert (try const_eval_and_append(mut m, .Unary { op: .Negate, expr: i16_min }, SPAN_UNDEFINED)) is .Err(.Overflow { .. })
+
+    // i64 & u64 arithmetic, shifts, and overflow
+    let i64_a = const_eval_and_append(mut m, .Literal { value: .I64 { v: -1024 } }, SPAN_UNDEFINED)?
+    let u64_3 = const_eval_and_append(mut m, .Literal { value: .U64 { v: 3 } }, SPAN_UNDEFINED)?
+    let u64_64 = const_eval_and_append(mut m, .Literal { value: .U64 { v: 64 } }, SPAN_UNDEFINED)?
+    let shr64 = const_eval_and_append(mut m, .Binary { op: .ShiftRight, left: i64_a, right: u64_3 }, SPAN_UNDEFINED)?
+    assert m.global_expressions.data[shr64.index_u64()] == .Literal { value: .I64 { v: -128 } }
+    assert (try const_eval_and_append(mut m, .Binary { op: .ShiftLeft, left: i64_a, right: u64_64 }, SPAN_UNDEFINED)) is .Err(.ShiftedMoreThan32Bits)
+
+    // f16 & f64 arithmetic + non-finite float rejection
+    let h1 = const_eval_and_append(mut m, .Literal { value: Literal.f16(1.5f32.to_f16()) }, SPAN_UNDEFINED)?
+    let h2 = const_eval_and_append(mut m, .Literal { value: Literal.f16(2.5f32.to_f16()) }, SPAN_UNDEFINED)?
+    let hsum = const_eval_and_append(mut m, .Binary { op: .Add, left: h1, right: h2 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, hsum)? == 4.0
+
+    let d1 = const_eval_and_append(mut m, .Literal { value: Literal.f64(10.5) }, SPAN_UNDEFINED)?
+    let d0 = const_eval_and_append(mut m, .Literal { value: Literal.f64(0.0) }, SPAN_UNDEFINED)?
+    assert (try const_eval_and_append(mut m, .Binary { op: .Divide, left: d1, right: d0 }, SPAN_UNDEFINED)) is .Err(.DivisionByZero)
+}
+
+test "parity_typifier_all_error_variants" {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x3 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let void_fn = m.functions.append(Function.new(.Some("void_f")), SPAN_UNDEFINED)
+    let _ = t_f32
+
+    // FunctionReturnsVoid
+    let f1 = Function.new(.Some("e1"))
+    let _ = f1.expressions.append(.CallResult { function: void_fn }, SPAN_UNDEFINED)
+    let typ = Typifier.new()
+    assert (try typ.resolve_all_function(m, f1)) is .Err(.FunctionReturnsVoid)
+
+    // FunctionArgumentNotFound
+    let f2 = Function.new(.Some("e2"))
+    let _ = f2.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f2)) is .Err(.FunctionArgumentNotFound { index: 0 })
+
+    // InvalidScalar on Splat(vec3)
+    let f3 = Function.new(.Some("e3"))
+    f3.arguments.push(FunctionArgument { name: .Some("v"), ty: t_v3f })
+    let ev = f3.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let _ = f3.expressions.append(.Splat { size: .Quad, value: ev }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f3)) is .Err(.InvalidScalar { .. })
+
+    // InvalidVector on Swizzle(f32)
+    let f4 = Function.new(.Some("e4"))
+    let el = f4.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+    let _ = f4.expressions.append(.Swizzle { size: .Bi, vector: el, pattern: [.X, .X, .X, .X] }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f4)) is .Err(.InvalidVector { .. })
+
+    // InvalidPointer on Load(f32)
+    let f5 = Function.new(.Some("e5"))
+    let el5 = f5.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+    let _ = f5.expressions.append(.Load { pointer: el5 }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f5)) is .Err(.InvalidPointer { .. })
+
+    // LogicalAnd on non-bool -> IncompatibleOperands
+    let f6 = Function.new(.Some("e6"))
+    let ei = f6.expressions.append(.Literal { value: .I32 { v: 1 } }, SPAN_UNDEFINED)
+    let _ = f6.expressions.append(.Binary { op: .LogicalAnd, left: ei, right: ei }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f6)) is .Err(.IncompatibleOperands { .. })
+
+    // Determinant on non-square matrix mat2x3 -> BuiltinArgumentsInvalid
+    let f7 = Function.new(.Some("e7"))
+    f7.arguments.push(FunctionArgument { name: .Some("m"), ty: t_m2x3 })
+    let em = f7.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let _ = f7.expressions.append(.Math { fun: .Determinant, arg: em }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f7)) is .Err(.BuiltinArgumentsInvalid { .. })
+
+    // MissingSpecialType on Frexp when not registered
+    let f8 = Function.new(.Some("e8"))
+    let el8 = f8.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+    let _ = f8.expressions.append(.Math { fun: .Frexp, arg: el8 }, SPAN_UNDEFINED)
+    assert (try typ.resolve_all_function(m, f8)) is .Err(.MissingSpecialType)
+}
+
+test "parity_layouter_cooperative_matrix_and_incremental_rules" {
+    let m = Module.new()
+    let t_c8 = m.types.insert(
+        Type {
+            name: .None,
+            inner: .CooperativeMatrix { columns: .Eight, rows: .Eight, scalar: SCALAR_F16, role: .A },
+        },
+        SPAN_UNDEFINED,
+    )
+    let t_c16 = m.types.insert(
+        Type {
+            name: .None,
+            inner: .CooperativeMatrix { columns: .Sixteen, rows: .Sixteen, scalar: SCALAR_F32, role: .C },
+        },
+        SPAN_UNDEFINED,
+    )
+    let lay = Layouter.new()
+    lay.update(m)?
+    assert lay.get(t_c8) == TypeLayout { size: 128, alignment: ALIGN_SIXTEEN }
+    assert lay.get(t_c16) == TypeLayout { size: 1024, alignment: Alignment { value: 64 } }
+
+    // Incremental update_with_rule for Std140 & Msl
+    let lay_msl = Layouter.new()
+    lay_msl.update_with_rule(m, .Msl)?
+    let t_v3h = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F16 } }, SPAN_UNDEFINED)
+    lay_msl.update_with_rule(m, .Msl)?
+    assert lay_msl.get(t_v3h) == TypeLayout { size: 8, alignment: ALIGN_EIGHT }
+}
+
+test "parity_compact_ray_query_hit_object_image_and_debug_printf" {
+    let m = Module.new()
+    let _t_dead = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_I16 } }, SPAN_UNDEFINED)
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v2i = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_I32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_as = m.types.insert(Type { name: .None, inner: .AccelerationStructure { vertex_return: false } }, SPAN_UNDEFINED)
+    let t_rq = m.types.insert(Type { name: .None, inner: .RayQuery { vertex_return: false } }, SPAN_UNDEFINED)
+    let t_ho = m.types.insert(Type { name: .None, inner: .HitObject }, SPAN_UNDEFINED)
+    let t_img = m.types.insert(
+        Type { name: .None, inner: .Image { dim: .D2, arrayed: false, class: .Storage { format: .Rgba8Unorm, access: STORAGE_ACCESS_STORE } } },
+        SPAN_UNDEFINED,
+    )
+    let g_as = m.global_variables.append(
+        GlobalVariable { name: .Some("tlas"), space: .Handle, binding: .None, ty: t_as, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let g_img = m.global_variables.append(
+        GlobalVariable { name: .Some("out_img"), space: .Handle, binding: .None, ty: t_img, init: .None },
+        SPAN_UNDEFINED,
+    )
+
+    let ep = Function.new(.Some("rgen_main"))
+    let lv_rq = ep.local_variables.append(LocalVariable { name: .Some("rq"), ty: t_rq, init: .None }, SPAN_UNDEFINED)
+    let lv_ho = ep.local_variables.append(LocalVariable { name: .Some("ho"), ty: t_ho, init: .None }, SPAN_UNDEFINED)
+    let _dead_e = ep.expressions.append(.Literal { value: Literal.f32(999.0) }, SPAN_UNDEFINED)
+    let e_as = ep.expressions.append(.GlobalVariable { handle: g_as }, SPAN_UNDEFINED)
+    let e_img = ep.expressions.append(.GlobalVariable { handle: g_img }, SPAN_UNDEFINED)
+    let e_rq = ep.expressions.append(.LocalVariable { handle: lv_rq }, SPAN_UNDEFINED)
+    let e_ho = ep.expressions.append(.LocalVariable { handle: lv_ho }, SPAN_UNDEFINED)
+    let e_desc = ep.expressions.append(.ZeroValue { ty: t_u32 }, SPAN_UNDEFINED)
+    let e_proc = ep.expressions.append(.RayQueryProceedResult, SPAN_UNDEFINED)
+    let e_coord = ep.expressions.append(.ZeroValue { ty: t_v2i }, SPAN_UNDEFINED)
+    let e_val = ep.expressions.append(.ZeroValue { ty: t_v4f }, SPAN_UNDEFINED)
+    let e_hint = ep.expressions.append(.Literal { value: .U32 { v: 7 } }, SPAN_UNDEFINED)
+    let e_bits = ep.expressions.append(.Literal { value: .U32 { v: 4 } }, SPAN_UNDEFINED)
+    let _ = t_f32
+
+    ep.body.push(.Emit { range: HandleRange.new(0, 12) }, SPAN_UNDEFINED)
+    ep.body.push(
+        .RayQuery { query: e_rq, fun: .Initialize { acceleration_structure: e_as, descriptor: e_desc } },
+        SPAN_UNDEFINED,
+    )
+    ep.body.push(.RayQuery { query: e_rq, fun: .Proceed { result: e_proc } }, SPAN_UNDEFINED)
+    ep.body.push(.HitObject { hit_object: e_ho, fun: .RecordFromQuery { query: e_rq } }, SPAN_UNDEFINED)
+    ep.body.push(
+        .HitObject { hit_object: e_ho, fun: .Reorder { hint: .Some(ReorderHint { hint: e_hint, bits: e_bits }) } },
+        SPAN_UNDEFINED,
+    )
+    ep.body.push(
+        .ImageStore { image: e_img, coordinate: e_coord, array_index: .None, value: e_val },
+        SPAN_UNDEFINED,
+    )
+    ep.body.push(.DebugPrintf { format: "hit=%u", arguments: [e_hint] }, SPAN_UNDEFINED)
+
+    m.entry_points.push(EntryPoint { name: "rgen_main", stage: .RayGeneration, function: move ep })
+
+    compact(mut m, .No)
+    // Dead t_dead and unused t_f32 pruned -> 7 live types remain
+    assert m.types.len() == 7
+    let cfn = m.entry_points[0].function
+    // Dead expression 0 removed -> 10 live expressions remain
+    assert cfn.expressions.len() == 10
+    let lay = Layouter.new()
+    lay.update(m)?
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, cfn)?
+}
+
+test "parity_type_cache_all_primitives_and_fallback" {
+    let ua: UniqueArena<Type> = UniqueArena.new()
+    let tc = TypeCache.new()
+    let scalars: [Scalar; 10] = [
+        SCALAR_BOOL, SCALAR_I16, SCALAR_U16, SCALAR_I32, SCALAR_U32,
+        SCALAR_F16, SCALAR_F32, SCALAR_F64, SCALAR_I64, SCALAR_U64,
+    ]
+    let sizes: [VectorSize; 3] = [.Bi, .Tri, .Quad]
+    for sc in scalars {
+        let h1 = tc.insert_scalar(mut ua, sc, SPAN_UNDEFINED)
+        let h2 = tc.insert_scalar(mut ua, sc, SPAN_UNDEFINED)
+        let h3 = tc.insert(mut ua, Type { name: .None, inner: .Scalar { scalar: sc } }, SPAN_UNDEFINED)
+        assert h1 == h2 && h2 == h3
+        for sz in sizes {
+            let v1 = tc.insert_vector(mut ua, sz, sc, SPAN_UNDEFINED)
+            let v2 = tc.insert_vector(mut ua, sz, sc, SPAN_UNDEFINED)
+            assert v1 == v2
+        }
+    }
+    for c in sizes {
+        for r in sizes {
+            let m1 = tc.insert_matrix(mut ua, c, r, SCALAR_F32, SPAN_UNDEFINED)
+            let m2 = tc.insert_matrix(mut ua, c, r, SCALAR_F32, SPAN_UNDEFINED)
+            assert m1 == m2
+        }
+    }
+    // Named types bypass cache and still deduplicate via UniqueArena
+    let n1 = tc.insert(mut ua, Type { name: .Some("MyF32"), inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let n2 = tc.insert(mut ua, Type { name: .Some("MyF32"), inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    assert n1 == n2
+    assert n1 != tc.insert_scalar(mut ua, SCALAR_F32, SPAN_UNDEFINED)
+    // 10 scalars + 30 vectors + 9 matrices + 1 named = 50 unique types
+    assert ua.len() == 50
+}
+
+test "parity_const_eval_zero_value_struct_array_matrix_and_as_matrix" {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x2 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_arr = m.types.insert(Type { name: .None, inner: .Array { base: t_f32, size: .Constant { count: 4 }, stride: 4 } }, SPAN_UNDEFINED)
+    let t_st = m.types.insert(
+        Type {
+            name: .Some("S"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("a"), ty: t_arr, offset: 0 },
+                    StructMember { name: .Some("m"), ty: t_m2x2, offset: 16 },
+                ],
+                span: 32,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    // ZeroValue struct -> access array element & matrix element -> both 0.0
+    let zs = const_eval_and_append(mut m, .ZeroValue { ty: t_st }, SPAN_UNDEFINED)?
+    let za = const_eval_and_append(mut m, .AccessIndex { base: zs, index: 0 }, SPAN_UNDEFINED)?
+    let idx_abs = const_eval_and_append(mut m, .Literal { value: .AbstractInt { v: 3 } }, SPAN_UNDEFINED)?
+    let za3 = const_eval_and_append(mut m, .Access { base: za, index: idx_abs }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, za3)? == 0.0
+
+    // Matrix As cast: mat2x2<f32> -> mat2x2<f16>
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.5) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.5) }, SPAN_UNDEFINED)?
+    let col = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, f2] }, SPAN_UNDEFINED)?
+    let mat = const_eval_and_append(mut m, .Compose { ty: t_m2x2, components: [col, col] }, SPAN_UNDEFINED)?
+    let mat_h = const_eval_and_append(mut m, .As { expr: mat, target: SCALAR_F16 }, SPAN_UNDEFINED)?
+    let mc0 = const_eval_and_append(mut m, .AccessIndex { base: mat_h, index: 0 }, SPAN_UNDEFINED)?
+    let mc0_1 = const_eval_and_append(mut m, .AccessIndex { base: mc0, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, mc0_1)? == 2.5
+}
+
+test "parity_typifier_incremental_grow_global_and_function" {
+    let m = Module.new()
+    let g0 = m.global_expressions.append(.Literal { value: .U32 { v: 10 } }, SPAN_UNDEFINED)
+    let g1 = m.global_expressions.append(.Literal { value: .U32 { v: 20 } }, SPAN_UNDEFINED)
+    let g2 = m.global_expressions.append(.Binary { op: .Add, left: g0, right: g1 }, SPAN_UNDEFINED)
+
+    let typ = Typifier.new()
+    typ.grow_global(g0, m)?
+    assert typ.len() == 1
+    typ.grow_global(g2, m)?
+    assert typ.len() == 3
+    assert typ.get_fast(g2) == .Scalar { scalar: SCALAR_U32 }
+
+    let f = Function.new(.Some("inc"))
+    let e0 = f.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+    let e1 = f.expressions.append(.Splat { size: .Quad, value: e0 }, SPAN_UNDEFINED)
+    typ.clear()
+    typ.grow_function(e0, m, f)?
+    assert typ.len() == 1
+    typ.grow_function(e1, m, f)?
+    assert typ.len() == 2
+    assert typ.get_fast(e1) == .Vector { size: .Quad, scalar: SCALAR_F32 }
+}
+
+test "parity_convert_full_control_flow_and_operators_roundtrip" {
+    let m = Module.new()
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let f = Function.new(.Some("cf"))
+    f.arguments.push(FunctionArgument { name: .Some("n"), ty: t_u32 })
+    f.result = .Some(FunctionResult { ty: t_u32 })
+    let lv = f.local_variables.append(LocalVariable { name: .Some("acc"), ty: t_u32, init: .None }, SPAN_UNDEFINED)
+    let ea = f.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let elv = f.expressions.append(.LocalVariable { handle: lv }, SPAN_UNDEFINED)
+    let e0 = f.expressions.append(.Literal { value: .U32 { v: 0 } }, SPAN_UNDEFINED)
+    let e1 = f.expressions.append(.Literal { value: .U32 { v: 1 } }, SPAN_UNDEFINED)
+    let ecmp = f.expressions.append(.Binary { op: .Greater, left: ea, right: e0 }, SPAN_UNDEFINED)
+    let esel = f.expressions.append(.Select { condition: ecmp, accept: ea, reject: e1 }, SPAN_UNDEFINED)
+    let ecast = f.expressions.append(.As { expr: esel, target: SCALAR_I32 }, SPAN_UNDEFINED)
+    let eneg = f.expressions.append(.Unary { op: .Negate, expr: ecast }, SPAN_UNDEFINED)
+    let eback = f.expressions.append(.As { expr: eneg, target: SCALAR_U32 }, SPAN_UNDEFINED)
+    let eload = f.expressions.append(.Load { pointer: elv }, SPAN_UNDEFINED)
+
+    let acc_blk = Block.new()
+    acc_blk.push(.Store { pointer: elv, value: eback }, SPAN_UNDEFINED)
+    let rej_blk = Block.new()
+    rej_blk.push(.Kill, SPAN_UNDEFINED)
+    let loop_body = Block.new()
+    loop_body.push(.Break, SPAN_UNDEFINED)
+    let loop_cont = Block.new()
+    loop_cont.push(.ControlBarrier { flags: BARRIER_WORK_GROUP }, SPAN_UNDEFINED)
+
+    f.body.push(.Emit { range: HandleRange.new(2, 10) }, SPAN_UNDEFINED)
+    f.body.push(.If { condition: ecmp, accept: move acc_blk, reject: move rej_blk }, SPAN_UNDEFINED)
+    f.body.push(.Loop { body: move loop_body, continuing: move loop_cont, break_if: .Some(ecmp) }, SPAN_UNDEFINED)
+    f.body.push(.Return { value: .Some(eload) }, SPAN_UNDEFINED)
+    let _ = m.functions.append(move f, SPAN_UNDEFINED)
+
+    let core = to_core_module(m)
+    assert core.functions.len() == 1
+    assert core.functions[0].body.len() == 4
+    let rt = from_core_module(core)
+    assert rt.functions.len() == 1
+    assert rt.functions.data[0].expressions.len() == 10
+    assert rt.functions.data[0].body.len() == 4
+    let typ = Typifier.new()
+    typ.resolve_all_function(rt, rt.functions.data[0])?
+    assert typ.len() == 10
+}

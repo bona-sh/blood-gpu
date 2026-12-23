@@ -1,0 +1,465 @@
+/// Exhaustive unit tests for 1:1 `wgpu_types_core` <-> Vulkan 1.3 conversions.
+/// Verifies parity with `wgpu-hal` 31.0.1 `src/vulkan/conv.rs`.
+namespace wgpu_hal_vulkan
+
+test "conv_all_49_texture_formats_and_roundtrip" {
+    let caps = default_private_capabilities()
+    let all_formats: Vec<wgpu_types_core.TextureFormat> = [
+        .R8Unorm, .R8Snorm, .R8Uint, .R8Sint,
+        .R16Uint, .R16Sint, .R16Unorm, .R16Snorm, .R16Float,
+        .Rg8Unorm, .Rg8Snorm, .Rg8Uint, .Rg8Sint,
+        .R32Uint, .R32Sint, .R32Float,
+        .Rg16Uint, .Rg16Sint, .Rg16Unorm, .Rg16Snorm, .Rg16Float,
+        .Rgba8Unorm, .Rgba8UnormSrgb, .Rgba8Snorm, .Rgba8Uint, .Rgba8Sint,
+        .Bgra8Unorm, .Bgra8UnormSrgb,
+        .Rgb9e5Ufloat, .Rgb10a2Uint, .Rgb10a2Unorm, .Rg11b10Ufloat,
+        .Rg32Uint, .Rg32Sint, .Rg32Float,
+        .Rgba16Uint, .Rgba16Sint, .Rgba16Unorm, .Rgba16Snorm, .Rgba16Float,
+        .Rgba32Uint, .Rgba32Sint, .Rgba32Float,
+        .Stencil8, .Depth16Unorm, .Depth24Plus, .Depth24PlusStencil8,
+        .Depth32Float, .Depth32FloatStencil8,
+    ]
+    assert all_formats.len() == 49u64
+
+    for fmt in all_formats {
+        let vk_fmt = map_texture_format(caps, fmt)
+        assert vk_fmt != VK_FORMAT_UNDEFINED
+        let rev = map_vk_format_to_texture_format(vk_fmt)
+        assert rev == .Some(fmt)
+        assert texture_format_block_size(fmt) >= 1u32
+    }
+
+    // Spot-check exact Khronos Vulkan format numbers
+    assert map_texture_format(caps, .Rgba8Unorm) == VK_FORMAT_R8G8B8A8_UNORM
+    assert map_texture_format(caps, .Rgba8UnormSrgb) == VK_FORMAT_R8G8B8A8_SRGB
+    assert map_texture_format(caps, .Bgra8Unorm) == VK_FORMAT_B8G8R8A8_UNORM
+    assert map_texture_format(caps, .Bgra8UnormSrgb) == VK_FORMAT_B8G8R8A8_SRGB
+    assert map_texture_format(caps, .Rgb10a2Unorm) == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    assert map_texture_format(caps, .Rg11b10Ufloat) == VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    assert map_texture_format(caps, .Rgb9e5Ufloat) == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+    assert map_texture_format(caps, .Depth32FloatStencil8) == VK_FORMAT_D32_SFLOAT_S8_UINT
+}
+
+test "conv_depth_stencil_format_fallbacks" {
+    let caps_all = default_private_capabilities()
+    assert map_texture_format(caps_all, .Depth24Plus) == VK_FORMAT_X8_D24_UNORM_PACK32
+    assert map_texture_format(caps_all, .Depth24PlusStencil8) == VK_FORMAT_D24_UNORM_S8_UINT
+    assert map_texture_format(caps_all, .Stencil8) == VK_FORMAT_S8_UINT
+
+    // When D24 and S8 are missing, fallback matches wgpu-hal conv.rs exactly
+    let caps_no_s8 = PrivateCapabilities {
+        texture_d24: false,
+        texture_d24_s8: true,
+        texture_s8: false,
+        ..caps_all
+    }
+    assert map_texture_format(caps_no_s8, .Depth24Plus) == VK_FORMAT_D32_SFLOAT
+    assert map_texture_format(caps_no_s8, .Depth24PlusStencil8) == VK_FORMAT_D24_UNORM_S8_UINT
+    assert map_texture_format(caps_no_s8, .Stencil8) == VK_FORMAT_D24_UNORM_S8_UINT
+
+    let caps_none = PrivateCapabilities {
+        texture_d24: false,
+        texture_d24_s8: false,
+        texture_s8: false,
+        ..caps_all
+    }
+    assert map_texture_format(caps_none, .Depth24PlusStencil8) == VK_FORMAT_D32_SFLOAT_S8_UINT
+    assert map_texture_format(caps_none, .Stencil8) == VK_FORMAT_D32_SFLOAT_S8_UINT
+
+    // Emulated Stencil8 combined aspect adds DEPTH bit for barriers
+    let rng = map_subresource_range_combined_aspect(
+        .Stencil8,
+        .All,
+        0u32,
+        .Some(1u32),
+        0u32,
+        .Some(1u32),
+        caps_none,
+    )
+    assert rng.aspect_mask == (VK_IMAGE_ASPECT_STENCIL_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)
+}
+
+test "conv_surface_color_space_round_trip" {
+    let vk_spaces: Vec<u32> = [
+        VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+        VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
+        VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT,
+        VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT,
+        VK_COLOR_SPACE_HDR10_ST2084_EXT,
+        VK_COLOR_SPACE_HDR10_HLG_EXT,
+        VK_COLOR_SPACE_PASS_THROUGH_EXT,
+    ]
+    for cs in vk_spaces {
+        let mapped = map_vk_color_space(cs)
+        assert mapped is .Some(_)
+        let .Some(sc) = mapped else { assert false; return }
+        assert map_surface_color_space(sc) == cs
+    }
+    // Unknown color space is dropped
+    assert map_vk_color_space(999999u32) is .None
+
+    // HDR10 surface format check (matches wgpu-hal conv.rs test)
+    let hdr = map_vk_surface_format(VkSurfaceFormatKHR {
+        format: VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        color_space: VK_COLOR_SPACE_HDR10_ST2084_EXT,
+    })
+    assert hdr == .Some((.Rgb10a2Unorm, .Bt2100Pq))
+}
+
+test "conv_all_45_vertex_formats" {
+    let all_vf: Vec<wgpu_types_core.VertexFormat> = [
+        .Uint8, .Uint8x2, .Uint8x4,
+        .Sint8, .Sint8x2, .Sint8x4,
+        .Unorm8, .Unorm8x2, .Unorm8x4,
+        .Snorm8, .Snorm8x2, .Snorm8x4,
+        .Uint16, .Uint16x2, .Uint16x4,
+        .Sint16, .Sint16x2, .Sint16x4,
+        .Unorm16, .Unorm16x2, .Unorm16x4,
+        .Snorm16, .Snorm16x2, .Snorm16x4,
+        .Float16, .Float16x2, .Float16x4,
+        .Float32, .Float32x2, .Float32x3, .Float32x4,
+        .Uint32, .Uint32x2, .Uint32x3, .Uint32x4,
+        .Sint32, .Sint32x2, .Sint32x3, .Sint32x4,
+        .Float64, .Float64x2, .Float64x3, .Float64x4,
+        .Unorm10_10_10_2,
+    ]
+    assert all_vf.len() == 44u64
+
+    for vf in all_vf {
+        assert map_vertex_format(vf) != VK_FORMAT_UNDEFINED
+        assert vertex_format_byte_size(vf) >= 1u32
+    }
+    assert map_vertex_format(.Float32x3) == VK_FORMAT_R32G32B32_SFLOAT
+    assert vertex_format_byte_size(.Float32x3) == 12u32
+    assert map_vertex_format(.Float64x4) == VK_FORMAT_R64G64B64A64_SFLOAT
+    assert vertex_format_byte_size(.Float64x4) == 32u32
+    assert map_vertex_format(.Unorm10_10_10_2) == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+}
+
+test "conv_buffer_and_texture_usages" {
+    let bu = wgpu_types_core.BufferUsages {
+        bits: wgpu_types_core.BUFFER_USAGE_VERTEX
+            | wgpu_types_core.BUFFER_USAGE_INDEX
+            | wgpu_types_core.BUFFER_USAGE_COPY_DST
+            | wgpu_types_core.BUFFER_USAGE_UNIFORM
+            | wgpu_types_core.BUFFER_USAGE_STORAGE
+            | wgpu_types_core.BUFFER_USAGE_INDIRECT,
+    }
+    let vk_bu = map_buffer_usages(bu)
+    assert (vk_bu & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0u32
+    assert (vk_bu & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0u32
+    assert (vk_bu & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0u32
+    assert (vk_bu & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0u32
+    assert (vk_bu & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u32
+    assert (vk_bu & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) != 0u32
+
+    let tu_color = map_texture_usages(
+        wgpu_types_core.TextureUsages {
+            bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT
+                | wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING,
+        },
+        .Rgba8Unorm,
+    )
+    assert tu_color == (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+
+    let tu_depth = map_texture_usages(
+        wgpu_types_core.TextureUsages {
+            bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT,
+        },
+        .Depth32Float,
+    )
+    assert tu_depth == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+
+    // Round-trip VK image usage flags
+    let vk_all = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        | VK_IMAGE_USAGE_SAMPLED_BIT
+        | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    let mapped_back = map_vk_image_usage(vk_all)
+    assert map_texture_uses(mapped_back) == vk_all
+}
+
+test "conv_derive_image_layouts_all_cases" {
+    assert derive_image_layout(TEXTURE_USE_UNINITIALIZED, .Rgba8Unorm) == VK_IMAGE_LAYOUT_UNDEFINED
+    assert derive_image_layout(TEXTURE_USE_COPY_SRC, .Rgba8Unorm) == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_COPY_DST, .Rgba8Unorm) == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_RESOURCE, .Rgba8Unorm) == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_COLOR_TARGET, .Rgba8Unorm) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_PRESENT, .Bgra8UnormSrgb) == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+    assert derive_image_layout(TEXTURE_USE_STORAGE_READ_WRITE, .Rgba8Unorm) == VK_IMAGE_LAYOUT_GENERAL
+
+    // Depth-stencil read/write combinations
+    assert derive_image_layout(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE, .Depth24PlusStencil8)
+        == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_DEPTH_READ | TEXTURE_USE_STENCIL_WRITE, .Depth24PlusStencil8)
+        == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_READ, .Depth24PlusStencil8)
+        == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_DEPTH_READ | TEXTURE_USE_STENCIL_READ, .Depth24PlusStencil8)
+        == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    assert derive_image_layout(TEXTURE_USE_RESOURCE, .Depth32Float)
+        == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+}
+
+test "conv_barrier_stages_and_access_parity" {
+    // Buffer shader stages follow queue flags (matches wgpu-hal conv.rs tests)
+    let g_buf = map_buffer_uses_to_barrier2(BUFFER_USE_UNIFORM, VK_QUEUE_GRAPHICS_BIT, false)
+    assert g_buf.stage == (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+    assert g_buf.access == VK_ACCESS_2_UNIFORM_READ_BIT
+
+    let c_buf = map_buffer_uses_to_barrier2(BUFFER_USE_UNIFORM, VK_QUEUE_COMPUTE_BIT, false)
+    assert c_buf.stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    assert c_buf.access == VK_ACCESS_2_UNIFORM_READ_BIT
+
+    let gc_buf = map_buffer_uses_to_barrier2(
+        BUFFER_USE_UNIFORM,
+        VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        false,
+    )
+    assert gc_buf.stage == (
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    )
+
+    // Non-shader buffer usage
+    let vtx_buf = map_buffer_uses_to_barrier2(BUFFER_USE_COPY_SRC | BUFFER_USE_VERTEX, 0u32, false)
+    assert vtx_buf.stage == (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT)
+    assert vtx_buf.access == (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT)
+
+    // Texture UNINITIALIZED and PRESENT map to TOP_OF_PIPE + NONE
+    let ctx_no_none = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        support_store_op_none: false,
+        ray_tracing: false,
+    }
+    let uninit_tex = map_texture_uses_to_barrier2(TEXTURE_USE_UNINITIALIZED, ctx_no_none)
+    assert uninit_tex.stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+    assert uninit_tex.access == VK_ACCESS_2_NONE
+
+    // Readonly depth adds WRITE access when store_op_none is unsupported
+    let depth_ro_no_none = map_texture_uses_to_barrier2(TEXTURE_USE_DEPTH_READ, ctx_no_none)
+    assert depth_ro_no_none.access
+        == (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+
+    let ctx_none = BarrierContext {
+        queue_flags: VK_QUEUE_GRAPHICS_BIT,
+        support_store_op_none: true,
+        ray_tracing: false,
+    }
+    let depth_ro_none = map_texture_uses_to_barrier2(TEXTURE_USE_DEPTH_READ, ctx_none)
+    assert depth_ro_none.access == VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+}
+
+test "conv_pipeline_state_and_sampler_mappings" {
+    assert map_primitive_topology(.TriangleList) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+    assert map_primitive_topology(.LineStrip) == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
+    assert map_polygon_mode(.Line) == VK_POLYGON_MODE_LINE
+    assert map_front_face(.Ccw) == VK_FRONT_FACE_COUNTER_CLOCKWISE
+    assert map_front_face(.Cw) == VK_FRONT_FACE_CLOCKWISE
+    assert map_cull_face(.None) == VK_CULL_MODE_NONE
+    assert map_cull_face(.Some(.Back)) == VK_CULL_MODE_BACK_BIT
+
+    let (op, src, dst) = map_blend_component(BlendComponent {
+        src_factor: .SrcAlpha,
+        dst_factor: .OneMinusSrcAlpha,
+        operation: .Add,
+    })
+    assert op == VK_BLEND_OP_ADD
+    assert src == VK_BLEND_FACTOR_SRC_ALPHA
+    assert dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+
+    let st = map_stencil_face(
+        StencilFaceState {
+            compare: .LessEqual,
+            fail_op: .Keep,
+            depth_fail_op: .DecrementClamp,
+            pass_op: .IncrementWrap,
+        },
+        255u32,
+        127u32,
+    )
+    assert st.compare_op == VK_COMPARE_OP_LESS_OR_EQUAL
+    assert st.fail_op == VK_STENCIL_OP_KEEP
+    assert st.depth_fail_op == VK_STENCIL_OP_DECREMENT_AND_CLAMP
+    assert st.pass_op == VK_STENCIL_OP_INCREMENT_AND_WRAP
+    assert st.compare_mask == 255u32 && st.write_mask == 127u32
+
+    assert map_filter_mode(.Linear) == VK_FILTER_LINEAR
+    assert map_mipmap_filter_mode(.Nearest) == VK_SAMPLER_MIPMAP_MODE_NEAREST
+    assert map_address_mode(.MirrorRepeat) == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+    assert map_border_color(.OpaqueWhite) == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+    assert map_index_format(.Uint16) == VK_INDEX_TYPE_UINT16
+    assert map_index_format(.Uint32) == VK_INDEX_TYPE_UINT32
+    assert map_vertex_step_mode(.Instance) == VK_VERTEX_INPUT_RATE_INSTANCE
+    assert map_present_mode(.Mailbox) == VK_PRESENT_MODE_MAILBOX_KHR
+    assert map_vk_present_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR) == .Some(.FifoRelaxed)
+    assert map_vk_present_mode(9999u32) is .None
+
+    let alphas = map_vk_composite_alpha(
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+    )
+    assert alphas.len() == 2u64
+    assert alphas[0] == .Opaque && alphas[1] == .PreMultiplied
+}
+
+test "conv_all_139_full_texture_formats_and_roundtrip" {
+    let caps = default_private_capabilities()
+    let blocks: Vec<AstcBlock> = [
+        .B4x4, .B5x4, .B5x5, .B6x5, .B6x6, .B8x5, .B8x6, .B8x8,
+        .B10x5, .B10x6, .B10x8, .B10x10, .B12x10, .B12x12,
+    ]
+    let channels: Vec<AstcChannel> = [.Unorm, .UnormSrgb, .Hdr]
+
+    let extras: Vec<FullTextureFormat> = [
+        .R64Uint, .NV12, .P010,
+        .Bc1RgbaUnorm, .Bc1RgbaUnormSrgb, .Bc2RgbaUnorm, .Bc2RgbaUnormSrgb,
+        .Bc3RgbaUnorm, .Bc3RgbaUnormSrgb, .Bc4RUnorm, .Bc4RSnorm,
+        .Bc5RgUnorm, .Bc5RgSnorm, .Bc6hRgbUfloat, .Bc6hRgbFloat,
+        .Bc7RgbaUnorm, .Bc7RgbaUnormSrgb,
+        .Etc2Rgb8Unorm, .Etc2Rgb8UnormSrgb, .Etc2Rgb8A1Unorm, .Etc2Rgb8A1UnormSrgb,
+        .Etc2Rgba8Unorm, .Etc2Rgba8UnormSrgb,
+        .EacR11Unorm, .EacR11Snorm, .EacRg11Unorm, .EacRg11Snorm,
+    ]
+    for ch in channels {
+        for blk in blocks {
+            extras.push(.Astc { block: blk, channel: ch })
+        }
+    }
+    // 27 non-ASTC extended formats + 42 ASTC formats = 69 extended (+ 49 core = 118 distinct enum mappings)
+    assert extras.len() == 69u64
+
+    for f in extras {
+        let vk_f = map_full_texture_format(caps, f)
+        assert vk_f != VK_FORMAT_UNDEFINED
+        let rev = map_vk_format_to_full_texture_format(vk_f)
+        assert rev == .Some(f)
+        let (bw, bh) = full_texture_format_block_dimensions(f)
+        assert bw >= 1u32 && bh >= 1u32
+        assert full_texture_format_block_copy_size(f) >= 1u32
+    }
+    assert is_multi_planar_format(.NV12) && is_multi_planar_format(.P010)
+    assert !is_multi_planar_format(.Bc7RgbaUnorm)
+    assert is_compressed_format(.Bc7RgbaUnorm)
+    assert is_compressed_format(.Astc { block: .B12x12, channel: .Hdr })
+    assert !is_compressed_format(.R64Uint)
+    assert map_full_texture_format(caps, .Astc { block: .B12x12, channel: .Hdr }) == VK_FORMAT_ASTC_12X12_SFLOAT_BLOCK
+    assert map_full_texture_format(caps, .P010) == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+}
+
+test "conv_full_vertex_blend_shader_stages_attachment_ops_and_stats" {
+    assert map_full_vertex_format(.Snorm10_10_10_2) == VK_FORMAT_A2B10G10R10_SNORM_PACK32
+    assert map_full_vertex_format(.Unorm8x4Bgra) == VK_FORMAT_B8G8R8A8_UNORM
+    assert map_full_vertex_format(.Core { vf: .Float32x4 }) == VK_FORMAT_R32G32B32A32_SFLOAT
+
+    assert map_full_blend_factor(.Src1) == VK_BLEND_FACTOR_SRC1_COLOR
+    assert map_full_blend_factor(.OneMinusSrc1) == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
+    assert map_full_blend_factor(.Src1Alpha) == VK_BLEND_FACTOR_SRC1_ALPHA
+    assert map_full_blend_factor(.OneMinusSrc1Alpha) == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+
+    let all_stages = map_full_shader_stages(
+        FULL_SHADER_STAGE_VERTEX | FULL_SHADER_STAGE_FRAGMENT | FULL_SHADER_STAGE_COMPUTE
+        | FULL_SHADER_STAGE_TASK | FULL_SHADER_STAGE_MESH
+        | FULL_SHADER_STAGE_RAY_GENERATION | FULL_SHADER_STAGE_MISS
+        | FULL_SHADER_STAGE_ANY_HIT | FULL_SHADER_STAGE_CLOSEST_HIT,
+    )
+    assert (all_stages & VK_SHADER_STAGE_TASK_BIT_EXT) != 0u32
+    assert (all_stages & VK_SHADER_STAGE_MESH_BIT_EXT) != 0u32
+    assert (all_stages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) != 0u32
+    assert (all_stages & VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR) != 0u32
+
+    let (l1, s1) = map_attachment_ops(ATTACHMENT_OP_LOAD | ATTACHMENT_OP_STORE)
+    assert l1 == VK_ATTACHMENT_LOAD_OP_LOAD && s1 == VK_ATTACHMENT_STORE_OP_STORE
+    let (l2, s2) = map_attachment_ops(ATTACHMENT_OP_LOAD_DONT_CARE | ATTACHMENT_OP_STORE_DISCARD)
+    assert l2 == VK_ATTACHMENT_LOAD_OP_DONT_CARE && s2 == VK_ATTACHMENT_STORE_OP_DONT_CARE
+
+    let stats = map_pipeline_statistics(
+        PIPELINE_STAT_VERTEX_SHADER | PIPELINE_STAT_FRAGMENT_SHADER | PIPELINE_STAT_COMPUTE_SHADER,
+    )
+    assert stats == (
+        VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT
+    )
+
+    let dmg = map_damage_rects([DamageRect { x: 10u32, y: 20u32, w: 300u32, h: 200u32 }])
+    assert dmg.len() == 1u64 && dmg[0].offset.x == 10i32 && dmg[0].extent.width == 300u32 && dmg[0].layer == 0u32
+}
+
+test "conv_ray_tracing_and_acceleration_structure_parity" {
+    assert map_acceleration_structure_format(.TopLevel) == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+    assert map_acceleration_structure_format(.BottomLevel) == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+    assert map_acceleration_structure_build_mode(.Build) == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+    assert map_acceleration_structure_build_mode(.Update) == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+    assert map_acceleration_structure_copy_mode(.Clone) == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR
+    assert map_acceleration_structure_copy_mode(.Compact) == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+
+    let bf = map_acceleration_structure_flags(
+        ACCEL_BUILD_PREFER_FAST_TRACE | ACCEL_BUILD_ALLOW_UPDATE | ACCEL_BUILD_ALLOW_COMPACTION,
+    )
+    assert bf == (
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+        | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
+        | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
+    )
+    assert map_acceleration_structure_geometry_flags(ACCEL_GEOM_OPAQUE | ACCEL_GEOM_NO_DUPLICATE_ANY_HIT)
+        == (VK_GEOMETRY_OPAQUE_BIT_KHR | VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR)
+    assert map_acceleration_structure_instance_flags(ACCEL_INSTANCE_FRONT_FACE_CCW | ACCEL_INSTANCE_FORCE_OPAQUE)
+        == (VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR | VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR)
+
+    // Matches wgpu-hal conv.rs acceleration_structure_shader_stages_follow_queue_flags test
+    let rt_q = RayTracingFeatures { ray_query: true, ray_tracing_pipelines: false }
+    let g_as = map_acceleration_structure_usage_to_barrier2(ACCEL_USE_SHADER_INPUT, rt_q, VK_QUEUE_GRAPHICS_BIT)
+    assert g_as.stage == (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+    assert g_as.access == VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+
+    let rt_both = RayTracingFeatures { ray_query: true, ray_tracing_pipelines: true }
+    let c_as = map_acceleration_structure_usage_to_barrier2(ACCEL_USE_SHADER_INPUT, rt_both, VK_QUEUE_COMPUTE_BIT)
+    assert c_as.stage == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR)
+
+    let build_as = map_acceleration_structure_usage_to_barrier2(
+        ACCEL_USE_BUILD_INPUT | ACCEL_USE_BUILD_OUTPUT,
+        RayTracingFeatures { ray_query: false, ray_tracing_pipelines: false },
+        0u32,
+    )
+    assert build_as.stage == VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+    assert build_as.access == (
+        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+    )
+}
+
+test "conv_driver_workarounds_and_arm_mali_timeline_heuristic" {
+    // Exact Arm Mali / Rockchip timeline semaphore leak version parser tests
+    assert arm_driver_leaks_timeline_semaphores("v1.r45p0-01eac0")
+    assert !arm_driver_leaks_timeline_semaphores("v1.r46p0-01eac0")
+    assert !arm_driver_leaks_timeline_semaphores("v1.r52p1")
+    assert arm_driver_leaks_timeline_semaphores("v1.g18p0-01eac0")
+    assert arm_driver_leaks_timeline_semaphores("v1.g23p0")
+    assert !arm_driver_leaks_timeline_semaphores("v1.g24p0")
+    assert arm_driver_leaks_timeline_semaphores("unknown-driver")
+    assert arm_driver_leaks_timeline_semaphores("v1.x99p0")
+
+    // Vendor / driver workaround detection
+    let w_nv = detect_driver_workarounds(VENDOR_NVIDIA, VK_DRIVER_ID_NVIDIA_PROPRIETARY, "550.0")
+    assert (w_nv & WORKAROUND_FORCE_FILL_BUFFER_ALIGN_16) != 0u32
+    assert supports_reliable_timeline_semaphores(VENDOR_NVIDIA, VK_DRIVER_ID_NVIDIA_PROPRIETARY, w_nv, true)
+
+    let w_qc = detect_driver_workarounds(VENDOR_QUALCOMM, VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "740.0")
+    assert (w_qc & WORKAROUND_EMPTY_RESOLVE_ATTACHMENT_LISTS) != 0u32
+
+    let w_amd = detect_driver_workarounds(VENDOR_AMD, VK_DRIVER_ID_AMD_PROPRIETARY, "24.1")
+    assert (w_amd & WORKAROUND_POLYFILL_MESH_TASK_WORKGROUP_ZERO_INIT) != 0u32
+
+    // Arm proprietary r45 disables timeline semaphores, but Mesa PanVK on Arm vendor ID keeps them!
+    let w_mali_old = detect_driver_workarounds(VENDOR_ARM, VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r45p0")
+    assert (w_mali_old & WORKAROUND_DISABLE_TIMELINE_SEMAPHORES) != 0u32
+    assert !supports_reliable_timeline_semaphores(VENDOR_ARM, VK_DRIVER_ID_ARM_PROPRIETARY, w_mali_old, true)
+
+    let w_panvk = detect_driver_workarounds(VENDOR_ARM, VK_DRIVER_ID_MESA_PANVK, "Mesa 25.0")
+    assert (w_panvk & WORKAROUND_DISABLE_TIMELINE_SEMAPHORES) == 0u32
+    assert supports_reliable_timeline_semaphores(VENDOR_ARM, VK_DRIVER_ID_MESA_PANVK, w_panvk, true)
+
+    // VeriSilicon & Imagination proprietary disable timeline semaphores
+    assert !supports_reliable_timeline_semaphores(VENDOR_VERISILICON, VK_DRIVER_ID_MESA_RADV, 1u32, true)
+    assert !supports_reliable_timeline_semaphores(VENDOR_IMGTEC, VK_DRIVER_ID_IMAGINATION_PROPRIETARY, 1u32, true)
+}

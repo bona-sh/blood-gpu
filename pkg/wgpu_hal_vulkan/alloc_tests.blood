@@ -1,0 +1,358 @@
+/// Exhaustive unit tests for the O(1) TLSF GPU memory sub-allocator (`alloc.blood`).
+namespace wgpu_hal_vulkan
+
+test "tlsf_mapping_search_monotonic_and_sound" {
+    let sizes: Vec<u64> = [
+        64u64, 65u64, 68u64, 124u64, 125u64, 127u64, 128u64,
+        255u64, 256u64, 513u64, 4096u64, 65536u64, 1048576u64, 67108864u64,
+    ]
+    for s in sizes {
+        let (fl_i, sl_i) = tlsf_mapping_insert(s)
+        let (fl_s, sl_s) = tlsf_mapping_search(s)
+        assert fl_i < TLSF_FL_COUNT && sl_i < TLSF_SL_COUNT
+        assert fl_s < TLSF_FL_COUNT && sl_s < TLSF_SL_COUNT
+        // Search bin must always be >= insert bin
+        let idx_i = fl_i * TLSF_SL_COUNT + sl_i
+        let idx_s = fl_s * TLSF_SL_COUNT + sl_s
+        assert idx_s >= idx_i
+    }
+}
+
+test "tlsf_alignment_and_zero_leak_coalescing" {
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 1u64 },
+        0u32,
+        .General,
+        1048576u64,
+        1u64,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let allocs: Vec<SubAllocation> = []
+    let aligns: Vec<u64> = [64u64, 256u64, 512u64, 4096u64, 16384u64, 65536u64]
+
+    for i in 0u64..24u64 {
+        let al = aligns[i % aligns.len()]
+        let sz = 128u64 + (i * 317u64)
+        let res = blk.allocate(sz, al, .Linear)
+        assert res is .Some(_)
+        let .Some(sub) = res else { assert false; return }
+        assert (sub.offset % al) == 0u64
+        assert sub.size >= sz
+        allocs.push(sub)
+    }
+    assert blk.live_allocations == 24u64
+    assert blk.allocated_bytes > 0u64
+
+    // Free checkerboard (even first, then odd) to exercise both left & right coalescing
+    for i in 0u64..24u64 {
+        if (i % 2u64) == 0u64 {
+            blk.free(allocs[i].node_id)?
+        }
+    }
+    assert blk.live_allocations == 12u64
+
+    for i in 0u64..24u64 {
+        if (i % 2u64) == 1u64 {
+            blk.free(allocs[i].node_id)?
+        }
+    }
+    // Complete coalescing: entire 1 MiB block must be restored as a single free span!
+    assert blk.is_empty()
+    assert blk.allocated_bytes == 0u64
+    assert blk.live_allocations == 0u64
+
+    let full = blk.allocate(1048576u64, 64u64, .Linear)
+    assert full is .Some(_)
+    let .Some(whole) = full else { assert false; return }
+    assert whole.offset == 0u64 && whole.size == 1048576u64
+    blk.free(whole.node_id)?
+    assert blk.is_empty()
+}
+
+test "tlsf_buffer_image_granularity_enforced" {
+    let gran: u64 = 4096u64
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 2u64 },
+        0u32,
+        .General,
+        262144u64,
+        gran,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+
+    // Allocate a small Linear buffer (256B at offset 0 -> page 0)
+    let .Some(lin1) = blk.allocate(256u64, 64u64, .Linear) else {
+        assert false
+        return
+    }
+    assert lin1.offset == 0u64
+
+    // Next allocation is NonLinear (optimal image) -> MUST NOT share page 0 with lin1!
+    let .Some(img1) = blk.allocate(512u64, 256u64, .NonLinear) else {
+        assert false
+        return
+    }
+    let lin1_end_page = (lin1.offset + lin1.size - 1u64) / gran
+    let img1_start_page = img1.offset / gran
+    assert img1_start_page > lin1_end_page
+    assert img1.offset >= gran
+
+    // Another NonLinear image right after img1 CAN share the same granularity page
+    let .Some(img2) = blk.allocate(512u64, 256u64, .NonLinear) else {
+        assert false
+        return
+    }
+    assert img2.offset < (gran * 2u64)
+
+    // Small Linear buffer fits cleanly into the page-0 linear gap without sharing page 1 with img1/img2
+    let .Some(lin2) = blk.allocate(256u64, 64u64, .Linear) else {
+        assert false
+        return
+    }
+    let lin2_end_page = (lin2.offset + lin2.size - 1u64) / gran
+    assert lin2_end_page != img1_start_page
+
+    // Larger Linear buffer placed after img2 MUST NOT share img2's granularity page (page 1)!
+    let .Some(lin3) = blk.allocate(4096u64, 64u64, .Linear) else {
+        assert false
+        return
+    }
+    let img2_end_page = (img2.offset + img2.size - 1u64) / gran
+    let lin3_start_page = lin3.offset / gran
+    assert lin3_start_page > img2_end_page
+    assert lin3.offset >= (gran * 2u64)
+
+    blk.free(lin1.node_id)?
+    blk.free(img1.node_id)?
+    blk.free(img2.node_id)?
+    blk.free(lin2.node_id)?
+    blk.free(lin3.node_id)?
+    assert blk.is_empty()
+}
+
+test "tlsf_double_free_and_invalid_args_rejected" {
+    let alloc = GpuMemoryAllocator.new(
+        default_allocator_config(),
+        move default_desktop_memory_properties(),
+    )
+
+    // Zero size rejected
+    let zero_err = try {
+        let _ = alloc.allocate(AllocationRequest {
+            size: 0u64,
+            alignment: 64u64,
+            memory_type_bits: 31u32,
+            location: .GpuOnly,
+            pool: .General,
+            granularity: .Linear,
+            dedicated: false,
+        })?
+        false
+    } catch {
+        AllocError.InvalidSize => true
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType
+        | AllocError.InvalidAlignment | AllocError.DoubleFree | AllocError.InvalidHandle => false
+    }
+    assert zero_err
+
+    // Non-power-of-two alignment rejected
+    let align_err = try {
+        let _ = alloc.allocate(AllocationRequest {
+            size: 256u64,
+            alignment: 300u64,
+            memory_type_bits: 31u32,
+            location: .GpuOnly,
+            pool: .General,
+            granularity: .Linear,
+            dedicated: false,
+        })?
+        false
+    } catch {
+        AllocError.InvalidAlignment => true
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType
+        | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => false
+    }
+    assert align_err
+
+    // Double free rejected
+    let sub = alloc.allocate(AllocationRequest {
+        size: 1024u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .GpuOnly,
+        pool: .General,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    alloc.free(sub)?
+    let df_err = try {
+        alloc.free(sub)?
+        false
+    } catch {
+        AllocError.DoubleFree => true
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType
+        | AllocError.InvalidAlignment | AllocError.InvalidSize | AllocError.InvalidHandle => false
+    }
+    assert df_err
+}
+
+test "gpu_allocator_memory_locations_pools_and_dedicated" {
+    let alloc = GpuMemoryAllocator.new(
+        default_allocator_config(),
+        move default_desktop_memory_properties(),
+    )
+
+    // GpuOnly -> Type 0 (DEVICE_LOCAL)
+    let a_gpu = alloc.allocate(AllocationRequest {
+        size: 4096u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .GpuOnly,
+        pool: .General,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    assert a_gpu.memory_type_index == 0u32 && !a_gpu.is_host_visible
+
+    // CpuToGpu -> Type 1 (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
+    let a_upload = alloc.allocate(AllocationRequest {
+        size: 8192u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .CpuToGpu,
+        pool: .General,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    assert a_upload.memory_type_index == 1u32 && a_upload.is_host_visible && a_upload.is_host_coherent
+
+    // GpuToCpu -> Type 3 (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)
+    let a_readback = alloc.allocate(AllocationRequest {
+        size: 4096u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .GpuToCpu,
+        pool: .General,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    assert a_readback.memory_type_index == 3u32 && a_readback.is_host_visible
+
+    // Transient pool gets its own isolated backing block
+    let a_trans = alloc.allocate(AllocationRequest {
+        size: 4096u64,
+        alignment: 256u64,
+        memory_type_bits: 31u32,
+        location: .GpuOnly,
+        pool: .Transient,
+        granularity: .Linear,
+        dedicated: false,
+    })?
+    assert a_trans.pool == .Transient && a_trans.block_id != a_gpu.block_id
+
+    // Oversized allocation (> block_size / 2) becomes dedicated
+    let a_big = alloc.allocate(AllocationRequest {
+        size: 40000000u64,
+        alignment: 4096u64,
+        memory_type_bits: 31u32,
+        location: .GpuOnly,
+        pool: .General,
+        granularity: .NonLinear,
+        dedicated: false,
+    })?
+    assert a_big.is_dedicated && a_big.offset == 0u64
+
+    let rep1 = alloc.generate_report()
+    assert rep1.live_allocations == 5u64
+    assert rep1.dedicated_allocations == 1u64
+    assert rep1.block_count == 4u32
+
+    alloc.free(a_gpu)?
+    alloc.free(a_upload)?
+    alloc.free(a_readback)?
+    alloc.free(a_trans)?
+    alloc.free(a_big)?
+
+    let rep2 = alloc.generate_report()
+    assert rep2.live_allocations == 0u64
+    assert rep2.total_allocated_bytes == 0u64
+    assert rep2.dedicated_allocations == 0u64
+    assert rep2.total_alloc_ops == 5u64 && rep2.total_free_ops == 5u64
+}
+
+test "gpu_allocator_multi_block_expansion_and_full_reclaim" {
+    let cfg = AllocatorConfig {
+        device_block_size: 16384u64,
+        host_block_size: 16384u64,
+        transient_block_size: 8192u64,
+        buffer_image_granularity: 256u64,
+    }
+    let alloc = GpuMemoryAllocator.new(cfg, move default_desktop_memory_properties())
+    let subs: Vec<SubAllocation> = []
+    // 10 x 4096B = 40 KiB across 16 KiB blocks -> spans 3 backing blocks!
+    for _i in 0u32..10u32 {
+        let s = alloc.allocate(AllocationRequest {
+            size: 4096u64,
+            alignment: 256u64,
+            memory_type_bits: 31u32,
+            location: .GpuOnly,
+            pool: .General,
+            granularity: .Linear,
+            dedicated: false,
+        })?
+        assert !s.is_dedicated
+        subs.push(s)
+    }
+    let r1 = alloc.generate_report()
+    assert r1.block_count == 3u32
+    assert r1.live_allocations == 10u64
+    assert r1.total_allocated_bytes == 40960u64
+
+    for s in subs {
+        alloc.free(s)?
+    }
+    let r2 = alloc.generate_report()
+    assert r2.live_allocations == 0u64
+    assert r2.total_allocated_bytes == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlsf_hot_cycle_zero_alloc(mut blk: TlsfBlock) -> u64 {
+    let acc: u64 = 0u64
+    for _i in 0u32..32u32 {
+        if blk.allocate(1024u64, 256u64, .Linear) is .Some(sub) {
+            acc += sub.offset + sub.size
+            let _ = try {
+                blk.free(sub.node_id)?
+                true
+            } catch {
+                AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType
+                | AllocError.InvalidAlignment | AllocError.InvalidSize
+                | AllocError.DoubleFree | AllocError.InvalidHandle => false
+            }
+        }
+    }
+    acc
+}
+
+test "tlsf_steady_state_zero_heap_allocations" {
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 9u64 },
+        0u32,
+        .General,
+        1048576u64,
+        1u64,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    // Warm up one node split/recycle cycle
+    if blk.allocate(1024u64, 256u64, .Linear) is .Some(w) {
+        blk.free(w.node_id)?
+    }
+    // Verify 32 steady-state alloc/free cycles perform 0 heap allocations!
+    let sum = tlsf_hot_cycle_zero_alloc(mut blk)
+    assert sum == 32u64 * 1024u64
+    assert blk.is_empty()
+}

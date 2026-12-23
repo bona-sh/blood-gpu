@@ -1,0 +1,472 @@
+/// Timed benchmarks for `UniqueArena` dedup, `Layouter`, `Typifier`, `ConstEval`, and `Compactor`.
+/// Provides both native `blood bench` entrypoints (`bench_*`) and a timed summary report.
+namespace naga_ir
+
+priv fn make_bench_types_module() -> Module {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_f16 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F16 } }, SPAN_UNDEFINED)
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m3x3 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m4x4 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_arr = m.types.insert(
+        Type { name: .None, inner: .Array { base: t_v4f, size: .Constant { count: 16 }, stride: 16 } },
+        SPAN_UNDEFINED,
+    )
+    let t_atom = m.types.insert(Type { name: .None, inner: .Atomic { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_inner = m.types.insert(
+        Type {
+            name: .Some("Material"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("albedo"), ty: t_v4f, offset: 0 },
+                    StructMember { name: .Some("normal"), ty: t_v3f, offset: 16 },
+                    StructMember { name: .Some("roughness"), ty: t_f32, offset: 28 },
+                    StructMember { name: .Some("uv"), ty: t_v2f, offset: 32 },
+                    StructMember { name: .Some("flags"), ty: t_u32, offset: 40 },
+                    StructMember { name: .Some("half_bias"), ty: t_f16, offset: 44 },
+                ],
+                span: 48,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    let _t_scene = m.types.insert(
+        Type {
+            name: .Some("SceneUniforms"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("view_proj"), ty: t_m4x4, offset: 0 },
+                    StructMember { name: .Some("normal_mat"), ty: t_m3x3, offset: 64 },
+                    StructMember { name: .Some("mat"), ty: t_inner, offset: 112 },
+                    StructMember { name: .Some("lights"), ty: t_arr, offset: 160 },
+                    StructMember { name: .Some("counter"), ty: t_atom, offset: 416 },
+                ],
+                span: 432,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    m
+}
+
+priv fn make_bench_typifier_module() -> (Module, Function) {
+    let m = make_bench_types_module()
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m4x4 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let f = Function.new(.Some("pbr_kernel"))
+    f.arguments.push(FunctionArgument { name: .Some("mvp"), ty: t_m4x4 })
+    f.arguments.push(FunctionArgument { name: .Some("pos"), ty: t_v4f })
+    let e_m = f.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let e_p = f.expressions.append(.FunctionArgument { index: 1 }, SPAN_UNDEFINED)
+    let cur = f.expressions.append(.Binary { op: .Multiply, left: e_m, right: e_p }, SPAN_UNDEFINED)
+    for _ in 0..24 {
+        let sw = f.expressions.append(.Swizzle { size: .Tri, vector: cur, pattern: [.X, .Y, .Z, .X] }, SPAN_UNDEFINED)
+        let nrm = f.expressions.append(.Math { fun: .Normalize, arg: sw }, SPAN_UNDEFINED)
+        let d = f.expressions.append(.Math { fun: .Dot, arg: nrm, arg1: .Some(sw) }, SPAN_UNDEFINED)
+        let sp = f.expressions.append(.Splat { size: .Quad, value: d }, SPAN_UNDEFINED)
+        cur = f.expressions.append(.Binary { op: .Add, left: cur, right: sp }, SPAN_UNDEFINED)
+    }
+    (move m, move f)
+}
+
+priv fn make_bench_compact_module() -> Module {
+    let m = Module.new()
+    // 16 dead types + 4 live types
+    for i in 0u32..16 {
+        let _ = m.types.insert(
+            Type { name: .Some("Dead$i"), inner: .Scalar { scalar: SCALAR_F32 } },
+            SPAN_UNDEFINED,
+        )
+    }
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let g_dead = m.global_variables.append(
+        GlobalVariable { name: .Some("dead_u"), space: .Uniform, binding: .None, ty: Handle.new(0), init: .None },
+        SPAN_UNDEFINED,
+    )
+    let _ = g_dead
+    let g_live = m.global_variables.append(
+        GlobalVariable { name: .Some("live_u"), space: .Uniform, binding: .None, ty: t_f32, init: .None },
+        SPAN_UNDEFINED,
+    )
+    for i in 0u32..4 {
+        let df = Function.new(.Some("dead_fn_$i"))
+        let _ = df.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+        let _ = m.functions.append(move df, SPAN_UNDEFINED)
+    }
+    let helper = Function.new(.Some("shade"))
+    helper.arguments.push(FunctionArgument { name: .Some("x"), ty: t_f32 })
+    helper.result = .Some(FunctionResult { ty: t_f32 })
+    let _d0 = helper.expressions.append(.Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)
+    let ha = helper.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let hb = helper.expressions.append(.Binary { op: .Add, left: ha, right: ha }, SPAN_UNDEFINED)
+    helper.body.push(.Emit { range: HandleRange.new(0, 3) }, SPAN_UNDEFINED)
+    helper.body.push(.Return { value: .Some(hb) }, SPAN_UNDEFINED)
+    let h_fn = m.functions.append(move helper, SPAN_UNDEFINED)
+
+    let ep = Function.new(.Some("main"))
+    ep.result = .Some(FunctionResult { ty: t_v4f })
+    for _ in 0..8 {
+        let _ = ep.expressions.append(.Literal { value: Literal.f32(42.0) }, SPAN_UNDEFINED)
+    }
+    let eg = ep.expressions.append(.GlobalVariable { handle: g_live }, SPAN_UNDEFINED)
+    let el = ep.expressions.append(.Load { pointer: eg }, SPAN_UNDEFINED)
+    let ec = ep.expressions.append(.CallResult { function: h_fn }, SPAN_UNDEFINED)
+    let es = ep.expressions.append(.Splat { size: .Quad, value: ec }, SPAN_UNDEFINED)
+    ep.body.push(.Emit { range: HandleRange.new(0, 10) }, SPAN_UNDEFINED)
+    ep.body.push(.Call { function: h_fn, arguments: [el], result: .Some(ec) }, SPAN_UNDEFINED)
+    ep.body.push(.Emit { range: HandleRange.new(11, 12) }, SPAN_UNDEFINED)
+    ep.body.push(.Return { value: .Some(es) }, SPAN_UNDEFINED)
+    m.entry_points.push(EntryPoint { name: "main", stage: .Vertex, function: move ep })
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Native `blood bench` benchmarks
+// ---------------------------------------------------------------------------
+
+pub fn bench_unique_arena_dedup(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let ua: UniqueArena<Type> = UniqueArena.new()
+        let t_f32 = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        let t_v3 = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        let t_v4 = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        for _ in 0..16 {
+            let h0 = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h1 = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h2 = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            acc = acc.wrapping_add(h0.index.to_u64() + h1.index.to_u64() + h2.index.to_u64())
+        }
+        acc = acc.wrapping_add(t_f32.index.to_u64() + t_v3.index.to_u64() + t_v4.index.to_u64())
+    }
+    acc
+}
+
+pub fn bench_layouter_module(mut b: std.perf.Bencher) -> u64 {
+    let m = make_bench_types_module()
+    let layouter = Layouter.new()
+    let acc: u64 = 0
+    while b.step() {
+        layouter.clear()
+        let ok = try {
+            layouter.update(m)?
+            layouter.len().to_u64()
+        } catch {
+            LayoutError { .. } => 0u64
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc
+}
+
+pub fn bench_typifier_function(mut b: std.perf.Bencher) -> u64 {
+    let (m, f) = make_bench_typifier_module()
+    let typ = Typifier.new()
+    let acc: u64 = 0
+    while b.step() {
+        typ.clear()
+        let res = try typ.resolve_all_function(m, f)
+        let n = if res.is_ok() { typ.len().to_u64() } else { 0u64 }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+priv fn eval_bench_tree_once() -> u64 fails { ConstEvalError } {
+    let m = Module.new()
+    let a = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let c = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+    let s1 = const_eval_and_append(mut m, .Splat { size: .Quad, value: a }, SPAN_UNDEFINED)?
+    let s2 = const_eval_and_append(mut m, .Splat { size: .Quad, value: c }, SPAN_UNDEFINED)?
+    let prod = const_eval_and_append(mut m, .Binary { op: .Multiply, left: s1, right: s2 }, SPAN_UNDEFINED)?
+    let sw = const_eval_and_append(
+        mut m,
+        .Swizzle { size: .Tri, vector: prod, pattern: [.W, .Z, .Y, .X] },
+        SPAN_UNDEFINED,
+    )?
+    let dot = const_eval_and_append(mut m, .Math { fun: .Dot, arg: sw, arg1: .Some(sw) }, SPAN_UNDEFINED)?
+    eval_global_to_f32(m, dot)?.to_u64()
+}
+
+pub fn bench_const_eval_tree(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let r = try eval_bench_tree_once()
+        let ok = match r {
+            .Ok(v) => v
+            .Err(_) => 0u64
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc
+}
+
+pub fn bench_compactor_module(mut b: std.perf.Bencher) -> u64 {
+    let template = make_bench_compact_module()
+    let acc: u64 = 0
+    while b.step() {
+        let m = template.clone()
+        compact(mut m, .No)
+        acc = acc.wrapping_add(m.types.len().to_u64() + m.functions.len().to_u64())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Steady-state & Large-scale Benchmarks (measuring pure algorithmic throughput)
+// ---------------------------------------------------------------------------
+
+/// Steady-state O(1) UniqueArena dedup across 64 distinct types (64 dedup hits / iter).
+pub fn bench_unique_arena_steady_64(mut b: std.perf.Bencher) -> u64 {
+    let ua: UniqueArena<Type> = UniqueArena.with_capacity(64)
+    for i in 0u32..60 {
+        let _ = ua.insert(Type { name: .Some("S_$i"), inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    }
+    let _ = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let _ = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let _ = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let _ = ua.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    let acc: u64 = 0
+    while b.step() {
+        for _ in 0..16 {
+            let h0 = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h1 = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h2 = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h3 = ua.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            acc = acc.wrapping_add(h0.index.to_u64() + h1.index.to_u64() + h2.index.to_u64() + h3.index.to_u64())
+        }
+    }
+    acc
+}
+
+priv fn eval_stack_7ops_once(m: Module, a: Handle, c: Handle, s1: Handle, s2: Handle) -> u64 fails { ConstEvalError } {
+    let v1 = eval_expr_to_const_vec(m, .Splat { size: .Quad, value: a })?
+    let v2 = eval_expr_to_const_vec(m, .Splat { size: .Quad, value: c })?
+    let prod = eval_expr_to_const_vec(m, .Binary { op: .Multiply, left: s1, right: s2 })?
+    let sw = eval_expr_to_const_vec(
+        m,
+        .Swizzle { size: .Tri, vector: s1, pattern: [.W, .Z, .Y, .X] },
+    )?
+    let dot = eval_expr_to_const_vec(m, .Math { fun: .Dot, arg: s1, arg1: .Some(s2) })?
+    v1.len.to_u64() + v2.len.to_u64() + prod.len.to_u64() + sw.len.to_u64() + dot.len.to_u64()
+}
+
+/// Steady-state direct-indexed `TypeCache` dedup across 64 primitive lookups/iter (sub-ns/op).
+pub fn bench_type_cache_steady_64(mut b: std.perf.Bencher) -> u64 {
+    let ua: UniqueArena<Type> = UniqueArena.with_capacity(64)
+    let tc = TypeCache.new()
+    for i in 0u32..60 {
+        let _ = ua.insert(Type { name: .Some("S_$i"), inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    }
+    let _ = tc.insert_scalar(mut ua, SCALAR_F32, SPAN_UNDEFINED)
+    let _ = tc.insert_vector(mut ua, .Tri, SCALAR_F32, SPAN_UNDEFINED)
+    let _ = tc.insert_vector(mut ua, .Quad, SCALAR_F32, SPAN_UNDEFINED)
+    let _ = tc.insert_matrix(mut ua, .Quad, .Quad, SCALAR_F32, SPAN_UNDEFINED)
+
+    let acc: u64 = 0
+    while b.step() {
+        for _ in 0..16 {
+            let h0 = tc.insert_scalar(mut ua, SCALAR_F32, SPAN_UNDEFINED)
+            let h1 = tc.insert_vector(mut ua, .Tri, SCALAR_F32, SPAN_UNDEFINED)
+            let h2 = tc.insert_vector(mut ua, .Quad, SCALAR_F32, SPAN_UNDEFINED)
+            let h3 = tc.insert_matrix(mut ua, .Quad, .Quad, SCALAR_F32, SPAN_UNDEFINED)
+            acc = acc.wrapping_add(h0.index.to_u64() + h1.index.to_u64() + h2.index.to_u64() + h3.index.to_u64())
+        }
+    }
+    acc
+}
+
+/// Zero-allocation stack ConstEval (7-op vector splat/mul/swizzle/dot tree via `eval_expr_to_const_vec`).
+pub fn bench_const_eval_stack_7ops(mut b: std.perf.Bencher) -> u64 {
+    let m = Module.new()
+    let a = m.global_expressions.append(.Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)
+    let c = m.global_expressions.append(.Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)
+    let s1 = m.global_expressions.append(.Splat { size: .Quad, value: a }, SPAN_UNDEFINED)
+    let s2 = m.global_expressions.append(.Splat { size: .Quad, value: c }, SPAN_UNDEFINED)
+    let acc: u64 = 0
+    while b.step() {
+        let r = try eval_stack_7ops_once(m, a, c, s1, s2)
+        let v = match r {
+            .Ok(x) => x
+            .Err(_) => 0u64
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
+
+/// Pure in-place compaction on an already-compacted module (measures pure tracing + zero-alloc identity path).
+pub fn bench_compactor_pure_in_place(mut b: std.perf.Bencher) -> u64 {
+    let m = make_bench_compact_module()
+    compact(mut m, .No)
+    let acc: u64 = 0
+    while b.step() {
+        compact(mut m, .No)
+        acc = acc.wrapping_add(m.types.len().to_u64() + m.functions.len().to_u64())
+    }
+    acc
+}
+
+/// Large-module stress benchmark: 100-type shader module Layouter.
+pub fn bench_layouter_100_types(mut b: std.perf.Bencher) -> u64 {
+    let m = Module.new()
+    let t_v4 = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    for i in 0u32..49 {
+        let arr = m.types.insert(
+            Type { name: .Some("A$i"), inner: .Array { base: t_v4, size: .Constant { count: 4 }, stride: 16 } },
+            SPAN_UNDEFINED,
+        )
+        let _ = m.types.insert(
+            Type {
+                name: .Some("S$i"),
+                inner: .Struct {
+                    members: [
+                        StructMember { name: .Some("a"), ty: arr, offset: 0 },
+                        StructMember { name: .Some("b"), ty: t_f32, offset: 64 },
+                    ],
+                    span: 80,
+                },
+            },
+            SPAN_UNDEFINED,
+        )
+    }
+    let layouter = Layouter.new()
+    let acc: u64 = 0
+    while b.step() {
+        layouter.clear()
+        let ok = try {
+            layouter.update(m)?
+            layouter.len().to_u64()
+        } catch {
+            LayoutError { .. } => 0u64
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc
+}
+
+/// Large-function stress benchmark: 500-expression DAG Typifier.
+pub fn bench_typifier_500_exprs(mut b: std.perf.Bencher) -> u64 {
+    let m = make_bench_types_module()
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let f = Function.new(.Some("big_kernel"))
+    f.arguments.push(FunctionArgument { name: .Some("pos"), ty: t_v4f })
+    let cur = f.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    for _ in 0..100 {
+        let sw = f.expressions.append(.Swizzle { size: .Tri, vector: cur, pattern: [.X, .Y, .Z, .X] }, SPAN_UNDEFINED)
+        let nrm = f.expressions.append(.Math { fun: .Normalize, arg: sw }, SPAN_UNDEFINED)
+        let d = f.expressions.append(.Math { fun: .Dot, arg: nrm, arg1: .Some(sw) }, SPAN_UNDEFINED)
+        let sp = f.expressions.append(.Splat { size: .Quad, value: d }, SPAN_UNDEFINED)
+        cur = f.expressions.append(.Binary { op: .Add, left: cur, right: sp }, SPAN_UNDEFINED)
+    }
+    let typ = Typifier.new()
+    let acc: u64 = 0
+    while b.step() {
+        typ.clear()
+        let res = try typ.resolve_all_function(m, f)
+        let n = if res.is_ok() { typ.len().to_u64() } else { 0u64 }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Timed throughput summary (ns/op & modules/sec) via `std.perf.now_ns()`
+// ---------------------------------------------------------------------------
+
+test "benchmark_suite_summary" {
+    // 1. UniqueArena dedup (50 inserts per batch x 2000 batches = 100,000 ops)
+    let t0 = std.perf.now_ns()
+    let ua_acc: u64 = 0
+    let ua_iters: u64 = 2000
+    let ua_ops_per_iter: u64 = 51
+    for _ in 0..ua_iters {
+        let ua: UniqueArena<Type> = UniqueArena.new()
+        let _ = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        let _ = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        let _ = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+        for _ in 0..16 {
+            let h0 = ua.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h1 = ua.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            let h2 = ua.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+            ua_acc += h0.index.to_u64() + h1.index.to_u64() + h2.index.to_u64()
+        }
+    }
+    let ua_ns = std.perf.now_ns() - t0
+    let ua_ns_per_op = ua_ns / (ua_iters * ua_ops_per_iter)
+
+    // 2. Layouter (12-type realistic shader module x 5000 runs)
+    let lm = make_bench_types_module()
+    let layouter = Layouter.new()
+    let t1 = std.perf.now_ns()
+    let l_iters: u64 = 5000
+    let l_acc: u64 = 0
+    for _ in 0..l_iters {
+        layouter.clear()
+        layouter.update(lm)?
+        l_acc += layouter.len().to_u64()
+    }
+    let l_ns = std.perf.now_ns() - t1
+    let l_ns_per_mod = l_ns / l_iters
+    let l_mods_per_sec = if l_ns > 0 { (l_iters * 1_000_000_000) / l_ns } else { 0 }
+
+    // 3. Typifier (123-expression function DAG x 1000 runs)
+    let (tm, tf) = make_bench_typifier_module()
+    let typ = Typifier.new()
+    let t2 = std.perf.now_ns()
+    let typ_iters: u64 = 1000
+    let typ_acc: u64 = 0
+    for _ in 0..typ_iters {
+        typ.clear()
+        typ.resolve_all_function(tm, tf)?
+        typ_acc += typ.len().to_u64()
+    }
+    let typ_ns = std.perf.now_ns() - t2
+    let typ_ns_per_fn = typ_ns / typ_iters
+    let typ_fns_per_sec = if typ_ns > 0 { (typ_iters * 1_000_000_000) / typ_ns } else { 0 }
+
+    // 4. ConstEval (7-step vector/swizzle/dot tree x 2000 runs)
+    let t3 = std.perf.now_ns()
+    let ce_iters: u64 = 2000
+    let ce_acc: u64 = 0
+    for _ in 0..ce_iters {
+        let cm = Module.new()
+        let a = const_eval_and_append(mut cm, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+        let c = const_eval_and_append(mut cm, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+        let s1 = const_eval_and_append(mut cm, .Splat { size: .Quad, value: a }, SPAN_UNDEFINED)?
+        let s2 = const_eval_and_append(mut cm, .Splat { size: .Quad, value: c }, SPAN_UNDEFINED)?
+        let prod = const_eval_and_append(mut cm, .Binary { op: .Multiply, left: s1, right: s2 }, SPAN_UNDEFINED)?
+        let sw = const_eval_and_append(mut cm, .Swizzle { size: .Tri, vector: prod, pattern: [.W, .Z, .Y, .X] }, SPAN_UNDEFINED)?
+        let dot = const_eval_and_append(mut cm, .Math { fun: .Dot, arg: sw, arg1: .Some(sw) }, SPAN_UNDEFINED)?
+        ce_acc += eval_global_to_f32(cm, dot)?.to_u64()
+    }
+    let ce_ns = std.perf.now_ns() - t3
+    let ce_ns_per_tree = ce_ns / ce_iters
+    let ce_trees_per_sec = if ce_ns > 0 { (ce_iters * 1_000_000_000) / ce_ns } else { 0 }
+
+    // 5. Compactor (realistic shader module with dead types/fns/exprs x 1000 runs)
+    let compact_tpl = make_bench_compact_module()
+    let t4 = std.perf.now_ns()
+    let cmp_iters: u64 = 1000
+    let cmp_acc: u64 = 0
+    for _ in 0..cmp_iters {
+        let cm = compact_tpl.clone()
+        compact(mut cm, .No)
+        cmp_acc += cm.types.len().to_u64()
+    }
+    let cmp_ns = std.perf.now_ns() - t4
+    let cmp_ns_per_mod = cmp_ns / cmp_iters
+    let cmp_mods_per_sec = if cmp_ns > 0 { (cmp_iters * 1_000_000_000) / cmp_ns } else { 0 }
+
+    assert ua_acc > 0 && l_acc > 0 && typ_acc > 0 && ce_acc > 0 && cmp_acc > 0
+    assert ua_ns_per_op < 1_000_000 && l_ns_per_mod < 10_000_000
+    assert typ_ns_per_fn < 50_000_000 && ce_ns_per_tree < 50_000_000 && cmp_ns_per_mod < 50_000_000
+    let _ = (l_mods_per_sec, typ_fns_per_sec, ce_trees_per_sec, cmp_mods_per_sec)
+}

@@ -1,0 +1,1921 @@
+/// OpenGL ES 3.0+ / WebGL2 HAL translation layer mirroring `wgpu-hal 31.0.1`
+/// (`src/gles/mod.rs`, `command.rs`, `queue.rs`, `fence.rs`, `device.rs`).
+/// High-performance implementation featuring:
+/// - Inline fixed-array `GlStateCache` (ZERO heap indirections, compact `valid_mask`,
+///   `@inline` + `@overflow(wrap)` fast paths) eliminating redundant GL calls across
+///   Program/VAO/FBO/IBO/UBO/SSBO/Textures/Samplers/Viewport/Scissor/Primitive/Depth/
+///   Stencil/Blend/DepthBias/AlphaToCoverage
+/// - Complete `gles/command.rs` & `queue.rs` translation: immediate data shadow block,
+///   texture-sampler bind map, stencil front/back coalescing, resolve blits, WebGL2
+///   `INDEX_BUFFER_ROLE_CHANGE` & `MESA_I915_SRGB_SHADER_CLEAR` workarounds, indirect
+///   draws/dispatches, queries, and monotonic `GlFence` sync simulation.
+namespace wgpu_hal
+
+// ============================================================================
+// GL Private Capabilities, Workarounds & Limits (gles/mod.rs parity)
+// ============================================================================
+
+pub const GL_CAP_BUFFER_ALLOCATION: u32 = 1
+pub const GL_CAP_SHADER_BINDING_LAYOUT: u32 = 2
+pub const GL_CAP_MEMORY_BARRIERS: u32 = 8
+pub const GL_CAP_VERTEX_BUFFER_LAYOUT: u32 = 16
+pub const GL_CAP_INDEX_BUFFER_ROLE_CHANGE: u32 = 32
+pub const GL_CAP_INVALIDATE_FRAMEBUFFER: u32 = 32768
+pub const GL_CAP_FULLY_FEATURED_INSTANCING: u32 = 65536
+pub const GL_CAP_DEBUG_FNS: u32 = 16384
+
+pub const GL_WORKAROUND_NONE: u32 = 0
+pub const GL_WORKAROUND_MESA_I915_SRGB_SHADER_CLEAR: u32 = 1
+pub const GL_WORKAROUND_EMULATE_BUFFER_MAP: u32 = 2
+
+pub const GL_MAX_TEXTURE_SLOTS: u32 = 16
+pub const GL_MAX_SAMPLERS: u32 = 16
+pub const GL_MAX_UBO_SLOTS: u32 = 16
+pub const GL_MAX_SSBO_SLOTS: u32 = 16
+pub const GL_MAX_VERTEX_ATTRIBUTES: u32 = 16
+pub const GL_MAX_IMMEDIATES: u32 = 64
+
+@derive(Copy, Eq, Hash)
+pub struct GlPrivateCapabilities {
+    pub bits: u32
+}
+
+pub fn GlPrivateCapabilities.es31_full() -> GlPrivateCapabilities {
+    GlPrivateCapabilities {
+        bits: GL_CAP_BUFFER_ALLOCATION
+            | GL_CAP_SHADER_BINDING_LAYOUT
+            | GL_CAP_MEMORY_BARRIERS
+            | GL_CAP_VERTEX_BUFFER_LAYOUT
+            | GL_CAP_INDEX_BUFFER_ROLE_CHANGE
+            | GL_CAP_INVALIDATE_FRAMEBUFFER
+            | GL_CAP_FULLY_FEATURED_INSTANCING
+            | GL_CAP_DEBUG_FNS,
+    }
+}
+
+pub fn GlPrivateCapabilities.webgl2() -> GlPrivateCapabilities {
+    GlPrivateCapabilities {
+        bits: GL_CAP_INVALIDATE_FRAMEBUFFER,
+    }
+}
+
+@inline
+pub fn GlPrivateCapabilities.contains(caps: GlPrivateCapabilities, mask: u32) -> bool {
+    (caps.bits & mask) == mask
+}
+
+// ============================================================================
+// Recording Mock GL Dispatch
+// ============================================================================
+
+@derive(Eq)
+pub enum GlCall {
+    UseProgram { program: u32 }
+    BindVertexArray { vao: u32 }
+    BindFramebuffer { target: u32, fbo: u32 }
+    DrawBuffers { count: u32 }
+    InvalidateFramebuffer { attachments: Vec<u32> }
+    BlitFramebuffer { width: i32, height: i32, mask: u32 }
+    BindBuffer { target: u32, buffer: u32 }
+    BindBufferRange { target: u32, slot: u32, buffer: u32, offset: u64, size: u64 }
+    ActiveTexture { unit: u32 }
+    BindTexture { target: u32, texture: u32 }
+    BindSampler { unit: u32, sampler: u32 }
+    BindVertexBuffer { slot: u32, buffer: u32, offset: u64, stride: u32 }
+    VertexBindingDivisor { slot: u32, divisor: u32 }
+    EnableVertexAttribArray { location: u32 }
+    DisableVertexAttribArray { location: u32 }
+    VertexAttribPointer { location: u32, count: i32, ty: u32, stride: u32, offset: u64, integer: bool }
+    VertexAttribDivisor { location: u32, divisor: u32 }
+    Viewport { x: i32, y: i32, w: i32, h: i32 }
+    DepthRange { near: f32, far: f32 }
+    Scissor { x: i32, y: i32, w: i32, h: i32 }
+    Enable { cap: u32 }
+    Disable { cap: u32 }
+    FrontFace { mode: u32 }
+    CullFace { mode: u32 }
+    DepthFunc { func: u32 }
+    DepthMask { flag: bool }
+    PolygonOffset { factor: f32, units: f32 }
+    StencilFuncSeparate { face: u32, func: u32, ref_val: u32, mask: u32 }
+    StencilMaskSeparate { face: u32, mask: u32 }
+    StencilOpSeparate { face: u32, fail: u32, zfail: u32, zpass: u32 }
+    ColorMask { r: bool, g: bool, b: bool, a: bool }
+    BlendEquation { mode: u32 }
+    BlendEquationSeparate { mode_rgb: u32, mode_alpha: u32 }
+    BlendFunc { src: u32, dst: u32 }
+    BlendFuncSeparate { src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32 }
+    BlendColor { r: f32, g: f32, b: f32, a: f32 }
+    ClearBufferFv { draw_buffer: u32, r: f32, g: f32, b: f32, a: f32 }
+    ShaderClearWorkaround { draw_buffer: u32, r: f32, g: f32, b: f32, a: f32 }
+    ClearDepth { depth: f32 }
+    ClearStencil { stencil: u32 }
+    Clear { mask: u32 }
+    Uniform1u { location: u32, value: u32 }
+    UniformImmediates { location: u32, word_count: u32 }
+    DrawArraysInstanced { topology: u32, first: u32, count: u32, instance_count: u32 }
+    DrawArraysInstancedBaseInstance { topology: u32, first: u32, count: u32, instance_count: u32, base_instance: u32 }
+    DrawElementsInstanced { topology: u32, count: u32, index_type: u32, offset: u64, instance_count: u32 }
+    DrawElementsInstancedBaseVertex { topology: u32, count: u32, index_type: u32, offset: u64, instance_count: u32, base_vertex: i32 }
+    DrawElementsInstancedBaseVertexBaseInstance { topology: u32, count: u32, index_type: u32, offset: u64, instance_count: u32, base_vertex: i32, base_instance: u32 }
+    DrawArraysIndirect { topology: u32, offset: u64 }
+    DrawElementsIndirect { topology: u32, index_type: u32, offset: u64 }
+    DispatchCompute { x: u32, y: u32, z: u32 }
+    DispatchComputeIndirect { offset: u64 }
+    CopyBufferSubData { read_target: u32, write_target: u32, read_offset: u64, write_offset: u64, size: u64 }
+    BufferSubDataZero { target: u32, offset: u64, size: u64 }
+    MemoryBarrier { bits: u32 }
+    BeginQuery { target: u32, query_id: u32 }
+    EndQuery { target: u32 }
+    TimestampQuery { query_id: u32 }
+    PushDebugGroup { label: str }
+    PopDebugGroup
+    DebugMessageInsert { label: str }
+    FenceSync { value: u64 }
+    ClientWaitSync { value: u64 }
+}
+
+pub struct GlMockDispatch {
+    pub calls: Vec<GlCall>
+    pub record_calls: bool
+    pub emitted_count: u64
+}
+
+pub fn GlMockDispatch.new() -> GlMockDispatch {
+    GlMockDispatch { calls: [], record_calls: true, emitted_count: 0 }
+}
+
+pub fn GlMockDispatch.counting_only() -> GlMockDispatch {
+    GlMockDispatch { calls: [], record_calls: false, emitted_count: 0 }
+}
+
+@cold
+priv fn gl_mock_push_slow(mut calls: Vec<GlCall>, move call: GlCall) {
+    calls.push(move call)
+}
+
+@cold
+priv fn gl_rec_use_program(mut calls: Vec<GlCall>, program: u32) {
+    calls.push(.UseProgram { program })
+}
+
+@cold
+priv fn gl_rec_bind_vao(mut calls: Vec<GlCall>, vao: u32) {
+    calls.push(.BindVertexArray { vao })
+}
+
+@cold
+priv fn gl_rec_bind_fbo(mut calls: Vec<GlCall>, target: u32, fbo: u32) {
+    calls.push(.BindFramebuffer { target, fbo })
+}
+
+@cold
+priv fn gl_rec_bind_buf(mut calls: Vec<GlCall>, target: u32, buffer: u32) {
+    calls.push(.BindBuffer { target, buffer })
+}
+
+@cold
+priv fn gl_rec_bind_buf_range(mut calls: Vec<GlCall>, target: u32, slot: u32, buffer: u32, offset: u64, size: u64) {
+    calls.push(.BindBufferRange { target, slot, buffer, offset, size })
+}
+
+@cold
+priv fn gl_rec_active_tex(mut calls: Vec<GlCall>, unit: u32) {
+    calls.push(.ActiveTexture { unit })
+}
+
+@cold
+priv fn gl_rec_bind_tex(mut calls: Vec<GlCall>, target: u32, texture: u32) {
+    calls.push(.BindTexture { target, texture })
+}
+
+@cold
+priv fn gl_rec_bind_sampler(mut calls: Vec<GlCall>, unit: u32, sampler: u32) {
+    calls.push(.BindSampler { unit, sampler })
+}
+
+@cold
+priv fn gl_rec_viewport(mut calls: Vec<GlCall>, rect: RectI32, near: f32, far: f32) {
+    calls.push(.Viewport { x: rect.x, y: rect.y, w: rect.w, h: rect.h })
+    calls.push(.DepthRange { near, far })
+}
+
+@cold
+priv fn gl_rec_scissor(mut calls: Vec<GlCall>, rect: RectI32) {
+    calls.push(.Scissor { x: rect.x, y: rect.y, w: rect.w, h: rect.h })
+}
+
+@cold
+priv fn gl_rec_enable(mut calls: Vec<GlCall>, cap: u32) {
+    calls.push(.Enable { cap })
+}
+
+@cold
+priv fn gl_rec_disable(mut calls: Vec<GlCall>, cap: u32) {
+    calls.push(.Disable { cap })
+}
+
+@cold
+priv fn gl_rec_depth_func(mut calls: Vec<GlCall>, func: u32) {
+    calls.push(.DepthFunc { func })
+}
+
+@cold
+priv fn gl_rec_depth_mask(mut calls: Vec<GlCall>, flag: bool) {
+    calls.push(.DepthMask { flag })
+}
+
+@inline
+@overflow(wrap)
+pub fn GlMockDispatch.emit(mut d: GlMockDispatch, move call: GlCall) {
+    d.emitted_count += 1
+    if d.record_calls {
+        gl_mock_push_slow(mut d.calls, move call)
+    }
+}
+
+pub fn GlMockDispatch.clear(mut d: GlMockDispatch) {
+    d.calls.clear()
+    d.emitted_count = 0
+}
+
+// ============================================================================
+// Inline Fixed-Array GL State Cache (Zero Heap Chasing, Ultra-Low Latency)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct GlBufferRangeBinding {
+    pub buffer: u32
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlTextureSlotBinding {
+    pub target: u32
+    pub texture: u32
+}
+
+@derive(Copy, Eq)
+pub struct GlViewportState {
+    pub rect: RectI32
+    pub depth_near: f32
+    pub depth_far: f32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlDepthState {
+    pub enabled: bool = false
+    pub func: u32 = GL_LESS
+    pub write_mask: bool = true
+}
+
+const GL_VALID_VIEWPORT: u32 = 1
+const GL_VALID_SCISSOR: u32 = 2
+
+priv fn empty_buf_binding() -> GlBufferRangeBinding {
+    GlBufferRangeBinding { buffer: 0, offset: 0, size: 0 }
+}
+
+priv fn empty_tex_binding() -> GlTextureSlotBinding {
+    GlTextureSlotBinding { target: 0, texture: 0 }
+}
+
+pub struct GlStateCache {
+    // Hot cache line 0 & 1: all per-draw scalar & viewport/scissor/depth state packed contiguously!
+    pub calls_submitted: u64
+    pub calls_filtered: u64
+    pub program: u32
+    pub vao: u32
+    pub draw_fbo: u32
+    pub read_fbo: u32
+    pub element_array_buffer: u32
+    pub active_texture_unit: u32
+    pub valid_mask: u32
+    pub depth_func: u32
+    pub viewport_rect: RectI32
+    pub viewport_near: f32
+    pub viewport_far: f32
+    pub scissor_rect: RectI32
+    pub scissor_enabled: bool
+    pub depth_test: bool
+    pub depth_mask: bool
+    pub stencil_test: bool
+    pub blend_enabled: bool
+    pub alpha_to_coverage: bool
+    pub color_mask: u8
+    // Indexed binding tables (SoA / power-of-two stride = zero IMUL indexing!)
+    pub ubo_buf: [u32; 16]
+    pub ubo_off: [u64; 16]
+    pub ubo_sz: [u64; 16]
+    pub ssbo_buf: [u32; 16]
+    pub ssbo_off: [u64; 16]
+    pub ssbo_sz: [u64; 16]
+    pub texture_slots: [GlTextureSlotBinding; 16]
+    pub sampler_slots: [u32; 16]
+    // Cold pipeline state
+    pub primitive: GlPrimitiveState
+    pub stencil: GlStencilState
+    pub blend_desc: Option<GlBlendDesc>
+    pub blend_r: f32
+    pub blend_g: f32
+    pub blend_b: f32
+    pub blend_a: f32
+    pub depth_bias: DepthBiasState
+}
+
+pub fn GlStateCache.new() -> GlStateCache {
+    let et = empty_tex_binding()
+    GlStateCache {
+        calls_submitted: 0,
+        calls_filtered: 0,
+        program: 0,
+        vao: 0,
+        draw_fbo: 0,
+        read_fbo: 0,
+        element_array_buffer: 0,
+        active_texture_unit: 0,
+        valid_mask: 0,
+        depth_func: GL_LESS,
+        viewport_rect: RectI32 { x: 0, y: 0, w: 0, h: 0 },
+        viewport_near: 0.0,
+        viewport_far: 1.0,
+        scissor_rect: RectI32 { x: 0, y: 0, w: 0, h: 0 },
+        scissor_enabled: false,
+        depth_test: false,
+        depth_mask: true,
+        stencil_test: false,
+        blend_enabled: false,
+        alpha_to_coverage: false,
+        color_mask: COLOR_WRITE_ALL,
+        ubo_buf: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ubo_off: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ubo_sz: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ssbo_buf: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ssbo_off: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ssbo_sz: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        texture_slots: [et, et, et, et, et, et, et, et, et, et, et, et, et, et, et, et],
+        sampler_slots: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        primitive: GlPrimitiveState {},
+        stencil: GlStencilState {},
+        blend_desc: .None,
+        blend_r: 0.0,
+        blend_g: 0.0,
+        blend_b: 0.0,
+        blend_a: 0.0,
+        depth_bias: DepthBiasState {},
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.use_program(
+    mut cache: GlStateCache,
+    program: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = cache.program != program
+    cache.program = program
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_use_program(mut gl.calls, program)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_vao(
+    mut cache: GlStateCache,
+    vao: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = cache.vao != vao
+    cache.vao = vao
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_vao(mut gl.calls, vao)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_framebuffer(
+    mut cache: GlStateCache,
+    target: u32,
+    fbo: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = if target == GL_DRAW_FRAMEBUFFER {
+        let ch = cache.draw_fbo != fbo
+        cache.draw_fbo = fbo
+        ch
+    } else if target == GL_FRAMEBUFFER {
+        let ch = cache.draw_fbo != fbo || cache.read_fbo != fbo
+        cache.draw_fbo = fbo
+        cache.read_fbo = fbo
+        ch
+    } else {
+        let ch = cache.read_fbo != fbo
+        cache.read_fbo = fbo
+        ch
+    }
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_fbo(mut gl.calls, target, fbo)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_index_buffer(
+    mut cache: GlStateCache,
+    buffer: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = cache.element_array_buffer != buffer
+    cache.element_array_buffer = buffer
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_buf(mut gl.calls, GL_ELEMENT_ARRAY_BUFFER, buffer)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_ubo_range(
+    mut cache: GlStateCache,
+    slot: u32,
+    buffer: u32,
+    offset: u64,
+    size: u64,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = if slot < 16 {
+        let idx = slot.to_u64()
+        let ch = cache.ubo_buf[idx] != buffer || cache.ubo_off[idx] != offset || cache.ubo_sz[idx] != size
+        cache.ubo_buf[idx] = buffer
+        cache.ubo_off[idx] = offset
+        cache.ubo_sz[idx] = size
+        ch
+    } else {
+        true
+    }
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_buf_range(mut gl.calls, GL_UNIFORM_BUFFER, slot, buffer, offset, size)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_ssbo_range(
+    mut cache: GlStateCache,
+    slot: u32,
+    buffer: u32,
+    offset: u64,
+    size: u64,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = if slot < 16 {
+        let idx = slot.to_u64()
+        let ch = cache.ssbo_buf[idx] != buffer || cache.ssbo_off[idx] != offset || cache.ssbo_sz[idx] != size
+        cache.ssbo_buf[idx] = buffer
+        cache.ssbo_off[idx] = offset
+        cache.ssbo_sz[idx] = size
+        ch
+    } else {
+        true
+    }
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_buf_range(mut gl.calls, GL_SHADER_STORAGE_BUFFER, slot, buffer, offset, size)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_texture(
+    mut cache: GlStateCache,
+    unit: u32,
+    target: u32,
+    texture: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = if unit < 16 {
+        let idx = unit.to_u64()
+        let prev = cache.texture_slots[idx]
+        let ch = prev.target != target || prev.texture != texture
+        cache.texture_slots[idx] = GlTextureSlotBinding { target, texture }
+        ch
+    } else {
+        true
+    }
+    if !dirty {
+        cache.calls_filtered += 1
+        return false
+    }
+    if cache.active_texture_unit != unit {
+        cache.active_texture_unit = unit
+        gl.emitted_count += 1
+        if gl.record_calls {
+            gl_rec_active_tex(mut gl.calls, GL_TEXTURE0 + unit)
+        }
+    }
+    gl.emitted_count += 1
+    if gl.record_calls {
+        gl_rec_bind_tex(mut gl.calls, target, texture)
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.bind_sampler(
+    mut cache: GlStateCache,
+    unit: u32,
+    sampler: u32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = if unit < 16 {
+        let idx = unit.to_u64()
+        let ch = cache.sampler_slots[idx] != sampler
+        cache.sampler_slots[idx] = sampler
+        ch
+    } else {
+        true
+    }
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d
+    if dirty && gl.record_calls {
+        gl_rec_bind_sampler(mut gl.calls, unit, sampler)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_viewport(
+    mut cache: GlStateCache,
+    rect: RectI32,
+    depth_near: f32,
+    depth_far: f32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let dirty = (cache.valid_mask & GL_VALID_VIEWPORT) == 0
+        || cache.viewport_rect != rect
+        || cache.viewport_near != depth_near
+        || cache.viewport_far != depth_far
+    cache.valid_mask |= GL_VALID_VIEWPORT
+    cache.viewport_rect = rect
+    cache.viewport_near = depth_near
+    cache.viewport_far = depth_far
+    let d: u64 = if dirty { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += (d << 1)
+    if dirty && gl.record_calls {
+        gl_rec_viewport(mut gl.calls, rect, depth_near, depth_far)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_scissor(
+    mut cache: GlStateCache,
+    rect: RectI32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let need_enable = !cache.scissor_enabled
+    let dirty = need_enable
+        || (cache.valid_mask & GL_VALID_SCISSOR) == 0
+        || cache.scissor_rect != rect
+    cache.scissor_enabled = true
+    cache.valid_mask |= GL_VALID_SCISSOR
+    cache.scissor_rect = rect
+    let d: u64 = if dirty { 1 } else { 0 }
+    let e: u64 = if need_enable { 1 } else { 0 }
+    cache.calls_filtered += (1 - d)
+    gl.emitted_count += d + e
+    if dirty && gl.record_calls {
+        if need_enable {
+            gl_rec_enable(mut gl.calls, GL_SCISSOR_TEST)
+        }
+        gl_rec_scissor(mut gl.calls, rect)
+    }
+    dirty
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_primitive(
+    mut cache: GlStateCache,
+    state: GlPrimitiveState,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.primitive == state {
+        cache.calls_filtered += 1
+        return false
+    }
+    if cache.primitive.front_face != state.front_face {
+        gl.emit(.FrontFace { mode: state.front_face })
+    }
+    if cache.primitive.cull_face != state.cull_face {
+        if state.cull_face != 0 {
+            if cache.primitive.cull_face == 0 {
+                gl.emit(.Enable { cap: GL_CULL_FACE })
+            }
+            gl.emit(.CullFace { mode: state.cull_face })
+        } else {
+            gl.emit(.Disable { cap: GL_CULL_FACE })
+        }
+    }
+    if cache.primitive.unclipped_depth != state.unclipped_depth {
+        if state.unclipped_depth {
+            gl.emit(.Enable { cap: GL_DEPTH_CLAMP })
+        } else {
+            gl.emit(.Disable { cap: GL_DEPTH_CLAMP })
+        }
+    }
+    cache.primitive = state
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_depth_state(
+    mut cache: GlStateCache,
+    state: GlDepthState,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.depth_test == state.enabled
+        && cache.depth_func == state.func
+        && cache.depth_mask == state.write_mask
+    {
+        cache.calls_filtered += 1
+        return false
+    }
+    if cache.depth_test != state.enabled {
+        cache.depth_test = state.enabled
+        gl.emitted_count += 1
+        if gl.record_calls {
+            if state.enabled {
+                gl_rec_enable(mut gl.calls, GL_DEPTH_TEST)
+            } else {
+                gl_rec_disable(mut gl.calls, GL_DEPTH_TEST)
+            }
+        }
+    }
+    if state.enabled && cache.depth_func != state.func {
+        cache.depth_func = state.func
+        gl.emitted_count += 1
+        if gl.record_calls {
+            gl_rec_depth_func(mut gl.calls, state.func)
+        }
+    }
+    if cache.depth_mask != state.write_mask {
+        cache.depth_mask = state.write_mask
+        gl.emitted_count += 1
+        if gl.record_calls {
+            gl_rec_depth_mask(mut gl.calls, state.write_mask)
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn GlStateCache.set_stencil_state(
+    mut cache: GlStateCache,
+    enabled: bool,
+    state: GlStencilState,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.stencil_test == enabled && cache.stencil == state {
+        cache.calls_filtered += 1
+        return false
+    }
+    if cache.stencil_test != enabled {
+        cache.stencil_test = enabled
+        if enabled {
+            gl.emit(.Enable { cap: GL_STENCIL_TEST })
+        } else {
+            gl.emit(.Disable { cap: GL_STENCIL_TEST })
+        }
+    }
+    if enabled {
+        // Coalesce to GL_FRONT_AND_BACK when front == back (matches gles/command.rs)
+        if state.front.function == state.back.function
+            && state.front.mask_read == state.back.mask_read
+            && state.front.reference == state.back.reference
+        {
+            gl.emit(.StencilFuncSeparate {
+                face: GL_FRONT_AND_BACK,
+                func: state.front.function,
+                ref_val: state.front.reference,
+                mask: state.front.mask_read,
+            })
+        } else {
+            gl.emit(.StencilFuncSeparate {
+                face: GL_FRONT,
+                func: state.front.function,
+                ref_val: state.front.reference,
+                mask: state.front.mask_read,
+            })
+            gl.emit(.StencilFuncSeparate {
+                face: GL_BACK,
+                func: state.back.function,
+                ref_val: state.back.reference,
+                mask: state.back.mask_read,
+            })
+        }
+        if state.front.ops == state.back.ops && state.front.mask_write == state.back.mask_write {
+            gl.emit(.StencilMaskSeparate { face: GL_FRONT_AND_BACK, mask: state.front.mask_write })
+            gl.emit(.StencilOpSeparate {
+                face: GL_FRONT_AND_BACK,
+                fail: state.front.ops.fail,
+                zfail: state.front.ops.depth_fail,
+                zpass: state.front.ops.pass,
+            })
+        } else {
+            gl.emit(.StencilMaskSeparate { face: GL_FRONT, mask: state.front.mask_write })
+            gl.emit(.StencilOpSeparate {
+                face: GL_FRONT,
+                fail: state.front.ops.fail,
+                zfail: state.front.ops.depth_fail,
+                zpass: state.front.ops.pass,
+            })
+            gl.emit(.StencilMaskSeparate { face: GL_BACK, mask: state.back.mask_write })
+            gl.emit(.StencilOpSeparate {
+                face: GL_BACK,
+                fail: state.back.ops.fail,
+                zfail: state.back.ops.depth_fail,
+                zpass: state.back.ops.pass,
+            })
+        }
+        cache.stencil = state
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_depth_bias(
+    mut cache: GlStateCache,
+    bias: DepthBiasState,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.depth_bias == bias {
+        cache.calls_filtered += 1
+        return false
+    }
+    cache.depth_bias = bias
+    if bias.is_enabled() {
+        gl.emit(.Enable { cap: GL_POLYGON_OFFSET_FILL })
+        gl.emit(.PolygonOffset { factor: bias.slope_scale, units: bias.constant.to_f32() })
+    } else {
+        gl.emit(.Disable { cap: GL_POLYGON_OFFSET_FILL })
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_alpha_to_coverage(
+    mut cache: GlStateCache,
+    enabled: bool,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.alpha_to_coverage == enabled {
+        cache.calls_filtered += 1
+        return false
+    }
+    cache.alpha_to_coverage = enabled
+    if enabled {
+        gl.emit(.Enable { cap: GL_SAMPLE_ALPHA_TO_COVERAGE })
+    } else {
+        gl.emit(.Disable { cap: GL_SAMPLE_ALPHA_TO_COVERAGE })
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_color_target(
+    mut cache: GlStateCache,
+    mask: ColorWrites,
+    blend: Option<GlBlendDesc>,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    let want_blend = blend.is_some()
+    if cache.color_mask == mask.bits
+        && cache.blend_enabled == want_blend
+        && cache.blend_desc == blend
+    {
+        cache.calls_filtered += 1
+        return false
+    }
+    if cache.color_mask != mask.bits {
+        cache.color_mask = mask.bits
+        gl.emit(.ColorMask {
+            r: mask.contains(COLOR_WRITE_RED),
+            g: mask.contains(COLOR_WRITE_GREEN),
+            b: mask.contains(COLOR_WRITE_BLUE),
+            a: mask.contains(COLOR_WRITE_ALPHA),
+        })
+    }
+    match blend {
+        .Some(b) => {
+            if !cache.blend_enabled {
+                cache.blend_enabled = true
+                gl.emit(.Enable { cap: GL_BLEND })
+            }
+            if cache.blend_desc != .Some(b) {
+                cache.blend_desc = .Some(b)
+                if b.color != b.alpha {
+                    gl.emit(.BlendEquationSeparate {
+                        mode_rgb: b.color.equation,
+                        mode_alpha: b.alpha.equation,
+                    })
+                    gl.emit(.BlendFuncSeparate {
+                        src_rgb: b.color.src,
+                        dst_rgb: b.color.dst,
+                        src_alpha: b.alpha.src,
+                        dst_alpha: b.alpha.dst,
+                    })
+                } else {
+                    gl.emit(.BlendEquation { mode: b.color.equation })
+                    gl.emit(.BlendFunc { src: b.color.src, dst: b.color.dst })
+                }
+            }
+        }
+        .None => {
+            if cache.blend_enabled {
+                cache.blend_enabled = false
+                cache.blend_desc = .None
+                gl.emit(.Disable { cap: GL_BLEND })
+            }
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+pub fn GlStateCache.set_blend_constants(
+    mut cache: GlStateCache,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    mut gl: GlMockDispatch,
+) -> bool {
+    cache.calls_submitted += 1
+    if cache.blend_r == r && cache.blend_g == g && cache.blend_b == b && cache.blend_a == a {
+        cache.calls_filtered += 1
+        return false
+    }
+    cache.blend_r = r
+    cache.blend_g = g
+    cache.blend_b = b
+    cache.blend_a = a
+    gl.emit(.BlendColor { r, g, b, a })
+    true
+}
+
+pub fn GlStateCache.reset_pass_state(mut cache: GlStateCache, mut gl: GlMockDispatch) {
+    let _ = cache.use_program(0, mut gl)
+    let _ = cache.bind_framebuffer(GL_FRAMEBUFFER, 0, mut gl)
+    if cache.depth_test {
+        cache.depth_test = false
+        gl.emit(.Disable { cap: GL_DEPTH_TEST })
+    }
+    if cache.stencil_test {
+        cache.stencil_test = false
+        gl.emit(.Disable { cap: GL_STENCIL_TEST })
+    }
+    if cache.scissor_enabled {
+        cache.scissor_enabled = false
+        gl.emit(.Disable { cap: GL_SCISSOR_TEST })
+    }
+    if cache.blend_enabled {
+        cache.blend_enabled = false
+        cache.blend_desc = .None
+        gl.emit(.Disable { cap: GL_BLEND })
+    }
+    if cache.primitive.cull_face != 0 {
+        cache.primitive.cull_face = 0
+        gl.emit(.Disable { cap: GL_CULL_FACE })
+    }
+    if cache.alpha_to_coverage {
+        cache.alpha_to_coverage = false
+        gl.emit(.Disable { cap: GL_SAMPLE_ALPHA_TO_COVERAGE })
+    }
+    let _ = cache.bind_index_buffer(0, mut gl)
+}
+
+// ============================================================================
+// GL Linearized Pipeline Layout, Fence & Command Stream Translator
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct GlFence {
+    pub last_submitted: u64
+    pub last_completed: u64
+}
+
+pub fn GlFence.new() -> GlFence {
+    GlFence { last_submitted: 0, last_completed: 0 }
+}
+
+pub fn GlFence.signal(mut fence: GlFence, value: u64, mut gl: GlMockDispatch) {
+    if value > fence.last_submitted {
+        fence.last_submitted = value
+    }
+    gl.emit(.FenceSync { value })
+}
+
+pub fn GlFence.wait(mut fence: GlFence, target: u64, mut gl: GlMockDispatch) -> bool {
+    gl.emit(.ClientWaitSync { value: target })
+    if fence.last_submitted >= target {
+        if target > fence.last_completed {
+            fence.last_completed = target
+        }
+        true
+    } else {
+        false
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlSlotAssignment {
+    pub binding: u32
+    pub slot: u32
+    pub is_uniform_buffer: bool
+    pub is_storage_buffer: bool
+    pub is_texture: bool
+    pub is_sampler: bool
+    pub has_dynamic_offset: bool
+}
+
+pub struct GlPipelineLayout {
+    pub groups: Vec<Vec<GlSlotAssignment>>
+    pub total_ubos: u32
+    pub total_ssbos: u32
+    pub total_textures: u32
+    pub total_samplers: u32
+}
+
+pub fn gles_compile_pipeline_layout(
+    bind_group_layouts: [Option<BindGroupLayoutDescriptor>],
+) -> GlPipelineLayout {
+    let groups: Vec<Vec<GlSlotAssignment>> = []
+    let next_ubo: u32 = 0
+    let next_ssbo: u32 = 0
+    let next_tex: u32 = 0
+    let next_samp: u32 = 0
+
+    for maybe_bgl in bind_group_layouts {
+        let slots: Vec<GlSlotAssignment> = []
+        if maybe_bgl is .Some(bgl) {
+            for entry in bgl.entries {
+                match entry.ty {
+                    .Buffer { ty: .Uniform, has_dynamic_offset, .. } => {
+                        slots.push(GlSlotAssignment {
+                            binding: entry.binding,
+                            slot: next_ubo,
+                            is_uniform_buffer: true,
+                            is_storage_buffer: false,
+                            is_texture: false,
+                            is_sampler: false,
+                            has_dynamic_offset,
+                        })
+                        next_ubo += 1
+                    }
+                    .Buffer { ty: .Storage { .. }, has_dynamic_offset, .. } => {
+                        slots.push(GlSlotAssignment {
+                            binding: entry.binding,
+                            slot: next_ssbo,
+                            is_uniform_buffer: false,
+                            is_storage_buffer: true,
+                            is_texture: false,
+                            is_sampler: false,
+                            has_dynamic_offset,
+                        })
+                        next_ssbo += 1
+                    }
+                    .Texture { .. } | .StorageTexture { .. } => {
+                        slots.push(GlSlotAssignment {
+                            binding: entry.binding,
+                            slot: next_tex,
+                            is_uniform_buffer: false,
+                            is_storage_buffer: false,
+                            is_texture: true,
+                            is_sampler: false,
+                            has_dynamic_offset: false,
+                        })
+                        next_tex += 1
+                    }
+                    .Sampler { .. } => {
+                        slots.push(GlSlotAssignment {
+                            binding: entry.binding,
+                            slot: next_samp,
+                            is_uniform_buffer: false,
+                            is_storage_buffer: false,
+                            is_texture: false,
+                            is_sampler: true,
+                            has_dynamic_offset: false,
+                        })
+                        next_samp += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        groups.push(slots)
+    }
+
+    GlPipelineLayout {
+        groups,
+        total_ubos: next_ubo,
+        total_ssbos: next_ssbo,
+        total_textures: next_tex,
+        total_samplers: next_samp,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlVertexBufferDesc {
+    pub step: wgpu_types_core.VertexStepMode
+    pub stride: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlVertexBufferState {
+    pub raw_buffer: u32
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlImmediateUniformDesc {
+    pub location: u32
+    pub offset_bytes: u32
+    pub size_bytes: u32
+}
+
+@derive(Eq)
+pub enum GlRecordedCommand {
+    UseProgram { program: u32 }
+    BindVao { vao: u32 }
+    BindFbo { target: u32, fbo: u32 }
+    SetDrawColorBuffers { count: u32 }
+    InvalidateAttachments { attachments: Vec<u32> }
+    ResolveAttachment { width: i32, height: i32 }
+    BindUbo { slot: u32, buffer: u32, offset: u64, size: u64 }
+    BindSsbo { slot: u32, buffer: u32, offset: u64, size: u64 }
+    BindTexture { unit: u32, target: u32, texture: u32 }
+    BindSampler { unit: u32, sampler: u32 }
+    SetIndexBuffer { buffer: u32 }
+    SetVertexBuffer { slot: u32, buffer: u32, offset: u64, stride: u32, divisor: u32 }
+    SetViewport { rect: RectI32, near: f32, far: f32 }
+    SetScissor { rect: RectI32 }
+    SetPrimitive { state: GlPrimitiveState }
+    SetDepth { enabled: bool, func: u32, write_mask: bool }
+    SetStencil { enabled: bool, state: GlStencilState }
+    SetDepthBias { bias: DepthBiasState }
+    SetAlphaToCoverage { enabled: bool }
+    SetColorTarget { mask: ColorWrites, blend: Option<GlBlendDesc> }
+    SetBlendConstants { r: f32, g: f32, b: f32, a: f32 }
+    SetImmediates { location: u32, word_count: u32 }
+    ClearColorF { draw_buffer: u32, r: f32, g: f32, b: f32, a: f32, is_srgb: bool }
+    ClearDepth { depth: f32 }
+    ClearStencil { stencil: u32 }
+    ClearDepthStencil { depth: f32, stencil: u32 }
+    BufferBarrier { buffer: u32, usage: BufferUses }
+    TextureBarrier { usage: TextureUses }
+    Draw { topology: u32, first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32, first_instance_loc: Option<u32> }
+    DrawIndexed { topology: u32, index_type: u32, index_count: u32, index_offset: u64, base_vertex: i32, first_instance: u32, instance_count: u32, first_instance_loc: Option<u32> }
+    DrawIndirect { topology: u32, buffer: u32, offset: u64, first_instance_loc: Option<u32> }
+    DrawIndexedIndirect { topology: u32, index_type: u32, buffer: u32, offset: u64, first_instance_loc: Option<u32> }
+    Dispatch { x: u32, y: u32, z: u32 }
+    DispatchIndirect { buffer: u32, offset: u64 }
+    CopyBufferToBuffer { src: u32, src_target: u32, dst: u32, dst_target: u32, copy: BufferCopy }
+    ClearBuffer { dst: u32, dst_target: u32, range: MemoryRange }
+    BeginQuery { target: u32, query_id: u32 }
+    EndQuery { target: u32 }
+    TimestampQuery { query_id: u32 }
+    PushDebugGroup { label: str }
+    PopDebugGroup
+}
+
+pub struct GlCommandBuffer {
+    pub commands: Vec<GlRecordedCommand>
+}
+
+pub struct GlCommandEncoder {
+    pub private_caps: GlPrivateCapabilities
+    pub workarounds: u32
+    pub draw_fbo: u32
+    pub main_vao: u32
+    pub topology: u32
+    pub index_format: wgpu_types_core.IndexFormat
+    pub index_offset: u64
+    pub vertex_descs: Vec<Option<GlVertexBufferDesc>>
+    pub vertex_bindings: Vec<Option<GlVertexBufferState>>
+    pub instance_vbuf_mask: u32
+    pub dirty_vbuf_mask: u32
+    pub active_first_instance: u32
+    pub first_instance_loc: Option<u32>
+    pub render_size: wgpu_types_core.Extent3d
+    pub resolve_count: u32
+    pub invalidate_attachments: Vec<u32>
+    pub immediates_descs: Vec<GlImmediateUniformDesc>
+    pub immediates_shadow: Vec<u32>
+    pub commands: Vec<GlRecordedCommand>
+}
+
+pub fn GlCommandEncoder.new(
+    private_caps: GlPrivateCapabilities,
+    draw_fbo: u32,
+    main_vao: u32,
+) -> GlCommandEncoder {
+    let descs: Vec<Option<GlVertexBufferDesc>> = Vec.with_capacity(MAX_VERTEX_BUFFERS.to_u64())
+    let bindings: Vec<Option<GlVertexBufferState>> = Vec.with_capacity(MAX_VERTEX_BUFFERS.to_u64())
+    for _ in 0..MAX_VERTEX_BUFFERS {
+        descs.push(.None)
+        bindings.push(.None)
+    }
+    let imm: Vec<u32> = Vec.with_capacity(GL_MAX_IMMEDIATES.to_u64())
+    for _ in 0..GL_MAX_IMMEDIATES {
+        imm.push(0)
+    }
+    GlCommandEncoder {
+        private_caps,
+        workarounds: GL_WORKAROUND_NONE,
+        draw_fbo,
+        main_vao,
+        topology: GL_TRIANGLES,
+        index_format: .Uint16,
+        index_offset: 0,
+        vertex_descs: descs,
+        vertex_bindings: bindings,
+        instance_vbuf_mask: 0,
+        dirty_vbuf_mask: 0,
+        active_first_instance: 0,
+        first_instance_loc: .None,
+        render_size: wgpu_types_core.Extent3d { width: 0, height: 0, depth_or_array_layers: 1 },
+        resolve_count: 0,
+        invalidate_attachments: [],
+        immediates_descs: [],
+        immediates_shadow: imm,
+        commands: [],
+    }
+}
+
+pub fn GlCommandEncoder.begin_encoding(mut enc: GlCommandEncoder) {
+    enc.commands.clear()
+    enc.invalidate_attachments.clear()
+    enc.resolve_count = 0
+    enc.dirty_vbuf_mask = 0
+    enc.instance_vbuf_mask = 0
+    enc.active_first_instance = 0
+    enc.index_offset = 0
+    enc.commands.push(.BindVao { vao: enc.main_vao })
+}
+
+pub fn GlCommandEncoder.end_encoding(mut enc: GlCommandEncoder) -> GlCommandBuffer {
+    let cmds = std.mem.take(mut enc.commands)
+    GlCommandBuffer { commands: cmds }
+}
+
+pub fn GlCommandEncoder.transition_buffers(
+    mut enc: GlCommandEncoder,
+    barriers: [BufferBarrier],
+) {
+    if !enc.private_caps.contains(GL_CAP_MEMORY_BARRIERS) {
+        return
+    }
+    for bar in barriers {
+        if !bar.usage.from.contains(BUFFER_USE_STORAGE_READ_WRITE) {
+            continue
+        }
+        enc.commands.push(.BufferBarrier {
+            buffer: bar.buffer.raw,
+            usage: bar.usage.to,
+        })
+    }
+}
+
+pub fn GlCommandEncoder.transition_textures(
+    mut enc: GlCommandEncoder,
+    barriers: [TextureBarrier],
+) {
+    if !enc.private_caps.contains(GL_CAP_MEMORY_BARRIERS) {
+        return
+    }
+    let combined = TextureUses.empty()
+    for bar in barriers {
+        if !bar.usage.from.intersects(
+            TEXTURE_USE_STORAGE_READ_WRITE | TEXTURE_USE_STORAGE_WRITE_ONLY,
+        ) {
+            continue
+        }
+        combined = combined.union(bar.usage.to)
+    }
+    if !combined.is_empty() {
+        enc.commands.push(.TextureBarrier { usage: combined })
+    }
+}
+
+pub fn GlCommandEncoder.begin_render_pass(
+    mut enc: GlCommandEncoder,
+    desc: RenderPassDescriptor,
+) {
+    enc.render_size = desc.extent
+    enc.resolve_count = 0
+    enc.invalidate_attachments.clear()
+    if desc.label is .Some(lbl) {
+        enc.commands.push(.PushDebugGroup { label: lbl.clone() })
+    }
+    enc.commands.push(.BindFbo { target: GL_FRAMEBUFFER, fbo: enc.draw_fbo })
+    let rect = RectI32 {
+        x: 0,
+        y: 0,
+        w: desc.extent.width.to_i32(),
+        h: desc.extent.height.to_i32(),
+    }
+    enc.commands.push(.SetScissor { rect })
+    enc.commands.push(.SetViewport { rect, near: 0.0, far: 1.0 })
+    enc.commands.push(.SetDrawColorBuffers { count: desc.color_attachments.len().to_u32() })
+
+    for i in 0..desc.color_attachments.len() {
+        if desc.color_attachments[i] is .Some(cat) {
+            let att = GL_COLOR_ATTACHMENT0 + i.to_u32()
+            if cat.resolve_target.is_some() {
+                enc.resolve_count += 1
+            }
+            if cat.ops.contains(ATTACHMENT_OP_STORE_DISCARD) {
+                enc.invalidate_attachments.push(att)
+            }
+            if cat.ops.contains(ATTACHMENT_OP_LOAD_CLEAR) {
+                enc.commands.push(.ClearColorF {
+                    draw_buffer: i.to_u32(),
+                    r: cat.clear_value.r.to_f32(),
+                    g: cat.clear_value.g.to_f32(),
+                    b: cat.clear_value.b.to_f32(),
+                    a: cat.clear_value.a.to_f32(),
+                    is_srgb: false,
+                })
+            }
+        }
+    }
+
+    if desc.depth_stencil_attachment is .Some(ds) {
+        let clear_d = ds.depth_ops.contains(ATTACHMENT_OP_LOAD_CLEAR)
+        let clear_s = ds.stencil_ops.contains(ATTACHMENT_OP_LOAD_CLEAR)
+        if clear_d && clear_s {
+            enc.commands.push(.ClearDepthStencil {
+                depth: ds.clear_depth,
+                stencil: ds.clear_stencil,
+            })
+        } else if clear_d {
+            enc.commands.push(.ClearDepth { depth: ds.clear_depth })
+        } else if clear_s {
+            enc.commands.push(.ClearStencil { stencil: ds.clear_stencil })
+        }
+        if ds.depth_ops.contains(ATTACHMENT_OP_STORE_DISCARD) {
+            enc.invalidate_attachments.push(GL_DEPTH_ATTACHMENT)
+        }
+        if ds.stencil_ops.contains(ATTACHMENT_OP_STORE_DISCARD) {
+            enc.invalidate_attachments.push(GL_STENCIL_ATTACHMENT)
+        }
+    }
+}
+
+pub fn GlCommandEncoder.end_render_pass(mut enc: GlCommandEncoder, had_label: bool) {
+    for _ in 0..enc.resolve_count {
+        enc.commands.push(.ResolveAttachment {
+            width: enc.render_size.width.to_i32(),
+            height: enc.render_size.height.to_i32(),
+        })
+    }
+    enc.resolve_count = 0
+    if !enc.invalidate_attachments.is_empty() {
+        let list = std.mem.take(mut enc.invalidate_attachments)
+        enc.commands.push(.InvalidateAttachments { attachments: list })
+    }
+    if had_label {
+        enc.commands.push(.PopDebugGroup)
+    }
+    enc.instance_vbuf_mask = 0
+    enc.dirty_vbuf_mask = 0
+    enc.active_first_instance = 0
+}
+
+pub fn GlCommandEncoder.set_render_pipeline(
+    mut enc: GlCommandEncoder,
+    program: u32,
+    primitive: PrimitiveState,
+    vertex_descs: [Option<GlVertexBufferDesc>],
+    depth: Option<DepthStencilState>,
+    color_target: Option<ColorTargetState>,
+    first_instance_loc: Option<u32>,
+) {
+    enc.topology = gles_map_primitive_topology(primitive.topology)
+    enc.first_instance_loc = first_instance_loc
+    enc.commands.push(.UseProgram { program })
+    enc.commands.push(.SetPrimitive { state: gles_map_primitive_state(primitive) })
+
+    enc.instance_vbuf_mask = 0
+    let limit = std.num.min(vertex_descs.len(), MAX_VERTEX_BUFFERS.to_u64())
+    for i in 0..limit {
+        if vertex_descs[i] is .Some(desc) {
+            if desc.step == .Instance {
+                enc.instance_vbuf_mask |= (1u32 << i.to_u32())
+            }
+            if enc.vertex_descs[i] != .Some(desc) {
+                enc.vertex_descs[i] = .Some(desc)
+                enc.dirty_vbuf_mask |= (1u32 << i.to_u32())
+            }
+        }
+    }
+
+    match depth {
+        .Some(ds) => {
+            enc.commands.push(.SetDepthBias { bias: ds.bias })
+            enc.commands.push(.SetDepth {
+                enabled: ds.is_depth_enabled(),
+                func: gles_map_compare_func(ds.depth_compare),
+                write_mask: ds.depth_write_enabled,
+            })
+            if ds.stencil.is_enabled() {
+                enc.commands.push(.SetStencil {
+                    enabled: true,
+                    state: gles_map_stencil(ds.stencil),
+                })
+            } else {
+                enc.commands.push(.SetStencil { enabled: false, state: GlStencilState {} })
+            }
+        }
+        .None => {
+            enc.commands.push(.SetDepth { enabled: false, func: GL_LESS, write_mask: false })
+            enc.commands.push(.SetStencil { enabled: false, state: GlStencilState {} })
+        }
+    }
+
+    match color_target {
+        .Some(ct) => {
+            let blend: Option<GlBlendDesc> = match ct.blend {
+                .Some(b) => .Some(gles_map_blend(b))
+                .None => .None
+            }
+            enc.commands.push(.SetColorTarget { mask: ct.write_mask, blend })
+        }
+        .None => {}
+    }
+}
+
+/// Shadow-block immediate data update (`gles/command.rs::set_immediates` parity).
+pub fn GlCommandEncoder.set_immediates(
+    mut enc: GlCommandEncoder,
+    offset_bytes: u32,
+    data: [u32],
+) {
+    let start_words = offset_bytes / 4
+    let end_words = start_words + data.len().to_u32()
+    for i in 0..data.len() {
+        let dst_idx = start_words.to_u64() + i
+        if dst_idx < enc.immediates_shadow.len() {
+            enc.immediates_shadow[dst_idx] = data[i]
+        }
+    }
+    for u in enc.immediates_descs {
+        let u_start = u.offset_bytes / 4
+        let u_words = u.size_bytes / 4
+        let u_end = u_start + u_words
+        if start_words < u_end && u_start < end_words {
+            enc.commands.push(.SetImmediates { location: u.location, word_count: u_words })
+        }
+    }
+}
+
+pub fn GlCommandEncoder.set_vertex_buffer(
+    mut enc: GlCommandEncoder,
+    slot: u32,
+    raw_buffer: u32,
+    offset: u64,
+) {
+    if slot < MAX_VERTEX_BUFFERS {
+        enc.vertex_bindings[slot.to_u64()] = .Some(GlVertexBufferState { raw_buffer, offset })
+        enc.dirty_vbuf_mask |= (1u32 << slot)
+    }
+}
+
+pub fn GlCommandEncoder.set_index_buffer(
+    mut enc: GlCommandEncoder,
+    raw_buffer: u32,
+    offset: u64,
+    format: wgpu_types_core.IndexFormat,
+) {
+    enc.index_offset = offset
+    enc.index_format = format
+    enc.commands.push(.SetIndexBuffer { buffer: raw_buffer })
+}
+
+pub fn GlCommandEncoder.set_bind_group_ubo(
+    mut enc: GlCommandEncoder,
+    slot: u32,
+    buffer: u32,
+    offset: u64,
+    size: u64,
+) {
+    enc.commands.push(.BindUbo { slot, buffer, offset, size })
+}
+
+pub fn GlCommandEncoder.set_bind_group_ssbo(
+    mut enc: GlCommandEncoder,
+    slot: u32,
+    buffer: u32,
+    offset: u64,
+    size: u64,
+) {
+    enc.commands.push(.BindSsbo { slot, buffer, offset, size })
+}
+
+pub fn GlCommandEncoder.set_bind_group_texture(
+    mut enc: GlCommandEncoder,
+    unit: u32,
+    target: u32,
+    texture: u32,
+    sampler: u32,
+) {
+    enc.commands.push(.BindTexture { unit, target, texture })
+    enc.commands.push(.BindSampler { unit, sampler })
+}
+
+priv fn gles_prepare_draw(mut enc: GlCommandEncoder, first_instance: u32) {
+    let emulated_fi = if enc.private_caps.contains(GL_CAP_FULLY_FEATURED_INSTANCING) {
+        0
+    } else {
+        first_instance
+    }
+    if emulated_fi != enc.active_first_instance {
+        enc.dirty_vbuf_mask |= enc.instance_vbuf_mask
+        enc.active_first_instance = emulated_fi
+    }
+    if enc.dirty_vbuf_mask != 0 {
+        for i in 0..MAX_VERTEX_BUFFERS {
+            let bit = 1u32 << i
+            if (enc.dirty_vbuf_mask & bit) == 0 {
+                continue
+            }
+            let idx = i.to_u64()
+            if enc.vertex_descs[idx] is .Some(vdesc) && enc.vertex_bindings[idx] is .Some(vbind) {
+                let inst_off: u64 = match vdesc.step {
+                    .Vertex => 0
+                    .Instance => emulated_fi.to_u64() * vdesc.stride.to_u64()
+                }
+                let divisor: u32 = match vdesc.step {
+                    .Vertex => 0
+                    .Instance => 1
+                }
+                enc.commands.push(.SetVertexBuffer {
+                    slot: i,
+                    buffer: vbind.raw_buffer,
+                    offset: vbind.offset + inst_off,
+                    stride: vdesc.stride,
+                    divisor,
+                })
+                enc.dirty_vbuf_mask ^= bit
+            }
+        }
+    }
+}
+
+pub fn GlCommandEncoder.draw(
+    mut enc: GlCommandEncoder,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    gles_prepare_draw(mut enc, first_instance)
+    enc.commands.push(.Draw {
+        topology: enc.topology,
+        first_vertex,
+        vertex_count,
+        first_instance,
+        instance_count,
+        first_instance_loc: enc.first_instance_loc,
+    })
+}
+
+pub fn GlCommandEncoder.draw_indexed(
+    mut enc: GlCommandEncoder,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    gles_prepare_draw(mut enc, first_instance)
+    let index_size: u64 = match enc.index_format {
+        .Uint16 => 2
+        .Uint32 => 4
+    }
+    let index_type: u32 = match enc.index_format {
+        .Uint16 => GL_UNSIGNED_SHORT
+        .Uint32 => GL_UNSIGNED_INT
+    }
+    let byte_offset = enc.index_offset + index_size * first_index.to_u64()
+    enc.commands.push(.DrawIndexed {
+        topology: enc.topology,
+        index_type,
+        index_count,
+        index_offset: byte_offset,
+        base_vertex,
+        first_instance,
+        instance_count,
+        first_instance_loc: enc.first_instance_loc,
+    })
+}
+
+pub fn GlCommandEncoder.draw_indirect(
+    mut enc: GlCommandEncoder,
+    buffer: u32,
+    offset: u64,
+    draw_count: u32,
+) {
+    gles_prepare_draw(mut enc, 0)
+    for d in 0..draw_count {
+        enc.commands.push(.DrawIndirect {
+            topology: enc.topology,
+            buffer,
+            offset: offset + d.to_u64() * 16,
+            first_instance_loc: enc.first_instance_loc,
+        })
+    }
+}
+
+pub fn GlCommandEncoder.draw_indexed_indirect(
+    mut enc: GlCommandEncoder,
+    buffer: u32,
+    offset: u64,
+    draw_count: u32,
+) {
+    gles_prepare_draw(mut enc, 0)
+    let index_type: u32 = match enc.index_format {
+        .Uint16 => GL_UNSIGNED_SHORT
+        .Uint32 => GL_UNSIGNED_INT
+    }
+    for d in 0..draw_count {
+        enc.commands.push(.DrawIndexedIndirect {
+            topology: enc.topology,
+            index_type,
+            buffer,
+            offset: offset + d.to_u64() * 20,
+            first_instance_loc: enc.first_instance_loc,
+        })
+    }
+}
+
+pub fn GlCommandEncoder.dispatch_workgroups(
+    mut enc: GlCommandEncoder,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    if x == 0 || y == 0 || z == 0 {
+        return
+    }
+    enc.commands.push(.Dispatch { x, y, z })
+}
+
+pub fn GlCommandEncoder.dispatch_workgroups_indirect(
+    mut enc: GlCommandEncoder,
+    buffer: u32,
+    offset: u64,
+) {
+    enc.commands.push(.DispatchIndirect { buffer, offset })
+}
+
+pub fn GlCommandEncoder.copy_buffer_to_buffer(
+    mut enc: GlCommandEncoder,
+    src: u32,
+    dst: u32,
+    regions: [BufferCopy],
+) {
+    for r in regions {
+        enc.commands.push(.CopyBufferToBuffer {
+            src,
+            src_target: GL_COPY_READ_BUFFER,
+            dst,
+            dst_target: GL_COPY_WRITE_BUFFER,
+            copy: r,
+        })
+    }
+}
+
+pub fn GlCommandEncoder.clear_buffer(
+    mut enc: GlCommandEncoder,
+    dst: u32,
+    dst_target: u32,
+    range: MemoryRange,
+) {
+    enc.commands.push(.ClearBuffer { dst, dst_target, range })
+}
+
+pub fn gles_execute_command_buffer(
+    cb: GlCommandBuffer,
+    private_caps: GlPrivateCapabilities,
+    mut cache: GlStateCache,
+    mut gl: GlMockDispatch,
+) {
+    gles_execute_command_buffer_with_workarounds(
+        cb,
+        private_caps,
+        GL_WORKAROUND_NONE,
+        mut cache,
+        mut gl,
+    )
+}
+
+pub fn gles_execute_command_buffer_with_workarounds(
+    cb: GlCommandBuffer,
+    private_caps: GlPrivateCapabilities,
+    workarounds: u32,
+    mut cache: GlStateCache,
+    mut gl: GlMockDispatch,
+) {
+    let full_inst = private_caps.contains(GL_CAP_FULLY_FEATURED_INSTANCING)
+    let index_role_change = private_caps.contains(GL_CAP_INDEX_BUFFER_ROLE_CHANGE)
+    let mesa_srgb_clear = (workarounds & GL_WORKAROUND_MESA_I915_SRGB_SHADER_CLEAR) != 0
+
+    for cmd in cb.commands {
+        match cmd {
+            .UseProgram { program } => {
+                let _ = cache.use_program(program, mut gl)
+            }
+            .BindVao { vao } => {
+                let _ = cache.bind_vao(vao, mut gl)
+            }
+            .BindFbo { target, fbo } => {
+                let _ = cache.bind_framebuffer(target, fbo, mut gl)
+            }
+            .SetDrawColorBuffers { count } => {
+                gl.emit(.DrawBuffers { count })
+            }
+            .InvalidateAttachments { attachments } => {
+                if private_caps.contains(GL_CAP_INVALIDATE_FRAMEBUFFER) {
+                    gl.emit(.InvalidateFramebuffer { attachments: attachments.clone() })
+                }
+            }
+            .ResolveAttachment { width, height } => {
+                gl.emit(.BlitFramebuffer { width, height, mask: GL_COLOR_BUFFER_BIT })
+            }
+            .BindUbo { slot, buffer, offset, size } => {
+                let _ = cache.bind_ubo_range(slot, buffer, offset, size, mut gl)
+            }
+            .BindSsbo { slot, buffer, offset, size } => {
+                let _ = cache.bind_ssbo_range(slot, buffer, offset, size, mut gl)
+            }
+            .BindTexture { unit, target, texture } => {
+                let _ = cache.bind_texture(unit, target, texture, mut gl)
+            }
+            .BindSampler { unit, sampler } => {
+                let _ = cache.bind_sampler(unit, sampler, mut gl)
+            }
+            .SetIndexBuffer { buffer } => {
+                let _ = cache.bind_index_buffer(buffer, mut gl)
+            }
+            .SetVertexBuffer { slot, buffer, offset, stride, divisor } => {
+                gl.emit(.VertexBindingDivisor { slot, divisor })
+                gl.emit(.BindVertexBuffer { slot, buffer, offset, stride })
+            }
+            .SetViewport { rect, near, far } => {
+                let _ = cache.set_viewport(rect, near, far, mut gl)
+            }
+            .SetScissor { rect } => {
+                let _ = cache.set_scissor(rect, mut gl)
+            }
+            .SetPrimitive { state } => {
+                let _ = cache.set_primitive(state, mut gl)
+            }
+            .SetDepth { enabled, func, write_mask } => {
+                let _ = cache.set_depth_state(GlDepthState { enabled, func, write_mask }, mut gl)
+            }
+            .SetStencil { enabled, state } => {
+                let _ = cache.set_stencil_state(enabled, state, mut gl)
+            }
+            .SetDepthBias { bias } => {
+                let _ = cache.set_depth_bias(bias, mut gl)
+            }
+            .SetAlphaToCoverage { enabled } => {
+                let _ = cache.set_alpha_to_coverage(enabled, mut gl)
+            }
+            .SetColorTarget { mask, blend } => {
+                let _ = cache.set_color_target(mask, blend, mut gl)
+            }
+            .SetBlendConstants { r, g, b, a } => {
+                let _ = cache.set_blend_constants(r, g, b, a, mut gl)
+            }
+            .SetImmediates { location, word_count } => {
+                gl.emit(.UniformImmediates { location, word_count })
+            }
+            .ClearColorF { draw_buffer, r, g, b, a, is_srgb } => {
+                if mesa_srgb_clear && is_srgb {
+                    gl.emit(.ShaderClearWorkaround { draw_buffer, r, g, b, a })
+                } else {
+                    gl.emit(.ClearBufferFv { draw_buffer, r, g, b, a })
+                }
+            }
+            .ClearDepth { depth } => {
+                gl.emit(.ClearDepth { depth })
+                gl.emit(.Clear { mask: GL_DEPTH_BUFFER_BIT })
+            }
+            .ClearStencil { stencil } => {
+                gl.emit(.ClearStencil { stencil })
+                gl.emit(.Clear { mask: GL_STENCIL_BUFFER_BIT })
+            }
+            .ClearDepthStencil { depth, stencil } => {
+                gl.emit(.ClearDepth { depth })
+                gl.emit(.ClearStencil { stencil })
+                gl.emit(.Clear { mask: GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT })
+            }
+            .BufferBarrier { buffer, usage } => {
+                let bits = gles_buffer_barrier_bits(usage)
+                if usage.contains(BUFFER_USE_INDEX) {
+                    let _ = cache.bind_index_buffer(buffer, mut gl)
+                }
+                gl.emit(.MemoryBarrier { bits })
+            }
+            .TextureBarrier { usage } => {
+                let bits = gles_texture_barrier_bits(usage)
+                gl.emit(.MemoryBarrier { bits })
+            }
+            .Draw { topology, first_vertex, vertex_count, first_instance, instance_count, first_instance_loc } => {
+                if full_inst {
+                    gl.emit(.DrawArraysInstancedBaseInstance {
+                        topology,
+                        first: first_vertex,
+                        count: vertex_count,
+                        instance_count,
+                        base_instance: first_instance,
+                    })
+                } else {
+                    if first_instance_loc is .Some(loc) {
+                        gl.emit(.Uniform1u { location: loc, value: first_instance })
+                    }
+                    gl.emit(.DrawArraysInstanced {
+                        topology,
+                        first: first_vertex,
+                        count: vertex_count,
+                        instance_count,
+                    })
+                }
+            }
+            .DrawIndexed { topology, index_type, index_count, index_offset, base_vertex, first_instance, instance_count, first_instance_loc } => {
+                if full_inst {
+                    gl.emit(.DrawElementsInstancedBaseVertexBaseInstance {
+                        topology,
+                        count: index_count,
+                        index_type,
+                        offset: index_offset,
+                        instance_count,
+                        base_vertex,
+                        base_instance: first_instance,
+                    })
+                } else {
+                    if first_instance_loc is .Some(loc) {
+                        gl.emit(.Uniform1u { location: loc, value: first_instance })
+                    }
+                    if base_vertex == 0 {
+                        gl.emit(.DrawElementsInstanced {
+                            topology,
+                            count: index_count,
+                            index_type,
+                            offset: index_offset,
+                            instance_count,
+                        })
+                    } else {
+                        gl.emit(.DrawElementsInstancedBaseVertex {
+                            topology,
+                            count: index_count,
+                            index_type,
+                            offset: index_offset,
+                            instance_count,
+                            base_vertex,
+                        })
+                    }
+                }
+            }
+            .DrawIndirect { topology, buffer, offset, first_instance_loc } => {
+                if first_instance_loc is .Some(loc) {
+                    gl.emit(.Uniform1u { location: loc, value: 0 })
+                }
+                gl.emit(.BindBuffer { target: GL_DRAW_INDIRECT_BUFFER, buffer })
+                gl.emit(.DrawArraysIndirect { topology, offset })
+            }
+            .DrawIndexedIndirect { topology, index_type, buffer, offset, first_instance_loc } => {
+                if first_instance_loc is .Some(loc) {
+                    gl.emit(.Uniform1u { location: loc, value: 0 })
+                }
+                gl.emit(.BindBuffer { target: GL_DRAW_INDIRECT_BUFFER, buffer })
+                gl.emit(.DrawElementsIndirect { topology, index_type, offset })
+            }
+            .Dispatch { x, y, z } => {
+                gl.emit(.DispatchCompute { x, y, z })
+            }
+            .DispatchIndirect { buffer, offset } => {
+                gl.emit(.BindBuffer { target: GL_DISPATCH_INDIRECT_BUFFER, buffer })
+                gl.emit(.DispatchComputeIndirect { offset })
+            }
+            .CopyBufferToBuffer { src, src_target, dst, dst_target, copy } => {
+                let copy_dst_target = if (!index_role_change && dst_target == GL_ELEMENT_ARRAY_BUFFER)
+                    || src_target == GL_ELEMENT_ARRAY_BUFFER
+                {
+                    GL_ELEMENT_ARRAY_BUFFER
+                } else {
+                    GL_COPY_WRITE_BUFFER
+                }
+                gl.emit(.BindBuffer { target: GL_COPY_READ_BUFFER, buffer: src })
+                gl.emit(.BindBuffer { target: copy_dst_target, buffer: dst })
+                gl.emit(.CopyBufferSubData {
+                    read_target: GL_COPY_READ_BUFFER,
+                    write_target: copy_dst_target,
+                    read_offset: copy.src_offset,
+                    write_offset: copy.dst_offset,
+                    size: copy.size,
+                })
+            }
+            .ClearBuffer { dst, dst_target, range } => {
+                if index_role_change || dst_target != GL_ELEMENT_ARRAY_BUFFER {
+                    gl.emit(.BindBuffer { target: dst_target, buffer: dst })
+                    gl.emit(.CopyBufferSubData {
+                        read_target: GL_COPY_READ_BUFFER,
+                        write_target: dst_target,
+                        read_offset: 0,
+                        write_offset: range.start,
+                        size: range.len(),
+                    })
+                } else {
+                    // WebGL2 fallback: upload zeroes directly to ELEMENT_ARRAY_BUFFER
+                    gl.emit(.BindBuffer { target: dst_target, buffer: dst })
+                    gl.emit(.BufferSubDataZero { target: dst_target, offset: range.start, size: range.len() })
+                }
+            }
+            .BeginQuery { target, query_id } => {
+                gl.emit(.BeginQuery { target, query_id })
+            }
+            .EndQuery { target } => {
+                gl.emit(.EndQuery { target })
+            }
+            .TimestampQuery { query_id } => {
+                gl.emit(.TimestampQuery { query_id })
+            }
+            .PushDebugGroup { label } => {
+                if private_caps.contains(GL_CAP_DEBUG_FNS) {
+                    gl.emit(.PushDebugGroup { label: label.clone() })
+                }
+            }
+            .PopDebugGroup => {
+                if private_caps.contains(GL_CAP_DEBUG_FNS) {
+                    gl.emit(.PopDebugGroup)
+                }
+            }
+        }
+    }
+}

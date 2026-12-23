@@ -1,0 +1,532 @@
+/// Deterministic seeded randomized stress & fuzz verification suite for `wgpu_hal_vulkan`.
+///
+/// Proves zero overlapping allocations, zero `bufferImageGranularity` violations,
+/// zero memory leaks, zero Vulkan handle leaks, and Mali fragmented-pool resilience
+/// across tens of thousands of randomized operations.
+namespace wgpu_hal_vulkan
+
+@inline(always)
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> (u64, u64) {
+    let s = state + 11400714819323198485u64
+    let z = s
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z = z ^ (z >> 31u64)
+    (s, z)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LiveOracleEntry {
+    pub node_id: u32
+    pub offset: u64
+    pub size: u64
+    pub align: u64
+    pub gran: ResourceGranularity
+}
+
+/// Brute-force O(N^2) oracle verifying ZERO overlaps and ZERO Linear/NonLinear
+/// `bufferImageGranularity` page collisions across all live allocations.
+priv fn verify_live_oracle(live: [LiveOracleEntry], block_size: u64, gran: u64) {
+    let n = live.len()
+    for i in 0u64..n {
+        let a = live[i]
+        assert (a.offset % a.align) == 0u64
+        assert a.offset + a.size <= block_size
+        let a_end = a.offset + a.size
+        for j in (i + 1u64)..n {
+            let b = live[j]
+            let b_end = b.offset + b.size
+            // Disjoint byte intervals
+            assert a_end <= b.offset || b_end <= a.offset
+            // Distinct granularity pages whenever Linear != NonLinear
+            if gran > 1u64 && a.gran != b.gran {
+                if a_end <= b.offset {
+                    assert !pages_conflict(a_end, b.offset, gran)
+                } else {
+                    assert !pages_conflict(b_end, a.offset, gran)
+                }
+            }
+        }
+    }
+}
+
+test "fuzz_tlsf_10000_ops_with_brute_force_overlap_and_granularity_oracle" {
+    let block_size: u64 = 16777216u64 // 16 MiB
+    let gran: u64 = 4096u64
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 100u64 },
+        0u32,
+        .General,
+        block_size,
+        gran,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let live: Vec<LiveOracleEntry> = Vec.with_capacity(256u64)
+    let rng: u64 = 12345678901234567u64
+    let aligns: [u64; 6] = [64u64, 128u64, 256u64, 1024u64, 4096u64, 65536u64]
+    let total_allocs: u64 = 0u64
+    let total_frees: u64 = 0u64
+
+    for step in 0u64..10000u64 {
+        let (s1, r1) = splitmix64(mut rng)
+        rng = s1
+        let do_alloc = live.is_empty() || (live.len() < 96u64 && (r1 & 1023u64) < 560u64)
+
+        if do_alloc {
+            let (s2, r2) = splitmix64(mut rng)
+            rng = s2
+            let sz = 1u64 + (r2 % 65536u64)
+            let al = aligns[(r1 >> 10u64) % 6u64]
+            let g: ResourceGranularity = if ((r1 >> 16u64) & 1u64) == 0u64 { .Linear } else { .NonLinear }
+            let fast = blk.allocate_fast(sz, al, g)
+            if fast.is_ok() {
+                live.push(LiveOracleEntry {
+                    node_id: fast.node_id,
+                    offset: fast.offset,
+                    size: fast.size,
+                    align: al,
+                    gran: g,
+                })
+                total_allocs += 1u64
+            }
+        } else {
+            let victim = r1 % live.len()
+            let last = live.len() - 1u64
+            let entry = live[victim]
+            live[victim] = live[last]
+            live.truncate(last)
+            assert blk.free_fast(entry.node_id)
+            total_frees += 1u64
+        }
+
+        // Periodically run brute-force O(N^2) oracle over all live allocations
+        if (step & 127u64) == 0u64 {
+            assert blk.live_allocations == live.len()
+            verify_live_oracle(live, block_size, gran)
+        }
+    }
+
+    verify_live_oracle(live, block_size, gran)
+
+    // Drain remaining live allocations in pseudo-random order
+    while !live.is_empty() {
+        let (s3, r3) = splitmix64(mut rng)
+        rng = s3
+        let victim = r3 % live.len()
+        let last = live.len() - 1u64
+        let entry = live[victim]
+        live[victim] = live[last]
+        live.truncate(last)
+        assert blk.free_fast(entry.node_id)
+        total_frees += 1u64
+    }
+
+    assert total_allocs == total_frees
+    assert blk.is_empty()
+
+    // Full 16 MiB contiguous block MUST be allocatable after complete coalescing!
+    let whole = blk.allocate_fast(block_size, 64u64, .Linear)
+    assert whole.is_ok() && whole.offset == 0u64 && whole.size == block_size
+    assert blk.free_fast(whole.node_id)
+    assert blk.is_empty()
+}
+
+test "fuzz_tlsf_extreme_granularity_and_near_100pct_fill" {
+    let block_size: u64 = 1048576u64 // 1 MiB
+    let gran: u64 = 8192u64
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 200u64 },
+        0u32,
+        .General,
+        block_size,
+        gran,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let rng: u64 = 98765432109876543u64
+    let live: Vec<LiveOracleEntry> = []
+
+    for round in 0u32..25u32 {
+        // Fill tightly until OOM
+        for _k in 0u32..80u32 {
+            let (s1, r1) = splitmix64(mut rng)
+            rng = s1
+            let sz = 256u64 + (r1 % 16384u64)
+            let al = if (r1 & 3u64) == 0u64 { 4096u64 } else { 256u64 }
+            let g: ResourceGranularity = if ((r1 >> 2u64) & 1u64) == 0u64 { .Linear } else { .NonLinear }
+            let fast = blk.allocate_fast(sz, al, g)
+            if fast.is_ok() {
+                live.push(LiveOracleEntry {
+                    node_id: fast.node_id,
+                    offset: fast.offset,
+                    size: fast.size,
+                    align: al,
+                    gran: g,
+                })
+            }
+        }
+        verify_live_oracle(live, block_size, gran)
+
+        // Free half randomly, or all on every 5th round
+        let target_keep = if (round % 5u32) == 4u32 { 0u64 } else { live.len() / 2u64 }
+        while live.len() > target_keep {
+            let (s2, r2) = splitmix64(mut rng)
+            rng = s2
+            let idx = r2 % live.len()
+            let last = live.len() - 1u64
+            let e = live[idx]
+            live[idx] = live[last]
+            live.truncate(last)
+            assert blk.free_fast(e.node_id)
+        }
+        if target_keep == 0u64 {
+            assert blk.is_empty()
+        }
+    }
+    assert blk.is_empty()
+}
+
+test "fuzz_gpu_allocator_5000_ops_multi_heap_and_dedicated" {
+    let cfg = AllocatorConfig {
+        device_block_size: 262144u64,
+        host_block_size: 131072u64,
+        transient_block_size: 65536u64,
+        buffer_image_granularity: 1024u64,
+    }
+    let alloc = GpuMemoryAllocator.new(cfg, move default_desktop_memory_properties())
+    let live: Vec<SubAllocation> = Vec.with_capacity(128u64)
+    let rng: u64 = 55555555555555555u64
+    let locs: [MemoryLocation; 4] = [.GpuOnly, .CpuToGpu, .GpuToCpu, .Unknown]
+
+    for _step in 0u64..5000u64 {
+        let (s1, r1) = splitmix64(mut rng)
+        rng = s1
+        let do_alloc = live.is_empty() || (live.len() < 80u64 && (r1 & 1023u64) < 530u64)
+        if do_alloc {
+            let (s2, r2) = splitmix64(mut rng)
+            rng = s2
+            let loc = locs[r1 & 3u64]
+            let pool: MemoryPoolKind = if ((r1 >> 2u64) & 1u64) == 0u64 { .General } else { .Transient }
+            let gran: ResourceGranularity = if ((r1 >> 3u64) & 1u64) == 0u64 { .Linear } else { .NonLinear }
+            let is_big = ((r1 >> 4u64) & 31u64) == 0u64
+            let sz = if is_big { 200000u64 + (r2 % 100000u64) } else { 64u64 + (r2 % 16384u64) }
+            let sub = alloc.allocate(AllocationRequest {
+                size: sz,
+                alignment: 256u64,
+                memory_type_bits: 31u32,
+                location: loc,
+                pool,
+                granularity: gran,
+                dedicated: false,
+            })?
+            live.push(sub)
+        } else {
+            let victim = r1 % live.len()
+            let last = live.len() - 1u64
+            let sub = live[victim]
+            live[victim] = live[last]
+            live.truncate(last)
+            alloc.free(sub)?
+        }
+    }
+
+    for sub in live {
+        alloc.free(sub)?
+    }
+    let rep = alloc.generate_report()
+    assert rep.live_allocations == 0u64
+    assert rep.total_allocated_bytes == 0u64
+    assert rep.dedicated_allocations == 0u64
+    assert rep.total_alloc_ops == rep.total_free_ops
+}
+
+test "fuzz_descriptor_allocator_mali_fragmentation_storm" {
+    let dispatch = VkDispatch.mock_new()
+    let da = DescriptorAllocator.new(100000u32)
+    let layouts: Vec<(VkDescriptorSetLayout, DescriptorBucketKey)> = []
+
+    for i in 0u32..6u32 {
+        let l = dispatch.create_descriptor_set_layout(i + 1u32)?
+        let k = DescriptorBucketKey {
+            counts: DescriptorCounts {
+                uniform_buffer: (i % 3u32) + 1u32,
+                sampled_image: (i / 2u32),
+                sampler: i & 1u32,
+                ..DescriptorCounts.zero()
+            },
+            update_after_bind: (i == 5u32),
+        }
+        let _ = da.register_layout(mut dispatch, l, k)?
+        layouts.push((l, k))
+    }
+
+    let live: Vec<AllocatedDescriptorSet> = Vec.with_capacity(256u64)
+    let rng: u64 = 7777777777777777u64
+
+    for step in 0u64..1500u64 {
+        let (s1, r1) = splitmix64(mut rng)
+        rng = s1
+        let do_alloc = live.is_empty() || (live.len() < 200u64 && (r1 & 1023u64) < 550u64)
+        if do_alloc {
+            let pick = r1 % layouts.len()
+            let (l, k) = layouts[pick]
+            // Inject Mali fragmented pool fault periodically!
+            if (step % 29u64) == 13u64 {
+                dispatch.mock.inject_fragmented_pool_once = true
+            }
+            let set = da.allocate(mut dispatch, l, k)?
+            live.push(set)
+        } else {
+            let victim = r1 % live.len()
+            let last = live.len() - 1u64
+            let set = live[victim]
+            live[victim] = live[last]
+            live.truncate(last)
+            da.free(mut dispatch, set)
+        }
+    }
+
+    for set in live {
+        da.free(mut dispatch, set)
+    }
+    assert dispatch.mock.counters.descriptor_sets == 0i64
+
+    for pair in layouts {
+        da.unregister_layout(mut dispatch, pair.0, pair.1)
+        dispatch.destroy_descriptor_set_layout(pair.0)
+    }
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "fuzz_vulkan_hal_200_randomized_frames_zero_leaks" {
+    let dispatch = VkDispatch.mock_new()
+    dispatch.mock.record_enabled = false
+    let inst = VulkanInstance.create(mut dispatch)?
+    let adapter = inst.enumerate_adapters()[0].clone()
+    let surface = inst.create_surface(mut dispatch)?
+    let (dev, queue) = adapter.open_device(mut dispatch)?
+    let fence = dev.create_fence(mut dispatch)?
+    let enc = dev.create_command_encoder(mut dispatch)?
+    let rp_cache = RenderPassCache.new()
+    let fb_cache = FramebufferCache.new()
+    let pl = dev.create_pipeline_layout(mut dispatch, [], [])?
+    let shader = dev.create_shader_module(mut dispatch, [119734787u32, 66304u32])?
+    let rp = dev.create_render_pipeline(mut dispatch, RenderPipelineDescriptor {
+        layout: pl.raw,
+        vertex_module: shader.raw,
+        fragment_module: .Some(shader.raw),
+        topology: .TriangleList,
+        front_face: .Ccw,
+        cull_mode: .Some(.Back),
+        polygon_mode: .Fill,
+        color_format: .Bgra8UnormSrgb,
+        depth_stencil_format: .None,
+        sample_count: 1u32,
+        view_mask: 0u32,
+    })?
+
+    surface.configure(dev, mut dispatch, SwapchainConfig {
+        extent: VkExtent2D { width: 1280u32, height: 720u32 },
+        format: .Bgra8UnormSrgb,
+        color_space: .Srgb,
+        present_mode: .Mailbox,
+        composite_alpha: .Opaque,
+        usage: TEXTURE_USE_COLOR_TARGET,
+        maximum_frame_latency: 2u32,
+        view_formats: [],
+    })?
+
+    let rng: u64 = 42424242424242u64
+    for frame in 1u64..=200u64 {
+        let (s1, r1) = splitmix64(mut rng)
+        rng = s1
+
+        // Periodic window resize / swapchain reconfigure
+        if (frame % 50u64) == 0u64 {
+            let w = 800u32 + ((r1 & 1023u64).to_u32())
+            let h = 600u32 + (((r1 >> 10u64) & 511u64).to_u32())
+            surface.configure(dev, mut dispatch, SwapchainConfig {
+                extent: VkExtent2D { width: w, height: h },
+                format: .Bgra8UnormSrgb,
+                color_space: .Srgb,
+                present_mode: .Fifo,
+                composite_alpha: .Opaque,
+                usage: TEXTURE_USE_COLOR_TARGET,
+                maximum_frame_latency: 2u32,
+                view_formats: [],
+            })?
+        }
+
+        let acq = surface.acquire_texture(mut dispatch)?
+        let frame_buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+            size: 256u64 + (r1 % 8192u64),
+            uses: BUFFER_USE_VERTEX | BUFFER_USE_COPY_DST,
+            transient: true,
+        })?
+        let view = dev.create_texture_view(mut dispatch, acq.texture, TextureViewDescriptor {
+            format: .Bgra8UnormSrgb,
+            dimension: .D2,
+            aspect: .All,
+            base_mip_level: 0u32,
+            mip_level_count: .Some(1u32),
+            base_array_layer: 0u32,
+            array_layer_count: .Some(1u32),
+        })?
+
+        enc.begin_encoding(mut dispatch)?
+        let _ = enc.transition_textures(mut dispatch, [
+            TextureBarrierDesc {
+                image: acq.texture.raw,
+                format: .Bgra8UnormSrgb,
+                aspect: .All,
+                base_mip_level: 0u32,
+                mip_level_count: .Some(1u32),
+                base_array_layer: 0u32,
+                array_layer_count: .Some(1u32),
+                from_uses: TEXTURE_USE_UNINITIALIZED,
+                to_uses: TEXTURE_USE_COLOR_TARGET,
+                src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            },
+        ])
+        enc.begin_render_pass(mut dispatch, RenderPassDesc {
+            extent: VkExtent2D { width: acq.texture.size.width, height: acq.texture.size.height },
+            color_attachments: [
+                ColorAttachmentDesc {
+                    view,
+                    resolve_target: .None,
+                    load_op: .Clear,
+                    store_op: .Store,
+                    clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                },
+            ],
+            depth_stencil_attachment: .None,
+            view_mask: 0u32,
+            layer_count: 1u32,
+        })
+        enc.set_render_pipeline(mut dispatch, rp)
+        enc.set_vertex_buffer(mut dispatch, 0u32, frame_buf.raw, 0u64)
+        enc.draw(mut dispatch, 0u32, 3u32 + ((r1 % 30u64).to_u32()), 0u32, 1u32)
+        enc.end_render_pass(mut dispatch)
+
+        let _ = enc.transition_textures(mut dispatch, [
+            TextureBarrierDesc {
+                image: acq.texture.raw,
+                format: .Bgra8UnormSrgb,
+                aspect: .All,
+                base_mip_level: 0u32,
+                mip_level_count: .Some(1u32),
+                base_array_layer: 0u32,
+                array_layer_count: .Some(1u32),
+                from_uses: TEXTURE_USE_COLOR_TARGET,
+                to_uses: TEXTURE_USE_PRESENT,
+                src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            },
+        ])
+        let cb = enc.end_encoding(mut dispatch)?
+
+        queue.submit(mut dispatch, [cb], [acq.clone()], mut fence, frame)?
+        assert fence.get_latest(dispatch)? == frame
+        queue.present(mut dispatch, surface, acq)?
+
+        enc.reset_all(mut dispatch, [cb])
+        fb_cache.clear_framebuffers(mut dispatch)
+        dev.destroy_texture_view(mut dispatch, view)
+        dev.destroy_buffer(mut dispatch, frame_buf)?
+    }
+
+    assert dev.allocator_report().live_allocations == 0u64
+    fb_cache.destroy_all(mut dispatch)
+    rp_cache.destroy_all(mut dispatch)
+    surface.destroy(dev, mut dispatch)
+    dev.destroy_render_pipeline(mut dispatch, rp)
+    dev.destroy_shader_module(mut dispatch, shader)
+    dev.destroy_pipeline_layout(mut dispatch, pl)
+    dev.destroy_command_encoder(mut dispatch, move enc)
+    fence.destroy(mut dispatch)
+    queue.destroy(mut dispatch)
+    dev.destroy(mut dispatch)
+    inst.destroy(mut dispatch)
+    assert dispatch.mock.counters.all_zero()
+}
+
+test "fuzz_tlsf_overflow_beyond_512_live_slots_checkerboard_and_oracle" {
+    let block_size: u64 = 67108864u64 // 64 MiB
+    let gran: u64 = 1024u64
+    let blk = TlsfBlock.new(
+        0u32,
+        VkDeviceMemory { raw: 300u64 },
+        0u32,
+        .General,
+        block_size,
+        gran,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )
+    let live: Vec<LiveOracleEntry> = Vec.with_capacity(800u64)
+    let rng: u64 = 77777777777777777u64
+
+    // Allocate 800 simultaneous live sub-allocations -> forces spill from inline_slots[512]
+    // into overflow_slots Vec!
+    for i in 0u64..800u64 {
+        let (s1, r1) = splitmix64(mut rng)
+        rng = s1
+        let sz = 128u64 + (r1 % 16384u64)
+        let al = if (i & 3u64) == 0u64 { 4096u64 } else { 256u64 }
+        let g: ResourceGranularity = if (i & 3u64) == 0u64 { .NonLinear } else { .Linear }
+        let fast = blk.allocate_fast(sz, al, g)
+        assert fast.is_ok()
+        live.push(LiveOracleEntry {
+            node_id: fast.node_id,
+            offset: fast.offset,
+            size: fast.size,
+            align: al,
+            gran: g,
+        })
+    }
+    assert blk.live_allocations == 800u64
+    assert blk.slot_count > TLSF_INLINE_SLOTS
+    assert !blk.overflow_slots.is_empty()
+    verify_live_oracle(live, block_size, gran)
+
+    // Checkerboard free evens first (exercises overflow pending coalescing)
+    for i in 0u64..live.len() {
+        if (i & 1u64) == 0u64 {
+            assert blk.free_fast(live[i].node_id)
+        }
+    }
+    assert blk.live_allocations == 400u64
+
+    // Re-allocate 200 mixed blocks into the fragmented overflow holes
+    let extra: Vec<u32> = Vec.with_capacity(200u64)
+    for j in 0u64..200u64 {
+        let (s2, r2) = splitmix64(mut rng)
+        rng = s2
+        let sz = 256u64 + (r2 % 8192u64)
+        let fast = blk.allocate_fast(sz, 256u64, if (j & 1u64) == 0u64 { .Linear } else { .NonLinear })
+        assert fast.is_ok()
+        extra.push(fast.node_id)
+    }
+    assert blk.live_allocations == 600u64
+
+    // Free all odds + all extra allocations -> must reclaim 100% and clear overflow_slots!
+    for i in 0u64..live.len() {
+        if (i & 1u64) == 1u64 {
+            assert blk.free_fast(live[i].node_id)
+        }
+    }
+    for nid in extra {
+        assert blk.free_fast(nid)
+    }
+    assert blk.is_empty()
+    assert blk.overflow_slots.is_empty()
+    assert blk.slot_count == 1u32
+
+    // Full contiguous 64 MiB must be allocatable back in pure-inline mode
+    let full = blk.allocate_fast(block_size, 64u64, .Linear)
+    assert full.is_ok() && full.offset == 0u64 && full.size == block_size
+    assert blk.free_fast(full.node_id)
+    assert blk.is_empty()
+}

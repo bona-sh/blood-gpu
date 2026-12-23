@@ -1,0 +1,1164 @@
+/// Exhaustive tests for `noop.blood` (deterministic CPU-backed Noop HAL backend).
+namespace wgpu_hal
+
+test "noop_instance_enable_and_capabilities" {
+    let disabled = NoopInstance.init(NoopBackendOptions { enable: false })
+    assert disabled.is_err()
+
+    let enabled = NoopInstance.init(NoopBackendOptions.default())
+    assert enabled.is_ok()
+
+    let caps = noop_capabilities()
+    assert caps.alignments.buffer_copy_offset == 1
+    assert caps.alignments.buffer_copy_pitch == 1
+    assert caps.alignments.uniform_bounds_check_alignment == 1
+    assert caps.downlevel.flags == DOWNLEVEL_FLAG_ALL
+    assert caps.downlevel.shader_model == .Sm5
+    assert caps.downlevel.is_webgpu_compliant()
+
+    let bu = noop_ordered_buffer_usages()
+    assert bu.contains(BUFFER_USE_MAP_WRITE)
+    assert bu.contains(BUFFER_USE_VERTEX)
+
+    let tu = noop_ordered_texture_usages()
+    assert tu.contains(TEXTURE_USE_COLOR_TARGET)
+    assert tu.contains(TEXTURE_USE_DEPTH_WRITE)
+    assert tu.contains(TEXTURE_USE_STENCIL_WRITE)
+}
+
+test "noop_surface_configure_unconfigure_and_acquire_timeout" {
+    let surf = NoopSurface.new()
+    assert !surf.configured && surf.config.is_none()
+
+    let cfg = SurfaceConfiguration {
+        extent: wgpu_types_core.Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 },
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET),
+    }
+    assert surf.configure(move cfg).is_ok()
+    assert surf.configured && surf.config.is_some()
+
+    // Matches Rust wgpu-hal::noop::Surface::acquire_texture -> Err(Timeout)
+    assert surf.acquire_texture() == .Err(.Timeout)
+
+    surf.unconfigure()
+    assert !surf.configured && surf.config.is_none()
+}
+
+test "noop_buffer_map_clear_copy_and_overlapping_self_copy" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok((b0, sz0)) = dev.create_buffer(BufferDescriptor {
+        label: .Some("src"),
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_MAP_WRITE | BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST),
+    }) else {
+        assert false
+        return
+    }
+    let .Ok((b1, sz1)) = dev.create_buffer(BufferDescriptor {
+        label: .Some("dst"),
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_MAP_READ | BUFFER_USE_COPY_DST),
+    }) else {
+        assert false
+        return
+    }
+    assert sz0 == 64 && sz1 == 64
+
+    let .Ok(coherent) = dev.map_buffer(b0, MemoryRange { start: 0, end: 64 }) else {
+        assert false
+        return
+    }
+    assert coherent
+    let payload: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80]
+    assert dev.write_buffer(b0, 8, payload).is_ok()
+    dev.unmap_buffer(b0)
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("copy_pass")).is_ok()
+    // Copy [8..16] from b0 to [16..24] in b1, forward overlapping self-copy [8..16] -> [12..20],
+    // then backward overlapping self-copy [12..20] -> [10..18] in b0
+    enc.copy_buffer_to_buffer(b0, b1, [BufferCopy { src_offset: 8, dst_offset: 16, size: 8 }])
+    enc.copy_buffer_to_buffer(b0, b0, [BufferCopy { src_offset: 8, dst_offset: 12, size: 8 }])
+    enc.clear_buffer(b1, MemoryRange { start: 18, end: 22 })
+    let .Ok(cb) = enc.end_encoding() else {
+        assert false
+        return
+    }
+    assert cb.tape.len() == 3
+
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 5).is_ok()
+    assert dev.get_fence_value(fence) == .Ok(5)
+    assert dev.wait_fence(fence, 5) == .Ok(true)
+    assert dev.wait_fence(fence, 3) == .Ok(true)
+    assert dev.wait_fence(fence, 6) == .Ok(false)
+
+    let .Ok(read_b1) = dev.read_buffer(b1, MemoryRange { start: 16, end: 24 }) else {
+        assert false
+        return
+    }
+    assert read_b1 == [10, 20, 0, 0, 0, 0, 70, 80]
+
+    let .Ok(read_b0) = dev.read_buffer(b0, MemoryRange { start: 8, end: 20 }) else {
+        assert false
+        return
+    }
+    assert read_b0 == [10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80]
+    assert dev.counters.bytes_copied == 16
+    assert dev.counters.bytes_cleared == 4
+}
+
+test "noop_buffer_error_paths_oom_oob_and_destroyed" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    assert dev.create_buffer(BufferDescriptor {
+        size: 1000000000,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST),
+    }) == .Err(.OutOfMemory)
+
+    let .Ok((b, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_MAP_WRITE | BUFFER_USE_COPY_DST | BUFFER_USE_COPY_SRC),
+    }) else { assert false; return }
+
+    // Invalid map/write/read ranges
+    assert dev.map_buffer(b, MemoryRange { start: 8, end: 4 }).is_err()
+    assert dev.map_buffer(b, MemoryRange { start: 0, end: 32 }).is_err()
+    assert dev.write_buffer(b, 14, [1, 2, 3, 4]).is_err()
+    assert dev.read_buffer(b, MemoryRange { start: 10, end: 20 }).is_err()
+    assert dev.read_buffer(b, MemoryRange { start: 10, end: 5 }).is_err()
+
+    // OOB clear_buffer during submit fails cleanly
+    let enc = NoopCommandEncoder.new()
+    let fence = dev.create_fence()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.clear_buffer(b, MemoryRange { start: 0, end: 32 })
+    let .Ok(cb_oob) = enc.end_encoding() else { assert false; return }
+    assert dev.submit([cb_oob], fence, 1).is_err()
+
+    // OOB copy_buffer_to_buffer during submit fails cleanly
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_buffer(b, b, [BufferCopy { src_offset: 12, dst_offset: 0, size: 8 }])
+    let .Ok(cb_copy_oob) = enc.end_encoding() else { assert false; return }
+    assert dev.submit([cb_copy_oob], fence, 2).is_err()
+
+    // Destroyed buffer fails read/write/map
+    dev.destroy_buffer(b)
+    assert dev.counters.buffers_destroyed == 1
+    assert dev.map_buffer(b, MemoryRange { start: 0, end: 4 }).is_err()
+    assert dev.write_buffer(b, 0, [1]).is_err()
+    assert dev.read_buffer(b, MemoryRange { start: 0, end: 4 }).is_err()
+}
+
+test "noop_texture_b2t_t2t_t2b_roundtrip" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok((src_buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_MAP_WRITE),
+    }) else { assert false; return }
+    let .Ok((dst_buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    let .Ok(tex_a) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok(tex_b) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+
+    let row0: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let row1: Vec<u8> = [11, 12, 13, 14, 15, 16, 17, 18]
+    assert dev.write_buffer(src_buf, 0, row0).is_ok()
+    assert dev.write_buffer(src_buf, 32, row1).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("tex_roundtrip")).is_ok()
+    enc.copy_buffer_to_texture(src_buf, tex_a, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .Some(32), rows_per_image: .Some(2) },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 1, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    enc.copy_texture_to_texture(
+        tex_a,
+        TextureUses.from_bits(TEXTURE_USE_COPY_SRC),
+        tex_b,
+        [
+            TextureCopy {
+                src_base: TextureCopyBase {
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: wgpu_types_core.Origin3d { x: 1, y: 0, z: 0 },
+                    aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+                },
+                dst_base: TextureCopyBase {
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: wgpu_types_core.Origin3d { x: 2, y: 0, z: 0 },
+                    aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+                },
+                size: CopyExtent { width: 2, height: 2, depth: 1 },
+            },
+        ],
+    )
+    enc.copy_texture_to_buffer(
+        tex_b,
+        TextureUses.from_bits(TEXTURE_USE_COPY_SRC),
+        dst_buf,
+        [
+            BufferTextureCopy {
+                buffer_layout: TexelCopyBufferLayout { offset: 4, bytes_per_row: .None, rows_per_image: .None },
+                texture_base: TextureCopyBase {
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: wgpu_types_core.Origin3d { x: 2, y: 0, z: 0 },
+                    aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+                },
+                size: CopyExtent { width: 2, height: 2, depth: 1 },
+            },
+        ],
+    )
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(out) = dev.read_buffer(dst_buf, MemoryRange { start: 4, end: 20 }) else { assert false; return }
+    assert out == [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18]
+}
+
+test "noop_texture_multi_mip_levels_and_virtual_clamping" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    // 8x8 texture with 4 mip levels: 8x8 (256B), 4x4 (64B), 2x2 (16B), 1x1 (4B) = 340B
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 4,
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+
+    let .Ok((src, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_MAP_WRITE),
+    }) else { assert false; return }
+    let .Ok((dst, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+
+    // Write 4 pixels for mip 2 (2x2 = 16 bytes) and 1 pixel for mip 3 (1x1 = 4 bytes)
+    let mip2_data: Vec<u8> = [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43]
+    let mip3_data: Vec<u8> = [91, 92, 93, 94]
+    assert dev.write_buffer(src, 0, mip2_data).is_ok()
+    assert dev.write_buffer(src, 32, mip3_data).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("mip_copy")).is_ok()
+    // Request oversized 8x8 copy into mip 2 (2x2) -> clamped to virtual 2x2!
+    enc.copy_buffer_to_texture(src, tex, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 2,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 8, height: 8, depth: 1 },
+        },
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 32, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 3,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 1, height: 1, depth: 1 },
+        },
+    ])
+    // Read back mip 2 into dst[0..16] and mip 3 into dst[16..20]
+    enc.copy_texture_to_buffer(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), dst, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 2,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 16, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 3,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 1, height: 1, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(out2) = dev.read_buffer(dst, MemoryRange { start: 0, end: 16 }) else { assert false; return }
+    assert out2 == mip2_data
+    let .Ok(out3) = dev.read_buffer(dst, MemoryRange { start: 16, end: 20 }) else { assert false; return }
+    assert out3 == mip3_data
+}
+
+test "noop_texture_3d_volume_and_array_layers" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    // 2x2x3 3D R8Unorm texture = 12 bytes
+    let .Ok(vol) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 3 },
+        dimension: .D3,
+        format: .R8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok((src, _)) = dev.create_buffer(BufferDescriptor {
+        size: 32,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_MAP_WRITE),
+    }) else { assert false; return }
+    let .Ok((dst, _)) = dev.create_buffer(BufferDescriptor {
+        size: 32,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+
+    // 2 slices of 2x2 with bytes_per_row=4 and rows_per_image=2 -> slice stride = 8 bytes
+    assert dev.write_buffer(src, 0, [1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_texture(src, vol, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .Some(4), rows_per_image: .Some(2) },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 1 }, // slices 1 and 2
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 2 },
+        },
+    ])
+    enc.copy_texture_to_buffer(vol, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), dst, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 1 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 2 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(out) = dev.read_buffer(dst, MemoryRange { start: 0, end: 8 }) else { assert false; return }
+    assert out == [1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+test "noop_texture_oom_and_invalid_mip_error" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    assert dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 16384, height: 16384, depth_or_array_layers: 1 },
+        format: .Rgba32Float,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST),
+    }) == .Err(.OutOfMemory)
+
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST),
+    }) else { assert false; return }
+    let .Ok((buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC),
+    }) else { assert false; return }
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_texture(buf, tex, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 3, // out of range!
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 1, height: 1, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_err()
+
+    dev.destroy_texture(tex)
+    assert dev.counters.textures_destroyed == 1
+}
+
+test "noop_query_set_timestamps_reset_and_le_u64_copy_results" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let q = dev.create_query_set(4)
+    let .Ok((dst, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_QUERY_RESOLVE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("queries")).is_ok()
+    enc.write_timestamp(q, 0) // clock -> 100
+    enc.write_timestamp(q, 1) // clock -> 200
+    enc.write_timestamp(q, 2) // clock -> 300
+    enc.reset_queries(q, 1, 2) // slot 1 -> 0
+    // Copy slots 0..3 with stride = 16 bytes starting at offset 8
+    enc.copy_query_results(q, 0, 3, dst, 8, 16)
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    // Initial timestamp_clock=1000 -> Slot 0 = 1100u64 (0x044C -> [76, 4, 0..])
+    let .Ok(s0) = dev.read_buffer(dst, MemoryRange { start: 8, end: 16 }) else { assert false; return }
+    assert s0 == [76, 4, 0, 0, 0, 0, 0, 0]
+
+    // Slot 1 = 0u64 LE at offset 24 (was reset!)
+    let .Ok(s1) = dev.read_buffer(dst, MemoryRange { start: 24, end: 32 }) else { assert false; return }
+    assert s1 == [0, 0, 0, 0, 0, 0, 0, 0]
+
+    // Slot 2 = 1300u64 LE (0x0514 -> [20, 5, 0..]) at offset 40
+    let .Ok(s2) = dev.read_buffer(dst, MemoryRange { start: 40, end: 48 }) else { assert false; return }
+    assert s2 == [20, 5, 0, 0, 0, 0, 0, 0]
+}
+
+test "noop_render_pass_load_clear_fills_cpu_texture_pixels" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok(view) = dev.create_texture_view(tex, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET),
+    }) else { assert false; return }
+    let .Ok((readback, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("clear_rp")).is_ok()
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        extent: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        color_attachments: [
+            .Some(ColorAttachment {
+                target: Attachment { view, usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET) },
+                ops: AttachmentOps { bits: ATTACHMENT_OP_LOAD_CLEAR | ATTACHMENT_OP_STORE },
+                clear_value: wgpu_types_core.Color { r: 1.0, g: 0.0, b: 2.0, a: 1.0 }, // b=2.0 clamps to 255
+            }),
+        ],
+    }).is_ok()
+    enc.end_render_pass()
+    enc.copy_texture_to_buffer(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), readback, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(px) = dev.read_buffer(readback, MemoryRange { start: 0, end: 16 }) else { assert false; return }
+    assert px == [255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255]
+    assert dev.counters.render_passes_executed == 1
+    assert dev.counters.bytes_cleared == 16
+}
+
+test "noop_encoder_state_machine_invalid_transitions_and_reset_all" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let enc = NoopCommandEncoder.new()
+
+    // Closed -> end / begin_render_pass / begin_compute_pass all fail
+    assert enc.end_encoding().is_err()
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        extent: wgpu_types_core.Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+    }).is_err()
+    assert enc.begin_compute_pass(ComputePassDescriptor {}).is_err()
+
+    assert enc.begin_encoding(.Some("full_frame")).is_ok()
+    // Cannot begin twice
+    assert enc.begin_encoding(.None).is_err()
+
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        label: .Some("main_pass"),
+        extent: wgpu_types_core.Extent3d { width: 800, height: 600, depth_or_array_layers: 1 },
+    }).is_ok()
+    // Inside render pass: cannot nest render pass, start compute pass, or end encoding!
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        extent: wgpu_types_core.Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+    }).is_err()
+    assert enc.begin_compute_pass(ComputePassDescriptor {}).is_err()
+    assert enc.end_encoding().is_err()
+
+    enc.set_render_pipeline(RenderPipelineId { raw: 1 })
+    enc.set_bind_group(PipelineLayoutId { raw: 1 }, 0, BindGroupId { raw: 1 }, [256])
+    enc.set_immediates(PipelineLayoutId { raw: 1 }, 0, [1, 2, 3, 4])
+    enc.set_viewport(RectF32 { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }, 0.0, 1.0)
+    enc.set_scissor_rect(RectU32 { x: 0, y: 0, w: 800, h: 600 })
+    enc.set_stencil_reference(1)
+    enc.set_blend_constants(1.0, 0.5, 0.25, 1.0)
+    enc.draw(0, 36, 0, 4)
+    enc.draw_indexed(0, 18, -1, 0, 2)
+    enc.end_render_pass()
+
+    assert enc.begin_compute_pass(ComputePassDescriptor { label: .Some("cs") }).is_ok()
+    assert enc.end_encoding().is_err()
+    enc.set_compute_pipeline(ComputePipelineId { raw: 2 })
+    enc.dispatch_workgroups(8, 8, 1)
+    enc.end_compute_pass()
+
+    enc.begin_debug_marker("grp")
+    enc.insert_debug_marker("mark")
+    enc.end_debug_marker()
+
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    assert cb.tape.len() == 18
+
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 10).is_ok()
+    assert dev.get_fence_value(fence) == .Ok(10)
+    assert dev.counters.draws_executed == 2
+    assert dev.counters.dispatches_executed == 1
+
+    // Submitting with smaller fence value must NOT regress fence value
+    assert enc.begin_encoding(.None).is_ok()
+    let .Ok(cb2) = enc.end_encoding() else { assert false; return }
+    assert dev.submit([cb2], fence, 4).is_ok()
+    assert dev.get_fence_value(fence) == .Ok(10)
+
+    // reset_all recycles command buffers cleanly
+    assert enc.begin_encoding(.None).is_ok()
+    let .Ok(cb3) = enc.end_encoding() else { assert false; return }
+    assert enc.begin_encoding(.None).is_ok()
+    let .Ok(cb4) = enc.end_encoding() else { assert false; return }
+    enc.reset_all([cb3, cb4])
+    assert enc.recycled_count == 2
+    assert enc.state == .Closed
+
+    // Discard encoding clears tape & resets state
+    assert enc.begin_encoding(.Some("discarded")).is_ok()
+    enc.draw(0, 3, 0, 1)
+    enc.discard_encoding()
+    assert enc.state == .Closed
+    assert enc.tape.is_empty()
+}
+
+test "noop_multi_cb_sequential_submit_and_lockstep_determinism" {
+    let dev_a = NoopDevice.new(NoopBackendOptions.default())
+    let dev_b = NoopDevice.new(NoopBackendOptions.default())
+
+    let .Ok((ba, _)) = dev_a.create_buffer(BufferDescriptor { size: 32, usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_COPY_SRC | BUFFER_USE_INDIRECT) }) else { assert false; return }
+    let .Ok((bb, _)) = dev_b.create_buffer(BufferDescriptor { size: 32, usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_COPY_SRC | BUFFER_USE_INDIRECT) }) else { assert false; return }
+    let seed_data: Vec<u8> = [9, 8, 7, 6, 5, 4, 3, 2]
+    assert dev_a.write_buffer(ba, 0, seed_data).is_ok()
+    assert dev_b.write_buffer(bb, 0, seed_data).is_ok()
+
+    let qa = dev_a.create_query_set(4)
+    let qb = dev_b.create_query_set(4)
+    let fa = dev_a.create_fence()
+    let fb = dev_b.create_fence()
+
+    let enc_a = NoopCommandEncoder.new()
+    let enc_b = NoopCommandEncoder.new()
+    assert enc_a.begin_encoding(.Some("lockstep_1")).is_ok()
+    assert enc_b.begin_encoding(.Some("lockstep_1")).is_ok()
+
+    enc_a.reset_queries(qa, 0, 4)
+    enc_b.reset_queries(qb, 0, 4)
+    enc_a.begin_query(qa, 0)
+    enc_b.begin_query(qb, 0)
+    enc_a.draw_indirect(ba, 0, 2)
+    enc_b.draw_indirect(bb, 0, 2)
+    enc_a.draw_indexed_indirect(ba, 16, 1)
+    enc_b.draw_indexed_indirect(bb, 16, 1)
+    enc_a.end_query(qa, 0)
+    enc_b.end_query(qb, 0)
+    enc_a.write_timestamp(qa, 1)
+    enc_b.write_timestamp(qb, 1)
+    enc_a.copy_query_results(qa, 0, 2, ba, 16, QUERY_SIZE)
+    enc_b.copy_query_results(qb, 0, 2, bb, 16, QUERY_SIZE)
+    enc_a.dispatch_workgroups_indirect(ba, 0)
+    enc_b.dispatch_workgroups_indirect(bb, 0)
+
+    let .Ok(cba1) = enc_a.end_encoding() else { assert false; return }
+    let .Ok(cbb1) = enc_b.end_encoding() else { assert false; return }
+
+    // Second CB copies [0..8] -> [8..16] in sequence after CB1
+    assert enc_a.begin_encoding(.Some("lockstep_2")).is_ok()
+    assert enc_b.begin_encoding(.Some("lockstep_2")).is_ok()
+    enc_a.copy_buffer_to_buffer(ba, ba, [BufferCopy { src_offset: 0, dst_offset: 8, size: 8 }])
+    enc_b.copy_buffer_to_buffer(bb, bb, [BufferCopy { src_offset: 0, dst_offset: 8, size: 8 }])
+    let .Ok(cba2) = enc_a.end_encoding() else { assert false; return }
+    let .Ok(cbb2) = enc_b.end_encoding() else { assert false; return }
+
+    assert cba1.tape.digest() == cbb1.tape.digest()
+    assert cba2.tape.digest() == cbb2.tape.digest()
+
+    assert dev_a.submit([cba1, cba2], fa, 1).is_ok()
+    assert dev_b.submit([cbb1, cbb2], fb, 1).is_ok()
+    assert dev_a.submitted_tape_digests == dev_b.submitted_tape_digests
+    assert dev_a.counters == dev_b.counters
+    assert dev_a.read_buffer(ba, MemoryRange { start: 0, end: 32 })
+        == dev_b.read_buffer(bb, MemoryRange { start: 0, end: 32 })
+
+    // Destroyed fence rejects submit & wait & get
+    dev_a.destroy_fence(fa)
+    assert dev_a.get_fence_value(fa).is_err()
+    assert dev_a.wait_fence(fa, 1).is_err()
+    assert dev_a.submit([], fa, 2).is_err()
+}
+
+test "noop_buffer_zero_length_and_backward_overlapping_self_copy" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok((b, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(b, 0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    // Backward overlapping self-copy [4..12] -> [2..10]
+    enc.copy_buffer_to_buffer(b, b, [BufferCopy { src_offset: 4, dst_offset: 2, size: 8 }])
+    // Zero-size clear & zero-size copy are clean no-ops
+    enc.clear_buffer(b, MemoryRange { start: 5, end: 5 })
+    enc.copy_buffer_to_buffer(b, b, [BufferCopy { src_offset: 0, dst_offset: 0, size: 0 }])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(out) = dev.read_buffer(b, MemoryRange { start: 0, end: 12 }) else { assert false; return }
+    assert out == [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 10, 11]
+}
+
+test "noop_render_pass_load_preserve_keeps_existing_pixels" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok(view) = dev.create_texture_view(tex, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET),
+    }) else { assert false; return }
+    let .Ok((buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(buf, 0, [7, 8, 9, 10, 11, 12, 13, 14]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_texture(buf, tex, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 1, depth: 1 },
+        },
+    ])
+    // Render pass with ATTACHMENT_OP_LOAD (NOT CLEAR) must preserve existing pixels!
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        extent: wgpu_types_core.Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
+        color_attachments: [
+            .Some(ColorAttachment {
+                target: Attachment { view, usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET) },
+                ops: AttachmentOps { bits: ATTACHMENT_OP_LOAD | ATTACHMENT_OP_STORE },
+                clear_value: wgpu_types_core.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            }),
+        ],
+    }).is_ok()
+    enc.end_render_pass()
+    enc.copy_texture_to_buffer(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), buf, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 8, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 1, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(out) = dev.read_buffer(buf, MemoryRange { start: 8, end: 16 }) else { assert false; return }
+    assert out == [7, 8, 9, 10, 11, 12, 13, 14]
+}
+
+test "noop_texture_t2t_across_different_mip_levels" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(tex_src) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 2,
+        format: .R8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok(tex_dst) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 2,
+        format: .R8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok((buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(buf, 0, [51, 52, 53, 54]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    // Upload 2x2 into tex_src mip 1 (which is 2x2)
+    enc.copy_buffer_to_texture(buf, tex_src, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 1,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    // Copy tex_src mip 1 -> tex_dst mip 0 at origin (2, 2, 0)
+    enc.copy_texture_to_texture(tex_src, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), tex_dst, [
+        TextureCopy {
+            src_base: TextureCopyBase {
+                mip_level: 1,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            dst_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 2, y: 2, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    enc.copy_texture_to_buffer(tex_dst, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), buf, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 8, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 2, y: 2, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(out) = dev.read_buffer(buf, MemoryRange { start: 8, end: 12 }) else { assert false; return }
+    assert out == [51, 52, 53, 54]
+}
+
+test "noop_query_copy_oob_buffer_and_oob_query_rejected" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let q = dev.create_query_set(2)
+    let .Ok((tiny, _)) = dev.create_buffer(BufferDescriptor {
+        size: 8,
+        usage: BufferUses.from_bits(BUFFER_USE_QUERY_RESOLVE),
+    }) else { assert false; return }
+
+    let enc = NoopCommandEncoder.new()
+    let fence = dev.create_fence()
+    // 2 queries = 16 bytes into 8-byte buffer -> Err
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_query_results(q, 0, 2, tiny, 0, 8)
+    let .Ok(cb1) = enc.end_encoding() else { assert false; return }
+    assert dev.submit([cb1], fence, 1).is_err()
+
+    // Query index 3 out of bounds for count=2 -> Err
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_query_results(q, 2, 3, tiny, 0, 8)
+    let .Ok(cb2) = enc.end_encoding() else { assert false; return }
+    assert dev.submit([cb2], fence, 2).is_err()
+}
+
+test "noop_wide_u64_clear_buffer_spills_to_words_table" {
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    // > u32::MAX range triggers aux=1 wide encoding in words table
+    enc.clear_buffer(BufferId { raw: 0 }, MemoryRange { start: 0x1_0000_0000, end: 0x1_0000_0100 })
+    assert enc.tape.cmds[0].aux == 1
+    assert enc.tape.side_tables_dirty == 1
+    assert enc.tape.read_u64(0) == 0x1_0000_0000
+    assert enc.tape.read_u64(2) == 0x1_0000_0100
+    enc.discard_encoding()
+    assert enc.tape.words.is_empty() && enc.tape.side_tables_dirty == 0
+}
+
+test "noop_texture_view_invalid_texture_rejected" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    assert dev.create_texture_view(TextureId { raw: 999 }, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        usage: TextureUses.from_bits(TEXTURE_USE_RESOURCE),
+    }).is_err()
+
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_RESOURCE),
+    }) else { assert false; return }
+    dev.destroy_texture(tex)
+    assert dev.create_texture_view(tex, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        usage: TextureUses.from_bits(TEXTURE_USE_RESOURCE),
+    }).is_err()
+}
+
+test "noop_transition_barriers_recorded_in_side_tables_and_cleaned" {
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.Some("barriers")).is_ok()
+    enc.transition_buffers([
+        BufferBarrier {
+            buffer: BufferId { raw: 1 },
+            usage: BufferStateTransition {
+                from: BufferUses.from_bits(BUFFER_USE_COPY_DST),
+                to: BufferUses.from_bits(BUFFER_USE_VERTEX),
+            },
+        },
+    ])
+    enc.transition_textures([
+        TextureBarrier {
+            texture: TextureId { raw: 2 },
+            range: ImageSubresourceRange.full(),
+            usage: TextureStateTransition {
+                from: TextureUses.from_bits(TEXTURE_USE_COPY_DST),
+                to: TextureUses.from_bits(TEXTURE_USE_RESOURCE),
+            },
+        },
+    ])
+    assert enc.tape.side_tables_dirty == 1
+    assert enc.tape.buffer_barriers.len() == 1
+    assert enc.tape.texture_barriers.len() == 1
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    assert cb.tape.len() == 2
+    assert enc.tape.is_empty()
+}
+
+test "noop_render_pass_clear_nonzero_mip_only_affects_target_mip" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 2,
+        format: .Rgba8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok(mip1_view) = dev.create_texture_view(tex, TextureViewDescriptor {
+        format: .Rgba8Unorm,
+        dimension: .D2,
+        usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET),
+        range: ImageSubresourceRange { aspect: .All, base_mip_level: 1, mip_level_count: .Some(1) },
+    }) else { assert false; return }
+    let .Ok((rb, _)) = dev.create_buffer(BufferDescriptor {
+        size: 64,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    assert enc.begin_render_pass(RenderPassDescriptor {
+        extent: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        color_attachments: [
+            .Some(ColorAttachment {
+                target: Attachment { view: mip1_view, usage: TextureUses.from_bits(TEXTURE_USE_COLOR_TARGET) },
+                ops: AttachmentOps { bits: ATTACHMENT_OP_LOAD_CLEAR | ATTACHMENT_OP_STORE },
+                clear_value: wgpu_types_core.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+            }),
+        ],
+    }).is_ok()
+    enc.end_render_pass()
+    // Read mip 0 (first pixel must remain 0,0,0,0) and mip 1 (first pixel must be 0,255,0,255)
+    enc.copy_texture_to_buffer(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), rb, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 1, height: 1, depth: 1 },
+        },
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 4, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 1,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 1, height: 1, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+
+    let .Ok(out) = dev.read_buffer(rb, MemoryRange { start: 0, end: 8 }) else { assert false; return }
+    assert out == [0, 0, 0, 0, 0, 255, 0, 255]
+}
+
+test "noop_buffer_multiple_regions_single_copy_command" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok((src, _)) = dev.create_buffer(BufferDescriptor {
+        size: 32,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_MAP_WRITE),
+    }) else { assert false; return }
+    let .Ok((dst, _)) = dev.create_buffer(BufferDescriptor {
+        size: 32,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(src, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_buffer(src, dst, [
+        BufferCopy { src_offset: 0, dst_offset: 16, size: 4 },
+        BufferCopy { src_offset: 8, dst_offset: 20, size: 4 },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(out) = dev.read_buffer(dst, MemoryRange { start: 16, end: 24 }) else { assert false; return }
+    assert out == [1, 2, 3, 4, 9, 10, 11, 12]
+}
+
+test "noop_texture_2d_array_layers_independent_slices" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(arr) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 3 },
+        dimension: .D2,
+        format: .R8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok((buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 32,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(buf, 0, [11, 12, 13, 14, 21, 22, 23, 24]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    // Layer 0 <- [11..14], Layer 2 <- [21..24], leaving Layer 1 untouched (all zeros)!
+    enc.copy_buffer_to_texture(buf, arr, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 4, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 2,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    enc.copy_texture_to_buffer(arr, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), buf, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 16, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 1,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 20, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 2,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 2, height: 2, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(out) = dev.read_buffer(buf, MemoryRange { start: 16, end: 24 }) else { assert false; return }
+    assert out == [0, 0, 0, 0, 21, 22, 23, 24]
+}
+
+test "noop_texture_overlapping_t2t_self_copy" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok(tex) = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 4, height: 1, depth_or_array_layers: 1 },
+        format: .R8Unorm,
+        usage: TextureUses.from_bits(TEXTURE_USE_COPY_DST | TEXTURE_USE_COPY_SRC),
+    }) else { assert false; return }
+    let .Ok((buf, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    assert dev.write_buffer(buf, 0, [10, 20, 30, 40]).is_ok()
+
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.copy_buffer_to_texture(buf, tex, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 4, height: 1, depth: 1 },
+        },
+    ])
+    // Overlapping self-copy x=[0..3] -> x=[1..4]
+    enc.copy_texture_to_texture(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), tex, [
+        TextureCopy {
+            src_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            dst_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 1, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 3, height: 1, depth: 1 },
+        },
+    ])
+    enc.copy_texture_to_buffer(tex, TextureUses.from_bits(TEXTURE_USE_COPY_SRC), buf, [
+        BufferTextureCopy {
+            buffer_layout: TexelCopyBufferLayout { offset: 8, bytes_per_row: .None, rows_per_image: .None },
+            texture_base: TextureCopyBase {
+                mip_level: 0,
+                array_layer: 0,
+                origin: wgpu_types_core.Origin3d { x: 0, y: 0, z: 0 },
+                aspect: FormatAspects { bits: FORMAT_ASPECT_COLOR },
+            },
+            size: CopyExtent { width: 4, height: 1, depth: 1 },
+        },
+    ])
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(out) = dev.read_buffer(buf, MemoryRange { start: 8, end: 12 }) else { assert false; return }
+    assert out == [10, 10, 20, 30]
+}
+
+test "noop_encoder_multi_frame_reuse_preserves_determinism" {
+    let enc = NoopCommandEncoder.with_capacity(32)
+    let digests: Vec<u64> = []
+    for _ in 0..4 {
+        assert enc.begin_encoding(.None).is_ok()
+        enc.set_render_pipeline(RenderPipelineId { raw: 7 })
+        enc.set_index_buffer(BufferBinding { buffer: BufferId { raw: 1 }, offset: 0, size: 64 }, .Uint16)
+        enc.set_vertex_buffer(0, BufferBinding { buffer: BufferId { raw: 2 }, offset: 0, size: 128 })
+        enc.draw(0, 6, 0, 1)
+        let .Ok(cb) = enc.end_encoding() else { assert false; return }
+        digests.push(cb.tape.digest())
+    }
+    assert digests[0] == digests[1] && digests[1] == digests[2] && digests[2] == digests[3]
+}
+
+test "noop_query_set_default_stride_below_query_size_clamps_to_8" {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let q = dev.create_query_set(2)
+    let .Ok((dst, _)) = dev.create_buffer(BufferDescriptor {
+        size: 16,
+        usage: BufferUses.from_bits(BUFFER_USE_QUERY_RESOLVE | BUFFER_USE_MAP_READ),
+    }) else { assert false; return }
+    let enc = NoopCommandEncoder.new()
+    assert enc.begin_encoding(.None).is_ok()
+    enc.write_timestamp(q, 0)
+    enc.write_timestamp(q, 1)
+    // Pass stride=0 -> must clamp safely to QUERY_SIZE (8) so both u64s are written adjacently!
+    enc.copy_query_results(q, 0, 2, dst, 0, 0)
+    let .Ok(cb) = enc.end_encoding() else { assert false; return }
+    let fence = dev.create_fence()
+    assert dev.submit([cb], fence, 1).is_ok()
+    let .Ok(b) = dev.read_buffer(dst, MemoryRange { start: 0, end: 16 }) else { assert false; return }
+    // 1100 = 0x044C -> [76, 4]; 1200 = 0x04B0 -> [176, 4]
+    assert b[0] == 76 && b[1] == 4 && b[8] == 176 && b[9] == 4
+}
+
+test "noop_device_custom_options_and_counters" {
+    let opts = NoopBackendOptions {
+        enable: true,
+        subgroup_min_size: 8,
+        subgroup_max_size: 64,
+        limits: .Some(wgpu_types_core.default_limits()),
+    }
+    let dev = NoopDevice.new(opts)
+    assert dev.counters.buffers_created == 0 && dev.counters.textures_created == 0
+    let _ = dev.create_buffer(BufferDescriptor { size: 32, usage: BufferUses.empty() })
+    let _ = dev.create_texture(TextureDescriptor {
+        size: wgpu_types_core.Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        format: .R8Unorm,
+        usage: TextureUses.empty(),
+    })
+    assert dev.counters.buffers_created == 1 && dev.counters.textures_created == 1
+}

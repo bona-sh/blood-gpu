@@ -1,0 +1,2587 @@
+/// High-speed, zero-alloc-buffer-reusing HLSL SM 5.0 / 5.1 / 6.x backend
+/// mirroring `naga-31.0.1/src/back/hlsl/`.
+namespace naga_hlsl_glsl
+
+@derive(Copy, Eq, Hash)
+pub enum HlslShaderModel {
+    V5_0
+    V5_1
+    V6_0
+    V6_1
+    V6_2
+    V6_3
+    V6_4
+    V6_5
+    V6_6
+    V6_7
+    V6_8
+    V6_9
+}
+
+pub fn HlslShaderModel.to_str(sm: HlslShaderModel) -> str {
+    match sm {
+        .V5_0 => "5_0",
+        .V5_1 => "5_1",
+        .V6_0 => "6_0",
+        .V6_1 => "6_1",
+        .V6_2 => "6_2",
+        .V6_3 => "6_3",
+        .V6_4 => "6_4",
+        .V6_5 => "6_5",
+        .V6_6 => "6_6",
+        .V6_7 => "6_7",
+        .V6_8 => "6_8",
+        .V6_9 => "6_9",
+    }
+}
+
+@inline
+pub fn HlslShaderModel.supports_register_space(sm: HlslShaderModel) -> bool {
+    match sm {
+        .V5_0 => false,
+        _ => true,
+    }
+}
+
+@inline
+pub fn HlslShaderModel.supports_wave_ops(sm: HlslShaderModel) -> bool {
+    match sm {
+        .V5_0 | .V5_1 => false,
+        _ => true,
+    }
+}
+
+@inline
+pub fn HlslShaderModel.supports_native_16bit(sm: HlslShaderModel) -> bool {
+    match sm {
+        .V5_0 | .V5_1 | .V6_0 | .V6_1 => false,
+        _ => true,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct HlslBindTarget {
+    pub space: u8
+    pub register: u32
+    pub restrict_indexing: bool
+    pub dynamic_storage_buffer_offsets_index: Option<u32>
+}
+
+pub fn HlslBindTarget.default() -> HlslBindTarget {
+    HlslBindTarget {
+        space: 0,
+        register: 0,
+        restrict_indexing: false,
+        dynamic_storage_buffer_offsets_index: .None,
+    }
+}
+
+pub fn HlslBindTarget.new(space: u8, register: u32) -> HlslBindTarget {
+    HlslBindTarget {
+        space,
+        register,
+        restrict_indexing: false,
+        dynamic_storage_buffer_offsets_index: .None,
+    }
+}
+
+pub struct HlslOptions {
+    pub shader_model: HlslShaderModel
+    pub binding_map: Map<naga_ir_core.ResourceBinding, HlslBindTarget>
+    pub zero_initialize_workgroup_memory: bool
+    pub restrict_indexing: bool
+    pub bounds_check_policy: BoundsCheckPolicy
+    pub fake_missing_bindings: bool
+    pub force_loop_bounding: bool
+    pub safe_int_math: bool
+}
+
+pub fn HlslOptions.default() -> HlslOptions {
+    HlslOptions {
+        shader_model: .V5_1,
+        binding_map: Map.new(),
+        zero_initialize_workgroup_memory: true,
+        restrict_indexing: false,
+        bounds_check_policy: .Unchecked,
+        fake_missing_bindings: true,
+        force_loop_bounding: false,
+        safe_int_math: false,
+    }
+}
+
+pub enum HlslError {
+    UnsupportedScalar { kind: naga_ir_core.ScalarKind, width: u8 }
+    UnsupportedBuiltIn { builtin: naga_ir_core.BuiltIn }
+    UnsupportedShaderModel { required: str }
+    UnsupportedType { message: str }
+    MissingBinding { group: u32, binding: u32 }
+    InvalidHandle { kind: str, index: u32 }
+    Custom { message: str }
+}
+
+@inline
+pub fn hlsl_scalar_str_for_sm(scalar: naga_ir_core.Scalar, sm: HlslShaderModel) -> str fails { HlslError } {
+    match scalar.kind {
+        .Sint => match scalar.width {
+            2 => "int16_t",
+            4 => "int",
+            8 => "int64_t",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Uint => match scalar.width {
+            2 => "uint16_t",
+            4 => "uint",
+            8 => "uint64_t",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Float => match scalar.width {
+            2 => if sm.supports_native_16bit() { "float16_t" } else { "half" },
+            4 => "float",
+            8 => "double",
+            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+        }
+        .Bool => "bool",
+        .AbstractInt | .AbstractFloat => {
+            fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width }
+        }
+    }
+}
+
+pub fn hlsl_scalar_str(scalar: naga_ir_core.Scalar) -> str fails { HlslError } {
+    hlsl_scalar_str_for_sm(scalar, .V5_1)?
+}
+
+@inline
+pub fn hlsl_scalar_bitcast_fn(kind: naga_ir_core.ScalarKind, width: u8) -> str fails { HlslError } {
+    if width == 2 {
+        match kind {
+            .Float => "asfloat16",
+            .Sint => "asint16",
+            .Uint => "asuint16",
+            _ => fail .Custom { message: "unsupported HLSL 16-bit bitcast target" },
+        }
+    } else if width == 8 && kind == .Float {
+        "asdouble"
+    } else {
+        match kind {
+            .Float => "asfloat",
+            .Sint => "asint",
+            .Uint => "asuint",
+            _ => fail .Custom { message: "unsupported HLSL bitcast target scalar kind" },
+        }
+    }
+}
+
+pub fn hlsl_storage_format_str(format: u32) -> str {
+    match format {
+        0 => "unorm float",
+        1 => "snorm float",
+        2 => "uint",
+        3 => "int",
+        4 => "uint",
+        5 => "int",
+        6 => "float",
+        7 => "unorm float4",
+        8 => "snorm float4",
+        9 => "uint4",
+        10 => "int4",
+        11 => "uint",
+        12 => "int",
+        13 => "float",
+        14 => "uint4",
+        15 => "int4",
+        16 => "float4",
+        17 => "unorm float4",
+        18 => "snorm float4",
+        19 => "uint4",
+        20 => "int4",
+        21 => "unorm float4",
+        22 => "uint4",
+        23 => "unorm float4",
+        24 => "float4",
+        25 => "uint64_t",
+        26 => "uint4",
+        27 => "int4",
+        28 => "float4",
+        29 => "uint4",
+        30 => "int4",
+        31 => "float4",
+        32 => "uint4",
+        33 => "int4",
+        34 => "float4",
+        35 => "unorm float",
+        36 => "snorm float",
+        37 => "unorm float4",
+        38 => "snorm float4",
+        39 => "unorm float4",
+        40 => "snorm float4",
+        _ => "float4",
+    }
+}
+
+pub fn hlsl_builtin_semantic(builtin: naga_ir_core.BuiltIn) -> str fails { HlslError } {
+    match builtin {
+        .Position => "SV_Position",
+        .VertexIndex => "SV_VertexID",
+        .InstanceIndex => "SV_InstanceID",
+        .FrontFacing => "SV_IsFrontFace",
+        .FragDepth => "SV_Depth",
+        .SampleIndex => "SV_SampleIndex",
+        .SampleMask => "SV_Coverage",
+        .GlobalInvocationId => "SV_DispatchThreadID",
+        .LocalInvocationId => "SV_GroupThreadID",
+        .LocalInvocationIndex => "SV_GroupIndex",
+        .WorkGroupId => "SV_GroupID",
+        .NumWorkGroups => "SV_GroupID",
+        .SubgroupSize | .SubgroupInvocationId => {
+            fail .UnsupportedBuiltIn { builtin }
+        }
+    }
+}
+
+@inline
+pub fn hlsl_image_dim_str(dim: naga_ir_core.ImageDimension) -> str {
+    match dim {
+        .D1 => "1D",
+        .D2 => "2D",
+        .D3 => "3D",
+        .Cube => "Cube",
+    }
+}
+
+@inline
+priv fn hlsl_is_mat_cx2(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> Option<(u32, naga_ir_core.Scalar)> {
+    let idx = ty.index.to_u64()
+    if idx >= module.types.len() {
+        return .None
+    }
+    match module.types[idx].inner {
+        .Matrix { columns, rows, scalar } => match rows {
+            .Bi => .Some((vector_size_u32(columns), scalar)),
+            _ => .None,
+        }
+        _ => .None,
+    }
+}
+
+priv struct HlslMatHelper {
+    pub struct_ty: u32
+    pub member_idx: u32
+    pub struct_name: str
+    pub member_name: str
+    pub columns: u32
+    pub scalar: naga_ir_core.Scalar
+}
+
+@derive(Copy)
+priv struct HlslFnMode {
+    pub is_entry_point: bool
+    pub stage: naga_ir_core.ShaderStage
+}
+
+/// Reusable zero-allocation HLSL emitter holding all scratch buffers across shader compiles.
+pub struct HlslWriter {
+    pub out: std.bytes.Bytes
+    pub namer: HlslNamer
+    pub local_namer: HlslNamer
+    pub type_names: Vec<str>
+    pub member_base: Vec<u32>
+    pub member_names: Vec<str>
+    pub global_names: Vec<str>
+    pub global_dyn_offset_group: Vec<u32>
+    pub global_dyn_offset_idx: Vec<u32>
+    pub global_has_dyn_offset: Vec<bool>
+    pub func_names: Vec<str>
+    pub ep_names: Vec<str>
+    pub mat_helpers: Vec<HlslMatHelper>
+    pub arg_names: Vec<str>
+    pub local_names: Vec<str>
+    pub arg_flags: Vec<u8>
+    pub ep_arg_is_struct_io: Vec<bool>
+    pub needs_bounds_helper: bool
+    pub needs_num_workgroups_cbuf: bool
+    pub needs_div_i32: bool
+    pub needs_div_u32: bool
+    pub needs_mod_i32: bool
+    pub needs_mod_u32: bool
+    pub needs_f2i32: bool
+    pub needs_f2u32: bool
+    pub next_fake_b: u32
+    pub next_fake_t: u32
+    pub next_fake_u: u32
+    pub next_fake_s: u32
+    pub loop_counter: u32
+}
+
+pub fn HlslWriter.new() -> HlslWriter {
+    HlslWriter {
+        out: std.bytes.Bytes.with_capacity(4096),
+        namer: HlslNamer.new(),
+        local_namer: HlslNamer.new(),
+        type_names: Vec.with_capacity(32),
+        member_base: Vec.with_capacity(32),
+        member_names: Vec.with_capacity(64),
+        global_names: Vec.with_capacity(16),
+        global_dyn_offset_group: Vec.with_capacity(16),
+        global_dyn_offset_idx: Vec.with_capacity(16),
+        global_has_dyn_offset: Vec.with_capacity(16),
+        func_names: Vec.with_capacity(16),
+        ep_names: Vec.with_capacity(8),
+        mat_helpers: Vec.with_capacity(4),
+        arg_names: Vec.with_capacity(16),
+        local_names: Vec.with_capacity(16),
+        arg_flags: Vec.with_capacity(16),
+        ep_arg_is_struct_io: Vec.with_capacity(16),
+        needs_bounds_helper: false,
+        needs_num_workgroups_cbuf: false,
+        needs_div_i32: false,
+        needs_div_u32: false,
+        needs_mod_i32: false,
+        needs_mod_u32: false,
+        needs_f2i32: false,
+        needs_f2u32: false,
+        next_fake_b: 0,
+        next_fake_t: 0,
+        next_fake_u: 0,
+        next_fake_s: 0,
+        loop_counter: 0,
+    }
+}
+
+priv fn HlslWriter.reset(mut w: HlslWriter, module: naga_ir_core.Module, options: HlslOptions) {
+    w.out.clear()
+    w.namer.clear()
+    w.type_names.clear()
+    w.member_base.clear()
+    w.member_names.clear()
+    w.global_names.clear()
+    w.global_dyn_offset_group.clear()
+    w.global_dyn_offset_idx.clear()
+    w.global_has_dyn_offset.clear()
+    w.func_names.clear()
+    w.ep_names.clear()
+    w.mat_helpers.clear()
+    w.needs_bounds_helper = options.restrict_indexing || options.bounds_check_policy == .Restrict
+    w.needs_num_workgroups_cbuf = false
+    w.needs_div_i32 = false
+    w.needs_div_u32 = false
+    w.needs_mod_i32 = false
+    w.needs_mod_u32 = false
+    w.needs_f2i32 = false
+    w.needs_f2u32 = false
+    w.next_fake_b = 0
+    w.next_fake_t = 0
+    w.next_fake_u = 0
+    w.next_fake_s = 0
+    w.loop_counter = 0
+
+    for i in 0..module.types.len() {
+        let t = module.types[i]
+        w.member_base.push(w.member_names.len().to_u32())
+        match t.inner {
+            .Struct { members, .. } => {
+                let raw = match t.name {
+                    .Some(n) => n,
+                    .None => "type_${i}",
+                }
+                let sname = w.namer.call(raw)
+                w.type_names.push(sname.clone())
+                w.local_namer.clear()
+                for mi in 0..members.len() {
+                    let m = members[mi]
+                    let mraw = match m.name {
+                        .Some(mn) => mn,
+                        .None => "member_${mi}",
+                    }
+                    let mname = w.local_namer.call(mraw)
+                    w.member_names.push(mname.clone())
+                    if hlsl_is_mat_cx2(module, m.ty) is .Some((cols, sc)) {
+                        w.mat_helpers.push(HlslMatHelper {
+                            struct_ty: i.to_u32(),
+                            member_idx: mi.to_u32(),
+                            struct_name: sname.clone(),
+                            member_name: mname,
+                            columns: cols,
+                            scalar: sc,
+                        })
+                    }
+                }
+            }
+            _ => w.type_names.push(""),
+        }
+    }
+
+    for i in 0..module.global_variables.len() {
+        let g = module.global_variables[i]
+        let raw = match g.name {
+            .Some(n) => n,
+            .None => "global_${i}",
+        }
+        w.global_names.push(w.namer.call(raw))
+        w.global_dyn_offset_group.push(0)
+        w.global_dyn_offset_idx.push(0)
+        w.global_has_dyn_offset.push(false)
+    }
+
+    for i in 0..module.functions.len() {
+        let f = module.functions[i]
+        let raw = match f.name {
+            .Some(n) => n,
+            .None => "function_${i}",
+        }
+        w.func_names.push(w.namer.call(raw))
+    }
+
+    for i in 0..module.entry_points.len() {
+        let ep = module.entry_points[i]
+        w.ep_names.push(w.namer.call(ep.name))
+        for ai in 0..ep.function.arguments.len() {
+            if ep.function.arguments[ai].binding is .Some(.BuiltIn { builtin }) {
+                if builtin == .NumWorkGroups {
+                    w.needs_num_workgroups_cbuf = true
+                }
+            }
+        }
+    }
+
+    if options.safe_int_math {
+        for fi in 0..module.functions.len() {
+            w.scan_safe_math(module, module.functions[fi])
+        }
+        for ei in 0..module.entry_points.len() {
+            w.scan_safe_math(module, module.entry_points[ei].function)
+        }
+    }
+}
+
+priv fn HlslWriter.scan_safe_math(mut w: HlslWriter, module: naga_ir_core.Module, func: naga_ir_core.Function) {
+    for i in 0..func.expressions.len() {
+        match func.expressions[i] {
+            .Binary { op, left, .. } => match op {
+                .Divide => {
+                    if resolved_scalar(resolve_expr_type(module, func, left)) is .Some(sc) {
+                        if sc.kind == .Sint && sc.width == 4 { w.needs_div_i32 = true }
+                        if sc.kind == .Uint && sc.width == 4 { w.needs_div_u32 = true }
+                    }
+                }
+                .Modulo => {
+                    if resolved_scalar(resolve_expr_type(module, func, left)) is .Some(sc) {
+                        if sc.kind == .Sint && sc.width == 4 { w.needs_mod_i32 = true }
+                        if sc.kind == .Uint && sc.width == 4 { w.needs_mod_u32 = true }
+                    }
+                }
+                _ => {}
+            }
+            .As { expr, kind, convert } => {
+                if convert is .Some(4) {
+                    if resolved_scalar(resolve_expr_type(module, func, expr)) is .Some(sc) {
+                        if sc.kind == .Float {
+                            if kind == .Sint { w.needs_f2i32 = true }
+                            if kind == .Uint { w.needs_f2u32 = true }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@inline
+priv fn HlslWriter.push_member_name(w: HlslWriter, mut out: std.bytes.Bytes, ty_idx: u32, mem_idx: u32) {
+    let ti = ty_idx.to_u64()
+    if ti < w.member_base.len() {
+        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
+        if pos < w.member_names.len() {
+            out.push_str(w.member_names[pos])
+            return
+        }
+    }
+    out.push_str("member_")
+    out.push_u64(mem_idx.to_u64())
+}
+
+@inline
+priv fn HlslWriter.member_name(w: HlslWriter, ty_idx: u32, mem_idx: u32) -> str {
+    let ti = ty_idx.to_u64()
+    if ti < w.member_base.len() {
+        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
+        if pos < w.member_names.len() {
+            return w.member_names[pos].clone()
+        }
+    }
+    "member_${mem_idx}"
+}
+
+priv fn hlsl_push_type(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    mut out: std.bytes.Bytes,
+    ty: naga_ir_core.Handle,
+) fails { HlslError } {
+    let idx = ty.index.to_u64()
+    if idx >= module.types.len() {
+        fail .InvalidHandle { kind: "Type", index: ty.index }
+    }
+    match module.types[idx].inner {
+        .Scalar { scalar } => {
+            if scalar.width == 4 {
+                match scalar.kind {
+                    .Float => { out.push_u32_le(0x616F6C66u32); out.push_byte(116u8); return } // "float"
+                    .Uint => { out.push_u32_le(0x746E6975u32); return } // "uint"
+                    .Sint => { out.push_u16_le(0x6E69u16); out.push_byte(116u8); return } // "int"
+                    _ => {}
+                }
+            } else if scalar.kind == .Bool {
+                out.push_u32_le(0x6C6F6F62u32) // "bool"
+                return
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+        }
+        .Vector { size, scalar } => {
+            if scalar.width == 4 {
+                match (size, scalar.kind) {
+                    (.Bi, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3274u16); return } // "float2"
+                    (.Tri, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3374u16); return } // "float3"
+                    (.Quad, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3474u16); return } // "float4"
+                    (.Bi, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(50u8); return } // "uint2"
+                    (.Tri, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(51u8); return } // "uint3"
+                    (.Quad, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(52u8); return } // "uint4"
+                    (.Bi, .Sint) => { out.push_u32_le(0x32746E69u32); return } // "int2"
+                    (.Tri, .Sint) => { out.push_u32_le(0x33746E69u32); return } // "int3"
+                    (.Quad, .Sint) => { out.push_u32_le(0x34746E69u32); return } // "int4"
+                    _ => {}
+                }
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+            out.push_str(vector_size_str(size))
+        }
+        .Matrix { columns, rows, scalar } => {
+            if scalar.kind == .Float && scalar.width == 4 {
+                match (columns, rows) {
+                    (.Quad, .Quad) => { out.push_u64_le(0x34783474616F6C66u64); return } // "float4x4"
+                    (.Tri, .Tri) => { out.push_u64_le(0x33783374616F6C66u64); return } // "float3x3"
+                    (.Bi, .Bi) => { out.push_u64_le(0x32783274616F6C66u64); return } // "float2x2"
+                    _ => {}
+                }
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+            out.push_str(vector_size_str(columns))
+            out.push_byte(120) // 'x'
+            out.push_str(vector_size_str(rows))
+        }
+        .Atomic { scalar } => out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?),
+        .Pointer { base, .. } => hlsl_push_type(module, options, w, mut out, base)?,
+        .ValuePointer { size, scalar, .. } => {
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+            if size is .Some(sz) {
+                out.push_str(vector_size_str(sz))
+            }
+        }
+        .Array { base, .. } => hlsl_push_type(module, options, w, mut out, base)?,
+        .Struct { .. } => out.push_str(w.type_names[idx]),
+        .Image { dim, arrayed, class } => {
+            match class {
+                .Sampled { kind, multi } => {
+                    out.push_str("Texture")
+                    out.push_str(hlsl_image_dim_str(dim))
+                    if multi { out.push_str("MS") }
+                    if arrayed { out.push_str("Array") }
+                    match kind {
+                        .Sint => out.push_str("<int4>"),
+                        .Uint => out.push_str("<uint4>"),
+                        _ => out.push_str("<float4>"),
+                    }
+                }
+                .Depth { multi } => {
+                    out.push_str("Texture")
+                    out.push_str(hlsl_image_dim_str(dim))
+                    if multi { out.push_str("MS") }
+                    if arrayed { out.push_str("Array") }
+                    out.push_str("<float>")
+                }
+                .Storage { format, .. } => {
+                    out.push_str("RWTexture")
+                    out.push_str(hlsl_image_dim_str(dim))
+                    if arrayed { out.push_str("Array") }
+                    out.push_byte(60)
+                    out.push_str(hlsl_storage_format_str(format))
+                    out.push_byte(62)
+                }
+            }
+        }
+        .Sampler { comparison } => {
+            out.push_str(if comparison { "SamplerComparisonState" } else { "SamplerState" })
+        }
+    }
+}
+
+priv fn hlsl_push_array_suffix(module: naga_ir_core.Module, mut out: std.bytes.Bytes, ty: naga_ir_core.Handle) {
+    let cur = ty
+    while true {
+        let idx = cur.index.to_u64()
+        if idx >= module.types.len() {
+            break
+        }
+        match module.types[idx].inner {
+            .Array { base, size, .. } => {
+                out.push_byte(91) // '['
+                match size {
+                    .Some(n) => out.push_u64(n.to_u64()),
+                    .None => out.push_byte(49), // '1'
+                }
+                out.push_byte(93) // ']'
+                cur = base
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn hlsl_push_resolved_type(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    mut out: std.bytes.Bytes,
+    rt: ResolvedType,
+) fails { HlslError } {
+    match rt {
+        .Scalar { scalar } => {
+            if scalar.width == 4 {
+                match scalar.kind {
+                    .Float => { out.push_u32_le(0x616F6C66u32); out.push_byte(116u8); return } // "float"
+                    .Uint => { out.push_u32_le(0x746E6975u32); return } // "uint"
+                    .Sint => { out.push_u16_le(0x6E69u16); out.push_byte(116u8); return } // "int"
+                    _ => {}
+                }
+            } else if scalar.kind == .Bool {
+                out.push_u32_le(0x6C6F6F62u32) // "bool"
+                return
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+        }
+        .Vector { size, scalar } => {
+            if scalar.width == 4 {
+                match (size, scalar.kind) {
+                    (.Bi, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3274u16); return } // "float2"
+                    (.Tri, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3374u16); return } // "float3"
+                    (.Quad, .Float) => { out.push_u32_le(0x616F6C66u32); out.push_u16_le(0x3474u16); return } // "float4"
+                    (.Bi, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(50u8); return } // "uint2"
+                    (.Tri, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(51u8); return } // "uint3"
+                    (.Quad, .Uint) => { out.push_u32_le(0x746E6975u32); out.push_byte(52u8); return } // "uint4"
+                    (.Bi, .Sint) => { out.push_u32_le(0x32746E69u32); return } // "int2"
+                    (.Tri, .Sint) => { out.push_u32_le(0x33746E69u32); return } // "int3"
+                    (.Quad, .Sint) => { out.push_u32_le(0x34746E69u32); return } // "int4"
+                    _ => {}
+                }
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+            out.push_str(vector_size_str(size))
+        }
+        .Matrix { columns, rows, scalar } => {
+            if scalar.kind == .Float && scalar.width == 4 {
+                match (columns, rows) {
+                    (.Quad, .Quad) => { out.push_u64_le(0x34783474616F6C66u64); return } // "float4x4"
+                    (.Tri, .Tri) => { out.push_u64_le(0x33783374616F6C66u64); return } // "float3x3"
+                    (.Bi, .Bi) => { out.push_u64_le(0x32783274616F6C66u64); return } // "float2x2"
+                    _ => {}
+                }
+            }
+            out.push_str(hlsl_scalar_str_for_sm(scalar, options.shader_model)?)
+            out.push_str(vector_size_str(columns))
+            out.push_byte(120)
+            out.push_str(vector_size_str(rows))
+        }
+        .Handle { ty } => hlsl_push_type(module, options, w, mut out, ty)?,
+        .Unknown => out.push_str("float"),
+    }
+}
+
+priv fn hlsl_push_register(
+    mut out: std.bytes.Bytes,
+    options: HlslOptions,
+    reg_ch: u8,
+    target: HlslBindTarget,
+) {
+    out.push_str(" : register(")
+    out.push_byte(reg_ch)
+    out.push_u64(target.register.to_u64())
+    if options.shader_model.supports_register_space() {
+        out.push_str(", space")
+        out.push_u64(target.space.to_u64())
+    }
+    out.push_byte(41) // ')'
+}
+
+priv fn hlsl_resolve_bind_target(
+    mut w: HlslWriter,
+    options: HlslOptions,
+    binding: Option<naga_ir_core.ResourceBinding>,
+    reg_kind: u8,
+) -> HlslBindTarget fails { HlslError } {
+    match binding {
+        .Some(rb) => {
+            if options.binding_map.lookup(rb) is .Some(bt) {
+                return bt
+            }
+            if !options.fake_missing_bindings {
+                fail .MissingBinding { group: rb.group, binding: rb.binding }
+            }
+            HlslBindTarget {
+                space: rb.group.to_u8(),
+                register: rb.binding,
+                restrict_indexing: options.restrict_indexing,
+                dynamic_storage_buffer_offsets_index: .None,
+            }
+        }
+        .None => {
+            let reg: u32 = match reg_kind {
+                0 => { let r = w.next_fake_b; w.next_fake_b += 1; r }
+                1 => { let r = w.next_fake_t; w.next_fake_t += 1; r }
+                2 => { let r = w.next_fake_u; w.next_fake_u += 1; r }
+                _ => { let r = w.next_fake_s; w.next_fake_s += 1; r }
+            }
+            HlslBindTarget {
+                space: 0,
+                register: reg,
+                restrict_indexing: options.restrict_indexing,
+                dynamic_storage_buffer_offsets_index: .None,
+            }
+        }
+    }
+}
+
+priv fn hlsl_write_structs(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for i in 0..module.types.len() {
+        let t = module.types[i]
+        match t.inner {
+            .Struct { members, .. } => {
+                out.push_str("struct ")
+                out.push_str(w.type_names[i])
+                out.push_str(" {\n")
+                for mi in 0..members.len() {
+                    let m = members[mi]
+                    let mname = w.member_name(i.to_u32(), mi.to_u32())
+                    if hlsl_is_mat_cx2(module, m.ty) is .Some((cols, sc)) {
+                        let sc_s = hlsl_scalar_str_for_sm(sc, options.shader_model)?
+                        out.push_str("    ")
+                        for c in 0..cols {
+                            out.push_str(sc_s)
+                            out.push_str("2 ")
+                            out.push_str(mname)
+                            out.push_byte(95)
+                            out.push_u64(c.to_u64())
+                            out.push_byte(59)
+                            if c + 1 < cols {
+                                out.push_byte(32)
+                            }
+                        }
+                        out.push_byte(10)
+                    } else {
+                        out.push_str("    ")
+                        let m_idx = m.ty.index.to_u64()
+                        if m_idx < module.types.len() {
+                            if module.types[m_idx].inner is .Matrix { .. } {
+                                out.push_str("row_major ")
+                            }
+                        }
+                        hlsl_push_type(module, options, w, mut out, m.ty)?
+                        out.push_byte(32)
+                        out.push_str(mname)
+                        hlsl_push_array_suffix(module, mut out, m.ty)
+                        out.push_str(";\n")
+                    }
+                }
+                out.push_str("};\n\n")
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn hlsl_write_helpers(
+    options: HlslOptions,
+    w: HlslWriter,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for i in 0..w.mat_helpers.len() {
+        let h = w.mat_helpers[i]
+        let sc = hlsl_scalar_str_for_sm(h.scalar, options.shader_model)?
+        // GetMat<member>On<Struct>
+        out.push_str(sc)
+        out.push_u64(h.columns.to_u64())
+        out.push_str("x2 GetMat")
+        out.push_str(h.member_name)
+        out.push_str("On")
+        out.push_str(h.struct_name)
+        out.push_byte(40)
+        out.push_str(h.struct_name)
+        out.push_str(" obj) {\n    return ")
+        out.push_str(sc)
+        out.push_u64(h.columns.to_u64())
+        out.push_str("x2(")
+        for c in 0..h.columns {
+            if c > 0 { out.push_str(", ") }
+            out.push_str("obj.")
+            out.push_str(h.member_name)
+            out.push_byte(95)
+            out.push_u64(c.to_u64())
+        }
+        out.push_str(");\n}\n\n")
+
+        // SetMat<member>On<Struct>
+        out.push_str("void SetMat")
+        out.push_str(h.member_name)
+        out.push_str("On")
+        out.push_str(h.struct_name)
+        out.push_str("(inout ")
+        out.push_str(h.struct_name)
+        out.push_str(" obj, ")
+        out.push_str(sc)
+        out.push_u64(h.columns.to_u64())
+        out.push_str("x2 mat) {\n")
+        for c in 0..h.columns {
+            out.push_str("    obj.")
+            out.push_str(h.member_name)
+            out.push_byte(95)
+            out.push_u64(c.to_u64())
+            out.push_str(" = mat[")
+            out.push_u64(c.to_u64())
+            out.push_str("];\n")
+        }
+        out.push_str("}\n\n")
+
+        // SetMatVec<member>On<Struct>
+        out.push_str("void SetMatVec")
+        out.push_str(h.member_name)
+        out.push_str("On")
+        out.push_str(h.struct_name)
+        out.push_str("(inout ")
+        out.push_str(h.struct_name)
+        out.push_str(" obj, ")
+        out.push_str(sc)
+        out.push_str("2 vec, uint mat_idx) {\n    switch(mat_idx) {\n")
+        for c in 0..h.columns {
+            out.push_str("    case ")
+            out.push_u64(c.to_u64())
+            out.push_str(": { obj.")
+            out.push_str(h.member_name)
+            out.push_byte(95)
+            out.push_u64(c.to_u64())
+            out.push_str(" = vec; break; }\n")
+        }
+        out.push_str("    }\n}\n\n")
+
+        // SetMatScalar<member>On<Struct>
+        out.push_str("void SetMatScalar")
+        out.push_str(h.member_name)
+        out.push_str("On")
+        out.push_str(h.struct_name)
+        out.push_str("(inout ")
+        out.push_str(h.struct_name)
+        out.push_str(" obj, ")
+        out.push_str(sc)
+        out.push_str(" scalar, uint mat_idx, uint vec_idx) {\n    switch(mat_idx) {\n")
+        for c in 0..h.columns {
+            out.push_str("    case ")
+            out.push_u64(c.to_u64())
+            out.push_str(": { obj.")
+            out.push_str(h.member_name)
+            out.push_byte(95)
+            out.push_u64(c.to_u64())
+            out.push_str("[vec_idx] = scalar; break; }\n")
+        }
+        out.push_str("    }\n}\n\n")
+    }
+
+    if w.needs_bounds_helper {
+        out.push_str("uint naga_clamp_index(uint idx, uint len) {\n    return min(idx, len - 1u);\n}\n\n")
+    }
+    if w.needs_num_workgroups_cbuf {
+        out.push_str("cbuffer _NagaSpecialConstants : register(b0, space255) {\n    uint3 _naga_num_workgroups;\n};\n\n")
+    }
+    if w.needs_div_i32 {
+        out.push_str("int naga_div(int lhs, int rhs) {\n    return lhs / (rhs == 0 | (lhs == -2147483647 - 1 & rhs == -1) ? 1 : rhs);\n}\n\n")
+    }
+    if w.needs_div_u32 {
+        out.push_str("uint naga_div(uint lhs, uint rhs) {\n    return lhs / (rhs == 0u ? 1u : rhs);\n}\n\n")
+    }
+    if w.needs_mod_i32 {
+        out.push_str("int naga_mod(int lhs, int rhs) {\n    int divisor = rhs == 0 | (lhs == -2147483647 - 1 & rhs == -1) ? 1 : rhs;\n    return lhs - (lhs / divisor) * divisor;\n}\n\n")
+    }
+    if w.needs_mod_u32 {
+        out.push_str("uint naga_mod(uint lhs, uint rhs) {\n    return lhs % (rhs == 0u ? 1u : rhs);\n}\n\n")
+    }
+    if w.needs_f2i32 {
+        out.push_str("int naga_f2i32(float value) {\n    return int(clamp(value, -2147483648.0, 2147483520.0));\n}\n\n")
+    }
+    if w.needs_f2u32 {
+        out.push_str("uint naga_f2u32(float value) {\n    return uint(clamp(value, 0.0, 4294967040.0));\n}\n\n")
+    }
+}
+
+priv fn hlsl_write_globals(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for i in 0..module.global_variables.len() {
+        let g = module.global_variables[i]
+        let gname = w.global_names[i].clone()
+        match g.space {
+            .Uniform => {
+                let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 0)?
+                out.push_str("cbuffer ")
+                out.push_str(gname)
+                out.push_str("_block_")
+                out.push_u64(i)
+                hlsl_push_register(mut out, options, 98, bt) // 'b'
+                out.push_str(" {\n    ")
+                let t_idx = g.ty.index.to_u64()
+                if t_idx < module.types.len() {
+                    if module.types[t_idx].inner is .Matrix { .. } {
+                        out.push_str("row_major ")
+                    }
+                }
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_byte(32)
+                out.push_str(gname)
+                hlsl_push_array_suffix(module, mut out, g.ty)
+                out.push_str(";\n};\n\n")
+            }
+            .PushConstant => {
+                let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 0)?
+                out.push_str("cbuffer ")
+                out.push_str(gname)
+                out.push_str("_immediates")
+                hlsl_push_register(mut out, options, 98, bt)
+                out.push_str(" {\n    ")
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_byte(32)
+                out.push_str(gname)
+                hlsl_push_array_suffix(module, mut out, g.ty)
+                out.push_str(";\n};\n\n")
+            }
+            .Storage { access } => {
+                let writable = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
+                    || (access & naga_ir_core.STORAGE_ACCESS_ATOMIC) != 0
+                let bt = hlsl_resolve_bind_target(mut w, options, g.binding, if writable { 2 } else { 1 })?
+                if bt.dynamic_storage_buffer_offsets_index is .Some(dyn_idx) {
+                    let grp: u32 = match g.binding {
+                        .Some(rb) => rb.group,
+                        .None => 0,
+                    }
+                    w.global_has_dyn_offset[i] = true
+                    w.global_dyn_offset_group[i] = grp
+                    w.global_dyn_offset_idx[i] = dyn_idx
+                }
+                if writable {
+                    out.push_str("RWByteAddressBuffer ")
+                    out.push_str(gname)
+                    hlsl_push_register(mut out, options, 117, bt) // 'u'
+                    out.push_str(";\n")
+                } else {
+                    out.push_str("ByteAddressBuffer ")
+                    out.push_str(gname)
+                    hlsl_push_register(mut out, options, 116, bt) // 't'
+                    out.push_str(";\n")
+                }
+            }
+            .Handle => {
+                let t_idx = g.ty.index.to_u64()
+                if t_idx >= module.types.len() {
+                    fail .InvalidHandle { kind: "Type", index: g.ty.index }
+                }
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_byte(32)
+                out.push_str(gname)
+                match module.types[t_idx].inner {
+                    .Sampler { .. } => {
+                        let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 3)?
+                        hlsl_push_register(mut out, options, 115, bt) // 's'
+                    }
+                    .Image { class, .. } => match class {
+                        .Storage { .. } => {
+                            let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 2)?
+                            hlsl_push_register(mut out, options, 117, bt) // 'u'
+                        }
+                        _ => {
+                            let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 1)?
+                            hlsl_push_register(mut out, options, 116, bt) // 't'
+                        }
+                    }
+                    _ => {
+                        let bt = hlsl_resolve_bind_target(mut w, options, g.binding, 1)?
+                        hlsl_push_register(mut out, options, 116, bt)
+                    }
+                }
+                out.push_str(";\n")
+            }
+            .WorkGroup => {
+                out.push_str("groupshared ")
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_byte(32)
+                out.push_str(gname)
+                hlsl_push_array_suffix(module, mut out, g.ty)
+                out.push_str(";\n")
+            }
+            .Private => {
+                out.push_str("static ")
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_byte(32)
+                out.push_str(gname)
+                hlsl_push_array_suffix(module, mut out, g.ty)
+                out.push_str(" = (")
+                hlsl_push_type(module, options, w, mut out, g.ty)?
+                out.push_str(")0;\n")
+            }
+            .Function => {}
+        }
+    }
+    if module.global_variables.len() > 0 {
+        out.push_byte(10)
+    }
+}
+
+@inline
+priv fn hlsl_storage_root_global(
+    module: naga_ir_core.Module,
+    func: naga_ir_core.Function,
+    expr_handle: naga_ir_core.Handle,
+) -> Option<naga_ir_core.Handle> {
+    let cur = expr_handle
+    let depth: u32 = 0
+    while depth < 64 {
+        let idx = cur.index.to_u64()
+        if idx >= func.expressions.len() {
+            return .None
+        }
+        match func.expressions[idx] {
+            .GlobalVariable { handle } => {
+                let gi = handle.index.to_u64()
+                if gi < module.global_variables.len() && (module.global_variables[gi].space is .Storage { .. }) {
+                    return .Some(handle)
+                }
+                return .None
+            }
+            .Access { base, .. } | .AccessIndex { base, .. } => {
+                cur = base
+                depth += 1
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn hlsl_write_storage_chain_inner(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    expr_handle: naga_ir_core.Handle,
+) -> bool fails { HlslError } {
+    let idx = expr_handle.index.to_u64()
+    if idx >= func.expressions.len() {
+        return false
+    }
+    match func.expressions[idx] {
+        .GlobalVariable { handle } => {
+            let gi = handle.index.to_u64()
+            if gi < w.global_has_dyn_offset.len() && w.global_has_dyn_offset[gi] {
+                out.push_str("__dynamic_buffer_offsets")
+                out.push_u64(w.global_dyn_offset_group[gi].to_u64())
+                out.push_str("._")
+                out.push_u64(w.global_dyn_offset_idx[gi].to_u64())
+                return true
+            }
+            false
+        }
+        .Access { base, index } => {
+            let written = hlsl_write_storage_chain_inner(module, options, w, func, fctx, mut out, base)?
+            let base_ty = resolve_expr_type(module, func, base)
+            let stride: u32 = match base_ty {
+                .Vector { scalar, .. } => scalar.width.to_u32(),
+                .Matrix { rows, scalar, .. } => vector_alignment(rows, scalar.width.to_u32()),
+                .Handle { ty } => {
+                    let ti = ty.index.to_u64()
+                    if ti < module.types.len() {
+                        match module.types[ti].inner {
+                            .Array { base: elem, stride: st_bytes, .. } => {
+                                if st_bytes > 0 { st_bytes } else { type_size(module, elem) }
+                            }
+                            _ => 4,
+                        }
+                    } else {
+                        4
+                    }
+                }
+                _ => 4,
+            }
+            if written { out.push_str(" + ") }
+            out.push_byte(40)
+            hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+            out.push_str(") * ")
+            out.push_u64(stride.to_u64())
+            true
+        }
+        .AccessIndex { base, index } => {
+            let written = hlsl_write_storage_chain_inner(module, options, w, func, fctx, mut out, base)?
+            let base_ty = resolve_expr_type(module, func, base)
+            let offset: u32 = match base_ty {
+                .Vector { scalar, .. } => index * scalar.width.to_u32(),
+                .Matrix { rows, scalar, .. } => index * vector_alignment(rows, scalar.width.to_u32()),
+                .Handle { ty } => {
+                    let ti = ty.index.to_u64()
+                    if ti < module.types.len() {
+                        match module.types[ti].inner {
+                            .Struct { members, .. } => {
+                                let mi = index.to_u64()
+                                if mi < members.len() { members[mi].offset } else { 0 }
+                            }
+                            .Array { base: elem, stride: st_bytes, .. } => {
+                                let s = if st_bytes > 0 { st_bytes } else { type_size(module, elem) }
+                                index * s
+                            }
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            }
+            if offset > 0 {
+                if written { out.push_str(" + ") }
+                out.push_u64(offset.to_u64())
+                return true
+            }
+            written
+        }
+        _ => false,
+    }
+}
+
+priv fn hlsl_write_storage_address(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    pointer: naga_ir_core.Handle,
+    extra_offset: u32,
+) fails { HlslError } {
+    let written = hlsl_write_storage_chain_inner(module, options, w, func, fctx, mut out, pointer)?
+    if extra_offset > 0 || !written {
+        if written { out.push_str(" + ") }
+        out.push_u64(extra_offset.to_u64())
+    }
+}
+
+priv fn hlsl_write_storage_load_at(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    gname: str,
+    pointer: naga_ir_core.Handle,
+    extra_offset: u32,
+    val_ty: ResolvedType,
+) fails { HlslError } {
+    match val_ty {
+        .Scalar { scalar } => {
+            if scalar.width == 8 || scalar.width == 2 {
+                let sc_s = hlsl_scalar_str_for_sm(scalar, options.shader_model)?
+                out.push_str(gname)
+                out.push_str(".Load<")
+                out.push_str(sc_s)
+                out.push_str(">(")
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_byte(41)
+            } else {
+                match scalar.kind {
+                    .Float => {
+                        out.push_str("asfloat(")
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                    .Sint => {
+                        out.push_str("asint(")
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                    .Uint => {
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_byte(41)
+                    }
+                    .Bool => {
+                        out.push_byte(40)
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str(") != 0u)")
+                    }
+                    _ => {
+                        out.push_str("asfloat(")
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                }
+            }
+        }
+        .Vector { size, scalar } => {
+            if scalar.width == 8 || scalar.width == 2 {
+                let sc_s = hlsl_scalar_str_for_sm(scalar, options.shader_model)?
+                out.push_str(gname)
+                out.push_str(".Load<")
+                out.push_str(sc_s)
+                out.push_str(vector_size_str(size))
+                out.push_str(">(")
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_byte(41)
+            } else {
+                let sz = vector_size_str(size)
+                match scalar.kind {
+                    .Float => {
+                        out.push_str("asfloat(")
+                        out.push_str(gname)
+                        out.push_str(".Load")
+                        out.push_str(sz)
+                        out.push_byte(40)
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                    .Sint => {
+                        out.push_str("asint(")
+                        out.push_str(gname)
+                        out.push_str(".Load")
+                        out.push_str(sz)
+                        out.push_byte(40)
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                    .Uint => {
+                        out.push_str(gname)
+                        out.push_str(".Load")
+                        out.push_str(sz)
+                        out.push_byte(40)
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_byte(41)
+                    }
+                    _ => {
+                        out.push_str("asfloat(")
+                        out.push_str(gname)
+                        out.push_str(".Load")
+                        out.push_str(sz)
+                        out.push_byte(40)
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                }
+            }
+        }
+        .Matrix { columns, rows, scalar } => {
+            let sc_s = hlsl_scalar_str_for_sm(scalar, options.shader_model)?
+            let cols = vector_size_u32(columns)
+            let row_s = vector_size_str(rows)
+            let stride = vector_alignment(rows, scalar.width.to_u32())
+            out.push_str(sc_s)
+            out.push_u64(cols.to_u64())
+            out.push_byte(120)
+            out.push_str(row_s)
+            out.push_byte(40)
+            for c in 0..cols {
+                if c > 0 { out.push_str(", ") }
+                hlsl_write_storage_load_at(
+                    module, options, w, func, fctx, mut out, gname, pointer,
+                    extra_offset + c * stride,
+                    .Vector { size: rows, scalar },
+                )?
+            }
+            out.push_byte(41)
+        }
+        .Handle { ty } => {
+            let ti = ty.index.to_u64()
+            if ti < module.types.len() {
+                match module.types[ti].inner {
+                    .Struct { members, .. } => {
+                        out.push_str("{ ")
+                        for mi in 0..members.len() {
+                            if mi > 0 { out.push_str(", ") }
+                            let m = members[mi]
+                            hlsl_write_storage_load_at(
+                                module, options, w, func, fctx, mut out, gname, pointer,
+                                extra_offset + m.offset,
+                                resolve_handle_to_resolved(module, m.ty),
+                            )?
+                        }
+                        out.push_str(" }")
+                    }
+                    .Array { base, size: .Some(n), stride } => {
+                        let s = if stride > 0 { stride } else { type_size(module, base) }
+                        let elem_rt = resolve_handle_to_resolved(module, base)
+                        out.push_str("{ ")
+                        for ai in 0..n {
+                            if ai > 0 { out.push_str(", ") }
+                            hlsl_write_storage_load_at(
+                                module, options, w, func, fctx, mut out, gname, pointer,
+                                extra_offset + ai * s,
+                                elem_rt,
+                            )?
+                        }
+                        out.push_str(" }")
+                    }
+                    _ => {
+                        out.push_str("asfloat(")
+                        out.push_str(gname)
+                        out.push_str(".Load(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str("))")
+                    }
+                }
+            }
+        }
+        .Unknown => {
+            out.push_str("asfloat(")
+            out.push_str(gname)
+            out.push_str(".Load(")
+            hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+            out.push_str("))")
+        }
+    }
+}
+
+priv fn hlsl_write_storage_store_at(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    indent: u32,
+    gname: str,
+    pointer: naga_ir_core.Handle,
+    extra_offset: u32,
+    val_ty: ResolvedType,
+    value_expr: naga_ir_core.Handle,
+    temp_prefix: Option<str>,
+) fails { HlslError } {
+    match val_ty {
+        .Scalar { scalar } => {
+            push_indent_bytes(mut out, indent)
+            if scalar.width == 8 || scalar.width == 2 {
+                let sc_s = hlsl_scalar_str_for_sm(scalar, options.shader_model)?
+                out.push_str(gname)
+                out.push_str(".Store<")
+                out.push_str(sc_s)
+                out.push_str(">(")
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_str(", ")
+                match temp_prefix {
+                    .Some(tp) => out.push_str(tp),
+                    .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                }
+                out.push_str(");\n")
+            } else {
+                out.push_str(gname)
+                out.push_str(".Store(")
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_str(", ")
+                match scalar.kind {
+                    .Uint => match temp_prefix {
+                        .Some(tp) => out.push_str(tp),
+                        .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                    }
+                    .Bool => {
+                        out.push_byte(40)
+                        match temp_prefix {
+                            .Some(tp) => out.push_str(tp),
+                            .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                        }
+                        out.push_str(" ? 1u : 0u)")
+                    }
+                    _ => {
+                        out.push_str("asuint(")
+                        match temp_prefix {
+                            .Some(tp) => out.push_str(tp),
+                            .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                        }
+                        out.push_byte(41)
+                    }
+                }
+                out.push_str(");\n")
+            }
+        }
+        .Vector { size, scalar } => {
+            push_indent_bytes(mut out, indent)
+            if scalar.width == 8 || scalar.width == 2 {
+                let sc_s = hlsl_scalar_str_for_sm(scalar, options.shader_model)?
+                out.push_str(gname)
+                out.push_str(".Store<")
+                out.push_str(sc_s)
+                out.push_str(vector_size_str(size))
+                out.push_str(">(")
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_str(", ")
+                match temp_prefix {
+                    .Some(tp) => out.push_str(tp),
+                    .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                }
+                out.push_str(");\n")
+            } else {
+                out.push_str(gname)
+                out.push_str(".Store")
+                out.push_str(vector_size_str(size))
+                out.push_byte(40)
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                out.push_str(", ")
+                match scalar.kind {
+                    .Uint => match temp_prefix {
+                        .Some(tp) => out.push_str(tp),
+                        .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                    }
+                    _ => {
+                        out.push_str("asuint(")
+                        match temp_prefix {
+                            .Some(tp) => out.push_str(tp),
+                            .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                        }
+                        out.push_byte(41)
+                    }
+                }
+                out.push_str(");\n")
+            }
+        }
+        .Matrix { columns, rows, scalar } => {
+            let cols = vector_size_u32(columns)
+            let row_s = vector_size_str(rows)
+            let stride = vector_alignment(rows, scalar.width.to_u32())
+            for c in 0..cols {
+                push_indent_bytes(mut out, indent)
+                out.push_str(gname)
+                out.push_str(".Store")
+                out.push_str(row_s)
+                out.push_byte(40)
+                hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset + c * stride)?
+                out.push_str(", asuint((")
+                match temp_prefix {
+                    .Some(tp) => out.push_str(tp),
+                    .None => hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?,
+                }
+                out.push_str(")[")
+                out.push_u64(c.to_u64())
+                out.push_str("]));\n")
+            }
+        }
+        .Handle { ty } => {
+            let ti = ty.index.to_u64()
+            if ti < module.types.len() {
+                match module.types[ti].inner {
+                    .Struct { members, .. } => {
+                        let base_name = match temp_prefix {
+                            .Some(tp) => tp,
+                            .None => {
+                                push_indent_bytes(mut out, indent)
+                                out.push_str("{\n")
+                                push_indent_bytes(mut out, indent + 1)
+                                out.push_str("const ")
+                                hlsl_push_type(module, options, w, mut out, ty)?
+                                out.push_str(" _value = ")
+                                hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?
+                                out.push_str(";\n")
+                                "_value"
+                            }
+                        }
+                        let sub_indent = if temp_prefix.is_none() { indent + 1 } else { indent }
+                        for mi in 0..members.len() {
+                            let m = members[mi]
+                            let mname = w.member_name(ty.index, mi.to_u32())
+                            let m_expr = "${base_name}.${mname}"
+                            hlsl_write_storage_store_at(
+                                module, options, w, func, fctx, mut out, sub_indent, gname, pointer,
+                                extra_offset + m.offset,
+                                resolve_handle_to_resolved(module, m.ty),
+                                value_expr,
+                                .Some(m_expr),
+                            )?
+                        }
+                        if temp_prefix.is_none() {
+                            push_indent_bytes(mut out, indent)
+                            out.push_str("}\n")
+                        }
+                    }
+                    .Array { base, size: .Some(n), stride } => {
+                        let s = if stride > 0 { stride } else { type_size(module, base) }
+                        let elem_rt = resolve_handle_to_resolved(module, base)
+                        let base_name = match temp_prefix {
+                            .Some(tp) => tp,
+                            .None => {
+                                push_indent_bytes(mut out, indent)
+                                out.push_str("{\n")
+                                push_indent_bytes(mut out, indent + 1)
+                                out.push_str("const ")
+                                hlsl_push_type(module, options, w, mut out, base)?
+                                out.push_str(" _value")
+                                hlsl_push_array_suffix(module, mut out, ty)
+                                out.push_str(" = ")
+                                hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?
+                                out.push_str(";\n")
+                                "_value"
+                            }
+                        }
+                        let sub_indent = if temp_prefix.is_none() { indent + 1 } else { indent }
+                        for ai in 0..n {
+                            let e_expr = "${base_name}[${ai}]"
+                            hlsl_write_storage_store_at(
+                                module, options, w, func, fctx, mut out, sub_indent, gname, pointer,
+                                extra_offset + ai * s,
+                                elem_rt,
+                                value_expr,
+                                .Some(e_expr),
+                            )?
+                        }
+                        if temp_prefix.is_none() {
+                            push_indent_bytes(mut out, indent)
+                            out.push_str("}\n")
+                        }
+                    }
+                    _ => {
+                        push_indent_bytes(mut out, indent)
+                        out.push_str(gname)
+                        out.push_str(".Store(")
+                        hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+                        out.push_str(", asuint(")
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?
+                        out.push_str("));\n")
+                    }
+                }
+            }
+        }
+        .Unknown => {
+            push_indent_bytes(mut out, indent)
+            out.push_str(gname)
+            out.push_str(".Store(")
+            hlsl_write_storage_address(module, options, w, func, fctx, mut out, pointer, extra_offset)?
+            out.push_str(", asuint(")
+            hlsl_write_expr(module, options, w, func, fctx, mut out, value_expr)?
+            out.push_str("));\n")
+        }
+    }
+}
+
+@inline
+priv fn hlsl_push_literal(mut out: std.bytes.Bytes, lit: naga_ir_core.Literal) {
+    match lit {
+        .F64 { v } => { push_f64_bits(mut out, v); out.push_byte(76) } // 'L'
+        .F32 { v } => push_f32_bits(mut out, v),
+        .U32 { v } => { out.push_u64(v.to_u64()); out.push_byte(117) } // 'u'
+        .I32 { v } => {
+            if v == -2147483648i32 {
+                out.push_str("(-2147483647 - 1)")
+            } else {
+                out.push_i64(v.to_i64())
+            }
+        }
+        .U64 { v } => { out.push_u64(v); out.push_str("uL") }
+        .I64 { v } => { out.push_i64(v); out.push_byte(76) }
+        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
+    }
+}
+
+priv fn hlsl_effective_bounds_policy(options: HlslOptions) -> BoundsCheckPolicy {
+    if options.restrict_indexing {
+        .Restrict
+    } else {
+        options.bounds_check_policy
+    }
+}
+
+priv fn hlsl_write_expr(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    expr_handle: naga_ir_core.Handle,
+) fails { HlslError } {
+    let idx = expr_handle.index.to_u64()
+    if idx >= func.expressions.len() {
+        fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
+    }
+    match func.expressions[idx] {
+        .Literal { value } => hlsl_push_literal(mut out, value),
+        .Constant { handle } => hlsl_write_expr(module, options, w, func, fctx, mut out, handle)?,
+        .ZeroValue { ty } => {
+            out.push_byte(40)
+            hlsl_push_type(module, options, w, mut out, ty)?
+            out.push_str(")0")
+        }
+        .Compose { ty, components } => {
+            let t_idx = ty.index.to_u64()
+            if t_idx >= module.types.len() {
+                fail .InvalidHandle { kind: "Type", index: ty.index }
+            }
+            match module.types[t_idx].inner {
+                .Struct { .. } => {
+                    out.push_u16_le(0x207Bu16) // "{ "
+                    for ci in 0..components.len() {
+                        if ci > 0 { push_comma_sp(mut out) }
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, components[ci])?
+                    }
+                    out.push_u16_le(0x7D20u16) // " }"
+                }
+                _ => {
+                    hlsl_push_type(module, options, w, mut out, ty)?
+                    out.push_byte(40)
+                    for ci in 0..components.len() {
+                        if ci > 0 { push_comma_sp(mut out) }
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, components[ci])?
+                    }
+                    out.push_byte(41)
+                }
+            }
+        }
+        .Access { base, index } => {
+            let pol = hlsl_effective_bounds_policy(options)
+            if pol == .Unchecked {
+                hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                out.push_byte(91)
+                hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+                out.push_byte(93)
+                return
+            }
+            let base_ty = resolve_expr_type(module, func, base)
+            let fixed_len: Option<u32> = match base_ty {
+                .Vector { size, .. } => .Some(vector_size_u32(size)),
+                .Matrix { columns, .. } => .Some(vector_size_u32(columns)),
+                .Handle { ty } => {
+                    let ti = ty.index.to_u64()
+                    if ti < module.types.len() {
+                        match module.types[ti].inner {
+                            .Array { size, .. } => size,
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None,
+            }
+            match (pol, fixed_len) {
+                (.Restrict, .Some(n)) => {
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                    out.push_str("[naga_clamp_index(uint(")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+                    out.push_str("), ")
+                    out.push_u64(n.to_u64())
+                    out.push_str("u)]")
+                }
+                (.ReadZeroSkipWrite, .Some(n)) => {
+                    let elem_rt = resolve_expr_type(module, func, expr_handle)
+                    out.push_str("(uint(")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+                    out.push_str(") < ")
+                    out.push_u64(n.to_u64())
+                    out.push_str("u ? ")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                    out.push_byte(91)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+                    out.push_str("] : (")
+                    hlsl_push_resolved_type(module, options, w, mut out, elem_rt)?
+                    out.push_str(")0)")
+                }
+                _ => {
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                    out.push_byte(91)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, index)?
+                    out.push_byte(93)
+                }
+            }
+        }
+        .AccessIndex { base, index } => {
+            let base_ty = resolve_expr_type(module, func, base)
+            match base_ty {
+                .Vector { .. } => {
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                    out.push_byte(46)
+                    out.push_byte(vector_component_byte(index))
+                }
+                .Handle { ty } => {
+                    let ti = ty.index.to_u64()
+                    if ti < module.types.len() {
+                        match module.types[ti].inner {
+                            .Struct { members, .. } => {
+                                let mi = index.to_u64()
+                                if w.mat_helpers.len() > 0 && mi < members.len() && hlsl_is_mat_cx2(module, members[mi].ty) is .Some(_) {
+                                    out.push_str("GetMat")
+                                    w.push_member_name(mut out, ty.index, index)
+                                    out.push_str("On")
+                                    out.push_str(w.type_names[ti])
+                                    out.push_byte(40)
+                                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                                    out.push_byte(41)
+                                } else {
+                                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                                    out.push_byte(46)
+                                    w.push_member_name(mut out, ty.index, index)
+                                }
+                            }
+                            _ => {
+                                hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                                out.push_byte(91)
+                                out.push_u64(index.to_u64())
+                                out.push_byte(93)
+                            }
+                        }
+                    } else {
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                        out.push_byte(91)
+                        out.push_u64(index.to_u64())
+                        out.push_byte(93)
+                    }
+                }
+                _ => {
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                    out.push_byte(91)
+                    out.push_u64(index.to_u64())
+                    out.push_byte(93)
+                }
+            }
+        }
+        .FunctionArgument { index } => {
+            let ai = index.to_u64()
+            if ai >= w.arg_names.len() {
+                fail .InvalidHandle { kind: "FunctionArgument", index }
+            }
+            let fl = w.arg_flags[ai]
+            if fl == 1 {
+                if !options.shader_model.supports_wave_ops() {
+                    fail .UnsupportedShaderModel { required: "6_0" }
+                }
+                out.push_str("WaveGetLaneCount()")
+            } else if fl == 2 {
+                if !options.shader_model.supports_wave_ops() {
+                    fail .UnsupportedShaderModel { required: "6_0" }
+                }
+                out.push_str("WaveGetLaneIndex()")
+            } else if fl == 4 {
+                out.push_str("_naga_num_workgroups")
+            } else {
+                out.push_str(w.arg_names[ai])
+            }
+        }
+        .GlobalVariable { handle } => {
+            let gi = handle.index.to_u64()
+            if gi >= w.global_names.len() {
+                fail .InvalidHandle { kind: "GlobalVariable", index: handle.index }
+            }
+            out.push_str(w.global_names[gi])
+        }
+        .LocalVariable { handle } => {
+            let li = handle.index.to_u64()
+            if li >= w.local_names.len() {
+                fail .InvalidHandle { kind: "LocalVariable", index: handle.index }
+            }
+            out.push_str(w.local_names[li])
+        }
+        .Load { pointer } => {
+            if hlsl_storage_root_global(module, func, pointer) is .Some(g_handle) {
+                let val_ty = resolve_expr_type(module, func, pointer)
+                let gname = w.global_names[g_handle.index.to_u64()]
+                hlsl_write_storage_load_at(module, options, w, func, fctx, mut out, gname, pointer, 0, val_ty)?
+            } else {
+                hlsl_write_expr(module, options, w, func, fctx, mut out, pointer)?
+            }
+        }
+        .Unary { op, expr } => {
+            out.push_byte(40)
+            match op {
+                .Negate => out.push_str("-("),
+                .LogicalNot => out.push_str("!("),
+                .BitwiseNot => out.push_str("~("),
+            }
+            hlsl_write_expr(module, options, w, func, fctx, mut out, expr)?
+            out.push_str("))")
+        }
+        .Binary { op, left, right } => {
+            let is_mat_mul = if op == .Multiply {
+                let lt = resolve_expr_type(module, func, left)
+                let rt = resolve_expr_type(module, func, right)
+                is_matrix_resolved(lt) || is_matrix_resolved(rt)
+            } else {
+                false
+            }
+            if is_mat_mul {
+                out.push_u32_le(0x286C756Du32) // "mul("
+                hlsl_write_expr(module, options, w, func, fctx, mut out, right)?
+                push_comma_sp(mut out)
+                hlsl_write_expr(module, options, w, func, fctx, mut out, left)?
+                out.push_byte(41)
+            } else if options.safe_int_math && (op == .Divide || op == .Modulo) {
+                let lt = resolve_expr_type(module, func, left)
+                let is_int = match resolved_scalar(lt) {
+                    .Some(sc) => (sc.kind == .Sint || sc.kind == .Uint) && sc.width == 4,
+                    .None => false,
+                }
+                if is_int {
+                    out.push_str(if op == .Divide { "naga_div(" } else { "naga_mod(" })
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, left)?
+                    push_comma_sp(mut out)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, right)?
+                    out.push_byte(41)
+                } else {
+                    out.push_byte(40)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, left)?
+                    push_binary_op(mut out, op)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, right)?
+                    out.push_byte(41)
+                }
+            } else {
+                out.push_byte(40)
+                hlsl_write_expr(module, options, w, func, fctx, mut out, left)?
+                push_binary_op(mut out, op)
+                hlsl_write_expr(module, options, w, func, fctx, mut out, right)?
+                out.push_byte(41)
+            }
+        }
+        .Select { condition, accept, reject } => {
+            out.push_byte(40)
+            hlsl_write_expr(module, options, w, func, fctx, mut out, condition)?
+            out.push_str(" ? ")
+            hlsl_write_expr(module, options, w, func, fctx, mut out, accept)?
+            out.push_str(" : ")
+            hlsl_write_expr(module, options, w, func, fctx, mut out, reject)?
+            out.push_byte(41)
+        }
+        .As { expr, kind, convert } => {
+            let src = resolve_expr_type(module, func, expr)
+            match convert {
+                .Some(width) => {
+                    let is_safe_f2i = options.safe_int_math && width == 4
+                        && (kind == .Sint || kind == .Uint)
+                        && match src {
+                            .Scalar { scalar } => scalar.kind == .Float,
+                            _ => false,
+                        }
+                    if is_safe_f2i {
+                        out.push_str(if kind == .Sint { "naga_f2i32(" } else { "naga_f2u32(" })
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, expr)?
+                        out.push_byte(41)
+                    } else {
+                        let target_sc = naga_ir_core.Scalar { kind, width }
+                        let dst_rt: ResolvedType = match src {
+                            .Vector { size, .. } => .Vector { size, scalar: target_sc },
+                            _ => .Scalar { scalar: target_sc },
+                        }
+                        hlsl_push_resolved_type(module, options, w, mut out, dst_rt)?
+                        out.push_byte(40)
+                        hlsl_write_expr(module, options, w, func, fctx, mut out, expr)?
+                        out.push_byte(41)
+                    }
+                }
+                .None => {
+                    let src_w: u8 = match resolved_scalar(src) {
+                        .Some(sc) => sc.width,
+                        .None => 4,
+                    }
+                    let cast_fn = hlsl_scalar_bitcast_fn(kind, src_w)?
+                    out.push_str(cast_fn)
+                    out.push_byte(40)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, expr)?
+                    out.push_byte(41)
+                }
+            }
+        }
+        .CallResult { .. } => {
+            out.push_str("_e")
+            out.push_u64(expr_handle.index.to_u64())
+        }
+    }
+}
+
+priv fn hlsl_write_block(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    stmts: [naga_ir_core.Statement],
+    indent: u32,
+) fails { HlslError } {
+    for i in 0..stmts.len() {
+        hlsl_write_stmt(module, options, mut w, func, fctx, mut out, stmts[i], indent)?
+    }
+}
+
+priv fn hlsl_write_stmt(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    stmt: naga_ir_core.Statement,
+    indent: u32,
+) fails { HlslError } {
+    match stmt {
+        .Emit { .. } => {}
+        .Block { body } => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("{\n")
+            hlsl_write_block(module, options, mut w, func, fctx, mut out, body, indent + 1)?
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .If { condition, accept, reject } => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("if (")
+            hlsl_write_expr(module, options, w, func, fctx, mut out, condition)?
+            out.push_str(") {\n")
+            hlsl_write_block(module, options, mut w, func, fctx, mut out, accept, indent + 1)?
+            if reject.len() > 0 {
+                push_indent_bytes(mut out, indent)
+                out.push_str("} else {\n")
+                hlsl_write_block(module, options, mut w, func, fctx, mut out, reject, indent + 1)?
+            }
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .Loop { body, continuing, break_if } => {
+            let lid = w.loop_counter
+            w.loop_counter += 1
+            let has_cont = continuing.len() > 0 || break_if.is_some()
+            if options.force_loop_bounding {
+                push_indent_bytes(mut out, indent)
+                out.push_str("uint2 loop_bound_")
+                out.push_u64(lid.to_u64())
+                out.push_str(" = uint2(4294967295u, 4294967295u);\n")
+            }
+            if has_cont {
+                push_indent_bytes(mut out, indent)
+                out.push_str("bool loop_init_")
+                out.push_u64(lid.to_u64())
+                out.push_str(" = true;\n")
+            }
+            push_indent_bytes(mut out, indent)
+            out.push_str("while(true) {\n")
+            if options.force_loop_bounding {
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("if (all(loop_bound_")
+                out.push_u64(lid.to_u64())
+                out.push_str(" == uint2(0u, 0u))) { break; }\n")
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("loop_bound_")
+                out.push_u64(lid.to_u64())
+                out.push_str(" -= uint2(loop_bound_")
+                out.push_u64(lid.to_u64())
+                out.push_str(".y == 0u, 1u);\n")
+            }
+            if has_cont {
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("if (!loop_init_")
+                out.push_u64(lid.to_u64())
+                out.push_str(") {\n")
+                hlsl_write_block(module, options, mut w, func, fctx, mut out, continuing, indent + 2)?
+                if break_if is .Some(cond) {
+                    push_indent_bytes(mut out, indent + 2)
+                    out.push_str("if (")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, cond)?
+                    out.push_str(") {\n")
+                    push_indent_bytes(mut out, indent + 3)
+                    out.push_str("break;\n")
+                    push_indent_bytes(mut out, indent + 2)
+                    out.push_str("}\n")
+                }
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("}\n")
+                push_indent_bytes(mut out, indent + 1)
+                out.push_str("loop_init_")
+                out.push_u64(lid.to_u64())
+                out.push_str(" = false;\n")
+            }
+            hlsl_write_block(module, options, mut w, func, fctx, mut out, body, indent + 1)?
+            push_indent_bytes(mut out, indent)
+            out.push_str("}\n")
+        }
+        .Break => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("break;\n")
+        }
+        .Continue => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("continue;\n")
+        }
+        .Return { value } => {
+            push_indent_bytes(mut out, indent)
+            match value {
+                .Some(val_h) => {
+                    out.push_str("return ")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
+                    out.push_str(";\n")
+                }
+                .None => out.push_str("return;\n"),
+            }
+        }
+        .Kill => {
+            push_indent_bytes(mut out, indent)
+            out.push_str("discard;\n")
+        }
+        .Barrier { flags } => {
+            push_indent_bytes(mut out, indent)
+            let wg = (flags & BARRIER_WORK_GROUP) != 0
+            let sg = (flags & BARRIER_STORAGE) != 0
+            let tx = (flags & BARRIER_TEXTURE) != 0
+            if (wg && sg) || tx {
+                out.push_str("AllMemoryBarrierWithGroupSync();\n")
+            } else if sg {
+                out.push_str("DeviceMemoryBarrierWithGroupSync();\n")
+            } else {
+                out.push_str("GroupMemoryBarrierWithGroupSync();\n")
+            }
+        }
+        .Store { pointer, value } => {
+            let stored_in_ssbo = if hlsl_storage_root_global(module, func, pointer) is .Some(g_handle) {
+                let val_ty = resolve_expr_type(module, func, pointer)
+                let gname = w.global_names[g_handle.index.to_u64()]
+                hlsl_write_storage_store_at(module, options, w, func, fctx, mut out, indent, gname, pointer, 0, val_ty, value, .None)?
+                true
+            } else {
+                false
+            }
+            if !stored_in_ssbo {
+                let handled_mat = false
+                if w.mat_helpers.len() > 0 {
+                    let p_idx = pointer.index.to_u64()
+                    if p_idx < func.expressions.len() {
+                        if func.expressions[p_idx] is .AccessIndex { base, index } {
+                            let base_ty = resolve_expr_type(module, func, base)
+                            if base_ty is .Handle { ty } {
+                                let ti = ty.index.to_u64()
+                                if ti < module.types.len() {
+                                    if module.types[ti].inner is .Struct { members, .. } {
+                                        let mi = index.to_u64()
+                                        if mi < members.len() && hlsl_is_mat_cx2(module, members[mi].ty) is .Some(_) {
+                                            push_indent_bytes(mut out, indent)
+                                            out.push_str("SetMat")
+                                            w.push_member_name(mut out, ty.index, index)
+                                            out.push_str("On")
+                                            out.push_str(w.type_names[ti])
+                                            out.push_byte(40)
+                                            hlsl_write_expr(module, options, w, func, fctx, mut out, base)?
+                                            out.push_str(", ")
+                                            hlsl_write_expr(module, options, w, func, fctx, mut out, value)?
+                                            out.push_str(");\n")
+                                            handled_mat = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !handled_mat {
+                    push_indent_bytes(mut out, indent)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, pointer)?
+                    push_eq_sp(mut out)
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, value)?
+                    push_semi_nl(mut out)
+                }
+            }
+        }
+        .Call { function, arguments, result } => {
+            let fi = function.index.to_u64()
+            if fi >= w.func_names.len() {
+                fail .InvalidHandle { kind: "Function", index: function.index }
+            }
+            push_indent_bytes(mut out, indent)
+            if result is .Some(res_h) {
+                let res_ty = resolve_expr_type(module, func, res_h)
+                out.push_str("const ")
+                hlsl_push_resolved_type(module, options, w, mut out, res_ty)?
+                out.push_str(" _e")
+                out.push_u64(res_h.index.to_u64())
+                push_eq_sp(mut out)
+            }
+            out.push_str(w.func_names[fi])
+            out.push_byte(40)
+            for ai in 0..arguments.len() {
+                if ai > 0 { push_comma_sp(mut out) }
+                hlsl_write_expr(module, options, w, func, fctx, mut out, arguments[ai])?
+            }
+            push_rparen_semi_nl(mut out)
+        }
+    }
+}
+
+priv fn HlslWriter.prepare_func_ctx(mut w: HlslWriter, module: naga_ir_core.Module, func: naga_ir_core.Function) {
+    w.local_namer.clear()
+    w.arg_names.clear()
+    w.local_names.clear()
+    w.arg_flags.clear()
+    for i in 0..func.arguments.len() {
+        let a = func.arguments[i]
+        let raw = match a.name {
+            .Some(n) => n,
+            .None => "arg_${i}",
+        }
+        w.arg_names.push(w.local_namer.call(raw))
+        let fl: u8 = match a.binding {
+            .Some(.BuiltIn { builtin: .SubgroupSize }) => 1,
+            .Some(.BuiltIn { builtin: .SubgroupInvocationId }) => 2,
+            .Some(.BuiltIn { builtin: .NumWorkGroups }) => 4,
+            _ => 0,
+        }
+        w.arg_flags.push(fl)
+    }
+    for i in 0..func.local_variables.len() {
+        let lv = func.local_variables[i]
+        let raw = match lv.name {
+            .Some(n) => n,
+            .None => "local_${i}",
+        }
+        w.local_names.push(w.local_namer.call(raw))
+    }
+}
+
+priv fn hlsl_write_locals(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for i in 0..func.local_variables.len() {
+        let lv = func.local_variables[i]
+        out.push_str("    ")
+        hlsl_push_type(module, options, w, mut out, lv.ty)?
+        out.push_byte(32)
+        out.push_str(w.local_names[i])
+        hlsl_push_array_suffix(module, mut out, lv.ty)
+        out.push_str(" = ")
+        match lv.init {
+            .Some(init_h) => hlsl_write_expr(module, options, w, func, fctx, mut out, init_h)?,
+            .None => {
+                out.push_byte(40)
+                hlsl_push_type(module, options, w, mut out, lv.ty)?
+                out.push_str(")0")
+            }
+        }
+        out.push_str(";\n")
+    }
+}
+
+priv fn hlsl_write_helper_functions(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for i in 0..module.functions.len() {
+        let func = module.functions[i]
+        w.prepare_func_ctx(module, func)
+        let fctx = HlslFnMode { is_entry_point: false, stage: .Vertex }
+        match func.result {
+            .Some(res) => hlsl_push_type(module, options, w, mut out, res.ty)?,
+            .None => out.push_str("void"),
+        }
+        out.push_byte(32)
+        out.push_str(w.func_names[i])
+        out.push_byte(40)
+        for ai in 0..func.arguments.len() {
+            if ai > 0 { out.push_str(", ") }
+            let a = func.arguments[ai]
+            let t_idx = a.ty.index.to_u64()
+            if t_idx < module.types.len() {
+                match module.types[t_idx].inner {
+                    .Pointer { .. } | .ValuePointer { .. } => out.push_str("inout "),
+                    _ => {}
+                }
+            }
+            hlsl_push_type(module, options, w, mut out, a.ty)?
+            out.push_byte(32)
+            out.push_str(w.arg_names[ai])
+        }
+        out.push_str(")\n{\n")
+        hlsl_write_locals(module, options, w, func, fctx, mut out)?
+        hlsl_write_block(module, options, mut w, func, fctx, mut out, func.body, 1)?
+        out.push_str("}\n\n")
+    }
+}
+
+priv fn hlsl_push_binding_semantic(
+    mut out: std.bytes.Bytes,
+    binding: naga_ir_core.Binding,
+    stage: naga_ir_core.ShaderStage,
+    is_output: bool,
+) fails { HlslError } {
+    out.push_str(" : ")
+    match binding {
+        .BuiltIn { builtin } => out.push_str(hlsl_builtin_semantic(builtin)?),
+        .Location { location } => {
+            if is_output && stage == .Fragment {
+                out.push_str("SV_Target")
+            } else {
+                out.push_str("LOC")
+            }
+            out.push_u64(location.to_u64())
+        }
+    }
+}
+
+@inline
+priv fn hlsl_stage_prefix(stage: naga_ir_core.ShaderStage) -> str {
+    match stage {
+        .Vertex => "Vertex",
+        .Fragment => "Fragment",
+        .Compute => "Compute",
+    }
+}
+
+priv fn hlsl_write_entry_points(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    for ei in 0..module.entry_points.len() {
+        let ep = module.entry_points[ei]
+        let ep_name = w.ep_names[ei].clone()
+        let func = ep.function
+        w.prepare_func_ctx(module, func)
+        let fctx = HlslFnMode { is_entry_point: true, stage: ep.stage }
+
+        let out_struct_wrapper = false
+        let out_struct_ty_idx: u64 = 0
+        if func.result is .Some(res) {
+            let r_idx = res.ty.index.to_u64()
+            if r_idx < module.types.len() {
+                if module.types[r_idx].inner is .Struct { members, .. } {
+                    out_struct_wrapper = true
+                    out_struct_ty_idx = r_idx
+                    out.push_str("struct ")
+                    out.push_str(hlsl_stage_prefix(ep.stage))
+                    out.push_str("Output_")
+                    out.push_str(ep_name)
+                    out.push_str(" {\n")
+                    for mi in 0..members.len() {
+                        let m = members[mi]
+                        push_indent_bytes(mut out, 1)
+                        hlsl_push_type(module, options, w, mut out, m.ty)?
+                        out.push_byte(32)
+                        w.push_member_name(mut out, res.ty.index, mi.to_u32())
+                        if m.binding is .Some(b) {
+                            hlsl_push_binding_semantic(mut out, b, ep.stage, true)?
+                        }
+                        push_semi_nl(mut out)
+                    }
+                    out.push_str("};\n\n")
+                }
+            }
+        }
+
+        w.ep_arg_is_struct_io.clear()
+        let has_local_id_arg = false
+        let local_id_arg_name = ""
+        for ai in 0..func.arguments.len() {
+            let a = func.arguments[ai]
+            if a.binding is .Some(.BuiltIn { builtin: .LocalInvocationId }) {
+                has_local_id_arg = true
+                local_id_arg_name = w.arg_names[ai].clone()
+            }
+            let a_idx = a.ty.index.to_u64()
+            let is_s = a_idx < module.types.len() && (module.types[a_idx].inner is .Struct { .. })
+            if is_s {
+                out.push_str("struct ")
+                out.push_str(hlsl_stage_prefix(ep.stage))
+                out.push_str("Input_")
+                out.push_str(ep_name)
+                out.push_byte(95)
+                out.push_u64(ai)
+                out.push_str(" {\n")
+                if module.types[a_idx].inner is .Struct { members, .. } {
+                    for mi in 0..members.len() {
+                        let m = members[mi]
+                        out.push_str("    ")
+                        hlsl_push_type(module, options, w, mut out, m.ty)?
+                        out.push_byte(32)
+                        w.push_member_name(mut out, a.ty.index, mi.to_u32())
+                        if m.binding is .Some(b) {
+                            hlsl_push_binding_semantic(mut out, b, ep.stage, false)?
+                        }
+                        out.push_str(";\n")
+                    }
+                }
+                out.push_str("};\n\n")
+                w.ep_arg_is_struct_io.push(true)
+            } else {
+                w.ep_arg_is_struct_io.push(false)
+            }
+        }
+
+        let has_wg_globals = false
+        if ep.stage == .Compute && options.zero_initialize_workgroup_memory {
+            for gi in 0..module.global_variables.len() {
+                if module.global_variables[gi].space == .WorkGroup {
+                    has_wg_globals = true
+                    break
+                }
+            }
+        }
+
+        if ep.stage == .Compute {
+            out.push_str("[numthreads(")
+            out.push_u64(ep.workgroup_size_x.to_u64())
+            out.push_str(", ")
+            out.push_u64(ep.workgroup_size_y.to_u64())
+            out.push_str(", ")
+            out.push_u64(ep.workgroup_size_z.to_u64())
+            out.push_str(")]\n")
+        }
+
+        if out_struct_wrapper {
+            out.push_str(hlsl_stage_prefix(ep.stage))
+            out.push_str("Output_")
+            out.push_str(ep_name)
+        } else if func.result is .Some(res) {
+            hlsl_push_type(module, options, w, mut out, res.ty)?
+        } else {
+            out.push_str("void")
+        }
+        out.push_byte(32)
+        out.push_str(ep_name)
+        out.push_byte(40)
+
+        let emitted_param = false
+        for ai in 0..func.arguments.len() {
+            if w.arg_flags[ai] != 0 {
+                continue
+            }
+            if emitted_param { out.push_str(", ") }
+            let a = func.arguments[ai]
+            if w.ep_arg_is_struct_io[ai] {
+                out.push_str(hlsl_stage_prefix(ep.stage))
+                out.push_str("Input_")
+                out.push_str(ep_name)
+                out.push_byte(95)
+                out.push_u64(ai)
+                out.push_byte(32)
+                out.push_str(w.arg_names[ai])
+                out.push_str("_in")
+            } else {
+                hlsl_push_type(module, options, w, mut out, a.ty)?
+                out.push_byte(32)
+                out.push_str(w.arg_names[ai])
+                if a.binding is .Some(b) {
+                    hlsl_push_binding_semantic(mut out, b, ep.stage, false)?
+                }
+            }
+            emitted_param = true
+        }
+        let synth_lid = has_wg_globals && !has_local_id_arg
+        if synth_lid {
+            if emitted_param { out.push_str(", ") }
+            out.push_str("uint3 _naga_lid : SV_GroupThreadID")
+        }
+        out.push_byte(41)
+        if !out_struct_wrapper {
+            if func.result is .Some(res) {
+                if res.binding is .Some(b) {
+                    hlsl_push_binding_semantic(mut out, b, ep.stage, true)?
+                }
+            }
+        }
+        out.push_str("\n{\n")
+
+        // Unpack struct IO arguments
+        for ai in 0..func.arguments.len() {
+            if w.ep_arg_is_struct_io[ai] {
+                let a = func.arguments[ai]
+                out.push_str("    const ")
+                hlsl_push_type(module, options, w, mut out, a.ty)?
+                out.push_byte(32)
+                out.push_str(w.arg_names[ai])
+                out.push_str(" = { ")
+                let a_idx = a.ty.index.to_u64()
+                if module.types[a_idx].inner is .Struct { members, .. } {
+                    for mi in 0..members.len() {
+                        if mi > 0 { push_comma_sp(mut out) }
+                        out.push_str(w.arg_names[ai])
+                        out.push_str("_in.")
+                        w.push_member_name(mut out, a.ty.index, mi.to_u32())
+                    }
+                }
+                out.push_str(" };\n")
+            }
+        }
+
+        // Real zero-initialization of workgroup memory guarded by thread (0, 0, 0)
+        if has_wg_globals {
+            let lid_var = if has_local_id_arg { local_id_arg_name } else { "_naga_lid" }
+            out.push_str("    if (all(")
+            out.push_str(lid_var)
+            out.push_str(" == uint3(0u, 0u, 0u))) {\n")
+            for gi in 0..module.global_variables.len() {
+                let g = module.global_variables[gi]
+                if g.space == .WorkGroup {
+                    out.push_str("        ")
+                    out.push_str(w.global_names[gi])
+                    out.push_str(" = (")
+                    hlsl_push_type(module, options, w, mut out, g.ty)?
+                    out.push_str(")0;\n")
+                }
+            }
+            out.push_str("    }\n    GroupMemoryBarrierWithGroupSync();\n")
+        }
+
+        hlsl_write_locals(module, options, w, func, fctx, mut out)?
+
+        if out_struct_wrapper {
+            hlsl_write_ep_block_wrapped(
+                module, options, mut w, func, fctx, mut out, func.body, 1,
+                ep_name, out_struct_ty_idx,
+            )?
+        } else {
+            hlsl_write_block(module, options, mut w, func, fctx, mut out, func.body, 1)?
+        }
+
+        out.push_str("}\n")
+        if ei + 1 < module.entry_points.len() {
+            out.push_byte(10)
+        }
+    }
+}
+
+priv fn hlsl_write_ep_block_wrapped(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    stmts: [naga_ir_core.Statement],
+    indent: u32,
+    ep_name: str,
+    out_struct_ty_idx: u64,
+) fails { HlslError } {
+    for i in 0..stmts.len() {
+        match stmts[i] {
+            .Return { value } => {
+                if value is .Some(val_h) {
+                    push_indent_bytes(mut out, indent)
+                    out.push_str("const ")
+                    out.push_str(w.type_names[out_struct_ty_idx])
+                    out.push_str(" _ret_val = ")
+                    hlsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
+                    push_semi_nl(mut out)
+                    push_indent_bytes(mut out, indent)
+                    out.push_str("const ")
+                    out.push_str(hlsl_stage_prefix(fctx.stage))
+                    out.push_str("Output_")
+                    out.push_str(ep_name)
+                    out.push_str(" _ret_out = { ")
+                    if module.types[out_struct_ty_idx].inner is .Struct { members, .. } {
+                        for mi in 0..members.len() {
+                            if mi > 0 { push_comma_sp(mut out) }
+                            out.push_str("_ret_val.")
+                            w.push_member_name(mut out, out_struct_ty_idx.to_u32(), mi.to_u32())
+                        }
+                    }
+                    out.push_str(" };\n")
+                    push_indent_bytes(mut out, indent)
+                    out.push_str("return _ret_out;\n")
+                } else {
+                    push_indent_bytes(mut out, indent)
+                    out.push_str("return;\n")
+                }
+            }
+            .If { condition, accept, reject } => {
+                push_indent_bytes(mut out, indent)
+                out.push_str("if (")
+                hlsl_write_expr(module, options, w, func, fctx, mut out, condition)?
+                push_rparen_lbrace_nl(mut out)
+                hlsl_write_ep_block_wrapped(module, options, mut w, func, fctx, mut out, accept, indent + 1, ep_name, out_struct_ty_idx)?
+                if reject.len() > 0 {
+                    push_indent_bytes(mut out, indent)
+                    out.push_str("} else {\n")
+                    hlsl_write_ep_block_wrapped(module, options, mut w, func, fctx, mut out, reject, indent + 1, ep_name, out_struct_ty_idx)?
+                }
+                push_indent_bytes(mut out, indent)
+                push_rbrace_nl(mut out)
+            }
+            .Block { body } => {
+                push_indent_bytes(mut out, indent)
+                out.push_str("{\n")
+                hlsl_write_ep_block_wrapped(module, options, mut w, func, fctx, mut out, body, indent + 1, ep_name, out_struct_ty_idx)?
+                push_indent_bytes(mut out, indent)
+                push_rbrace_nl(mut out)
+            }
+            other => hlsl_write_stmt(module, options, mut w, func, fctx, mut out, other, indent)?,
+        }
+    }
+}
+
+/// Emit HLSL into a caller-supplied reusable `std.bytes.Bytes` buffer (zero output alloc on reuse!).
+pub fn HlslWriter.write_into(
+    mut w: HlslWriter,
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut out: std.bytes.Bytes,
+) fails { HlslError } {
+    w.reset(module, options)
+    hlsl_write_structs(module, options, w, mut out)?
+    hlsl_write_helpers(options, w, mut out)?
+    hlsl_write_globals(module, options, mut w, mut out)?
+    hlsl_write_helper_functions(module, options, mut w, mut out)?
+    hlsl_write_entry_points(module, options, mut w, mut out)?
+}
+
+/// Emit HLSL reusing internal buffers and returning an owned `str`.
+pub fn HlslWriter.write(
+    mut w: HlslWriter,
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+) -> str fails { HlslError } {
+    let buf = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    buf.clear()
+    let r = try w.write_into(module, options, mut buf)
+    match r {
+        .Ok(_) => {
+            let res = buf.to_str() catch { std.Malformed { .. } => fail .Custom { message: "invalid utf-8 in HLSL output" } }
+            w.out = buf
+            res
+        }
+        .Err(e) => {
+            w.out = buf
+            fail e
+        }
+    }
+}
+
+/// One-shot convenience API: emit HLSL source code for a `naga_ir_core.Module`.
+pub fn write_hlsl(module: naga_ir_core.Module, options: HlslOptions) -> str fails { HlslError } {
+    let w = HlslWriter.new()
+    w.write(module, options)?
+}

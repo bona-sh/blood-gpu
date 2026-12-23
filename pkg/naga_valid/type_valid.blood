@@ -1,0 +1,1214 @@
+/// Single-pass type, handle, layout, 32-byte power-of-2 `CompactType`,
+/// 64-bit packed canonical type encoding, and composition validation matching
+/// naga 31.0.1 (`src/valid/type.rs`, `src/valid/handles.rs`, `src/valid/compose.rs`).
+namespace naga_valid
+
+// ---------------------------------------------------------------------------
+// Alignment & TypeLayout
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct Alignment {
+    pub value: u32
+}
+
+pub const ALIGN_ONE: Alignment = Alignment { value: 1 }
+pub const ALIGN_TWO: Alignment = Alignment { value: 2 }
+pub const ALIGN_FOUR: Alignment = Alignment { value: 4 }
+pub const ALIGN_EIGHT: Alignment = Alignment { value: 8 }
+pub const ALIGN_SIXTEEN: Alignment = Alignment { value: 16 }
+pub const ALIGN_MIN_UNIFORM: Alignment = ALIGN_SIXTEEN
+
+@inline
+pub fn Alignment.new(n: u32) -> Option<Alignment> {
+    if n > 0 && (n & (n - 1)) == 0 {
+        .Some(Alignment { value: n })
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn Alignment.from_width(width: u8) -> Alignment {
+    Alignment { value: width.to_u32() }
+}
+
+@inline
+pub fn Alignment.from_vector_size(size: naga_ir_core.VectorSize) -> Alignment {
+    match size {
+        .Bi => ALIGN_TWO
+        .Tri => ALIGN_FOUR
+        .Quad => ALIGN_FOUR
+    }
+}
+
+@inline
+pub fn Alignment.is_aligned(a: Alignment, n: u32) -> bool {
+    (n & (a.value - 1)) == 0
+}
+
+@inline
+pub fn Alignment.round_up(a: Alignment, n: u32) -> u32 {
+    let mask = a.value - 1
+    (n + mask) & ~mask
+}
+
+@inline
+pub fn Alignment.max(a: Alignment, other: Alignment) -> Alignment {
+    if a.value >= other.value { a } else { other }
+}
+
+@inline
+pub fn Alignment.mul(a: Alignment, other: Alignment) -> Alignment {
+    Alignment { value: a.value * other.value }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TypeLayout {
+    pub size: u32
+    pub alignment: Alignment
+}
+
+@inline
+pub fn TypeLayout.to_stride(tl: TypeLayout) -> u32 {
+    tl.alignment.round_up(tl.size)
+}
+
+@inline
+priv fn vector_size_u32(size: naga_ir_core.VectorSize) -> u32 {
+    match size {
+        .Bi => 2
+        .Tri => 3
+        .Quad => 4
+    }
+}
+
+@inline
+priv fn scalar_kind_is_numeric(kind: naga_ir_core.ScalarKind) -> bool {
+    match kind {
+        .Sint | .Uint | .Float => true
+        .Bool | .AbstractInt | .AbstractFloat => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power-of-2 32-byte CompactType (`lsl #5` indexing!) + Cold DisalignmentRecord
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct DisalignmentRecord {
+    pub ty: naga_ir_core.Handle
+    pub disalignment: Disalignment
+}
+
+/// Power-of-2 32-byte `Copy` type descriptor stored in a single flat `Vec<CompactType>`.
+/// Alignments are stored as `log2` (`u8`) since every alignment is a power of two.
+@derive(Copy, Eq)
+pub struct CompactType {
+    pub packed: u64
+    pub size: u32
+    pub aux: u32
+    pub u_disalign_p1: u16
+    pub s_disalign_p1: u16
+    pub align_log2: u8
+    pub u_align_log2: u8
+    pub s_align_log2: u8
+    pub flags: u8
+    pub imm_code: u8
+}
+
+@inline
+@overflow(wrap)
+priv fn u8_max(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn is_misaligned_log2(val: u32, log2: u8) -> bool {
+    (val & ((1u32 << log2) - 1)) != 0
+}
+
+@cold
+priv fn push_disalignment(mut v: Validator, ty: naga_ir_core.Handle, disalignment: Disalignment) -> u16 {
+    v.dirty_flags |= DIRTY_DISALIGN
+    let idx = (v.disalignments.len() + 1).to_u16()
+    v.disalignments.push(DisalignmentRecord { ty, disalignment })
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit Packed Canonical Type Encoding (`u64`)
+// ---------------------------------------------------------------------------
+
+priv const PT_SCALAR: u64 = 0
+priv const PT_VECTOR: u64 = 1
+priv const PT_MATRIX: u64 = 2
+priv const PT_ATOMIC: u64 = 3
+priv const PT_POINTER: u64 = 4
+priv const PT_VALUE_POINTER: u64 = 5
+priv const PT_ARRAY: u64 = 6
+priv const PT_STRUCT: u64 = 7
+priv const PT_IMAGE: u64 = 8
+priv const PT_SAMPLER: u64 = 9
+
+priv const SK_SINT: u64 = 0
+priv const SK_UINT: u64 = 1
+priv const SK_FLOAT: u64 = 2
+priv const SK_BOOL: u64 = 3
+priv const SK_ABSTRACT_INT: u64 = 4
+priv const SK_ABSTRACT_FLOAT: u64 = 5
+
+priv const SP_FUNCTION: u64 = 0
+priv const SP_PRIVATE: u64 = 1
+priv const SP_WORKGROUP: u64 = 2
+priv const SP_UNIFORM: u64 = 3
+priv const SP_STORAGE: u64 = 4
+priv const SP_HANDLE: u64 = 5
+priv const SP_PUSH_CONSTANT: u64 = 6
+
+@inline
+priv fn encode_sk(kind: naga_ir_core.ScalarKind) -> u64 {
+    match kind {
+        .Sint => SK_SINT
+        .Uint => SK_UINT
+        .Float => SK_FLOAT
+        .Bool => SK_BOOL
+        .AbstractInt => SK_ABSTRACT_INT
+        .AbstractFloat => SK_ABSTRACT_FLOAT
+    }
+}
+
+@inline
+priv fn encode_vs(size: naga_ir_core.VectorSize) -> u64 {
+    match size {
+        .Bi => 1
+        .Tri => 2
+        .Quad => 3
+    }
+}
+
+@inline
+priv fn vs_code_len(code: u64) -> u32 {
+    match code {
+        1 => 2
+        2 => 3
+        3 => 4
+        _ => 0
+    }
+}
+
+@inline
+priv fn encode_space(space: naga_ir_core.AddressSpace) -> u64 {
+    match space {
+        .Function => SP_FUNCTION << 20
+        .Private => SP_PRIVATE << 20
+        .WorkGroup => SP_WORKGROUP << 20
+        .Uniform => SP_UNIFORM << 20
+        .Storage { access } => (SP_STORAGE << 20) | ((access & 0xFF).to_u64() << 23)
+        .Handle => SP_HANDLE << 20
+        .PushConstant => SP_PUSH_CONSTANT << 20
+    }
+}
+
+@inline
+priv fn decode_space(pt: u64) -> naga_ir_core.AddressSpace {
+    match (pt >> 20) & 7 {
+        0 => .Function
+        1 => .Private
+        2 => .WorkGroup
+        3 => .Uniform
+        4 => .Storage { access: ((pt >> 23) & 0xFF).to_u32() }
+        5 => .Handle
+        _ => .PushConstant
+    }
+}
+
+@inline
+priv fn pt_tag(pt: u64) -> u64 { pt & 15 }
+
+@inline
+priv fn pt_sk(pt: u64) -> u64 { (pt >> 4) & 7 }
+
+@inline
+priv fn pt_width(pt: u64) -> u8 { ((pt >> 8) & 0xFF).to_u8() }
+
+@inline
+priv fn pt_rows(pt: u64) -> u64 { (pt >> 16) & 3 }
+
+@inline
+priv fn pt_cols(pt: u64) -> u64 { (pt >> 18) & 3 }
+
+@inline
+priv fn pt_handle(pt: u64) -> u32 { (pt >> 32).to_u32() }
+
+@inline
+priv fn pt_space_bits(pt: u64) -> u64 { pt & 0x7FF0_0000 }
+
+@inline
+priv fn pack_scalar(sk: u64, width: u8) -> u64 {
+    PT_SCALAR | (sk << 4) | (width.to_u64() << 8)
+}
+
+@inline
+priv fn pack_vector(vs_code: u64, sk: u64, width: u8) -> u64 {
+    PT_VECTOR | (sk << 4) | (width.to_u64() << 8) | (vs_code << 16)
+}
+
+@inline
+priv fn pack_matrix(cols_code: u64, rows_code: u64, sk: u64, width: u8) -> u64 {
+    PT_MATRIX | (sk << 4) | (width.to_u64() << 8) | (rows_code << 16) | (cols_code << 18)
+}
+
+@inline
+priv fn pack_atomic(sk: u64, width: u8) -> u64 {
+    PT_ATOMIC | (sk << 4) | (width.to_u64() << 8)
+}
+
+@inline
+priv fn pack_value_pointer(vs_code: u64, sk: u64, width: u8, space_bits: u64) -> u64 {
+    PT_VALUE_POINTER | (sk << 4) | (width.to_u64() << 8) | (vs_code << 16) | space_bits
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_pointer_canonical(base_handle: u32, space_bits: u64, types: [CompactType]) -> u64 {
+    let base_pt = types[base_handle.to_u64()].packed
+    let bt = pt_tag(base_pt)
+    if bt == PT_SCALAR {
+        pack_value_pointer(0, pt_sk(base_pt), pt_width(base_pt), space_bits)
+    } else if bt == PT_VECTOR {
+        pack_value_pointer(pt_rows(base_pt), pt_sk(base_pt), pt_width(base_pt), space_bits)
+    } else {
+        PT_POINTER | space_bits | (base_handle.to_u64() << 32)
+    }
+}
+
+@inline
+priv fn pack_array(handle: u32, is_sized: bool) -> u64 {
+    let sz_bit: u64 = if is_sized { 16 } else { 0 }
+    PT_ARRAY | sz_bit | (handle.to_u64() << 32)
+}
+
+@inline
+priv fn pack_struct(handle: u32) -> u64 {
+    PT_STRUCT | (handle.to_u64() << 32)
+}
+
+@inline
+priv fn pack_image(dim: naga_ir_core.ImageDimension, arrayed: bool, class: naga_ir_core.ImageClass) -> u64 {
+    let d: u64 = match dim {
+        .D1 => 0
+        .D2 => 1
+        .D3 => 2
+        .Cube => 3
+    }
+    let arr_bit: u64 = if arrayed { 1 << 6 } else { 0 }
+    match class {
+        .Sampled { kind, multi } => {
+            let m_bit: u64 = if multi { 1 << 9 } else { 0 }
+            PT_IMAGE | (d << 4) | arr_bit | m_bit | (encode_sk(kind) << 10)
+        }
+        .Depth { multi } => {
+            let m_bit: u64 = if multi { 1 << 9 } else { 0 }
+            PT_IMAGE | (d << 4) | arr_bit | (1 << 7) | m_bit
+        }
+        .Storage { format, access } => {
+            PT_IMAGE | (d << 4) | arr_bit | (2 << 7) | ((access & 0xFF).to_u64() << 16) | (format.to_u64() << 32)
+        }
+    }
+}
+
+@inline
+priv fn pack_sampler(comparison: bool) -> u64 {
+    let c_bit: u64 = if comparison { 16 } else { 0 }
+    PT_SAMPLER | c_bit
+}
+
+@inline
+priv fn pt_is_numeric_sk(sk: u64) -> bool {
+    sk <= SK_FLOAT
+}
+
+@inline
+priv fn pt_is_sized(pt: u64) -> bool {
+    let t = pt_tag(pt)
+    if t <= PT_VALUE_POINTER || t == PT_STRUCT {
+        true
+    } else if t == PT_ARRAY {
+        (pt & 16) != 0
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn pt_pointer_space_access(pt: u64) -> u32 {
+    match (pt >> 20) & 7 {
+        0 | 1 | 2 => naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+        3 | 5 | 6 => naga_ir_core.STORAGE_ACCESS_LOAD
+        _ => ((pt >> 23) & 0xFF).to_u32()
+    }
+}
+
+@inline
+priv fn compare_packed_types(a: u64, b: u64, module: naga_ir_core.Module) -> bool {
+    if a == b {
+        return true
+    }
+    compare_packed_types_slow(a, b, module)
+}
+
+@cold
+priv fn compare_packed_types_slow(a: u64, b: u64, module: naga_ir_core.Module) -> bool {
+    let ta = pt_tag(a)
+    let tb = pt_tag(b)
+    if ta != tb {
+        return false
+    }
+    if ta == PT_ARRAY {
+        return arrays_equivalent(pt_handle(a), pt_handle(b), module)
+    }
+    if ta == PT_POINTER && pt_space_bits(a) == pt_space_bits(b) {
+        let ba = pt_handle(a)
+        let bb = pt_handle(b)
+        if module.types[ba.to_u64()].inner is .Array { .. } && module.types[bb.to_u64()].inner is .Array { .. } {
+            return arrays_equivalent(ba, bb, module)
+        }
+    }
+    false
+}
+
+@cold
+priv fn arrays_equivalent(ha: u32, hb: u32, module: naga_ir_core.Module) -> bool {
+    match module.types[ha.to_u64()].inner {
+        .Array { base: ba, size: sa, stride: sta } => match module.types[hb.to_u64()].inner {
+            .Array { base: bb, size: sb, stride: stb } => ba == bb && sa == sb && sta == stb
+            _ => false
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold scalar-arg error trampolines (ZERO error temporaries on hot stack!)
+// ---------------------------------------------------------------------------
+
+@cold
+priv fn fail_bad_handle(mut v: Validator, kind: str, index: u32) -> bool {
+    validator_fail(mut v, .InvalidHandle { source: .BadHandle { kind: kind.clone(), index } })
+}
+
+@cold
+priv fn fail_bad_range(mut v: Validator, start: u32, end: u32, len: u32) -> bool {
+    validator_fail(mut v, .InvalidHandle { source: .BadRange { kind: "Expression", start, end, len } })
+}
+
+@cold
+priv fn fail_fwd_dep(mut v: Validator, kind: str, subject: u32, depends_on: u32) -> bool {
+    validator_fail(mut v, .InvalidHandle {
+        source: .ForwardDependency {
+            subject_kind: kind.clone(),
+            subject,
+            depends_on_kind: kind.clone(),
+            depends_on,
+        },
+    })
+}
+
+@cold
+priv fn fail_layout(mut v: Validator, ty_idx: u32, too_large: bool) -> bool {
+    let inner: LayoutErrorKind = if too_large { .TooLarge } else { .NonPowerOfTwoWidth }
+    validator_fail(mut v, .Layouter { source: LayoutError { ty: naga_ir_core.Handle { index: ty_idx }, inner } })
+}
+
+@cold
+priv fn type_name_at(module: naga_ir_core.Module, idx: u32) -> str {
+    match module.types[idx.to_u64()].name {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+}
+
+@cold
+priv fn fail_type_width(mut v: Validator, idx: u32, module: naga_ir_core.Module, code: u8, scalar: naga_ir_core.Scalar) -> bool {
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .WidthError { source: decode_width_error(code, scalar) },
+    })
+}
+
+@cold
+priv fn fail_type_cap(mut v: Validator, idx: u32, module: naga_ir_core.Module, cap_bits: u64) -> bool {
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .MissingCapability { capability: Capabilities { bits: cap_bits } },
+    })
+}
+
+@cold
+priv fn fail_type_atomic_width(mut v: Validator, idx: u32, module: naga_ir_core.Module, scalar: naga_ir_core.Scalar) -> bool {
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .InvalidAtomicWidth { kind: scalar.kind, width: scalar.width },
+    })
+}
+
+@cold
+priv fn fail_type_ptr_unsized(mut v: Validator, idx: u32, module: naga_ir_core.Module, base: naga_ir_core.Handle, space: naga_ir_core.AddressSpace) -> bool {
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .InvalidPointerToUnsized { base, space },
+    })
+}
+
+@cold
+priv fn fail_type_image(mut v: Validator, idx: u32, module: naga_ir_core.Module, dim: naga_ir_core.ImageDimension, arrayed: bool, class: naga_ir_core.ImageClass) -> bool {
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .UnsupportedImageType { dim, arrayed, class },
+    })
+}
+
+@cold
+priv fn fail_type_dyn_arr(mut v: Validator, idx: u32, module: naga_ir_core.Module, member_idx: u64, member_ty: naga_ir_core.Handle) -> bool {
+    let m_name = match module.types[idx.to_u64()].inner {
+        .Struct { members, .. } => match members[member_idx].name {
+            .Some(n) => n.clone()
+            .None => ""
+        }
+        _ => ""
+    }
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: .InvalidDynamicArray { name: m_name, handle: member_ty },
+    })
+}
+
+priv const TE_MAT_NOT_FLOAT: u8 = 1
+priv const TE_PTR_BASE: u8 = 2
+priv const TE_ARR_BASE: u8 = 3
+priv const TE_ARR_SIZE: u8 = 4
+priv const TE_EMPTY_STRUCT: u8 = 5
+priv const TE_INVALID_DATA: u8 = 6
+priv const TE_MEMBER_OVERLAP: u8 = 7
+priv const TE_MEMBER_OOB: u8 = 8
+
+@cold
+priv fn fail_type_code(mut v: Validator, idx: u32, module: naga_ir_core.Module, tag: u8, a: u32, b: u32, c: u32, d: u32) -> bool {
+    let source: TypeError = match tag {
+        1 => .MatrixElementNotFloat
+        2 => .InvalidPointerBase { base: naga_ir_core.Handle { index: a } }
+        3 => .InvalidArrayBaseType { handle: naga_ir_core.Handle { index: a } }
+        4 => .InvalidArraySize { handle: naga_ir_core.Handle { index: idx } }
+        5 => .EmptyStruct
+        6 => .InvalidData { handle: naga_ir_core.Handle { index: a } }
+        7 => .MemberOverlap { index: a, offset: b }
+        _ => .MemberOutOfBounds { index: a, offset: b, size: c, span: d }
+    }
+    validator_fail(mut v, .Type {
+        handle: naga_ir_core.Handle { index: idx },
+        name: type_name_at(module, idx),
+        source: move source,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cold Handle-check helpers (only used on slow topo fallback)
+// ---------------------------------------------------------------------------
+
+@cold
+priv fn validate_block_handles_full(
+    mut v: Validator,
+    stmts: Vec<naga_ir_core.Statement>,
+    expr_len: u64,
+    fn_len: u64,
+) -> bool {
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .Emit { start, end } => {
+                if start > end || end.to_u64() > expr_len {
+                    return fail_bad_range(mut v, start, end, expr_len.to_u32())
+                }
+            }
+            .Block { body } => {
+                if !validate_block_handles_full(mut v, body, expr_len, fn_len) { return false }
+            }
+            .If { condition, accept, reject } => {
+                if condition.index.to_u64() >= expr_len { return fail_bad_handle(mut v, "Expression", condition.index) }
+                if !validate_block_handles_full(mut v, accept, expr_len, fn_len) { return false }
+                if !validate_block_handles_full(mut v, reject, expr_len, fn_len) { return false }
+            }
+            .Loop { body, continuing, break_if } => {
+                if !validate_block_handles_full(mut v, body, expr_len, fn_len) { return false }
+                if !validate_block_handles_full(mut v, continuing, expr_len, fn_len) { return false }
+                if break_if is .Some(cond) && cond.index.to_u64() >= expr_len {
+                    return fail_bad_handle(mut v, "Expression", cond.index)
+                }
+            }
+            .Break | .Continue | .Kill | .Barrier { .. } => ()
+            .Return { value } => {
+                if value is .Some(val_h) && val_h.index.to_u64() >= expr_len {
+                    return fail_bad_handle(mut v, "Expression", val_h.index)
+                }
+            }
+            .Store { pointer, value } => {
+                if pointer.index.to_u64() >= expr_len { return fail_bad_handle(mut v, "Expression", pointer.index) }
+                if value.index.to_u64() >= expr_len { return fail_bad_handle(mut v, "Expression", value.index) }
+            }
+            .Call { function, arguments, result } => {
+                if function.index.to_u64() >= fn_len { return fail_bad_handle(mut v, "Function", function.index) }
+                for a in 0u64..arguments.len() {
+                    if arguments[a].index.to_u64() >= expr_len {
+                        return fail_bad_handle(mut v, "Expression", arguments[a].index)
+                    }
+                }
+                if result is .Some(r) && r.index.to_u64() >= expr_len {
+                    return fail_bad_handle(mut v, "Expression", r.index)
+                }
+            }
+        }
+    }
+    true
+}
+
+@cold
+priv fn validate_function_handles_full(
+    mut v: Validator,
+    fun: naga_ir_core.Function,
+    type_len: u64,
+    global_len: u64,
+    fn_len: u64,
+) -> bool {
+    for i in 0u64..fun.arguments.len() {
+        if fun.arguments[i].ty.index.to_u64() >= type_len {
+            return fail_bad_handle(mut v, "Type", fun.arguments[i].ty.index)
+        }
+    }
+    if fun.result is .Some(res) && res.ty.index.to_u64() >= type_len {
+        return fail_bad_handle(mut v, "Type", res.ty.index)
+    }
+    let expr_len = fun.expressions.len()
+    let local_len = fun.local_variables.len()
+    for i in 0u64..local_len {
+        let lv = fun.local_variables[i]
+        if lv.ty.index.to_u64() >= type_len { return fail_bad_handle(mut v, "Type", lv.ty.index) }
+        if lv.init is .Some(init_h) && init_h.index.to_u64() >= expr_len {
+            return fail_bad_handle(mut v, "Expression", init_h.index)
+        }
+    }
+    for i in 0u64..expr_len {
+        let idx = i.to_u32()
+        match fun.expressions[i] {
+            .Literal { .. } | .FunctionArgument { .. } => ()
+            .Constant { handle } => return fail_bad_handle(mut v, "Constant", handle.index)
+            .ZeroValue { ty } => if ty.index.to_u64() >= type_len { return fail_bad_handle(mut v, "Type", ty.index) }
+            .Compose { ty, components } => {
+                if ty.index.to_u64() >= type_len { return fail_bad_handle(mut v, "Type", ty.index) }
+                for c in 0u64..components.len() {
+                    if components[c].index >= idx { return fail_fwd_dep(mut v, "Expression", idx, components[c].index) }
+                }
+            }
+            .Access { base, index } => {
+                if base.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, base.index) }
+                if index.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, index.index) }
+            }
+            .AccessIndex { base, index: _ } => if base.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, base.index) }
+            .GlobalVariable { handle } => if handle.index.to_u64() >= global_len { return fail_bad_handle(mut v, "GlobalVariable", handle.index) }
+            .LocalVariable { handle } => if handle.index.to_u64() >= local_len { return fail_bad_handle(mut v, "LocalVariable", handle.index) }
+            .Load { pointer } => if pointer.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, pointer.index) }
+            .Unary { op: _, expr } => if expr.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, expr.index) }
+            .Binary { op: _, left, right } => {
+                if left.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, left.index) }
+                if right.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, right.index) }
+            }
+            .Select { condition, accept, reject } => {
+                if condition.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, condition.index) }
+                if accept.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, accept.index) }
+                if reject.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, reject.index) }
+            }
+            .As { expr, kind: _, convert: _ } => if expr.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, expr.index) }
+            .CallResult { function } => if function.index.to_u64() >= fn_len { return fail_bad_handle(mut v, "Function", function.index) }
+        }
+    }
+    validate_block_handles_full(mut v, fun.body, expr_len, fn_len)
+}
+
+// ---------------------------------------------------------------------------
+// Fused Handle + Layouter + Type validation (ONE push, ZERO stack errors!)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ptr_space_argument_flag(space: naga_ir_core.AddressSpace) -> u8 {
+    match space {
+        .Function | .Private => TF_ARGUMENT
+        .Uniform | .Storage { .. } | .Handle | .PushConstant | .WorkGroup => TF_NONE
+    }
+}
+
+@inline
+priv fn check_width_fast(caps: Capabilities, kind: naga_ir_core.ScalarKind, width: u8) -> u8 {
+    match kind {
+        .Bool => if width == BOOL_WIDTH { 0 } else { 3 }
+        .Float => match width {
+            4 => 0
+            8 => if caps.contains(CAP_FLOAT64) { 0 } else { 4 }
+            2 => if caps.contains(CAP_SHADER_FLOAT16) { 0 } else { 5 }
+            _ => 3
+        }
+        .Sint | .Uint => match width {
+            4 => 0
+            8 => if caps.contains(CAP_SHADER_INT64) { 0 } else { 6 }
+            2 => if caps.contains(CAP_SHADER_INT16) { 1 } else { 7 }
+            _ => 3
+        }
+        .AbstractInt | .AbstractFloat => 2
+    }
+}
+
+@cold
+priv fn decode_width_error(code: u8, scalar: naga_ir_core.Scalar) -> WidthError {
+    match code {
+        2 => .Abstract
+        4 => .MissingCapability { name: "f64", flag: "FLOAT64" }
+        5 => .MissingCapability { name: "f16", flag: "SHADER_FLOAT16" }
+        6 => match scalar.kind {
+            .Sint => .MissingCapability { name: "i64", flag: "SHADER_INT64" }
+            _ => .MissingCapability { name: "u64", flag: "SHADER_INT64" }
+        }
+        7 => match scalar.kind {
+            .Sint => .MissingCapability { name: "i16", flag: "SHADER_INT16" }
+            _ => .MissingCapability { name: "u16", flag: "SHADER_INT16" }
+        }
+        _ => .Invalid { kind: scalar.kind, width: scalar.width }
+    }
+}
+
+@cold
+priv fn grow_types_vec(mut types_vec: Vec<CompactType>, need: u64) {
+    let cur = types_vec.len()
+    if need > cur {
+        types_vec.reserve(need - cur)
+        let zero = CompactType {
+            packed: 0,
+            size: 0,
+            aux: 0,
+            u_disalign_p1: 0,
+            s_disalign_p1: 0,
+            align_log2: 0,
+            u_align_log2: 0,
+            s_align_log2: 0,
+            flags: 0,
+            imm_code: 0,
+        }
+        for _ in cur..need {
+            types_vec.push(zero)
+        }
+    }
+}
+
+@cold
+priv fn grow_type_flags(mut flags_vec: Vec<TypeFlags>, need: u64) {
+    let cur = flags_vec.len()
+    if need > cur {
+        flags_vec.reserve(need - cur)
+        let zero = TypeFlags { bits: 0 }
+        for _ in cur..need {
+            flags_vec.push(zero)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn validate_and_layout_types(
+    mut v: Validator,
+    mut types_vec: Vec<CompactType>,
+    mut out_flags: Vec<TypeFlags>,
+    module: naga_ir_core.Module,
+    write_out_flags: bool,
+) -> bool {
+    let m_types: [naga_ir_core.Type] = module.types
+    let num_types = m_types.len()
+    if types_vec.len() < num_types {
+        grow_types_vec(mut types_vec, num_types)
+    }
+    let ts: [CompactType] = types_vec.items.slice_mut(0, num_types)
+    let n_t = ts.len()
+    if m_types.len() < n_t { return false }
+    if write_out_flags {
+        if out_flags.len() < n_t {
+            grow_type_flags(mut out_flags, n_t)
+        } else if out_flags.len() > n_t {
+            out_flags.truncate(n_t)
+        }
+    }
+    let flags_slice: [TypeFlags] = if write_out_flags { out_flags.items.slice_mut(0, n_t) } else { out_flags.items.slice_mut(0, 0) }
+    let caps = v.capabilities
+
+    for i in 0u64..n_t {
+        let idx = i.to_u32()
+        let handle = naga_ir_core.Handle { index: idx }
+
+        let r_packed: u64 = 0
+        let r_size: u32 = 0
+        let r_aux: u32 = 0
+        let r_u_dis: u16 = 0
+        let r_s_dis: u16 = 0
+        let r_align_l2: u8 = 0
+        let r_u_align_l2: u8 = 0
+        let r_s_align_l2: u8 = 0
+        let r_flags: u8 = 0
+        let r_imm: u8 = 0
+
+        match m_types[i].inner {
+            .Scalar { scalar } => {
+                let w = scalar.width.to_u32()
+                if w == 0 || (w & (w - 1)) != 0 {
+                    return fail_layout(mut v, idx, false)
+                }
+                let wc = check_width_fast(caps, scalar.kind, scalar.width)
+                if wc >= 2 {
+                    return fail_type_width(mut v, idx, module, wc, scalar)
+                }
+                let w_l2 = std.u32.trailing_zeros(w).to_u8()
+                r_packed = pack_scalar(encode_sk(scalar.kind), scalar.width)
+                r_size = w
+                r_align_l2 = w_l2
+                r_u_align_l2 = w_l2
+                r_s_align_l2 = w_l2
+                let shareable: u8 = if scalar_kind_is_numeric(scalar.kind) { TF_IO_SHAREABLE | TF_HOST_SHAREABLE } else { TF_NONE }
+                r_flags = TF_DATA | TF_SIZED | TF_COPY | TF_ARGUMENT | TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED | shareable
+                r_imm = if wc == 1 { if scalar.kind is .Sint { 2 } else { 3 } } else { 0 }
+            }
+            .Vector { size: vs, scalar } => {
+                let w = scalar.width.to_u32()
+                if w == 0 || (w & (w - 1)) != 0 {
+                    return fail_layout(mut v, idx, false)
+                }
+                let wc = check_width_fast(caps, scalar.kind, scalar.width)
+                if wc >= 2 {
+                    return fail_type_width(mut v, idx, module, wc, scalar)
+                }
+                let w_l2 = std.u32.trailing_zeros(w).to_u8()
+                let a_l2: u8 = w_l2 + (if vs is .Bi { 1 } else { 2 })
+                r_packed = pack_vector(encode_vs(vs), encode_sk(scalar.kind), scalar.width)
+                r_size = vector_size_u32(vs) * w
+                r_align_l2 = a_l2
+                r_u_align_l2 = a_l2
+                r_s_align_l2 = a_l2
+                let shareable: u8 = if scalar_kind_is_numeric(scalar.kind) { TF_IO_SHAREABLE | TF_HOST_SHAREABLE } else { TF_NONE }
+                r_flags = TF_DATA | TF_SIZED | TF_COPY | TF_ARGUMENT | TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED | shareable
+                r_imm = if wc == 1 { if scalar.kind is .Sint { 2 } else { 3 } } else { 0 }
+            }
+            .Matrix { columns, rows, scalar } => {
+                let w = scalar.width.to_u32()
+                if w == 0 || (w & (w - 1)) != 0 {
+                    return fail_layout(mut v, idx, false)
+                }
+                if !(scalar.kind is .Float) {
+                    return fail_type_code(mut v, idx, module, TE_MAT_NOT_FLOAT, 0, 0, 0, 0)
+                }
+                let wc = check_width_fast(caps, scalar.kind, scalar.width)
+                if wc >= 2 {
+                    return fail_type_width(mut v, idx, module, wc, scalar)
+                }
+                let w_l2 = std.u32.trailing_zeros(w).to_u8()
+                let a_l2: u8 = w_l2 + (if rows is .Bi { 1 } else { 2 })
+                r_packed = pack_matrix(encode_vs(columns), encode_vs(rows), encode_sk(scalar.kind), scalar.width)
+                r_size = (1u32 << a_l2) * vector_size_u32(columns)
+                r_align_l2 = a_l2
+                r_u_align_l2 = a_l2
+                r_s_align_l2 = a_l2
+                r_flags = TF_DATA | TF_SIZED | TF_COPY | TF_HOST_SHAREABLE | TF_ARGUMENT | TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED
+            }
+            .Atomic { scalar } => {
+                let w = scalar.width.to_u32()
+                if w == 0 || (w & (w - 1)) != 0 {
+                    return fail_layout(mut v, idx, false)
+                }
+                match scalar.kind {
+                    .Sint | .Uint => {
+                        if scalar.width == 4 {
+                            ()
+                        } else if scalar.width == 8 {
+                            if !caps.intersects(CAP_SHADER_INT64_ATOMIC_ALL_OPS | CAP_SHADER_INT64_ATOMIC_MIN_MAX) {
+                                return fail_type_cap(mut v, idx, module, CAP_SHADER_INT64_ATOMIC_ALL_OPS)
+                            }
+                        } else {
+                            return fail_type_atomic_width(mut v, idx, module, scalar)
+                        }
+                    }
+                    .Float => {
+                        if scalar.width == 4 {
+                            if !caps.contains(CAP_SHADER_FLOAT32_ATOMIC) {
+                                return fail_type_cap(mut v, idx, module, CAP_SHADER_FLOAT32_ATOMIC)
+                            }
+                        } else {
+                            return fail_type_atomic_width(mut v, idx, module, scalar)
+                        }
+                    }
+                    .Bool | .AbstractInt | .AbstractFloat => {
+                        return fail_type_atomic_width(mut v, idx, module, scalar)
+                    }
+                }
+                let w_l2 = std.u32.trailing_zeros(w).to_u8()
+                r_packed = pack_atomic(encode_sk(scalar.kind), scalar.width)
+                r_size = w
+                r_align_l2 = w_l2
+                r_u_align_l2 = w_l2
+                r_s_align_l2 = w_l2
+                r_flags = TF_DATA | TF_SIZED | TF_HOST_SHAREABLE | TF_CREATION_RESOLVED
+            }
+            .Pointer { base, space } => {
+                if base.index >= idx {
+                    return fail_fwd_dep(mut v, "Type", idx, base.index)
+                }
+                let bf = ts[base.index.to_u64()].flags
+                if (bf & TF_DATA) == 0 {
+                    return fail_type_code(mut v, idx, module, TE_PTR_BASE, base.index, 0, 0, 0)
+                }
+                if (bf & TF_SIZED) == 0 && !(space is .Storage { .. }) {
+                    return fail_type_ptr_unsized(mut v, idx, module, base, space)
+                }
+                r_packed = pack_pointer_canonical(base.index, encode_space(space), ts)
+                r_size = POINTER_SPAN
+                r_flags = ptr_space_argument_flag(space) | TF_SIZED | TF_COPY | TF_CREATION_RESOLVED
+            }
+            .ValuePointer { size: vs_opt, scalar, space } => {
+                let wc = check_width_fast(caps, scalar.kind, scalar.width)
+                if wc >= 2 {
+                    return fail_type_width(mut v, idx, module, wc, scalar)
+                }
+                let vs_code: u64 = match vs_opt {
+                    .Some(vs) => encode_vs(vs)
+                    .None => 0
+                }
+                r_packed = pack_value_pointer(vs_code, encode_sk(scalar.kind), scalar.width, encode_space(space))
+                r_size = POINTER_SPAN
+                r_flags = ptr_space_argument_flag(space) | TF_SIZED | TF_COPY | TF_CREATION_RESOLVED
+            }
+            .Array { base, size: arr_size, stride } => {
+                if base.index >= idx {
+                    return fail_fwd_dep(mut v, "Type", idx, base.index)
+                }
+                let count: u32 = match arr_size {
+                    .Some(n) => n
+                    .None => 1
+                }
+                if count > MAX_TYPE_SIZE {
+                    return fail_layout(mut v, idx, true)
+                }
+                let total: u64 = count.to_u64() * stride.to_u64()
+                if total > MAX_TYPE_SIZE.to_u64() {
+                    return fail_layout(mut v, idx, true)
+                }
+                let bt = ts[base.index.to_u64()]
+                if (bt.flags & (TF_DATA | TF_SIZED | TF_CREATION_RESOLVED)) != (TF_DATA | TF_SIZED | TF_CREATION_RESOLVED) {
+                    return fail_type_code(mut v, idx, module, TE_ARR_BASE, base.index, 0, 0, 0)
+                }
+                if arr_size is .Some(n) && n == 0 {
+                    return fail_type_code(mut v, idx, module, TE_ARR_SIZE, 0, 0, 0, 0)
+                }
+                let u_al2: u8 = u8_max(u8_max(bt.u_align_log2, bt.align_log2), 4)
+                let u_dis: u16 = bt.u_disalign_p1
+                if u_dis == 0 && (stride < bt.size || is_misaligned_log2(stride, u_al2)) {
+                    u_dis = push_disalignment(mut v, handle, .ArrayStride { stride, alignment: 1u32 << u_al2 })
+                }
+                let s_al2: u8 = u8_max(bt.s_align_log2, bt.align_log2)
+                let s_dis: u16 = bt.s_disalign_p1
+                if s_dis == 0 && (stride < bt.size || is_misaligned_log2(stride, s_al2)) {
+                    s_dis = push_disalignment(mut v, handle, .ArrayStride { stride, alignment: 1u32 << s_al2 })
+                }
+                let is_sized = arr_size is .Some(_)
+                let mask: u8 = if is_sized {
+                    TF_DATA | TF_SIZED | TF_COPY | TF_HOST_SHAREABLE | TF_ARGUMENT | TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED
+                } else {
+                    TF_DATA | TF_COPY | TF_HOST_SHAREABLE | TF_CREATION_RESOLVED
+                }
+                r_packed = pack_array(idx, is_sized)
+                r_size = total.to_u32()
+                r_aux = match arr_size {
+                    .Some(n) => n
+                    .None => 0
+                }
+                r_u_dis = u_dis
+                r_s_dis = s_dis
+                r_align_l2 = bt.align_log2
+                r_u_align_l2 = u_al2
+                r_s_align_l2 = s_al2
+                r_flags = bt.flags & mask
+                r_imm = 1
+            }
+            .Struct { members, span } => {
+                let m_slice: [naga_ir_core.StructMember] = members
+                let m_len = m_slice.len()
+                for m in 0u64..m_len {
+                    if m_slice[m].ty.index >= idx {
+                        return fail_fwd_dep(mut v, "Type", idx, m_slice[m].ty.index)
+                    }
+                }
+                if span > MAX_TYPE_SIZE {
+                    return fail_layout(mut v, idx, true)
+                }
+                if m_len == 0 {
+                    return fail_type_code(mut v, idx, module, TE_EMPTY_STRUCT, 0, 0, 0, 0)
+                }
+                let struct_al2: u8 = 0
+                let flags_bits: u8 = TF_DATA | TF_SIZED | TF_COPY | TF_HOST_SHAREABLE | TF_ARGUMENT | TF_CONSTRUCTIBLE | TF_CREATION_RESOLVED
+                let u_al2: u8 = 4
+                let s_al2: u8 = 0
+                let u_dis: u16 = 0
+                let s_dis: u16 = 0
+                let imm_code: u8 = 0
+                let min_offset: u32 = 0
+                let prev_struct_span: u32 = 0
+                let prev_struct_offset: u32 = 0
+                let has_prev_struct = false
+
+                for m in 0u64..m_len {
+                    let member = m_slice[m]
+                    let m_idx = m.to_u32()
+                    let bt = ts[member.ty.index.to_u64()]
+                    struct_al2 = u8_max(struct_al2, bt.align_log2)
+
+                    if (bt.flags & (TF_DATA | TF_CREATION_RESOLVED)) != (TF_DATA | TF_CREATION_RESOLVED) {
+                        return fail_type_code(mut v, idx, module, TE_INVALID_DATA, member.ty.index, 0, 0, 0)
+                    }
+                    if (bt.flags & TF_HOST_SHAREABLE) == 0 {
+                        if u_dis == 0 { u_dis = push_disalignment(mut v, member.ty, .NonHostShareable) }
+                        if s_dis == 0 { s_dis = push_disalignment(mut v, member.ty, .NonHostShareable) }
+                    }
+                    flags_bits &= bt.flags
+
+                    if member.offset < min_offset {
+                        if member.offset == 0 {
+                            flags_bits &= ~TF_HOST_SHAREABLE
+                        } else {
+                            return fail_type_code(mut v, idx, module, TE_MEMBER_OVERLAP, m_idx, member.offset, 0, 0)
+                        }
+                    }
+
+                    let end_u64 = member.offset.to_u64() + bt.size.to_u64()
+                    if end_u64 > span.to_u64() {
+                        return fail_type_code(mut v, idx, module, TE_MEMBER_OOB, m_idx, member.offset, bt.size, span)
+                    }
+                    min_offset = end_u64.to_u32()
+
+                    if u_dis == 0 {
+                        if bt.u_disalign_p1 != 0 {
+                            u_dis = bt.u_disalign_p1
+                        } else if is_misaligned_log2(member.offset, bt.u_align_log2) {
+                            u_dis = push_disalignment(mut v, handle, .MemberOffset { index: m_idx, offset: member.offset, alignment: 1u32 << bt.u_align_log2 })
+                        } else {
+                            u_al2 = u8_max(u_al2, bt.u_align_log2)
+                        }
+                    }
+
+                    if s_dis == 0 {
+                        if bt.s_disalign_p1 != 0 {
+                            s_dis = bt.s_disalign_p1
+                        } else if is_misaligned_log2(member.offset, bt.s_align_log2) {
+                            s_dis = push_disalignment(mut v, handle, .MemberOffset { index: m_idx, offset: member.offset, alignment: 1u32 << bt.s_align_log2 })
+                        } else {
+                            s_al2 = u8_max(s_al2, bt.s_align_log2)
+                        }
+                    }
+
+                    if bt.imm_code != 0 {
+                        imm_code = bt.imm_code
+                    }
+
+                    if has_prev_struct && member.offset >= prev_struct_offset {
+                        let diff = member.offset - prev_struct_offset
+                        let min_step = (prev_struct_span + 15) & ~15u32
+                        if diff < min_step {
+                            u_dis = push_disalignment(mut v, handle, .MemberOffsetAfterStruct {
+                                index: m_idx,
+                                offset: member.offset,
+                                expected: prev_struct_offset + min_step,
+                            })
+                        }
+                    }
+
+                    if pt_tag(bt.packed) == PT_STRUCT {
+                        has_prev_struct = true
+                        prev_struct_span = bt.size
+                        prev_struct_offset = member.offset
+                    } else {
+                        has_prev_struct = false
+                    }
+
+                    if (bt.flags & TF_SIZED) == 0 {
+                        if pt_tag(bt.packed) != PT_ARRAY || m + 1 != m_len {
+                            return fail_type_dyn_arr(mut v, idx, module, m, member.ty)
+                        }
+                        if u_dis == 0 {
+                            u_dis = push_disalignment(mut v, handle, .UnsizedMember { index: m_idx })
+                        }
+                    }
+                }
+
+                if is_misaligned_log2(span, struct_al2) {
+                    let sd = push_disalignment(mut v, handle, .StructSpan { span, alignment: 1u32 << struct_al2 })
+                    u_dis = sd
+                    s_dis = sd
+                }
+
+                r_packed = pack_struct(idx)
+                r_size = span
+                r_aux = m_len.to_u32()
+                r_u_dis = u_dis
+                r_s_dis = s_dis
+                r_align_l2 = struct_al2
+                r_u_align_l2 = u_al2
+                r_s_align_l2 = s_al2
+                r_flags = flags_bits
+                r_imm = imm_code
+            }
+            .Image { dim, arrayed, class } => {
+                if arrayed && dim is .D3 {
+                    return fail_type_image(mut v, idx, module, dim, arrayed, class)
+                }
+                if arrayed && dim is .Cube {
+                    if !caps.contains(CAP_CUBE_ARRAY_TEXTURES) {
+                        return fail_type_cap(mut v, idx, module, CAP_CUBE_ARRAY_TEXTURES)
+                    }
+                }
+                match class {
+                    .Sampled { kind, multi } => {
+                        if !scalar_kind_is_numeric(kind) || (multi && !(dim is .D2)) {
+                            return fail_type_image(mut v, idx, module, dim, arrayed, class)
+                        }
+                    }
+                    .Depth { multi } => {
+                        if dim is .D1 || dim is .D3 || (multi && !(dim is .D2)) {
+                            return fail_type_image(mut v, idx, module, dim, arrayed, class)
+                        }
+                    }
+                    .Storage { format: _, access } => {
+                        if dim is .Cube || access == 0 {
+                            return fail_type_image(mut v, idx, module, dim, arrayed, class)
+                        }
+                    }
+                }
+                r_packed = pack_image(dim, arrayed, class)
+                r_flags = TF_ARGUMENT | TF_CREATION_RESOLVED
+            }
+            .Sampler { comparison } => {
+                r_packed = pack_sampler(comparison)
+                r_flags = TF_ARGUMENT | TF_CREATION_RESOLVED
+            }
+        }
+
+        if write_out_flags {
+            flags_slice[i] = TypeFlags { bits: r_flags }
+        }
+        ts[i] = CompactType {
+            packed: r_packed,
+            size: r_size,
+            aux: r_aux,
+            u_disalign_p1: r_u_dis,
+            s_disalign_p1: r_s_dis,
+            align_log2: r_align_l2,
+            u_align_log2: r_u_align_l2,
+            s_align_log2: r_s_align_l2,
+            flags: r_flags,
+            imm_code: r_imm,
+        }
+    }
+
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc Compose validation (operates directly on packed u64 types!)
+// ---------------------------------------------------------------------------
+
+@inline(never)
+@overflow(wrap)
+priv fn validate_compose(
+    self_ty_handle: naga_ir_core.Handle,
+    types: [CompactType],
+    module: naga_ir_core.Module,
+    components: Vec<naga_ir_core.Handle>,
+    expr_infos: [ExpressionInfo],
+) -> Result<(), ComposeError> {
+    let ct_info = types[self_ty_handle.index.to_u64()]
+    let self_pt = ct_info.packed
+    let tag = pt_tag(self_pt)
+    let comps: [naga_ir_core.Handle] = components
+    let c_len = comps.len()
+    if tag == PT_VECTOR {
+        let target_sk = pt_sk(self_pt)
+        let target_w = pt_width(self_pt)
+        let total: u32 = 0
+        for i in 0u64..c_len {
+            let cpt = expr_infos[comps[i].index.to_u64()].ty
+            let ct = pt_tag(cpt)
+            if ct == PT_SCALAR && pt_sk(cpt) == target_sk && pt_width(cpt) == target_w {
+                total += 1
+            } else if ct == PT_VECTOR && pt_sk(cpt) == target_sk && pt_width(cpt) == target_w {
+                total += vs_code_len(pt_rows(cpt))
+            } else {
+                return .Err(.ComponentType { index: i.to_u32() })
+            }
+        }
+        let expected = vs_code_len(pt_rows(self_pt))
+        if total != expected {
+            return .Err(.ComponentCount { given: total, expected })
+        }
+        return .Ok(())
+    }
+    if tag == PT_MATRIX {
+        let expected = vs_code_len(pt_cols(self_pt))
+        if c_len != expected.to_u64() {
+            return .Err(.ComponentCount { given: c_len.to_u32(), expected })
+        }
+        let col_pt = pack_vector(pt_rows(self_pt), pt_sk(self_pt), pt_width(self_pt))
+        for i in 0u64..c_len {
+            if expr_infos[comps[i].index.to_u64()].ty != col_pt {
+                return .Err(.ComponentType { index: i.to_u32() })
+            }
+        }
+        return .Ok(())
+    }
+    if tag == PT_ARRAY && (self_pt & 16) != 0 {
+        let count = ct_info.aux
+        if c_len != count.to_u64() {
+            return .Err(.ComponentCount { given: c_len.to_u32(), expected: count })
+        }
+        if module.types[self_ty_handle.index.to_u64()].inner is .Array { base, .. } {
+            let base_pt = types[base.index.to_u64()].packed
+            for i in 0u64..c_len {
+                let cpt = expr_infos[comps[i].index.to_u64()].ty
+                if !compare_packed_types(base_pt, cpt, module) {
+                    return .Err(.ComponentType { index: i.to_u32() })
+                }
+            }
+            return .Ok(())
+        }
+    }
+    if tag == PT_STRUCT {
+        let m_count = ct_info.aux
+        if c_len != m_count.to_u64() {
+            return .Err(.ComponentCount { given: c_len.to_u32(), expected: m_count })
+        }
+        if module.types[self_ty_handle.index.to_u64()].inner is .Struct { members, .. } {
+            for i in 0u64..members.len() {
+                let m_pt = types[members[i].ty.index.to_u64()].packed
+                let cpt = expr_infos[comps[i].index.to_u64()].ty
+                if !compare_packed_types(m_pt, cpt, module) {
+                    return .Err(.ComponentType { index: i.to_u32() })
+                }
+            }
+            return .Ok(())
+        }
+    }
+    .Err(.Type { handle: self_ty_handle })
+}

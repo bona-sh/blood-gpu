@@ -1,0 +1,312 @@
+/// Release-mode benchmarks measuring Hub O(1) lookup, state-tracker transitions,
+/// validated draw / draw_indexed encoding, and compute dispatch encoding (`blood bench`).
+namespace wgpu_core
+
+priv fn bench_make_ep(stage: naga_ir_core.ShaderStage, name: str) -> naga_ir_core.Module {
+    naga_ir_core.Module {
+        types: [],
+        global_variables: [],
+        functions: [],
+        entry_points: [naga_ir_core.EntryPoint {
+            name: name.clone(),
+            stage: stage,
+            workgroup_size_x: 1u32,
+            workgroup_size_y: 1u32,
+            workgroup_size_z: 1u32,
+            function: naga_ir_core.Function {
+                name: .None,
+                arguments: [],
+                result: .None,
+                local_variables: [],
+                expressions: [],
+                body: [],
+            },
+        }],
+    }
+}
+
+/// Measure O(1) generational Hub lookup (`validate_alive`) across 256 live slots.
+pub fn bench_hub_lookup(mut b: std.perf.Bencher) -> u64 {
+    let st = HubStorage.with_capacity<u64>(256u64)
+    let ids = Vec.with_capacity<RawId>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        ids.push(st.insert(i * 17u64 + 3u64))
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let idx: u64 = 0u64
+    while b.step() {
+        let id = ids[idx & 255u64]
+        let slot = match (try st.validate_alive(id)) {
+            .Ok(s) => s
+            .Err(_) => return 0u64
+        }
+        acc = acc.wrapping_add(slot)
+        idx = idx.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Measure BufferTracker single-buffer state transitions with barrier synthesis.
+pub fn bench_tracker_buffer_transition(mut b: std.perf.Bencher) -> u64 {
+    let tr = BufferTracker.new(BUFFER_USE_DEFAULT_ORDERED)
+    let b0 = BufferId.new(0u32, 1u32)
+    let b1 = BufferId.new(1u32, 1u32)
+    let b2 = BufferId.new(2u32, 1u32)
+    let b3 = BufferId.new(3u32, 1u32)
+    tr.set_single(b0, BUFFER_USE_VERTEX)
+    tr.set_single(b1, BUFFER_USE_VERTEX)
+    tr.set_single(b2, BUFFER_USE_VERTEX)
+    tr.set_single(b3, BUFFER_USE_VERTEX)
+
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        let state = if (step & 1u64) == 0u64 { BUFFER_USE_STORAGE_READ_WRITE } else { BUFFER_USE_VERTEX }
+        let target = match step & 3u64 {
+            0u64 => b0
+            1u64 => b1
+            2u64 => b2
+            _ => b3
+        }
+        tr.set_single(target, state)
+        if tr.barriers.len() >= 64u64 {
+            acc = acc.wrapping_add(tr.barriers.len())
+            tr.barriers.clear()
+        }
+        step = step.wrapping_add(1u64)
+    }
+    acc.wrapping_add(tr.barriers.len())
+}
+
+/// Measure TextureTracker simple whole-texture fast-path transitions.
+pub fn bench_tracker_texture_simple_transition(mut b: std.perf.Bencher) -> u64 {
+    let tr = TextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED)
+    let t0 = TextureId.new(0u32, 1u32)
+    let full = TextureSelector.full(1u32, 1u32)
+    tr.set_single(t0, full, 1u32, 1u32, TEXTURE_USE_COLOR_TARGET)
+
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        let st = if (step & 1u64) == 0u64 { TEXTURE_USE_RESOURCE } else { TEXTURE_USE_COLOR_TARGET }
+        tr.set_single(t0, full, 1u32, 1u32, st)
+        if tr.barriers.len() >= 64u64 {
+            acc = acc.wrapping_add(tr.barriers.len())
+            tr.barriers.clear()
+        }
+        step = step.wrapping_add(1u64)
+    }
+    acc.wrapping_add(tr.barriers.len())
+}
+
+/// Measure TextureTracker complex per-mip / per-layer subresource transitions.
+pub fn bench_tracker_texture_complex_transition(mut b: std.perf.Bencher) -> u64 {
+    let tr = TextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED)
+    let t0 = TextureId.new(0u32, 1u32)
+    let sel0 = TextureSelector.new(0u32, 1u32, 0u32, 1u32)
+    let sel1 = TextureSelector.new(1u32, 2u32, 0u32, 1u32)
+    tr.set_single(t0, sel0, 4u32, 2u32, TEXTURE_USE_COLOR_TARGET)
+    tr.set_single(t0, sel1, 4u32, 2u32, TEXTURE_USE_RESOURCE)
+
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        let sel = if (step & 1u64) == 0u64 { sel0 } else { sel1 }
+        let st = if (step & 2u64) == 0u64 { TEXTURE_USE_RESOURCE } else { TEXTURE_USE_COLOR_TARGET }
+        tr.set_single(t0, sel, 4u32, 2u32, st)
+        if tr.barriers.len() >= 64u64 {
+            acc = acc.wrapping_add(tr.barriers.len())
+            tr.barriers.clear()
+        }
+        step = step.wrapping_add(1u64)
+    }
+    acc.wrapping_add(tr.barriers.len())
+}
+
+priv fn setup_draw_bench_state() -> (Global, CommandEncoderId) fails { CoreError } {
+    let g = Global.new()
+    let vb = g.create_buffer(BufferDescriptor {
+        label: "vb",
+        size: 65536u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_VERTEX },
+        mapped_at_creation: false,
+    })?
+    let rt = g.create_texture(TextureDescriptor {
+        label: "rt",
+        size: wgpu_types_core.Extent3d { width: 256u32, height: 256u32, depth_or_array_layers: 1u32 },
+        mip_level_count: 1u32,
+        sample_count: 1u32,
+        dimension: .D2,
+        format: .Rgba8Unorm,
+        usage: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+        view_formats: [],
+    })?
+    let rtv = g.create_texture_view(rt, TextureViewDescriptor {
+        label: "rtv",
+        format: .None,
+        dimension: .Some(.D2),
+        aspect: .All,
+        base_mip_level: 0u32,
+        mip_level_count: .Some(1u32),
+        base_array_layer: 0u32,
+        array_layer_count: .Some(1u32),
+    })?
+    let pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [] })?
+    let vs = g.create_shader_module("vs", bench_make_ep(.Vertex, "vs"))
+    let fs = g.create_shader_module("fs", bench_make_ep(.Fragment, "fs"))
+    let rp = g.create_render_pipeline(RenderPipelineDescriptor {
+        label: "rp",
+        layout: pl,
+        vertex: VertexState {
+            module: vs,
+            entry_point: "vs",
+            buffers: [VertexBufferLayout {
+                array_stride: 16u64,
+                step_mode: .Vertex,
+                attributes: [VertexAttribute { format: .Float32x4, offset: 0u64, shader_location: 0u32 }],
+            }],
+        },
+        primitive: PrimitiveState { topology: .TriangleList, strip_index_format: .None, front_face: .Ccw, cull_mode: .None },
+        depth_stencil: .None,
+        multisample: MultisampleState { count: 1u32, mask: 0xFFFF_FFFFu64, alpha_to_coverage_enabled: false },
+        fragment: .Some(FragmentState {
+            module: fs,
+            entry_point: "fs",
+            targets: [.Some(ColorTargetState { format: .Rgba8Unorm, blend: .None, write_mask: 0xFu32 })],
+        }),
+    })?
+
+    let enc = g.create_command_encoder("bench_enc")
+    g.begin_render_pass(enc, RenderPassDescriptor {
+        label: "rp_pass",
+        color_attachments: [.Some(RenderPassColorAttachment {
+            view: rtv,
+            resolve_target: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_value: wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        })],
+        depth_stencil_attachment: .None,
+    })?
+    g.render_pass_set_pipeline(enc, rp)?
+    g.render_pass_set_vertex_buffer(enc, 0u32, vb, 0u64, 65536u64)?
+    (move g, enc)
+}
+
+/// Measure fully-validated `render_pass_draw` encoding throughput.
+pub fn bench_draw_call_encoding(mut b: std.perf.Bencher) -> u64 {
+    let (g, enc) = match (try setup_draw_bench_state()) {
+        .Ok(pair) => pair
+        .Err(_) => return 0u64
+    }
+    let acc: u64 = 0u64
+    let batch: u64 = 0u64
+    let eidx = enc.index.to_u64()
+    while b.step() {
+        match (try g.render_pass_draw(enc, 36u32, 1u32, 0u32, 0u32)) {
+            .Ok(_) => {}
+            .Err(_) => return 0u64
+        }
+        acc = acc.wrapping_add(1u64)
+        batch = batch.wrapping_add(1u64)
+        if batch >= 1024u64 {
+            g.rp_cmds[eidx].clear()
+            batch = 0u64
+        }
+    }
+    acc
+}
+
+/// Measure fully-validated `render_pass_draw_indexed` encoding throughput.
+pub fn bench_draw_indexed_encoding(mut b: std.perf.Bencher) -> u64 {
+    let (g, enc) = match (try setup_draw_bench_state()) {
+        .Ok(pair) => pair
+        .Err(_) => return 0u64
+    }
+    let ib = match (try g.create_buffer(BufferDescriptor {
+        label: "ib",
+        size: 65536u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_INDEX },
+        mapped_at_creation: false,
+    })) {
+        .Ok(id) => id
+        .Err(_) => return 0u64
+    }
+    match (try g.render_pass_set_index_buffer(enc, ib, .Uint32, 0u64, 65536u64)) {
+        .Ok(_) => {}
+        .Err(_) => return 0u64
+    }
+    let acc: u64 = 0u64
+    let batch: u64 = 0u64
+    let eidx = enc.index.to_u64()
+    while b.step() {
+        match (try g.render_pass_draw_indexed(enc, 36u32, 1u32, 0u32, 0i32, 0u32)) {
+            .Ok(_) => {}
+            .Err(_) => return 0u64
+        }
+        acc = acc.wrapping_add(1u64)
+        batch = batch.wrapping_add(1u64)
+        if batch >= 1024u64 {
+            g.rp_cmds[eidx].clear()
+            batch = 0u64
+        }
+    }
+    acc
+}
+
+priv fn setup_compute_bench_state() -> (Global, CommandEncoderId) fails { CoreError } {
+    let g = Global.new()
+    let ssbo = g.create_buffer(BufferDescriptor {
+        label: "ssbo",
+        size: 4096u64,
+        usage: wgpu_types_core.BufferUsages { bits: wgpu_types_core.BUFFER_USAGE_STORAGE },
+        mapped_at_creation: false,
+    })?
+    let bgl = g.create_bind_group_layout(BindGroupLayoutDescriptor {
+        label: "bgl",
+        entries: [BindGroupLayoutEntry {
+            binding: 0u32,
+            visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+            ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: 0u64 },
+        }],
+    })?
+    let pl = g.create_pipeline_layout(PipelineLayoutDescriptor { label: "pl", bind_group_layouts: [bgl] })?
+    let cs = g.create_shader_module("cs", bench_make_ep(.Compute, "cs"))
+    let cp = g.create_compute_pipeline(ComputePipelineDescriptor { label: "cp", layout: pl, module: cs, entry_point: "cs" })?
+    let bg = g.create_bind_group(BindGroupDescriptor {
+        label: "bg",
+        layout: bgl,
+        entries: [BindGroupEntry { binding: 0u32, resource: .Buffer { binding: BufferBinding { buffer: ssbo, offset: 0u64, size: 4096u64 } } }],
+    })?
+    let enc = g.create_command_encoder("cenc")
+    g.begin_compute_pass(enc, ComputePassDescriptor { label: "cpass" })?
+    g.compute_pass_set_pipeline(enc, cp)?
+    g.compute_pass_set_bind_group(enc, 0u32, bg, [])?
+    (move g, enc)
+}
+
+/// Measure validated compute dispatch encoding + per-dispatch barrier synthesis throughput.
+pub fn bench_compute_dispatch_encoding(mut b: std.perf.Bencher) -> u64 {
+    let (g, enc) = match (try setup_compute_bench_state()) {
+        .Ok(pair) => pair
+        .Err(_) => return 0u64
+    }
+    let acc: u64 = 0u64
+    let batch: u64 = 0u64
+    let eidx = enc.index.to_u64()
+    while b.step() {
+        match (try g.compute_pass_dispatch_workgroups(enc, 16u32, 1u32, 1u32)) {
+            .Ok(_) => {}
+            .Err(_) => return 0u64
+        }
+        acc = acc.wrapping_add(1u64)
+        batch = batch.wrapping_add(1u64)
+        if batch >= 1024u64 {
+            g.active_compute_passes[eidx].ops.clear()
+            batch = 0u64
+        }
+    }
+    acc
+}

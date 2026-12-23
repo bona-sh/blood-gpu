@@ -1,0 +1,771 @@
+/// Shared Naga IR utilities, type sizing/layout, expression typing, and zero-alloc Bytes formatters.
+namespace naga_hlsl_glsl
+
+/// Barrier flags mirroring `naga::Barrier`.
+pub const BARRIER_STORAGE: u32 = 1
+pub const BARRIER_WORK_GROUP: u32 = 2
+pub const BARRIER_SUB_GROUP: u32 = 4
+pub const BARRIER_TEXTURE: u32 = 8
+
+/// Bounds-check policy mirroring `naga::proc::BoundsCheckPolicy`.
+@derive(Copy, Eq, Hash)
+pub enum BoundsCheckPolicy {
+    Restrict
+    ReadZeroSkipWrite
+    Unchecked
+}
+
+/// StorageFormat discriminant IDs mirroring `naga::StorageFormat`.
+pub const FMT_R8_UNORM: u32 = 0
+pub const FMT_R8_SNORM: u32 = 1
+pub const FMT_R8_UINT: u32 = 2
+pub const FMT_R8_SINT: u32 = 3
+pub const FMT_R16_UINT: u32 = 4
+pub const FMT_R16_SINT: u32 = 5
+pub const FMT_R16_FLOAT: u32 = 6
+pub const FMT_RG8_UNORM: u32 = 7
+pub const FMT_RG8_SNORM: u32 = 8
+pub const FMT_RG8_UINT: u32 = 9
+pub const FMT_RG8_SINT: u32 = 10
+pub const FMT_R32_UINT: u32 = 11
+pub const FMT_R32_SINT: u32 = 12
+pub const FMT_R32_FLOAT: u32 = 13
+pub const FMT_RG16_UINT: u32 = 14
+pub const FMT_RG16_SINT: u32 = 15
+pub const FMT_RG16_FLOAT: u32 = 16
+pub const FMT_RGBA8_UNORM: u32 = 17
+pub const FMT_RGBA8_SNORM: u32 = 18
+pub const FMT_RGBA8_UINT: u32 = 19
+pub const FMT_RGBA8_SINT: u32 = 20
+pub const FMT_BGRA8_UNORM: u32 = 21
+pub const FMT_RGB10A2_UINT: u32 = 22
+pub const FMT_RGB10A2_UNORM: u32 = 23
+pub const FMT_RG11B10_UFLOAT: u32 = 24
+pub const FMT_R64_UINT: u32 = 25
+pub const FMT_RG32_UINT: u32 = 26
+pub const FMT_RG32_SINT: u32 = 27
+pub const FMT_RG32_FLOAT: u32 = 28
+pub const FMT_RGBA16_UINT: u32 = 29
+pub const FMT_RGBA16_SINT: u32 = 30
+pub const FMT_RGBA16_FLOAT: u32 = 31
+pub const FMT_RGBA32_UINT: u32 = 32
+pub const FMT_RGBA32_SINT: u32 = 33
+pub const FMT_RGBA32_FLOAT: u32 = 34
+pub const FMT_R16_UNORM: u32 = 35
+pub const FMT_R16_SNORM: u32 = 36
+pub const FMT_RG16_UNORM: u32 = 37
+pub const FMT_RG16_SNORM: u32 = 38
+pub const FMT_RGBA16_UNORM: u32 = 39
+pub const FMT_RGBA16_SNORM: u32 = 40
+
+@inline(always)
+pub fn vector_size_u32(size: naga_ir_core.VectorSize) -> u32 {
+    match size {
+        .Bi => 2,
+        .Tri => 3,
+        .Quad => 4,
+    }
+}
+
+@inline(always)
+pub fn vector_size_str(size: naga_ir_core.VectorSize) -> str {
+    match size {
+        .Bi => "2",
+        .Tri => "3",
+        .Quad => "4",
+    }
+}
+
+@inline(always)
+pub fn vector_component_byte(index: u32) -> u8 {
+    match index {
+        0 => 120, // x
+        1 => 121, // y
+        2 => 122, // z
+        3 => 119, // w
+        _ => 120,
+    }
+}
+
+@inline
+pub fn vector_component_name(index: u32) -> str {
+    match index {
+        0 => "x",
+        1 => "y",
+        2 => "z",
+        3 => "w",
+        _ => "x",
+    }
+}
+
+@inline
+pub fn vector_alignment(size: naga_ir_core.VectorSize, scalar_width: u32) -> u32 {
+    match size {
+        .Bi => 2 * scalar_width,
+        .Tri => 4 * scalar_width,
+        .Quad => 4 * scalar_width,
+    }
+}
+
+pub fn type_size(module: naga_ir_core.Module, handle: naga_ir_core.Handle) -> u32 {
+    let idx = handle.index.to_u64()
+    if idx >= module.types.len() {
+        return 0
+    }
+    match module.types[idx].inner {
+        .Scalar { scalar } => scalar.width.to_u32(),
+        .Vector { size, scalar } => vector_size_u32(size) * scalar.width.to_u32(),
+        .Matrix { columns, rows, scalar } => {
+            let col_stride = vector_alignment(rows, scalar.width.to_u32())
+            vector_size_u32(columns) * col_stride
+        }
+        .Atomic { scalar } => scalar.width.to_u32(),
+        .Pointer { .. } => 0,
+        .ValuePointer { .. } => 0,
+        .Array { base, size, stride } => match size {
+            .Some(n) => {
+                let s = if stride > 0 { stride } else { type_size(module, base) }
+                n * s
+            }
+            .None => stride,
+        }
+        .Struct { span, .. } => span,
+        .Image { .. } => 0,
+        .Sampler { .. } => 0,
+    }
+}
+
+pub fn type_align(module: naga_ir_core.Module, handle: naga_ir_core.Handle) -> u32 {
+    let idx = handle.index.to_u64()
+    if idx >= module.types.len() {
+        return 4
+    }
+    match module.types[idx].inner {
+        .Scalar { scalar } => scalar.width.to_u32(),
+        .Vector { size, scalar } => vector_alignment(size, scalar.width.to_u32()),
+        .Matrix { rows, scalar, .. } => vector_alignment(rows, scalar.width.to_u32()),
+        .Atomic { scalar } => scalar.width.to_u32(),
+        .Array { base, .. } => type_align(module, base),
+        .Struct { members, .. } => {
+            let max_a: u32 = 4
+            for i in 0..members.len() {
+                let a = type_align(module, members[i].ty)
+                if a > max_a {
+                    max_a = a
+                }
+            }
+            max_a
+        }
+        _ => 4,
+    }
+}
+
+@inline
+pub fn round_up(val: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return val
+    }
+    let rem = val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn is_ascii_ident_start(ch: u8) -> bool {
+    let low = (ch | 32u8) - 97u8
+    low < 26u8 || ch == 95u8
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn is_ascii_ident_continue(ch: u8) -> bool {
+    let low = (ch | 32u8) - 97u8
+    let dig = ch - 48u8
+    low < 26u8 || dig < 10u8 || ch == 95u8
+}
+
+/// Single-pass branchless ASCII identifier scanner returning bit flags:
+/// 0 => invalid identifier (empty or illegal byte)
+/// bit 0 (1): valid ASCII identifier
+/// bit 1 (2): contains '_'
+/// bit 2 (4): contains "__"
+/// bit 3 (8): contains uppercase ASCII ('A'..'Z')
+@inline(always)
+@overflow(wrap)
+pub fn scan_ident_flags(s: str) -> u8 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0 {
+        return 0u8
+    }
+    let c0 = bytes[0]
+    let low0 = (c0 | 32u8) - 97u8
+    if !(low0 < 26u8 || c0 == 95u8) {
+        return 0u8
+    }
+    let flags: u8 = 1u8
+    if c0 == 95u8 { flags = flags | 2u8 }
+    if (c0 - 65u8) < 26u8 { flags = flags | 8u8 }
+    let prev_us = c0 == 95u8
+    for i in 1..n {
+        let ch = bytes[i]
+        let low = (ch | 32u8) - 97u8
+        let dig = ch - 48u8
+        if !(low < 26u8 || dig < 10u8 || ch == 95u8) {
+            return 0u8
+        }
+        if ch == 95u8 {
+            flags = flags | 2u8
+            if prev_us { flags = flags | 4u8 }
+            prev_us = true
+        } else {
+            prev_us = false
+            if (ch - 65u8) < 26u8 { flags = flags | 8u8 }
+        }
+    }
+    flags
+}
+
+/// Zero-allocation check if `s` is already a valid ASCII shader identifier.
+@inline(always)
+@overflow(wrap)
+pub fn is_valid_ascii_ident(s: str) -> bool {
+    scan_ident_flags(s) != 0u8
+}
+
+/// Zero-copy equality of a byte slice against a string literal (avoids `str_copy_bytes`!).
+@inline(always)
+@overflow(wrap)
+pub fn eq_bytes_str(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive equality against a lowercase literal `lower`.
+@inline(always)
+@overflow(wrap)
+pub fn eq_ascii_lower(s: str, lower: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = lower
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        let ch = a[i]
+        let lc = if (ch - 65u8) < 26u8 { ch + 32u8 } else { ch }
+        if lc != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else if ch < 128 {
+            b.push_byte(ch)
+        } else {
+            b.push_byte(95)
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn sanitize_raw_ident(raw: str, fallback: str) -> str {
+    if is_valid_ascii_ident(raw) {
+        return raw.clone()
+    }
+    if raw.is_empty() {
+        return fallback.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let bytes: [u8] = raw
+    let started = false
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if !started {
+            if is_ascii_ident_start(ch) {
+                b.push_byte(ch)
+                started = true
+            } else if ch >= 48 && ch <= 57 {
+                b.push_byte(95)
+                b.push_byte(ch)
+                started = true
+            } else {
+                b.push_byte(95)
+                started = true
+            }
+        } else if is_ascii_ident_continue(ch) {
+            b.push_byte(ch)
+        } else {
+            b.push_byte(95)
+        }
+    }
+    let out = b.to_str() catch { std.Malformed { .. } => fallback.clone() }
+    if out.is_empty() { fallback.clone() } else { out }
+}
+
+/// Fast zero-allocation float32 formatting directly into `std.bytes.Bytes` using register stores.
+pub fn push_f32_bits(mut out: std.bytes.Bytes, bits: u32) {
+    // Fast path for ultra-common shader constants (zero heap alloc, zero memmove!)
+    match bits {
+        0u32 => { out.push_u16_le(0x2E30u16); out.push_byte(48u8); return } // "0.0"
+        2147483648u32 => { out.push_u32_le(0x302E302Du32); return } // "-0.0"
+        1065353216u32 => { out.push_u16_le(0x2E31u16); out.push_byte(48u8); return } // "1.0"
+        3212836864u32 => { out.push_u32_le(0x302E312Du32); return } // "-1.0"
+        1056964608u32 => { out.push_u16_le(0x2E30u16); out.push_byte(53u8); return } // "0.5"
+        3204448256u32 => { out.push_u32_le(0x352E302Du32); return } // "-0.5"
+        1073741824u32 => { out.push_u16_le(0x2E32u16); out.push_byte(48u8); return } // "2.0"
+        3221225472u32 => { out.push_u32_le(0x302E322Du32); return } // "-2.0"
+        1048576000u32 => { out.push_u32_le(0x35322E30u32); return } // "0.25"
+        1061158912u32 => { out.push_u32_le(0x35372E30u32); return } // "0.75"
+        1069547520u32 => { out.push_u16_le(0x2E31u16); out.push_byte(53u8); return } // "1.5"
+        1067450368u32 => { out.push_u32_le(0x35322E31u32); return } // "1.25"
+        1040187392u32 => { out.push_u32_le(0x32312E30u32); out.push_byte(53u8); return } // "0.125"
+        1077936128u32 => { out.push_u16_le(0x2E33u16); out.push_byte(48u8); return } // "3.0"
+        1082130432u32 => { out.push_u16_le(0x2E34u16); out.push_byte(48u8); return } // "4.0"
+        _ => {}
+    }
+    let val = std.f32.from_bits(bits)
+    if std.f32.is_nan(val) {
+        out.push_str("(0.0 / 0.0)")
+        return
+    }
+    if std.f32.is_infinite(val) {
+        if (bits & 2147483648u32) != 0u32 {
+            out.push_str("(-1.0 / 0.0)")
+        } else {
+            out.push_str("(1.0 / 0.0)")
+        }
+        return
+    }
+    let s = std.text.show(val)
+    out.push_str(s)
+    let sb: [u8] = s
+    let has_dot = for i in 0..sb.len() {
+        let c = sb[i]
+        if c == 46 || c == 101 || c == 69 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dot {
+        out.push_str(".0")
+    }
+}
+
+/// Fast zero-allocation float64 formatting directly into `std.bytes.Bytes`.
+pub fn push_f64_bits(mut out: std.bytes.Bytes, bits: u64) {
+    match bits {
+        0u64 => { out.push_str("0.0"); return }
+        4607182418800017408u64 => { out.push_str("1.0"); return }
+        4602678819172646912u64 => { out.push_str("0.5"); return }
+        4611686018427387904u64 => { out.push_str("2.0"); return }
+        _ => {}
+    }
+    let val = std.f64.from_bits(bits)
+    if std.f64.is_nan(val) {
+        out.push_str("(0.0 / 0.0)")
+        return
+    }
+    if std.f64.is_infinite(val) {
+        if (bits & 9223372036854775808u64) != 0u64 {
+            out.push_str("(-1.0 / 0.0)")
+        } else {
+            out.push_str("(1.0 / 0.0)")
+        }
+        return
+    }
+    let s = std.text.show(val)
+    out.push_str(s)
+    let sb: [u8] = s
+    let has_dot = for i in 0..sb.len() {
+        let c = sb[i]
+        if c == 46 || c == 101 || c == 69 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dot {
+        out.push_str(".0")
+    }
+}
+
+pub fn format_f32_bits(bits: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    push_f32_bits(mut b, bits)
+    b.to_str() catch { std.Malformed { .. } => "0.0" }
+}
+
+pub fn format_f64_bits(bits: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24)
+    push_f64_bits(mut b, bits)
+    b.to_str() catch { std.Malformed { .. } => "0.0" }
+}
+
+@inline(always)
+pub fn push_indent_bytes(mut out: std.bytes.Bytes, level: u32) {
+    match level {
+        0 => {}
+        1 => out.push_u32_le(0x20202020u32),
+        2 => out.push_u64_le(0x2020202020202020u64),
+        3 => {
+            out.push_u64_le(0x2020202020202020u64)
+            out.push_u32_le(0x20202020u32)
+        }
+        4 => {
+            out.push_u64_le(0x2020202020202020u64)
+            out.push_u64_le(0x2020202020202020u64)
+        }
+        _ => {
+            for _ in 0..level {
+                out.push_u32_le(0x20202020u32)
+            }
+        }
+    }
+}
+
+@inline(always)
+pub fn push_semi_nl(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x0A3Bu16) // ";\n"
+}
+
+@inline(always)
+pub fn push_comma_sp(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x202Cu16) // ", "
+}
+
+@inline(always)
+pub fn push_colon_sp(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x203Au16) // ": "
+}
+
+@inline(always)
+pub fn push_eq_sp(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x3D20u16) // " ="
+    out.push_byte(32u8)        // " "
+}
+
+@inline(always)
+pub fn push_rbrace_nl(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x0A7Du16) // "}\n"
+}
+
+@inline(always)
+pub fn push_rparen_semi_nl(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x3B29u16) // ");"
+    out.push_byte(10u8)        // "\n"
+}
+
+@inline(always)
+pub fn push_rparen_lbrace_nl(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0x0A7B2029u32) // ") {\n"
+}
+
+@inline
+pub fn push_indent(mut b: std.text.Builder, level: u32) {
+    for _ in 0..level {
+        b.push_str("    ")
+    }
+}
+
+/// Lightweight resolved type for expression type queries in backends.
+@derive(Copy, Eq, Hash)
+pub enum ResolvedType {
+    Unknown
+    Handle { ty: naga_ir_core.Handle }
+    Scalar { scalar: naga_ir_core.Scalar }
+    Vector { size: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar }
+    Matrix { columns: naga_ir_core.VectorSize, rows: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar }
+}
+
+@inline(always)
+pub fn resolve_handle_to_resolved(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> ResolvedType {
+    let idx = ty.index.to_u64()
+    if idx >= module.types.len() {
+        return .Unknown
+    }
+    match module.types[idx].inner {
+        .Scalar { scalar } => .Scalar { scalar },
+        .Vector { size, scalar } => .Vector { size, scalar },
+        .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar },
+        .Atomic { scalar } => .Scalar { scalar },
+        .Pointer { base, .. } => resolve_handle_to_resolved(module, base),
+        .ValuePointer { size, scalar, .. } => match size {
+            .Some(sz) => .Vector { size: sz, scalar },
+            .None => .Scalar { scalar },
+        }
+        _ => .Handle { ty },
+    }
+}
+
+pub fn resolve_expr_type(
+    module: naga_ir_core.Module,
+    func: naga_ir_core.Function,
+    expr_handle: naga_ir_core.Handle,
+) -> ResolvedType {
+    let idx = expr_handle.index.to_u64()
+    if idx >= func.expressions.len() {
+        return .Unknown
+    }
+    match func.expressions[idx] {
+        .Literal { value } => match value {
+            .F64 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 8 } },
+            .F32 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 4 } },
+            .U32 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Uint, width: 4 } },
+            .I32 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Sint, width: 4 } },
+            .U64 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Uint, width: 8 } },
+            .I64 { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Sint, width: 8 } },
+            .Bool { .. } => .Scalar { scalar: naga_ir_core.Scalar { kind: .Bool, width: 1 } },
+        }
+        .Constant { handle } => resolve_expr_type(module, func, handle),
+        .ZeroValue { ty } => resolve_handle_to_resolved(module, ty),
+        .Compose { ty, .. } => resolve_handle_to_resolved(module, ty),
+        .FunctionArgument { index } => {
+            let i = index.to_u64()
+            if i < func.arguments.len() {
+                resolve_handle_to_resolved(module, func.arguments[i].ty)
+            } else {
+                .Unknown
+            }
+        }
+        .GlobalVariable { handle } => {
+            let i = handle.index.to_u64()
+            if i < module.global_variables.len() {
+                resolve_handle_to_resolved(module, module.global_variables[i].ty)
+            } else {
+                .Unknown
+            }
+        }
+        .LocalVariable { handle } => {
+            let i = handle.index.to_u64()
+            if i < func.local_variables.len() {
+                resolve_handle_to_resolved(module, func.local_variables[i].ty)
+            } else {
+                .Unknown
+            }
+        }
+        .Load { pointer } => resolve_expr_type(module, func, pointer),
+        .Access { base, .. } => {
+            let base_ty = resolve_expr_type(module, func, base)
+            match base_ty {
+                .Vector { scalar, .. } => .Scalar { scalar },
+                .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar },
+                .Handle { ty } => {
+                    let t_idx = ty.index.to_u64()
+                    if t_idx < module.types.len() {
+                        match module.types[t_idx].inner {
+                            .Array { base: elem, .. } => resolve_handle_to_resolved(module, elem),
+                            .Vector { scalar, .. } => .Scalar { scalar },
+                            .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar },
+                            _ => .Unknown,
+                        }
+                    } else {
+                        .Unknown
+                    }
+                }
+                _ => .Unknown,
+            }
+        }
+        .AccessIndex { base, index } => {
+            let base_ty = resolve_expr_type(module, func, base)
+            match base_ty {
+                .Vector { scalar, .. } => .Scalar { scalar },
+                .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar },
+                .Handle { ty } => {
+                    let t_idx = ty.index.to_u64()
+                    if t_idx < module.types.len() {
+                        match module.types[t_idx].inner {
+                            .Array { base: elem, .. } => resolve_handle_to_resolved(module, elem),
+                            .Struct { members, .. } => {
+                                let m_idx = index.to_u64()
+                                if m_idx < members.len() {
+                                    resolve_handle_to_resolved(module, members[m_idx].ty)
+                                } else {
+                                    .Unknown
+                                }
+                            }
+                            .Vector { scalar, .. } => .Scalar { scalar },
+                            .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar },
+                            _ => .Unknown,
+                        }
+                    } else {
+                        .Unknown
+                    }
+                }
+                _ => .Unknown,
+            }
+        }
+        .Unary { expr, .. } => resolve_expr_type(module, func, expr),
+        .Binary { op, left, right } => match op {
+            .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual | .LogicalAnd | .LogicalOr => {
+                let lt = resolve_expr_type(module, func, left)
+                match lt {
+                    .Vector { size, .. } => .Vector { size, scalar: naga_ir_core.Scalar { kind: .Bool, width: 1 } },
+                    _ => .Scalar { scalar: naga_ir_core.Scalar { kind: .Bool, width: 1 } },
+                }
+            }
+            .Multiply => {
+                let lt = resolve_expr_type(module, func, left)
+                let rt = resolve_expr_type(module, func, right)
+                match lt {
+                    .Matrix { columns: l_cols, rows: l_rows, scalar } => match rt {
+                        .Vector { .. } => .Vector { size: l_rows, scalar },
+                        .Matrix { columns: r_cols, .. } => .Matrix { columns: r_cols, rows: l_rows, scalar },
+                        _ => .Matrix { columns: l_cols, rows: l_rows, scalar },
+                    }
+                    .Vector { scalar, .. } => match rt {
+                        .Matrix { columns: r_cols, .. } => .Vector { size: r_cols, scalar },
+                        _ => lt,
+                    }
+                    .Scalar { .. } => rt,
+                    _ => lt,
+                }
+            }
+            _ => {
+                let lt = resolve_expr_type(module, func, left)
+                match lt {
+                    .Scalar { .. } => {
+                        let rt = resolve_expr_type(module, func, right)
+                        match rt {
+                            .Vector { .. } | .Matrix { .. } => rt,
+                            _ => lt,
+                        }
+                    }
+                    _ => lt,
+                }
+            }
+        }
+        .Select { accept, .. } => resolve_expr_type(module, func, accept),
+        .As { expr, kind, convert } => {
+            let src = resolve_expr_type(module, func, expr)
+            let w: u8 = match convert {
+                .Some(cw) => cw,
+                .None => match src {
+                    .Scalar { scalar } => scalar.width,
+                    .Vector { scalar, .. } => scalar.width,
+                    _ => 4,
+                }
+            }
+            let sc = naga_ir_core.Scalar { kind, width: w }
+            match src {
+                .Vector { size, .. } => .Vector { size, scalar: sc },
+                _ => .Scalar { scalar: sc },
+            }
+        }
+        .CallResult { function } => {
+            let f_idx = function.index.to_u64()
+            if f_idx < module.functions.len() {
+                match module.functions[f_idx].result {
+                    .Some(res) => resolve_handle_to_resolved(module, res.ty),
+                    .None => .Unknown,
+                }
+            } else {
+                .Unknown
+            }
+        }
+    }
+}
+
+@inline(always)
+pub fn is_matrix_resolved(rt: ResolvedType) -> bool {
+    match rt {
+        .Matrix { .. } => true,
+        _ => false,
+    }
+}
+
+@inline
+pub fn is_vector_resolved(rt: ResolvedType) -> bool {
+    match rt {
+        .Vector { .. } => true,
+        _ => false,
+    }
+}
+
+@inline
+pub fn is_integer_type(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> bool {
+    match resolve_handle_to_resolved(module, ty) {
+        .Scalar { scalar } | .Vector { scalar, .. } => match scalar.kind {
+            .Sint | .Uint => true,
+            _ => false,
+        }
+        _ => false,
+    }
+}
+
+@inline
+pub fn resolved_scalar(rt: ResolvedType) -> Option<naga_ir_core.Scalar> {
+    match rt {
+        .Scalar { scalar } => .Some(scalar),
+        .Vector { scalar, .. } => .Some(scalar),
+        .Matrix { scalar, .. } => .Some(scalar),
+        _ => .None,
+    }
+}
+
+/// Zero-memmove binary operator emitter using register stores.
+@inline(always)
+pub fn push_binary_op(mut out: std.bytes.Bytes, op: naga_ir_core.BinaryOperator) {
+    match op {
+        .Add => { out.push_u16_le(0x2B20u16); out.push_byte(32u8) } // " + "
+        .Subtract => { out.push_u16_le(0x2D20u16); out.push_byte(32u8) } // " - "
+        .Multiply => { out.push_u16_le(0x2A20u16); out.push_byte(32u8) } // " * "
+        .Divide => { out.push_u16_le(0x2F20u16); out.push_byte(32u8) } // " / "
+        .Modulo => { out.push_u16_le(0x2520u16); out.push_byte(32u8) } // " % "
+        .Equal => out.push_u32_le(0x203D3D20u32), // " == "
+        .NotEqual => out.push_u32_le(0x203D2120u32), // " != "
+        .Less => { out.push_u16_le(0x3C20u16); out.push_byte(32u8) } // " < "
+        .LessEqual => out.push_u32_le(0x203D3C20u32), // " <= "
+        .Greater => { out.push_u16_le(0x3E20u16); out.push_byte(32u8) } // " > "
+        .GreaterEqual => out.push_u32_le(0x203D3E20u32), // " >= "
+        .And => { out.push_u16_le(0x2620u16); out.push_byte(32u8) } // " & "
+        .ExclusiveOr => { out.push_u16_le(0x5E20u16); out.push_byte(32u8) } // " ^ "
+        .InclusiveOr => { out.push_u16_le(0x7C20u16); out.push_byte(32u8) } // " | "
+        .LogicalAnd => out.push_u32_le(0x20262620u32), // " && "
+        .LogicalOr => out.push_u32_le(0x207C7C20u32), // " || "
+        .ShiftLeft => out.push_u32_le(0x203C3C20u32), // " << "
+        .ShiftRight => out.push_u32_le(0x203E3E20u32), // " >> "
+    }
+}
+
+@inline
+pub fn binary_op_str(op: naga_ir_core.BinaryOperator) -> str {
+    match op {
+        .Add => " + ",
+        .Subtract => " - ",
+        .Multiply => " * ",
+        .Divide => " / ",
+        .Modulo => " % ",
+        .Equal => " == ",
+        .NotEqual => " != ",
+        .Less => " < ",
+        .LessEqual => " <= ",
+        .Greater => " > ",
+        .GreaterEqual => " >= ",
+        .And => " & ",
+        .ExclusiveOr => " ^ ",
+        .InclusiveOr => " | ",
+        .LogicalAnd => " && ",
+        .LogicalOr => " || ",
+        .ShiftLeft => " << ",
+        .ShiftRight => " >> ",
+    }
+}

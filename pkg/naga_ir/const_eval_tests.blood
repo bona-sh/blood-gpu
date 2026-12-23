@@ -1,0 +1,291 @@
+/// Exhaustive unit & property tests for `ConstantEvaluator` and `ExpressionKindTracker`.
+namespace naga_ir
+
+test "const_eval_splat_compose_swizzle_and_access" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    let c1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let c2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let c3 = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let c4 = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+
+    // Splat 3.0 -> vec4(3,3,3,3)
+    let sp = const_eval_and_append(mut m, .Splat { size: .Quad, value: c3 }, SPAN_UNDEFINED)?
+    let sp2 = const_eval_and_append(mut m, .AccessIndex { base: sp, index: 2 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, sp2)? == 3.0
+
+    // Nested vector Compose flattening: vec4(vec2(1,2), 3, 4)
+    let v2 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [c1, c2] }, SPAN_UNDEFINED)?
+    let v4 = const_eval_and_append(mut m, .Compose { ty: t_v4f, components: [v2, c3, c4] }, SPAN_UNDEFINED)?
+
+    // Swizzle .wzyx -> (4, 3, 2, 1)
+    let swiz = const_eval_and_append(
+        mut m,
+        .Swizzle { size: .Quad, vector: v4, pattern: [.W, .Z, .Y, .X] },
+        SPAN_UNDEFINED,
+    )?
+    let idx0 = const_eval_and_append(mut m, .AccessIndex { base: swiz, index: 0 }, SPAN_UNDEFINED)?
+    let idx3 = const_eval_and_append(mut m, .AccessIndex { base: swiz, index: 3 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, idx0)? == 4.0
+    assert eval_global_to_f32(m, idx3)? == 1.0
+
+    // Dynamic Access with constant U32 index
+    let idx_lit = const_eval_and_append(mut m, .Literal { value: .U32 { v: 1 } }, SPAN_UNDEFINED)?
+    let dyn_acc = const_eval_and_append(mut m, .Access { base: swiz, index: idx_lit }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, dyn_acc)? == 3.0
+
+    // ZeroValue expansion via AccessIndex
+    let zv = const_eval_and_append(mut m, .ZeroValue { ty: t_v4f }, SPAN_UNDEFINED)?
+    let z_elem = const_eval_and_append(mut m, .AccessIndex { base: zv, index: 2 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, z_elem)? == 0.0
+}
+
+test "const_eval_arithmetic_bitwise_shifts_and_errors" {
+    let m = Module.new()
+    let a = const_eval_and_append(mut m, .Literal { value: .I32 { v: -16 } }, SPAN_UNDEFINED)?
+    let b = const_eval_and_append(mut m, .Literal { value: .I32 { v: 5 } }, SPAN_UNDEFINED)?
+    let u2 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 2 } }, SPAN_UNDEFINED)?
+
+    let add = const_eval_and_append(mut m, .Binary { op: .Add, left: a, right: b }, SPAN_UNDEFINED)?
+    let sub = const_eval_and_append(mut m, .Binary { op: .Subtract, left: a, right: b }, SPAN_UNDEFINED)?
+    let mul = const_eval_and_append(mut m, .Binary { op: .Multiply, left: a, right: b }, SPAN_UNDEFINED)?
+    let div = const_eval_and_append(mut m, .Binary { op: .Divide, left: a, right: b }, SPAN_UNDEFINED)?
+    let rem = const_eval_and_append(mut m, .Binary { op: .Modulo, left: a, right: b }, SPAN_UNDEFINED)?
+    // Arithmetic right shift on signed i32: -16 >> 2 == -4
+    let shr = const_eval_and_append(mut m, .Binary { op: .ShiftRight, left: a, right: u2 }, SPAN_UNDEFINED)?
+    let shl = const_eval_and_append(mut m, .Binary { op: .ShiftLeft, left: b, right: u2 }, SPAN_UNDEFINED)?
+    let neg = const_eval_and_append(mut m, .Unary { op: .Negate, expr: a }, SPAN_UNDEFINED)?
+    let bnot = const_eval_and_append(mut m, .Unary { op: .BitwiseNot, expr: b }, SPAN_UNDEFINED)?
+
+    assert eval_global_to_i32(m, add)? == -11
+    assert eval_global_to_i32(m, sub)? == -21
+    assert eval_global_to_i32(m, mul)? == -80
+    assert eval_global_to_i32(m, div)? == -3
+    assert eval_global_to_i32(m, rem)? == -1
+    assert eval_global_to_i32(m, shr)? == -4
+    assert eval_global_to_i32(m, shl)? == 20
+    assert eval_global_to_i32(m, neg)? == 16
+    assert eval_global_to_i32(m, bnot)? == -6
+
+    // Division by zero -> DivisionByZero
+    let zero = const_eval_and_append(mut m, .Literal { value: .I32 { v: 0 } }, SPAN_UNDEFINED)?
+    let div0 = try const_eval_and_append(mut m, .Binary { op: .Divide, left: b, right: zero }, SPAN_UNDEFINED)
+    assert div0 is .Err(.DivisionByZero)
+
+    // Shift >= 32 -> ShiftedMoreThan32Bits
+    let sh32 = const_eval_and_append(mut m, .Literal { value: .U32 { v: 32 } }, SPAN_UNDEFINED)?
+    let bad_sh = try const_eval_and_append(mut m, .Binary { op: .ShiftLeft, left: u2, right: sh32 }, SPAN_UNDEFINED)
+    assert bad_sh is .Err(.ShiftedMoreThan32Bits)
+
+    // i32 overflow -> Overflow
+    let imax = const_eval_and_append(mut m, .Literal { value: .I32 { v: std.i32.MAX } }, SPAN_UNDEFINED)?
+    let ovf = try const_eval_and_append(mut m, .Binary { op: .Add, left: imax, right: b }, SPAN_UNDEFINED)
+    assert ovf is .Err(.Overflow { .. })
+}
+
+test "const_eval_select_casts_bitcast_and_relational" {
+    let m = Module.new()
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v2h = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F16 } }, SPAN_UNDEFINED)
+    let t_v2b = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_BOOL } }, SPAN_UNDEFINED)
+    let t_v2i = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_I32 } }, SPAN_UNDEFINED)
+
+    // Bitcast f32(1.0) <-> u32(0x3f800000)
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let u_bits = const_eval_and_append(mut m, .Bitcast { expr: f1, ty: t_u32 }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, u_bits)? == 0x3f80_0000
+    let f_back = const_eval_and_append(mut m, .Bitcast { expr: u_bits, ty: t_f32 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, f_back)? == 1.0
+
+    // Bitcast vec2<f16>(1.0h, 2.0h) -> u32 -> vec2<f16>
+    let h1 = const_eval_and_append(mut m, .Literal { value: Literal.f16(1.0f32.to_f16()) }, SPAN_UNDEFINED)?
+    let h2 = const_eval_and_append(mut m, .Literal { value: Literal.f16(2.0f32.to_f16()) }, SPAN_UNDEFINED)?
+    let vh = const_eval_and_append(mut m, .Compose { ty: t_v2h, components: [h1, h2] }, SPAN_UNDEFINED)?
+    let packed_u32 = const_eval_and_append(mut m, .Bitcast { expr: vh, ty: t_u32 }, SPAN_UNDEFINED)?
+    // 1.0h = 0x3c00, 2.0h = 0x4000 -> little-endian u32 = 0x40003c00
+    assert eval_global_to_u32(m, packed_u32)? == 0x4000_3c00
+
+    // As conversion: f32(-3.9) -> i32(-3), i32(5) -> f32(5.0)
+    let fm = const_eval_and_append(mut m, .Literal { value: Literal.f32(-3.9) }, SPAN_UNDEFINED)?
+    let im = const_eval_and_append(mut m, .As { expr: fm, target: SCALAR_I32 }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, im)? == -3
+
+    // Component-wise Select & Relational All/Any
+    let bt = const_eval_and_append(mut m, .Literal { value: .Bool { v: true } }, SPAN_UNDEFINED)?
+    let bf = const_eval_and_append(mut m, .Literal { value: .Bool { v: false } }, SPAN_UNDEFINED)?
+    let cond = const_eval_and_append(mut m, .Compose { ty: t_v2b, components: [bt, bf] }, SPAN_UNDEFINED)?
+    let i10 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 10 } }, SPAN_UNDEFINED)?
+    let i20 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 20 } }, SPAN_UNDEFINED)?
+    let i30 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 30 } }, SPAN_UNDEFINED)?
+    let i40 = const_eval_and_append(mut m, .Literal { value: .I32 { v: 40 } }, SPAN_UNDEFINED)?
+    let acc = const_eval_and_append(mut m, .Compose { ty: t_v2i, components: [i10, i20] }, SPAN_UNDEFINED)?
+    let rej = const_eval_and_append(mut m, .Compose { ty: t_v2i, components: [i30, i40] }, SPAN_UNDEFINED)?
+    let sel = const_eval_and_append(mut m, .Select { condition: cond, accept: acc, reject: rej }, SPAN_UNDEFINED)?
+    let s0 = const_eval_and_append(mut m, .AccessIndex { base: sel, index: 0 }, SPAN_UNDEFINED)?
+    let s1 = const_eval_and_append(mut m, .AccessIndex { base: sel, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_i32(m, s0)? == 10 && eval_global_to_i32(m, s1)? == 40
+
+    let r_all = const_eval_and_append(mut m, .Relational { fun: .All, argument: cond }, SPAN_UNDEFINED)?
+    let r_any = const_eval_and_append(mut m, .Relational { fun: .Any, argument: cond }, SPAN_UNDEFINED)?
+    assert m.global_expressions.data[r_all.index_u64()] == .Literal { value: .Bool { v: false } }
+    assert m.global_expressions.data[r_any.index_u64()] == .Literal { value: .Bool { v: true } }
+}
+
+test "const_eval_math_and_matrix_ops" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x2 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let f3 = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let f4 = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+
+    // Dot & Cross & Length
+    let vx = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f1, f0, f0] }, SPAN_UNDEFINED)?
+    let vy = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f0, f1, f0] }, SPAN_UNDEFINED)?
+    let cross = const_eval_and_append(mut m, .Math { fun: .Cross, arg: vx, arg1: .Some(vy) }, SPAN_UNDEFINED)?
+    let cz = const_eval_and_append(mut m, .AccessIndex { base: cross, index: 2 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, cz)? == 1.0
+
+    let v34 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f3, f4] }, SPAN_UNDEFINED)?
+    let len = const_eval_and_append(mut m, .Math { fun: .Length, arg: v34 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, len)? == 5.0
+    let dot = const_eval_and_append(mut m, .Math { fun: .Dot, arg: v34, arg1: .Some(v34) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, dot)? == 25.0
+
+    // Matrix 2x2: cols = [(1, 2), (3, 4)] -> det = 1*4 - 3*2 = -2
+    let col0 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, f2] }, SPAN_UNDEFINED)?
+    let col1 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f3, f4] }, SPAN_UNDEFINED)?
+    let mat = const_eval_and_append(mut m, .Compose { ty: t_m2x2, components: [col0, col1] }, SPAN_UNDEFINED)?
+    let det = const_eval_and_append(mut m, .Math { fun: .Determinant, arg: mat }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, det)? == -2.0
+
+    // det(transpose(M)) == det(M)
+    let mt = const_eval_and_append(mut m, .Math { fun: .Transpose, arg: mat }, SPAN_UNDEFINED)?
+    let det_t = const_eval_and_append(mut m, .Math { fun: .Determinant, arg: mt }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, det_t)? == -2.0
+
+    // mat * vec2(3, 4) = col0*3 + col1*4 = (3+12, 6+16) = (15, 22)
+    let mv = const_eval_and_append(mut m, .Binary { op: .Multiply, left: mat, right: v34 }, SPAN_UNDEFINED)?
+    let mv0 = const_eval_and_append(mut m, .AccessIndex { base: mv, index: 0 }, SPAN_UNDEFINED)?
+    let mv1 = const_eval_and_append(mut m, .AccessIndex { base: mv, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, mv0)? == 15.0 && eval_global_to_f32(m, mv1)? == 22.0
+
+    // Bitwise math functions
+    let u_val = const_eval_and_append(mut m, .Literal { value: .U32 { v: 0x0000_00F0 } }, SPAN_UNDEFINED)?
+    let ones = const_eval_and_append(mut m, .Math { fun: .CountOneBits, arg: u_val }, SPAN_UNDEFINED)?
+    let tz = const_eval_and_append(mut m, .Math { fun: .CountTrailingZeros, arg: u_val }, SPAN_UNDEFINED)?
+    let lz = const_eval_and_append(mut m, .Math { fun: .CountLeadingZeros, arg: u_val }, SPAN_UNDEFINED)?
+    assert eval_global_to_u32(m, ones)? == 4
+    assert eval_global_to_u32(m, tz)? == 4
+    assert eval_global_to_u32(m, lz)? == 24
+}
+
+test "const_eval_bitcast_and_commutativity_property" {
+    let m = Module.new()
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_i32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_I32 } }, SPAN_UNDEFINED)
+    for k in 0i32..100 {
+        let a_v = k * 17 - 400
+        let b_v = k * 23 - 150
+        let ha = const_eval_and_append(mut m, .Literal { value: .I32 { v: a_v } }, SPAN_UNDEFINED)?
+        let hb = const_eval_and_append(mut m, .Literal { value: .I32 { v: b_v } }, SPAN_UNDEFINED)?
+        let ab = const_eval_and_append(mut m, .Binary { op: .Add, left: ha, right: hb }, SPAN_UNDEFINED)?
+        let ba = const_eval_and_append(mut m, .Binary { op: .Add, left: hb, right: ha }, SPAN_UNDEFINED)?
+        assert eval_global_to_i32(m, ab)? == eval_global_to_i32(m, ba)?
+
+        // Bitcast i32 -> u32 -> i32 is lossless identity
+        let as_u = const_eval_and_append(mut m, .Bitcast { expr: ha, ty: t_u32 }, SPAN_UNDEFINED)?
+        let back_i = const_eval_and_append(mut m, .Bitcast { expr: as_u, ty: t_i32 }, SPAN_UNDEFINED)?
+        assert eval_global_to_i32(m, back_i)? == a_v
+    }
+}
+
+test "expression_kind_tracker_classification" {
+    let arena: Arena<Expression> = Arena.new()
+    let e0 = arena.append(.Literal { value: .U32 { v: 1 } }, SPAN_UNDEFINED)
+    let e1 = arena.append(.Override { handle: Handle.new(0) }, SPAN_UNDEFINED)
+    let e2 = arena.append(.Binary { op: .Add, left: e0, right: e0 }, SPAN_UNDEFINED)
+    let e3 = arena.append(.Binary { op: .Add, left: e0, right: e1 }, SPAN_UNDEFINED)
+    let e4 = arena.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let e5 = arena.append(.Binary { op: .Add, left: e3, right: e4 }, SPAN_UNDEFINED)
+
+    let tr = ExpressionKindTracker.from_arena(arena)
+    assert tr.type_of(e0) == .Const && tr.is_const(e0)
+    assert tr.type_of(e1) == .Override && !tr.is_const(e1)
+    assert tr.type_of(e2) == .Const
+    assert tr.type_of(e3) == .Override
+    assert tr.type_of(e4) == .Runtime
+    assert tr.type_of(e5) == .Runtime
+}
+
+test "const_eval_matrix_multiply_clamp_fma_mix_and_errors" {
+    let m = Module.new()
+    let t_v2f = m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v3f = m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m2x2 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_m3x3 = m.types.insert(Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    let f0 = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)?
+    let f1 = const_eval_and_append(mut m, .Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)?
+    let f2 = const_eval_and_append(mut m, .Literal { value: Literal.f32(2.0) }, SPAN_UNDEFINED)?
+    let f3 = const_eval_and_append(mut m, .Literal { value: Literal.f32(3.0) }, SPAN_UNDEFINED)?
+    let f4 = const_eval_and_append(mut m, .Literal { value: Literal.f32(4.0) }, SPAN_UNDEFINED)?
+    let f5 = const_eval_and_append(mut m, .Literal { value: Literal.f32(5.0) }, SPAN_UNDEFINED)?
+    let fhalf = const_eval_and_append(mut m, .Literal { value: Literal.f32(0.5) }, SPAN_UNDEFINED)?
+
+    // Clamp, InvalidClamp, Fma, Mix, Normalize
+    let cl = const_eval_and_append(mut m, .Math { fun: .Clamp, arg: f5, arg1: .Some(f1), arg2: .Some(f3) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, cl)? == 3.0
+    let bad_cl = try const_eval_and_append(mut m, .Math { fun: .Clamp, arg: f2, arg1: .Some(f4), arg2: .Some(f1) }, SPAN_UNDEFINED)
+    assert bad_cl is .Err(.InvalidClamp)
+
+    let fma_r = const_eval_and_append(mut m, .Math { fun: .Fma, arg: f2, arg1: .Some(f3), arg2: .Some(f4) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, fma_r)? == 10.0
+
+    let mix_r = const_eval_and_append(mut m, .Math { fun: .Mix, arg: f2, arg1: .Some(f4), arg2: .Some(fhalf) }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, mix_r)? == 3.0
+
+    // mat2x2 * mat2x2 and vec2 * mat2x2
+    let c0 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f1, f2] }, SPAN_UNDEFINED)?
+    let c1 = const_eval_and_append(mut m, .Compose { ty: t_v2f, components: [f3, f4] }, SPAN_UNDEFINED)?
+    let m2 = const_eval_and_append(mut m, .Compose { ty: t_m2x2, components: [c0, c1] }, SPAN_UNDEFINED)?
+    let m2_sq = const_eval_and_append(mut m, .Binary { op: .Multiply, left: m2, right: m2 }, SPAN_UNDEFINED)?
+    // [[1,3],[2,4]]^2 = [[7,15],[10,22]] -> col0=(7,10), col1=(15,22)
+    let sq_c0 = const_eval_and_append(mut m, .AccessIndex { base: m2_sq, index: 0 }, SPAN_UNDEFINED)?
+    let sq_00 = const_eval_and_append(mut m, .AccessIndex { base: sq_c0, index: 0 }, SPAN_UNDEFINED)?
+    let sq_01 = const_eval_and_append(mut m, .AccessIndex { base: sq_c0, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, sq_00)? == 7.0 && eval_global_to_f32(m, sq_01)? == 10.0
+
+    // vec2(1, 2) * [[1,3],[2,4]] = (1*1 + 2*2, 1*3 + 2*4) = (5, 11)
+    let vm = const_eval_and_append(mut m, .Binary { op: .Multiply, left: c0, right: m2 }, SPAN_UNDEFINED)?
+    let vm0 = const_eval_and_append(mut m, .AccessIndex { base: vm, index: 0 }, SPAN_UNDEFINED)?
+    let vm1 = const_eval_and_append(mut m, .AccessIndex { base: vm, index: 1 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, vm0)? == 5.0 && eval_global_to_f32(m, vm1)? == 11.0
+
+    // 3x3 diagonal matrix det(diag(2, 3, 4)) == 24
+    let d0 = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f2, f0, f0] }, SPAN_UNDEFINED)?
+    let d1 = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f0, f3, f0] }, SPAN_UNDEFINED)?
+    let d2 = const_eval_and_append(mut m, .Compose { ty: t_v3f, components: [f0, f0, f4] }, SPAN_UNDEFINED)?
+    let m3 = const_eval_and_append(mut m, .Compose { ty: t_m3x3, components: [d0, d1, d2] }, SPAN_UNDEFINED)?
+    let det3 = const_eval_and_append(mut m, .Math { fun: .Determinant, arg: m3 }, SPAN_UNDEFINED)?
+    assert eval_global_to_f32(m, det3)? == 24.0
+
+    // Swizzle out-of-bounds error
+    let bad_swiz = try const_eval_and_append(
+        mut m,
+        .Swizzle { size: .Bi, vector: c0, pattern: [.X, .Z, .X, .X] },
+        SPAN_UNDEFINED,
+    )
+    assert bad_swiz is .Err(.SwizzleOutOfBounds)
+
+    // Access out-of-bounds error
+    let bad_acc = try const_eval_and_append(mut m, .AccessIndex { base: c0, index: 4 }, SPAN_UNDEFINED)
+    assert bad_acc is .Err(.InvalidAccessIndex)
+}

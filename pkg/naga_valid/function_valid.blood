@@ -1,0 +1,3283 @@
+/// Ultra-fast single-pass fused expression, statement, and function validator
+/// matching naga 31.0.1 (`src/valid/expression.rs`, `src/valid/function.rs`).
+///
+/// Key architecture:
+/// - Zero error-enum temporaries on hot stack frames (all errors routed through
+///   tiny `@cold` scalar-arg trampolines -> tiny ~96B frames, zero stack probes!).
+/// - 64-bit register bitmasks for `<= 64` expressions (O(1) Emit, O(1) scopes!).
+/// - Read-only slices `[CompactType]`, `[ExpressionInfo]`, `[FunctionSummary]`
+///   eliminating pointer reloads & bounds-check traps inside hot loops!
+/// - Single unified `expr_pool.push` at bottom of expression loop.
+namespace naga_valid
+
+// ---------------------------------------------------------------------------
+// Literal & constant-expression helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn check_literal_value(lit: naga_ir_core.Literal) -> Result<(), LiteralError> {
+    match lit {
+        .F32 { v } => {
+            let exp_mask: u32 = 0x7F80_0000
+            if (v & exp_mask) == exp_mask {
+                if (v & 0x007F_FFFF) != 0 { return .Err(.NaN) } else { return .Err(.Infinity) }
+            }
+            .Ok(())
+        }
+        .F64 { v } => {
+            let exp_mask: u64 = 0x7FF0_0000_0000_0000
+            if (v & exp_mask) == exp_mask {
+                if (v & 0x000F_FFFF_FFFF_FFFF) != 0 { return .Err(.NaN) } else { return .Err(.Infinity) }
+            }
+            .Ok(())
+        }
+        .U32 { .. } | .I32 { .. } | .U64 { .. } | .I64 { .. } | .Bool { .. } => .Ok(())
+    }
+}
+
+@inline
+priv fn validate_literal_fast(caps: Capabilities, lit: naga_ir_core.Literal) -> u8 {
+    match lit {
+        .F32 { v } => {
+            let exp_mask: u32 = 0x7F80_0000
+            if (v & exp_mask) == exp_mask {
+                if (v & 0x007F_FFFF) != 0 { 1 } else { 2 }
+            } else {
+                0
+            }
+        }
+        .F64 { v } => {
+            if !caps.contains(CAP_FLOAT64) { return 5 }
+            let exp_mask: u64 = 0x7FF0_0000_0000_0000
+            if (v & exp_mask) == exp_mask {
+                if (v & 0x000F_FFFF_FFFF_FFFF) != 0 { 1 } else { 2 }
+            } else {
+                0
+            }
+        }
+        .U64 { .. } | .I64 { .. } => if caps.contains(CAP_SHADER_INT64) { 0 } else { 7 }
+        .U32 { .. } | .I32 { .. } | .Bool { .. } => 0
+    }
+}
+
+@cold
+priv fn decode_literal_error(code: u8, lit: naga_ir_core.Literal) -> LiteralError {
+    if code == 1 {
+        .NaN
+    } else if code == 2 {
+        .Infinity
+    } else {
+        .Width { source: decode_width_error(code - 1, literal_scalar(lit)) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ConstU32Result {
+    Val { v: u32 }
+    Negative
+    NonConst
+    InvalidType
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn get_const_u32(
+    handle: naga_ir_core.Handle,
+    exprs: [naga_ir_core.Expression],
+    types: [CompactType],
+) -> ConstU32Result {
+    match exprs[handle.index.to_u64()] {
+        .Literal { value } => match value {
+            .U32 { v } => .Val { v }
+            .I32 { v } => if v < 0 { .Negative } else { .Val { v: v.to_u32() } }
+            .U64 { v } => if v <= 4294967295 { .Val { v: v.to_u32() } } else { .InvalidType }
+            .I64 { v } => if v < 0 { .Negative } else if v <= 4294967295 { .Val { v: v.to_u32() } } else { .InvalidType }
+            _ => .InvalidType
+        }
+        .ZeroValue { ty } => {
+            let pt = types[ty.index.to_u64()].packed
+            if pt_tag(pt) == PT_SCALAR && (pt_sk(pt) == SK_SINT || pt_sk(pt) == SK_UINT) {
+                .Val { v: 0 }
+            } else {
+                .InvalidType
+            }
+        }
+        _ => .NonConst
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn const_expr_contains_zero(handle: naga_ir_core.Handle, exprs: [naga_ir_core.Expression]) -> bool {
+    match exprs[handle.index.to_u64()] {
+        .Literal { value } => match value {
+            .U32 { v } => v == 0
+            .I32 { v } => v == 0
+            .U64 { v } => v == 0
+            .I64 { v } => v == 0
+            _ => false
+        }
+        .ZeroValue { .. } => true
+        .Compose { ty: _, components } => {
+            for i in 0u64..components.len() {
+                if const_expr_contains_zero(components[i], exprs) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn is_overflowing_shift(
+    left_pt: u64,
+    right: naga_ir_core.Handle,
+    exprs: [naga_ir_core.Expression],
+    types: [CompactType],
+) -> bool {
+    let lt = pt_tag(left_pt)
+    if lt != PT_SCALAR && lt != PT_VECTOR { return false }
+    let sk = pt_sk(left_pt)
+    if sk != SK_SINT && sk != SK_UINT { return false }
+    let lhs_bits: u32 = 8 * pt_width(left_pt).to_u32()
+    if lt == PT_SCALAR {
+        match get_const_u32(right, exprs, types) {
+            .Val { v } => v >= lhs_bits
+            _ => false
+        }
+    } else {
+        match exprs[right.index.to_u64()] {
+            .ZeroValue { .. } => false
+            .Compose { ty: _, components } => {
+                for i in 0u64..components.len() {
+                    if get_const_u32(components[i], exprs, types) is .Val { v } && v >= lhs_bits {
+                        return true
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn indexable_known_length(pt: u64, types: [CompactType]) -> u32 {
+    let tag = pt_tag(pt)
+    if tag == PT_VECTOR || (tag == PT_VALUE_POINTER && pt_rows(pt) != 0) {
+        vs_code_len(pt_rows(pt))
+    } else if tag == PT_MATRIX {
+        vs_code_len(pt_cols(pt))
+    } else if tag == PT_ARRAY {
+        if (pt & 16) != 0 { types[pt_handle(pt).to_u64()].aux } else { 0xFFFF_FFFF }
+    } else if tag == PT_POINTER {
+        indexable_known_length(types[pt_handle(pt).to_u64()].packed, types)
+    } else {
+        0xFFFF_FFFF
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold scalar-arg error trampolines (ZERO error enums in hot stack frames!)
+// ---------------------------------------------------------------------------
+
+@cold
+priv fn fail_fn(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    move source: FunctionError,
+) -> bool {
+    if entry_point {
+        validator_fail(mut v, .EntryPoint {
+            stage: .Compute,
+            name: "",
+            source: .Function { source: move source },
+        })
+    } else {
+        let name = match fun.name {
+            .Some(n) => n.clone()
+            .None => ""
+        }
+        validator_fail(mut v, .Function {
+            handle: naga_ir_core.Handle { index: fn_idx },
+            name,
+            source: move source,
+        })
+    }
+}
+
+priv const FE_EMIT_RESULT: u8 = 1
+priv const FE_ALREADY_IN_SCOPE: u8 = 2
+priv const FE_NOT_IN_SCOPE: u8 = 3
+priv const FE_INVALID_IF: u8 = 4
+priv const FE_BREAK_OUTSIDE: u8 = 5
+priv const FE_CONTINUE_OUTSIDE: u8 = 6
+priv const FE_INVALID_RETURN_SPOT: u8 = 7
+priv const FE_INVALID_RETURN_NONE: u8 = 8
+priv const FE_INVALID_RETURN_SOME: u8 = 9
+priv const FE_INVALID_STORE_PTR: u8 = 10
+priv const FE_INVALID_STORE_TEX: u8 = 11
+priv const FE_INVALID_STORE_TYPES: u8 = 12
+priv const FE_CALL_CYCLE: u8 = 13
+priv const FE_UNVISITED: u8 = 14
+priv const FE_NON_CONSTRUCTIBLE_RET: u8 = 15
+priv const FE_PIPELINE_OUT_REG: u8 = 16
+priv const FE_INVALID_ARG_TY: u8 = 17
+priv const FE_PIPELINE_IN_REG: u8 = 18
+
+@cold
+priv fn fail_fn_code(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    tag: u8,
+    a: u32,
+    b: u32,
+) -> bool {
+    let ha = naga_ir_core.Handle { index: a }
+    let hb = naga_ir_core.Handle { index: b }
+    let source: FunctionError = match tag {
+        1 => .EmitResult { handle: ha }
+        2 => .ExpressionAlreadyInScope { handle: ha }
+        3 => .Expression { handle: ha, source: .NotInScope }
+        4 => .InvalidIfType { condition: ha }
+        5 => .BreakOutsideOfLoopOrSwitch
+        6 => .ContinueOutsideOfLoop
+        7 => .InvalidReturnSpot
+        8 => {
+            let expected_ty: Option<naga_ir_core.Handle> = match fun.result {
+                .Some(r) => .Some(r.ty)
+                .None => .None
+            }
+            .InvalidReturnType { expression: .None, expected_ty }
+        }
+        9 => {
+            let expected_ty: Option<naga_ir_core.Handle> = match fun.result {
+                .Some(r) => .Some(r.ty)
+                .None => .None
+            }
+            .InvalidReturnType { expression: .Some(ha), expected_ty }
+        }
+        10 => .InvalidStorePointer { pointer: ha }
+        11 => .InvalidStoreTexture { actual: ha }
+        12 => .InvalidStoreTypes { pointer: ha, value: hb }
+        13 => .CallCycle { callee: ha }
+        14 => .UnvisitedExpression { handle: ha }
+        15 => .NonConstructibleReturnType
+        16 => .PipelineOutputRegularFunction
+        17 => {
+            let name = match fun.arguments[a.to_u64()].name {
+                .Some(n) => n.clone()
+                .None => ""
+            }
+            .InvalidArgumentType { index: a, name }
+        }
+        _ => {
+            let name = match fun.arguments[a.to_u64()].name {
+                .Some(n) => n.clone()
+                .None => ""
+            }
+            .PipelineInputRegularFunction { name }
+        }
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, move source)
+}
+
+@cold
+priv fn fail_fn_arg_ptr_space(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    arg_idx: u32,
+    packed: u64,
+) -> bool {
+    let name = match fun.arguments[arg_idx.to_u64()].name {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, .InvalidArgumentPointerSpace {
+        index: arg_idx,
+        name,
+        space: decode_space(packed),
+    })
+}
+
+@cold
+priv fn fail_fn_cap(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    cap_bits: u64,
+) -> bool {
+    fail_fn(mut v, entry_point, fn_idx, fun, .MissingCapability { capability: Capabilities { bits: cap_bits } })
+}
+
+@cold
+priv fn fail_fn_non_uniform(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    req_bits: u8,
+    expr_p1: u32,
+    dis_tag: u8,
+    dis_expr: u32,
+) -> bool {
+    let expr_opt: Option<naga_ir_core.Handle> = if expr_p1 == 0 {
+        .None
+    } else {
+        .Some(naga_ir_core.Handle { index: expr_p1 - 1 })
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, .NonUniformControlFlow {
+        requirements: UniformityRequirements { bits: req_bits },
+        expression: expr_opt,
+        disruptor: decode_disruptor(dis_tag, dis_expr),
+    })
+}
+
+priv const CE_ARG_COUNT: u8 = 1
+priv const CE_ARG_NOT_IN_SCOPE: u8 = 2
+priv const CE_ARG_TYPE: u8 = 3
+priv const CE_RES_IN_SCOPE: u8 = 4
+priv const CE_RES_POPULATED: u8 = 5
+priv const CE_EXPR_MISMATCH_SOME: u8 = 6
+priv const CE_EXPR_MISMATCH_NONE: u8 = 7
+
+@cold
+priv fn fail_fn_call(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    callee_idx: u32,
+    tag: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+) -> bool {
+    let source: CallError = match tag {
+        1 => .ArgumentCount { required: a, seen: b }
+        2 => .Argument { index: a, source: .NotInScope }
+        3 => .ArgumentType {
+            index: a,
+            required: naga_ir_core.Handle { index: b },
+            seen_expression: naga_ir_core.Handle { index: c },
+        }
+        4 => .ResultAlreadyInScope { expr: naga_ir_core.Handle { index: a } }
+        5 => .ResultAlreadyPopulated { expr: naga_ir_core.Handle { index: a } }
+        6 => .ExpressionMismatch { expr: .Some(naga_ir_core.Handle { index: a }) }
+        _ => .ExpressionMismatch { expr: .None }
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, .InvalidCall {
+        function: naga_ir_core.Handle { index: callee_idx },
+        source: move source,
+    })
+}
+
+@cold
+priv fn fail_fn_local(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    local_idx: u32,
+    tag: u8,
+    ty_idx: u32,
+) -> bool {
+    let name = match fun.local_variables[local_idx.to_u64()].name {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+    let source: LocalVariableError = match tag {
+        1 => .InvalidType { ty: naga_ir_core.Handle { index: ty_idx } }
+        2 => .InitializerType
+        _ => .NonConstOrOverrideInitializer
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, .LocalVariable {
+        handle: naga_ir_core.Handle { index: local_idx },
+        name,
+        source,
+    })
+}
+
+priv const EE_INVALID_ZERO: u8 = 1
+priv const EE_FN_ARG_NOT_FOUND: u8 = 2
+priv const EE_INVALID_ACCESS: u8 = 3
+priv const EE_INVALID_SUB_ACCESS: u8 = 4
+priv const EE_INVALID_INDEX_TY: u8 = 5
+priv const EE_INDEX_OOB: u8 = 6
+priv const EE_NEG_INDEX: u8 = 7
+priv const EE_RES_OOB: u8 = 8
+priv const EE_INVALID_PTR_TY: u8 = 9
+priv const EE_INVALID_PTR: u8 = 10
+priv const EE_DIV_ZERO: u8 = 11
+priv const EE_INCOMPAT_OPS: u8 = 12
+priv const EE_SHIFT_LARGE: u8 = 13
+priv const EE_SELECT_MISMATCH: u8 = 14
+priv const EE_SELECT_COND: u8 = 15
+priv const EE_INVALID_CAST: u8 = 16
+priv const EE_FN_RETURNS_VOID: u8 = 17
+
+@cold
+priv fn fail_expr_code(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    expr_idx: u32,
+    tag: u8,
+    a: u32,
+    b: u32,
+) -> bool {
+    let ha = naga_ir_core.Handle { index: a }
+    let source: ExpressionError = match tag {
+        1 => .InvalidZeroValue { ty: ha }
+        2 => .Type { source: .FunctionArgumentNotFound { index: a } }
+        3 => .Type { source: .InvalidAccess { expr: ha, indexed: b != 0 } }
+        4 => .Type { source: .InvalidSubAccess { ty: ha, indexed: b != 0 } }
+        5 => .InvalidIndexType { expr: ha }
+        6 => .IndexOutOfBounds { expr: ha, index: b }
+        7 => .NegativeIndex { expr: ha }
+        8 => .Type { source: .OutOfBoundsIndex { expr: ha, index: b } }
+        9 => .InvalidPointerType { expr: ha }
+        10 => .Type { source: .InvalidPointer { expr: ha } }
+        11 => .DivideByZero
+        12 => .Type { source: .IncompatibleOperands }
+        13 => .ShiftAmountTooLarge { rhs: ha }
+        14 => .SelectValuesTypeMismatch
+        15 => .SelectConditionNotABool
+        16 => .InvalidCastArgument
+        _ => .Type { source: .FunctionReturnsVoid }
+    }
+    fail_fn(mut v, entry_point, fn_idx, fun, .Expression {
+        handle: naga_ir_core.Handle { index: expr_idx },
+        source: move source,
+    })
+}
+
+@cold
+priv fn fail_expr_literal(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    expr_idx: u32,
+    code: u8,
+    lit: naga_ir_core.Literal,
+) -> bool {
+    fail_fn(mut v, entry_point, fn_idx, fun, .Expression {
+        handle: naga_ir_core.Handle { index: expr_idx },
+        source: .Literal { source: decode_literal_error(code, lit) },
+    })
+}
+
+@cold
+priv fn fail_expr_compose(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    expr_idx: u32,
+    err: ComposeError,
+) -> bool {
+    fail_fn(mut v, entry_point, fn_idx, fun, .Expression {
+        handle: naga_ir_core.Handle { index: expr_idx },
+        source: .Compose { source: err },
+    })
+}
+
+@cold
+priv fn fail_expr_unary(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    expr_idx: u32,
+    op: naga_ir_core.UnaryOperator,
+    inner_idx: u32,
+) -> bool {
+    fail_fn(mut v, entry_point, fn_idx, fun, .Expression {
+        handle: naga_ir_core.Handle { index: expr_idx },
+        source: .InvalidUnaryOperandType { op, expr: naga_ir_core.Handle { index: inner_idx } },
+    })
+}
+
+@cold
+priv fn fail_expr_binary(
+    mut v: Validator,
+    entry_point: bool,
+    fn_idx: u32,
+    fun: naga_ir_core.Function,
+    expr_idx: u32,
+    op: naga_ir_core.BinaryOperator,
+    lhs_idx: u32,
+    rhs_idx: u32,
+) -> bool {
+    fail_fn(mut v, entry_point, fn_idx, fun, .Expression {
+        handle: naga_ir_core.Handle { index: expr_idx },
+        source: .InvalidBinaryOperandTypes {
+            op,
+            lhs: naga_ir_core.Handle { index: lhs_idx },
+            rhs: naga_ir_core.Handle { index: rhs_idx },
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Generation-stamped scope fallback (only for functions with > 64 expressions)
+// ---------------------------------------------------------------------------
+
+priv const CF_NONE: u8 = 0
+priv const CF_RETURN: u8 = 1
+priv const CF_BREAK: u8 = 2
+priv const CF_CONTINUE: u8 = 4
+
+@cold
+priv fn begin_large_scope(mut v: Validator, expr_len: u64, has_locals: bool) -> u32 {
+    let gen = v.scope_gen.wrapping_add(1)
+    if gen == 0 {
+        for slot in mut v.valid_gen { slot = 0 }
+        for slot in mut v.needs_visit_gen { slot = 0 }
+        for slot in mut v.const_gen { slot = 0 }
+        gen = 1
+    }
+    v.scope_gen = gen
+    if !v.valid_list.is_empty() { v.valid_list.clear() }
+    if !v.needs_visit_list.is_empty() { v.needs_visit_list.clear() }
+
+    if v.valid_gen.len() < expr_len {
+        let missing = expr_len - v.valid_gen.len()
+        v.valid_gen.reserve(missing)
+        for _ in 0u64..missing { v.valid_gen.push(0) }
+    }
+    if v.needs_visit_gen.len() < expr_len {
+        let missing = expr_len - v.needs_visit_gen.len()
+        v.needs_visit_gen.reserve(missing)
+        for _ in 0u64..missing { v.needs_visit_gen.push(0) }
+    }
+    if has_locals && v.const_gen.len() < expr_len {
+        let missing = expr_len - v.const_gen.len()
+        v.const_gen.reserve(missing)
+        for _ in 0u64..missing { v.const_gen.push(0) }
+    }
+    gen
+}
+
+@inline
+@overflow(wrap)
+priv fn scope_drain_large(mut v: Validator, base_len: u64) {
+    let cur = v.valid_list.len()
+    for i in base_len..cur {
+        v.valid_gen[v.valid_list[i].to_u64()] = 0
+    }
+    v.valid_list.truncate(base_len)
+}
+
+@inline
+@overflow(wrap)
+priv fn is_in_scope(v: Validator, bs: BlockState, fast_scope: bool, expr_idx: u32) -> bool {
+    if fast_scope {
+        (bs.valid_mask & (1u64 << expr_idx)) != 0
+    } else {
+        v.valid_gen[expr_idx.to_u64()] == bs.gen
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ultra-lean Fused Block Validator (read-only slices, ZERO error stack slots!)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn validate_block_impl_fused(
+    mut v: Validator,
+    mut overflow_uses: Vec<GlobalUse>,
+    mut bs: BlockState,
+    ctx: FnCtx,
+    stmts: [naga_ir_core.Statement],
+    expr_infos: [ExpressionInfo],
+    types: [CompactType],
+    fn_summaries: [FunctionSummary],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+) -> bool {
+    let check_blocks = (ctx.flags_bits & VAL_BLOCKS) != 0
+    let check_uniformity = (ctx.flags_bits & VAL_CONTROL_FLOW_UNIFORMITY) != 0
+    let fast_scope = ctx.fast_scope
+    let expr_len = expr_infos.len()
+    let fn_len = module.functions.len()
+
+    let cur_dis_tag = bs.disruptor_tag
+    let cur_dis_expr = bs.disruptor_expr
+    let combined_nur: u32 = 0
+    let combined_req: u8 = UR_NONE
+    let combined_exit: u8 = EXIT_NONE
+    let combined_stages: u16 = STAGE_ALL
+
+    for i in 0u64..stmts.len() {
+        let st_nur: u32 = 0
+        let st_req: u8 = UR_NONE
+        let st_exit: u8 = EXIT_NONE
+        let st_stages: u16 = STAGE_ALL
+
+        match stmts[i] {
+            .Emit { start, end } => {
+                if start > end || end.to_u64() > expr_len {
+                    return fail_bad_range(mut v, start, end, expr_len.to_u32())
+                }
+                if fast_scope {
+                    let count = end - start
+                    if count > 0 {
+                        let rmask: u64 = if count == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1u64 << count) - 1) << start }
+                        if check_blocks {
+                            let bad_cr = bs.call_result_mask & rmask
+                            if bad_cr != 0 {
+                                let bad = std.u64.trailing_zeros(bad_cr).to_u32()
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_EMIT_RESULT, bad, 0)
+                            }
+                            let bad_dup = bs.valid_mask & rmask
+                            if bad_dup != 0 {
+                                let bad = std.u64.trailing_zeros(bad_dup).to_u32()
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_ALREADY_IN_SCOPE, bad, 0)
+                            }
+                            bs.valid_mask |= rmask
+                        }
+                        if (bs.req_expr_mask & rmask) != 0 {
+                            for e in start..end {
+                                let ereq = expr_infos[e.to_u64()].uniformity_req()
+                                if check_uniformity && ereq != 0 && cur_dis_tag != DIS_NONE {
+                                    return fail_fn_non_uniform(mut v, ctx.entry_point, ctx.fn_idx, fun, ereq, e + 1, cur_dis_tag, cur_dis_expr)
+                                }
+                                st_req |= ereq
+                            }
+                        }
+                    }
+                } else {
+                    for e in start..end {
+                        let e_u64 = e.to_u64()
+                        if check_blocks {
+                            if fun.expressions[e_u64] is .CallResult { .. } {
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_EMIT_RESULT, e, 0)
+                            }
+                            if v.valid_gen[e_u64] != bs.gen {
+                                v.valid_gen[e_u64] = bs.gen
+                                if bs.nested { v.valid_list.push(e) }
+                            } else {
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_ALREADY_IN_SCOPE, e, 0)
+                            }
+                        }
+                        let ereq = expr_infos[e_u64].uniformity_req()
+                        if check_uniformity && ereq != 0 && cur_dis_tag != DIS_NONE {
+                            return fail_fn_non_uniform(mut v, ctx.entry_point, ctx.fn_idx, fun, ereq, e + 1, cur_dis_tag, cur_dis_expr)
+                        }
+                        st_req |= ereq
+                    }
+                }
+            }
+            .Block { body } => {
+                let saved_vm = bs.valid_mask
+                let saved_nested = bs.nested
+                let base_count = if fast_scope { 0 } else { v.valid_list.len() }
+                bs.nested = true
+                bs.disruptor_tag = cur_dis_tag
+                bs.disruptor_expr = cur_dis_expr
+                if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, body, expr_infos, types, fn_summaries, fun, module) {
+                    return false
+                }
+                bs.nested = saved_nested
+                if fast_scope { bs.valid_mask = saved_vm } else { scope_drain_large(mut v, base_count) }
+                st_nur = bs.non_uniform_plus1
+                st_req = bs.req_bits
+                st_exit = bs.exit_bits
+                st_stages = bs.stages
+            }
+            .If { condition, accept, reject } => {
+                let c_u64 = condition.index.to_u64()
+                if c_u64 >= expr_len {
+                    return fail_bad_handle(mut v, "Expression", condition.index)
+                }
+                let ce = expr_infos[c_u64]
+                let cond_nur = record_expr_ref(ce, mut bs, mut overflow_uses, GU_READ)
+                if check_blocks {
+                    if !is_in_scope(v, bs, fast_scope, condition.index) {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_NOT_IN_SCOPE, condition.index, 0)
+                    }
+                    if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_IF, condition.index, 0)
+                    }
+                }
+                let br_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else if cond_nur != 0 { DIS_EXPR } else { DIS_NONE }
+                let br_expr = if cur_dis_tag != DIS_NONE { cur_dis_expr } else if cond_nur != 0 { cond_nur - 1 } else { 0 }
+
+                let saved_vm = bs.valid_mask
+                let saved_nested = bs.nested
+                bs.nested = true
+
+                let base_acc = if fast_scope { 0 } else { v.valid_list.len() }
+                bs.disruptor_tag = br_tag
+                bs.disruptor_expr = br_expr
+                if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, accept, expr_infos, types, fn_summaries, fun, module) {
+                    return false
+                }
+                if fast_scope { bs.valid_mask = saved_vm } else { scope_drain_large(mut v, base_acc) }
+                let acc_nur = bs.non_uniform_plus1
+                let acc_req = bs.req_bits
+                let acc_exit = bs.exit_bits
+                let acc_stages = bs.stages
+
+                let base_rej = if fast_scope { 0 } else { v.valid_list.len() }
+                bs.disruptor_tag = br_tag
+                bs.disruptor_expr = br_expr
+                if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, reject, expr_infos, types, fn_summaries, fun, module) {
+                    return false
+                }
+                bs.nested = saved_nested
+                if fast_scope { bs.valid_mask = saved_vm } else { scope_drain_large(mut v, base_rej) }
+
+                st_nur = or_u32(acc_nur, bs.non_uniform_plus1)
+                st_req = acc_req | bs.req_bits
+                st_exit = acc_exit | bs.exit_bits
+                st_stages = acc_stages & bs.stages
+            }
+            .Loop { body, continuing, break_if } => {
+                let saved_vm = bs.valid_mask
+                let saved_nested = bs.nested
+                let saved_ab = bs.abilities
+                let base_count = if fast_scope { 0 } else { v.valid_list.len() }
+
+                bs.nested = true
+                bs.abilities = (saved_ab & CF_RETURN) | CF_BREAK | CF_CONTINUE
+                bs.disruptor_tag = cur_dis_tag
+                bs.disruptor_expr = cur_dis_expr
+                if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, body, expr_infos, types, fn_summaries, fun, module) {
+                    return false
+                }
+                let body_nur = bs.non_uniform_plus1
+                let body_req = bs.req_bits
+                let body_exit = bs.exit_bits
+                let body_stages = bs.stages
+
+                let cont_exit_tag = exit_to_disruptor_tag(body_exit & ~EXIT_MAY_CONTINUE)
+                bs.abilities = CF_NONE
+                bs.disruptor_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else { cont_exit_tag }
+                bs.disruptor_expr = cur_dis_expr
+                if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, continuing, expr_infos, types, fn_summaries, fun, module) {
+                    return false
+                }
+                let cont_nur = bs.non_uniform_plus1
+                let cont_req = bs.req_bits
+                let cont_exit = bs.exit_bits
+                let cont_stages = bs.stages
+
+                if break_if is .Some(cond) {
+                    let c_u64 = cond.index.to_u64()
+                    if c_u64 >= expr_len {
+                        return fail_bad_handle(mut v, "Expression", cond.index)
+                    }
+                    let ce = expr_infos[c_u64]
+                    let _ = record_expr_ref(ce, mut bs, mut overflow_uses, GU_READ)
+                    if check_blocks {
+                        if !is_in_scope(v, bs, fast_scope, cond.index) {
+                            return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_NOT_IN_SCOPE, cond.index, 0)
+                        }
+                        if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                            return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_IF, cond.index, 0)
+                        }
+                    }
+                }
+
+                bs.abilities = saved_ab
+                bs.nested = saved_nested
+                if fast_scope { bs.valid_mask = saved_vm } else { scope_drain_large(mut v, base_count) }
+
+                st_nur = or_u32(body_nur, cont_nur)
+                st_req = body_req | cont_req
+                st_exit = (body_exit | cont_exit) & (EXIT_MAY_RETURN | EXIT_MAY_KILL)
+                st_stages = body_stages & cont_stages
+            }
+            .Break => {
+                if check_blocks && (bs.abilities & CF_BREAK) == 0 {
+                    return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_BREAK_OUTSIDE, 0, 0)
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_BREAK }
+            }
+            .Continue => {
+                if check_blocks && (bs.abilities & CF_CONTINUE) == 0 {
+                    return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_CONTINUE_OUTSIDE, 0, 0)
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_CONTINUE }
+            }
+            .Return { value } => {
+                if check_blocks && (bs.abilities & CF_RETURN) == 0 {
+                    return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_RETURN_SPOT, 0, 0)
+                }
+                match value {
+                    .Some(val_h) => {
+                        let v_u64 = val_h.index.to_u64()
+                        if v_u64 >= expr_len {
+                            return fail_bad_handle(mut v, "Expression", val_h.index)
+                        }
+                        let ve = expr_infos[v_u64]
+                        st_nur = record_expr_ref(ve, mut bs, mut overflow_uses, GU_READ)
+                        if check_blocks {
+                            if !is_in_scope(v, bs, fast_scope, val_h.index) {
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_NOT_IN_SCOPE, val_h.index, 0)
+                            }
+                            let okay = match fun.result {
+                                .Some(fr) => compare_packed_types(ve.ty, types[fr.ty.index.to_u64()].packed, module)
+                                .None => false
+                            }
+                            if !okay {
+                                return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_RETURN_SOME, val_h.index, 0)
+                            }
+                        }
+                    }
+                    .None => {
+                        if check_blocks && fun.result is .Some(_) {
+                            return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_RETURN_NONE, 0, 0)
+                        }
+                    }
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_RETURN }
+            }
+            .Kill => {
+                st_stages = STAGE_FRAGMENT
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_KILL }
+            }
+            .Barrier { flags } => {
+                if check_blocks && (flags & BARRIER_SUB_GROUP) != 0 {
+                    let req_cap = CAP_SUBGROUP | CAP_SUBGROUP_BARRIER
+                    if !v.capabilities.contains(req_cap) {
+                        return fail_fn_cap(mut v, ctx.entry_point, ctx.fn_idx, fun, req_cap)
+                    }
+                    if !v.subgroup_operations.contains(SG_BASIC) {
+                        return fail_fn_cap(mut v, ctx.entry_point, ctx.fn_idx, fun, CAP_SUBGROUP_BARRIER)
+                    }
+                }
+                if check_uniformity && cur_dis_tag != DIS_NONE {
+                    return fail_fn_non_uniform(mut v, ctx.entry_point, ctx.fn_idx, fun, UR_WORK_GROUP_BARRIER, 0, cur_dis_tag, cur_dis_expr)
+                }
+                st_req = UR_WORK_GROUP_BARRIER
+                st_stages = STAGE_COMPUTE
+            }
+            .Store { pointer, value } => {
+                let p_u64 = pointer.index.to_u64()
+                let v_u64 = value.index.to_u64()
+                if p_u64 >= expr_len { return fail_bad_handle(mut v, "Expression", pointer.index) }
+                if v_u64 >= expr_len { return fail_bad_handle(mut v, "Expression", value.index) }
+                let pe = expr_infos[p_u64]
+                let ve = expr_infos[v_u64]
+                let _ = record_expr_ref(pe, mut bs, mut overflow_uses, GU_WRITE)
+                let _ = record_expr_ref(ve, mut bs, mut overflow_uses, GU_READ)
+                if check_blocks {
+                    let cur = pointer.index
+                    loop {
+                        match fun.expressions[cur.to_u64()] {
+                            .Access { base, .. } | .AccessIndex { base, .. } => {
+                                cur = base.index
+                            }
+                            .LocalVariable { .. } | .GlobalVariable { .. } | .FunctionArgument { .. } => break
+                            _ => return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_STORE_PTR, cur, 0)
+                        }
+                    }
+                    if !is_in_scope(v, bs, fast_scope, value.index) {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_NOT_IN_SCOPE, value.index, 0)
+                    }
+                    let vpt = ve.ty
+                    let vt = pt_tag(vpt)
+                    if vt == PT_IMAGE || vt == PT_SAMPLER {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_STORE_TEX, value.index, 0)
+                    }
+                    let ppt = pe.ty
+                    let pt = pt_tag(ppt)
+                    let good = if pt == PT_VALUE_POINTER {
+                        let rows = pt_rows(ppt)
+                        let base_pt = if rows != 0 {
+                            pack_vector(rows, pt_sk(ppt), pt_width(ppt))
+                        } else {
+                            pack_scalar(pt_sk(ppt), pt_width(ppt))
+                        }
+                        vpt == base_pt
+                    } else if pt == PT_POINTER {
+                        let base_pt = types[pt_handle(ppt).to_u64()].packed
+                        if pt_tag(base_pt) == PT_ATOMIC {
+                            vpt == pack_scalar(pt_sk(base_pt), pt_width(base_pt))
+                        } else {
+                            compare_packed_types(vpt, base_pt, module)
+                        }
+                    } else {
+                        false
+                    }
+                    if !good {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_STORE_TYPES, pointer.index, value.index)
+                    }
+                    if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_INVALID_STORE_PTR, pointer.index, 0)
+                    }
+                }
+            }
+            .Call { function, arguments, result } => {
+                let f_u64 = function.index.to_u64()
+                if f_u64 >= fn_len {
+                    return fail_bad_handle(mut v, "Function", function.index)
+                }
+                if ctx.optimistic_order && function.index >= ctx.fn_idx {
+                    if function.index == ctx.fn_idx {
+                        return fail_fn_code(mut v, ctx.entry_point, ctx.fn_idx, fun, FE_CALL_CYCLE, function.index, 0)
+                    }
+                    bs.saw_forward = true
+                    return false
+                }
+                let args: [naga_ir_core.Handle] = arguments
+                let arg_len = args.len()
+                let callee = module.functions[f_u64]
+                if check_blocks && callee.arguments.len() != arg_len {
+                    return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), arg_len.to_u32(), 0)
+                }
+                for a in 0u64..arg_len {
+                    let arg_idx = args[a].index
+                    let a_u64 = arg_idx.to_u64()
+                    if a_u64 >= expr_len { return fail_bad_handle(mut v, "Expression", arg_idx) }
+                    let ae = expr_infos[a_u64]
+                    let _ = record_expr_ref(ae, mut bs, mut overflow_uses, GU_READ)
+                    if check_blocks {
+                        if !is_in_scope(v, bs, fast_scope, arg_idx) {
+                            return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
+                        }
+                        let req_ty = callee.arguments[a].ty
+                        let exp_pt = types[req_ty.index.to_u64()].packed
+                        if !compare_packed_types(exp_pt, ae.ty, module) {
+                            return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_ARG_TYPE, a.to_u32(), req_ty.index, arg_idx)
+                        }
+                    }
+                }
+                match result {
+                    .Some(res_expr) => {
+                        let r_u32 = res_expr.index
+                        if r_u32.to_u64() >= expr_len {
+                            return fail_bad_handle(mut v, "Expression", r_u32)
+                        }
+                        if check_blocks {
+                            if fast_scope {
+                                let rbit: u64 = 1u64 << r_u32
+                                if (bs.valid_mask & rbit) != 0 {
+                                    return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_RES_IN_SCOPE, r_u32, 0, 0)
+                                }
+                                bs.valid_mask |= rbit
+                                match fun.expressions[r_u32.to_u64()] {
+                                    .CallResult { function: cr_fn } if (callee.result is .Some(_)) && cr_fn == function => {
+                                        if (bs.needs_visit_mask & rbit) == 0 {
+                                            return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_RES_POPULATED, r_u32, 0, 0)
+                                        }
+                                        bs.needs_visit_mask &= ~rbit
+                                    }
+                                    _ => return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_EXPR_MISMATCH_SOME, r_u32, 0, 0)
+                                }
+                            } else {
+                                let r_idx = r_u32.to_u64()
+                                if v.valid_gen[r_idx] != bs.gen {
+                                    v.valid_gen[r_idx] = bs.gen
+                                    if bs.nested { v.valid_list.push(r_u32) }
+                                } else {
+                                    return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_RES_IN_SCOPE, r_u32, 0, 0)
+                                }
+                                match fun.expressions[r_idx] {
+                                    .CallResult { function: cr_fn } if (callee.result is .Some(_)) && cr_fn == function => {
+                                        if v.needs_visit_gen[r_idx] != bs.gen {
+                                            return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_RES_POPULATED, r_u32, 0, 0)
+                                        }
+                                        v.needs_visit_gen[r_idx] = 0
+                                    }
+                                    _ => return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_EXPR_MISMATCH_SOME, r_u32, 0, 0)
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if check_blocks && callee.result is .Some(_) {
+                            return fail_fn_call(mut v, ctx.entry_point, ctx.fn_idx, fun, function.index, CE_EXPR_MISMATCH_NONE, 0, 0, 0)
+                        }
+                    }
+                }
+                let callee_sum = fn_summaries[f_u64]
+                bs.read_mask |= callee_sum.read_mask
+                bs.write_mask |= callee_sum.write_mask
+                bs.query_mask |= callee_sum.query_mask
+                bs.atomic_mask |= callee_sum.atomic_mask
+                if callee_sum.overflow_globals_len > 0 {
+                    for g in 0u32..callee_sum.overflow_globals_len {
+                        let my_idx = (bs.overflow_offset + g).to_u64()
+                        let cal_idx = (callee_sum.overflow_globals_offset + g).to_u64()
+                        overflow_uses[my_idx] = overflow_uses[my_idx].union(overflow_uses[cal_idx])
+                    }
+                }
+                if check_uniformity && !callee_sum.uniformity.requirements.is_empty() && cur_dis_tag != DIS_NONE {
+                    return fail_fn_non_uniform(mut v, ctx.entry_point, ctx.fn_idx, fun, callee_sum.uniformity.requirements.bits, 0, cur_dis_tag, cur_dis_expr)
+                }
+                st_nur = match callee_sum.uniformity.non_uniform_result {
+                    .Some(h) => h.index + 1
+                    .None => 0
+                }
+                st_req = callee_sum.uniformity.requirements.bits
+                st_exit = if callee_sum.may_kill { EXIT_MAY_KILL } else { EXIT_NONE }
+                st_stages = callee_sum.available_stages.bits
+            }
+        }
+
+        if cur_dis_tag == DIS_NONE && st_exit != EXIT_NONE {
+            cur_dis_tag = exit_to_disruptor_tag(st_exit)
+        }
+        combined_nur = or_u32(combined_nur, st_nur)
+        combined_req |= st_req
+        combined_exit |= st_exit
+        combined_stages &= st_stages
+    }
+
+    bs.non_uniform_plus1 = combined_nur
+    bs.req_bits = combined_req
+    bs.exit_bits = combined_exit
+    bs.stages = combined_stages
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Function validator dispatch:
+//   - Fast path (`validate_function_fast64`): `e_len <= 64 && g_len <= 63 && flags == VAL_ALL`
+//     * Uses `slice_mut` directly on pre-allocated `expr_pool` (0 push, 0 cap checks, 0 bounds traps!)
+//     * Branchless 2-insn global bitmask tracking (`read_mask_sh |= 1 << ag`, `>> 1` at end!)
+//     * Inlines flat top-level statements (`Emit`, `Call`, `Store`, `Return`, `Barrier`, `Kill`)
+//       and delegates `.Block`/`.If`/`.Loop` to `@cold validate_nested_tail`.
+//   - General path (`validate_function_general`): arbitrary size, overflow globals, partial flags.
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn validate_function_dispatch(
+    mut v: Validator,
+    mut out: ModuleInfo,
+    mut expr_pool: Vec<ExpressionInfo>,
+    mut expr_cursor: u32,
+    types: [CompactType],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+    entry_point: bool,
+    fn_idx: u32,
+    keep_expr_history: bool,
+    optimistic_order: bool,
+    mut saw_forward: bool,
+    mut out_summary: FunctionSummary,
+) -> bool {
+    let e_len = fun.expressions.len()
+    let expr_base: u32 = if keep_expr_history { expr_cursor } else { 0 }
+    let need = expr_base.to_u64() + e_len
+    if expr_pool.len() < need {
+        grow_expr_pool(mut expr_pool, need)
+    }
+    let expr_slice: [ExpressionInfo] = expr_pool.items.slice_mut(expr_base.to_u64(), need)
+
+    let ok = if e_len <= 64 && module.global_variables.len() <= 63 && v.flags.bits == VAL_ALL {
+        let ep_bit: u64 = if entry_point { 1u64 << 63 } else { 0 }
+        let opt_bit: u64 = if optimistic_order { 1u64 << 62 } else { 0 }
+        let meta: u64 = fn_idx.to_u64() | ((expr_base & 0x3FFF_FFFF).to_u64() << 32) | ep_bit | opt_bit
+        let fn_s: [FunctionSummary] = out.functions.items.slice_mut(0, out.functions.len())
+        let rc = validate_function_fast64(
+            mut v,
+            mut expr_slice,
+            types,
+            mut fn_s,
+            fun,
+            module,
+            meta,
+            mut out_summary,
+        )
+        if rc == 2 {
+            saw_forward = true
+            false
+        } else {
+            rc == 1
+        }
+    } else {
+        validate_function_general(
+            mut v,
+            mut out.global_uses_overflow,
+            mut expr_slice,
+            types,
+            out.functions,
+            fun,
+            module,
+            entry_point,
+            fn_idx,
+            expr_base,
+            optimistic_order,
+            mut saw_forward,
+            mut out_summary,
+        )
+    }
+    if ok && keep_expr_history {
+        expr_cursor = need.to_u32()
+    }
+    ok
+}
+
+/// Ultra-lean recursive block validator for `fast64` (`e_len <= 64`, `g_len <= 63`, `flags == VAL_ALL`):
+/// Packs `(abilities, dis_tag, dis_expr)` into single `ctrl: u64` -> fewer stack args & spills!
+@overflow(wrap)
+priv fn validate_block_fast64(
+    mut v: Validator,
+    mut fs: FastFnState,
+    stmts: [naga_ir_core.Statement],
+    expr_infos: [ExpressionInfo],
+    types: [CompactType],
+    fn_summaries: [FunctionSummary],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+    ctrl: u64,
+) -> bool {
+    let abilities = (ctrl & 0xFF).to_u8()
+    let cur_dis_tag = ((ctrl >> 8) & 0xFF).to_u8()
+    let cur_dis_expr = (ctrl >> 32).to_u32()
+
+    let e_len = expr_infos.len()
+    let exprs: [naga_ir_core.Expression] = fun.expressions
+    if exprs.len() < e_len { return false }
+    let m_fns: [naga_ir_core.Function] = module.functions
+    let fn_len = m_fns.len()
+    let fn_sum_len = fn_summaries.len()
+    let entry_point = fs.entry_point
+    let fn_idx = fs.fn_idx
+    let optimistic_order = fs.optimistic_order
+
+    let read_sh: u64 = 0
+    let write_sh: u64 = 0
+    let combined_nur: u32 = 0
+    let combined_req: u8 = UR_NONE
+    let combined_exit: u8 = EXIT_NONE
+    let combined_stages: u16 = STAGE_ALL
+
+    for i in 0u64..stmts.len() {
+        let st_nur: u32 = 0
+        let st_req: u8 = UR_NONE
+        let st_exit: u8 = EXIT_NONE
+        let st_stages: u16 = STAGE_ALL
+
+        match stmts[i] {
+            .Emit { start, end } => {
+                if start > end || end.to_u64() > e_len {
+                    return fail_bad_range(mut v, start, end, e_len.to_u32())
+                }
+                let count = end - start
+                if count > 0 {
+                    let rmask: u64 = if count == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1u64 << count) - 1) << start }
+                    let bad_cr = fs.call_result_mask & rmask
+                    if bad_cr != 0 {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_EMIT_RESULT, std.u64.trailing_zeros(bad_cr).to_u32(), 0)
+                    }
+                    let bad_dup = fs.valid_mask & rmask
+                    if bad_dup != 0 {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_ALREADY_IN_SCOPE, std.u64.trailing_zeros(bad_dup).to_u32(), 0)
+                    }
+                    fs.valid_mask |= rmask
+                    if (fs.req_expr_mask & rmask) != 0 {
+                        for e in start..end {
+                            let ereq = expr_infos[e.to_u64()].uniformity_req()
+                            if ereq != 0 && cur_dis_tag != DIS_NONE {
+                                return fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, ereq, e + 1, cur_dis_tag, cur_dis_expr)
+                            }
+                            st_req |= ereq
+                        }
+                    }
+                }
+            }
+            .Block { body } => {
+                let saved_vm = fs.valid_mask
+                let sub_ctrl: u64 = abilities.to_u64() | (cur_dis_tag.to_u64() << 8) | (cur_dis_expr.to_u64() << 32)
+                if !validate_block_fast64(mut v, mut fs, body, expr_infos, types, fn_summaries, fun, module, sub_ctrl) {
+                    return false
+                }
+                fs.valid_mask = saved_vm
+                st_nur = fs.non_uniform_plus1
+                st_req = fs.req_bits
+                st_exit = fs.exit_bits
+                st_stages = fs.stages
+            }
+            .If { condition, accept, reject } => {
+                let c_u64 = condition.index.to_u64()
+                if c_u64 >= e_len { return fail_bad_handle(mut v, "Expression", condition.index) }
+                let ce = expr_infos[c_u64]
+                read_sh |= 1u64 << ce.ag_and_req
+                if (fs.valid_mask & (1u64 << condition.index)) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, condition.index, 0)
+                }
+                if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_IF, condition.index, 0)
+                }
+                let cond_nur = ce.non_uniform_plus1
+                let br_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else if cond_nur != 0 { DIS_EXPR } else { DIS_NONE }
+                let br_expr = if cur_dis_tag != DIS_NONE { cur_dis_expr } else if cond_nur != 0 { cond_nur - 1 } else { 0 }
+                let br_ctrl: u64 = abilities.to_u64() | (br_tag.to_u64() << 8) | (br_expr.to_u64() << 32)
+
+                let saved_vm = fs.valid_mask
+                if !validate_block_fast64(mut v, mut fs, accept, expr_infos, types, fn_summaries, fun, module, br_ctrl) {
+                    return false
+                }
+                fs.valid_mask = saved_vm
+                let acc_nur = fs.non_uniform_plus1
+                let acc_req = fs.req_bits
+                let acc_exit = fs.exit_bits
+                let acc_stages = fs.stages
+
+                if !validate_block_fast64(mut v, mut fs, reject, expr_infos, types, fn_summaries, fun, module, br_ctrl) {
+                    return false
+                }
+                fs.valid_mask = saved_vm
+                st_nur = or_u32(acc_nur, fs.non_uniform_plus1)
+                st_req = acc_req | fs.req_bits
+                st_exit = acc_exit | fs.exit_bits
+                st_stages = acc_stages & fs.stages
+            }
+            .Loop { body, continuing, break_if } => {
+                let saved_vm = fs.valid_mask
+                let body_ab = (abilities & CF_RETURN) | CF_BREAK | CF_CONTINUE
+                let body_ctrl: u64 = body_ab.to_u64() | (cur_dis_tag.to_u64() << 8) | (cur_dis_expr.to_u64() << 32)
+                if !validate_block_fast64(mut v, mut fs, body, expr_infos, types, fn_summaries, fun, module, body_ctrl) {
+                    return false
+                }
+                let body_nur = fs.non_uniform_plus1
+                let body_req = fs.req_bits
+                let body_exit = fs.exit_bits
+                let body_stages = fs.stages
+
+                let cont_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else { exit_to_disruptor_tag(body_exit & ~EXIT_MAY_CONTINUE) }
+                let cont_ctrl: u64 = (cont_tag.to_u64() << 8) | (cur_dis_expr.to_u64() << 32)
+                if !validate_block_fast64(mut v, mut fs, continuing, expr_infos, types, fn_summaries, fun, module, cont_ctrl) {
+                    return false
+                }
+                let cont_nur = fs.non_uniform_plus1
+                let cont_req = fs.req_bits
+                let cont_exit = fs.exit_bits
+                let cont_stages = fs.stages
+
+                if break_if is .Some(cond) {
+                    let c_u64 = cond.index.to_u64()
+                    if c_u64 >= e_len { return fail_bad_handle(mut v, "Expression", cond.index) }
+                    let ce = expr_infos[c_u64]
+                    read_sh |= 1u64 << ce.ag_and_req
+                    if (fs.valid_mask & (1u64 << cond.index)) == 0 {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, cond.index, 0)
+                    }
+                    if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_IF, cond.index, 0)
+                    }
+                }
+                fs.valid_mask = saved_vm
+                st_nur = or_u32(body_nur, cont_nur)
+                st_req = body_req | cont_req
+                st_exit = (body_exit | cont_exit) & (EXIT_MAY_RETURN | EXIT_MAY_KILL)
+                st_stages = body_stages & cont_stages
+            }
+            .Break => {
+                if (abilities & CF_BREAK) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_BREAK_OUTSIDE, 0, 0)
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_BREAK }
+            }
+            .Continue => {
+                if (abilities & CF_CONTINUE) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CONTINUE_OUTSIDE, 0, 0)
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_CONTINUE }
+            }
+            .Return { value } => {
+                if (abilities & CF_RETURN) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_RETURN_SPOT, 0, 0)
+                }
+                match value {
+                    .Some(val_h) => {
+                        let v_u64 = val_h.index.to_u64()
+                        if v_u64 >= e_len { return fail_bad_handle(mut v, "Expression", val_h.index) }
+                        let ve = expr_infos[v_u64]
+                        read_sh |= 1u64 << ve.ag_and_req
+                        st_nur = ve.non_uniform_plus1
+                        if (fs.valid_mask & (1u64 << val_h.index)) == 0 {
+                            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, val_h.index, 0)
+                        }
+                        let okay = match fun.result {
+                            .Some(fr) => compare_packed_types(ve.ty, types[fr.ty.index.to_u64()].packed, module)
+                            .None => false
+                        }
+                        if !okay {
+                            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_RETURN_SOME, val_h.index, 0)
+                        }
+                    }
+                    .None => {
+                        if fun.result is .Some(_) {
+                            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_RETURN_NONE, 0, 0)
+                        }
+                    }
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_RETURN }
+            }
+            .Kill => {
+                st_stages = STAGE_FRAGMENT
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_KILL }
+            }
+            .Barrier { flags } => {
+                if (flags & BARRIER_SUB_GROUP) != 0 {
+                    let req_cap = CAP_SUBGROUP | CAP_SUBGROUP_BARRIER
+                    if !v.capabilities.contains(req_cap) {
+                        return fail_fn_cap(mut v, entry_point, fn_idx, fun, req_cap)
+                    }
+                    if !v.subgroup_operations.contains(SG_BASIC) {
+                        return fail_fn_cap(mut v, entry_point, fn_idx, fun, CAP_SUBGROUP_BARRIER)
+                    }
+                }
+                if cur_dis_tag != DIS_NONE {
+                    return fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, UR_WORK_GROUP_BARRIER, 0, cur_dis_tag, cur_dis_expr)
+                }
+                st_req = UR_WORK_GROUP_BARRIER
+                st_stages = STAGE_COMPUTE
+            }
+            .Store { pointer, value } => {
+                let p_u64 = pointer.index.to_u64()
+                let v_u64 = value.index.to_u64()
+                if p_u64 >= e_len { return fail_bad_handle(mut v, "Expression", pointer.index) }
+                if v_u64 >= e_len { return fail_bad_handle(mut v, "Expression", value.index) }
+                let pe = expr_infos[p_u64]
+                let ve = expr_infos[v_u64]
+                write_sh |= 1u64 << pe.ag_and_req
+                read_sh |= 1u64 << ve.ag_and_req
+                let cur = pointer.index
+                loop {
+                    match exprs[cur.to_u64()] {
+                        .Access { base, .. } | .AccessIndex { base, .. } => cur = base.index
+                        .LocalVariable { .. } | .GlobalVariable { .. } | .FunctionArgument { .. } => break
+                        _ => return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_PTR, cur, 0)
+                    }
+                }
+                if (fs.valid_mask & (1u64 << value.index)) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, value.index, 0)
+                }
+                let vpt = ve.ty
+                let vt = pt_tag(vpt)
+                if vt == PT_IMAGE || vt == PT_SAMPLER {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_TEX, value.index, 0)
+                }
+                let ppt = pe.ty
+                let pt = pt_tag(ppt)
+                let good = if pt == PT_VALUE_POINTER {
+                    let rows = pt_rows(ppt)
+                    let base_pt = if rows != 0 { pack_vector(rows, pt_sk(ppt), pt_width(ppt)) } else { pack_scalar(pt_sk(ppt), pt_width(ppt)) }
+                    vpt == base_pt
+                } else if pt == PT_POINTER {
+                    let base_pt = types[pt_handle(ppt).to_u64()].packed
+                    if pt_tag(base_pt) == PT_ATOMIC {
+                        vpt == pack_scalar(pt_sk(base_pt), pt_width(base_pt))
+                    } else {
+                        compare_packed_types(vpt, base_pt, module)
+                    }
+                } else {
+                    false
+                }
+                if !good {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_TYPES, pointer.index, value.index)
+                }
+                if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_PTR, pointer.index, 0)
+                }
+            }
+            .Call { function, arguments, result } => {
+                let f_u64 = function.index.to_u64()
+                if f_u64 >= fn_len { return fail_bad_handle(mut v, "Function", function.index) }
+                if optimistic_order && function.index >= fn_idx {
+                    if function.index == fn_idx {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CALL_CYCLE, function.index, 0)
+                    }
+                    fs.saw_forward = true
+                    return false
+                }
+                if f_u64 >= fn_sum_len { return false }
+                let args: [naga_ir_core.Handle] = arguments
+                let arg_len = args.len()
+                let callee = m_fns[f_u64]
+                if callee.arguments.len() != arg_len {
+                    return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), arg_len.to_u32(), 0)
+                }
+                for a in 0u64..arg_len {
+                    let arg_idx = args[a].index
+                    let a_u64 = arg_idx.to_u64()
+                    if a_u64 >= e_len { return fail_bad_handle(mut v, "Expression", arg_idx) }
+                    let ae = expr_infos[a_u64]
+                    read_sh |= 1u64 << ae.ag_and_req
+                    if (fs.valid_mask & (1u64 << arg_idx)) == 0 {
+                        return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
+                    }
+                    let req_ty = callee.arguments[a].ty
+                    if !compare_packed_types(types[req_ty.index.to_u64()].packed, ae.ty, module) {
+                        return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_TYPE, a.to_u32(), req_ty.index, arg_idx)
+                    }
+                }
+                match result {
+                    .Some(res_expr) => {
+                        let r_u32 = res_expr.index
+                        let r_u64 = r_u32.to_u64()
+                        if r_u64 >= e_len { return fail_bad_handle(mut v, "Expression", r_u32) }
+                        let rbit: u64 = 1u64 << r_u32
+                        if (fs.valid_mask & rbit) != 0 {
+                            return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_RES_IN_SCOPE, r_u32, 0, 0)
+                        }
+                        fs.valid_mask |= rbit
+                        match exprs[r_u64] {
+                            .CallResult { function: cr_fn } if (callee.result is .Some(_)) && cr_fn == function => {
+                                if (fs.needs_visit_mask & rbit) == 0 {
+                                    return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_RES_POPULATED, r_u32, 0, 0)
+                                }
+                                fs.needs_visit_mask &= ~rbit
+                            }
+                            _ => return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_EXPR_MISMATCH_SOME, r_u32, 0, 0)
+                        }
+                    }
+                    .None => {
+                        if callee.result is .Some(_) {
+                            return fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_EXPR_MISMATCH_NONE, 0, 0, 0)
+                        }
+                    }
+                }
+                let callee_sum = fn_summaries[f_u64]
+                fs.read_mask |= callee_sum.read_mask
+                fs.write_mask |= callee_sum.write_mask
+                fs.query_mask |= callee_sum.query_mask
+                fs.atomic_mask |= callee_sum.atomic_mask
+                if !callee_sum.uniformity.requirements.is_empty() && cur_dis_tag != DIS_NONE {
+                    return fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, callee_sum.uniformity.requirements.bits, 0, cur_dis_tag, cur_dis_expr)
+                }
+                st_nur = match callee_sum.uniformity.non_uniform_result {
+                    .Some(h) => h.index + 1
+                    .None => 0
+                }
+                st_req = callee_sum.uniformity.requirements.bits
+                st_exit = if callee_sum.may_kill { EXIT_MAY_KILL } else { EXIT_NONE }
+                st_stages = callee_sum.available_stages.bits
+            }
+        }
+
+        if cur_dis_tag == DIS_NONE && st_exit != EXIT_NONE {
+            cur_dis_tag = exit_to_disruptor_tag(st_exit)
+        }
+        combined_nur = or_u32(combined_nur, st_nur)
+        combined_req |= st_req
+        combined_exit |= st_exit
+        combined_stages &= st_stages
+    }
+
+    fs.read_mask |= read_sh >> 1
+    fs.write_mask |= write_sh >> 1
+    fs.non_uniform_plus1 = combined_nur
+    fs.req_bits = combined_req
+    fs.exit_bits = combined_exit
+    fs.stages = combined_stages
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn validate_nested_stmt(
+    mut v: Validator,
+    mut fs: FastFnState,
+    stmt: naga_ir_core.Statement,
+    expr_slice: [ExpressionInfo],
+    types: [CompactType],
+    fn_summaries: [FunctionSummary],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+    cur_dis_tag: u8,
+) -> bool {
+    match stmt {
+        .Loop { body, continuing, break_if } => {
+            let saved_vm = fs.valid_mask
+            let body_ctrl: u64 = (CF_RETURN | CF_BREAK | CF_CONTINUE).to_u64() | (cur_dis_tag.to_u64() << 8)
+            if !validate_block_fast64(mut v, mut fs, body, expr_slice, types, fn_summaries, fun, module, body_ctrl) {
+                return false
+            }
+            let body_nur = fs.non_uniform_plus1
+            let body_req = fs.req_bits
+            let body_exit = fs.exit_bits
+            let body_stages = fs.stages
+
+            let cont_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else { exit_to_disruptor_tag(body_exit & ~EXIT_MAY_CONTINUE) }
+            let cont_ctrl: u64 = cont_tag.to_u64() << 8
+            if !validate_block_fast64(mut v, mut fs, continuing, expr_slice, types, fn_summaries, fun, module, cont_ctrl) {
+                return false
+            }
+            let cont_nur = fs.non_uniform_plus1
+            let cont_req = fs.req_bits
+            let cont_exit = fs.exit_bits
+            let cont_stages = fs.stages
+
+            if break_if is .Some(cond) {
+                let c_u64 = cond.index.to_u64()
+                if c_u64 >= expr_slice.len() { return fail_bad_handle(mut v, "Expression", cond.index) }
+                let ce = expr_slice[c_u64]
+                let ag = ce.ag_and_req & 0x00FF_FFFF
+                if ag != 0 { fs.read_mask |= 1u64 << (ag - 1) }
+                if (fs.valid_mask & (1u64 << cond.index)) == 0 {
+                    return fail_fn_code(mut v, fs.entry_point, fs.fn_idx, fun, FE_NOT_IN_SCOPE, cond.index, 0)
+                }
+                if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                    return fail_fn_code(mut v, fs.entry_point, fs.fn_idx, fun, FE_INVALID_IF, cond.index, 0)
+                }
+            }
+            fs.valid_mask = saved_vm
+            fs.non_uniform_plus1 = or_u32(body_nur, cont_nur)
+            fs.req_bits = body_req | cont_req
+            fs.exit_bits = (body_exit | cont_exit) & (EXIT_MAY_RETURN | EXIT_MAY_KILL)
+            fs.stages = body_stages & cont_stages
+            true
+        }
+        .If { condition, accept, reject } => {
+            let c_u64 = condition.index.to_u64()
+            if c_u64 >= expr_slice.len() { return fail_bad_handle(mut v, "Expression", condition.index) }
+            let ce = expr_slice[c_u64]
+            let ag = ce.ag_and_req & 0x00FF_FFFF
+            if ag != 0 { fs.read_mask |= 1u64 << (ag - 1) }
+            if (fs.valid_mask & (1u64 << condition.index)) == 0 {
+                return fail_fn_code(mut v, fs.entry_point, fs.fn_idx, fun, FE_NOT_IN_SCOPE, condition.index, 0)
+            }
+            if pt_tag(ce.ty) != PT_SCALAR || pt_sk(ce.ty) != SK_BOOL {
+                return fail_fn_code(mut v, fs.entry_point, fs.fn_idx, fun, FE_INVALID_IF, condition.index, 0)
+            }
+            let cond_nur = ce.non_uniform_plus1
+            let br_tag = if cur_dis_tag != DIS_NONE { cur_dis_tag } else if cond_nur != 0 { DIS_EXPR } else { DIS_NONE }
+            let br_expr = if cur_dis_tag != DIS_NONE { 0 } else if cond_nur != 0 { cond_nur - 1 } else { 0 }
+            let br_ctrl: u64 = CF_RETURN.to_u64() | (br_tag.to_u64() << 8) | (br_expr.to_u64() << 32)
+            let saved_vm = fs.valid_mask
+            if !validate_block_fast64(mut v, mut fs, accept, expr_slice, types, fn_summaries, fun, module, br_ctrl) {
+                return false
+            }
+            fs.valid_mask = saved_vm
+            let acc_nur = fs.non_uniform_plus1
+            let acc_req = fs.req_bits
+            let acc_exit = fs.exit_bits
+            let acc_stages = fs.stages
+            if !validate_block_fast64(mut v, mut fs, reject, expr_slice, types, fn_summaries, fun, module, br_ctrl) {
+                return false
+            }
+            fs.valid_mask = saved_vm
+            fs.non_uniform_plus1 = or_u32(acc_nur, fs.non_uniform_plus1)
+            fs.req_bits = acc_req | fs.req_bits
+            fs.exit_bits = acc_exit | fs.exit_bits
+            fs.stages = acc_stages & fs.stages
+            true
+        }
+        .Block { body } => {
+            let saved_vm = fs.valid_mask
+            let ctrl: u64 = CF_RETURN.to_u64() | (cur_dis_tag.to_u64() << 8)
+            if !validate_block_fast64(mut v, mut fs, body, expr_slice, types, fn_summaries, fun, module, ctrl) {
+                return false
+            }
+            fs.valid_mask = saved_vm
+            true
+        }
+        _ => true
+    }
+}
+
+/// Single ultra-fast path for `e_len <= 64`, `g_len <= 63`, `flags == VAL_ALL`.
+/// When `!entry_point`, writes directly into `fn_summaries[fn_idx]` (0 copies!).
+/// When `entry_point`, writes into `out_summary`.
+/// Returns `1` on ok, `0` on validation error, `2` on forward call needing topo fallback.
+@overflow(wrap)
+priv fn validate_function_fast64(
+    mut v: Validator,
+    mut expr_slice: [ExpressionInfo],
+    types: [CompactType],
+    mut fn_summaries: [FunctionSummary],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+    meta: u64,
+    mut out_summary: FunctionSummary,
+) -> u8 {
+    let fn_idx = (meta & 0xFFFF_FFFF).to_u32()
+    let expr_base = ((meta >> 32) & 0x3FFF_FFFF).to_u32()
+    let entry_point = (meta & (1u64 << 63)) != 0
+    let optimistic_order = (meta & (1u64 << 62)) != 0
+
+    let type_len = types.len()
+    let m_types: [naga_ir_core.Type] = module.types
+    if m_types.len() < type_len { return 0 }
+    let g_vars: [naga_ir_core.GlobalVariable] = module.global_variables
+    let g_len = g_vars.len()
+    let m_fns: [naga_ir_core.Function] = module.functions
+    let fn_len = m_fns.len()
+    let fn_sum_len = fn_summaries.len()
+    let exprs: [naga_ir_core.Expression] = fun.expressions
+    let e_len = expr_slice.len()
+    if exprs.len() < e_len { return 0 }
+    let locals: [naga_ir_core.LocalVariable] = fun.local_variables
+    let l_len = locals.len()
+    let args: [naga_ir_core.FunctionArgument] = fun.arguments
+    let a_len = args.len()
+
+    for i in 0u64..a_len {
+        let arg = args[i]
+        let ty_idx = arg.ty.index.to_u64()
+        if ty_idx >= type_len { let _ = fail_bad_handle(mut v, "Type", arg.ty.index); return 0 }
+        let ct = types[ty_idx]
+        let atag = pt_tag(ct.packed)
+        if atag == PT_POINTER || atag == PT_VALUE_POINTER {
+            let sp = (ct.packed >> 20) & 7
+            if sp != SP_PRIVATE && sp != SP_FUNCTION {
+                let _ = fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
+                return 0
+            }
+        }
+        if (ct.flags & TF_ARGUMENT) == 0 {
+            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_ARG_TY, i.to_u32(), 0)
+            return 0
+        }
+        if !entry_point && arg.binding is .Some(_) {
+            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_PIPELINE_IN_REG, i.to_u32(), 0)
+            return 0
+        }
+    }
+
+    if fun.result is .Some(res) {
+        let r_idx = res.ty.index.to_u64()
+        if r_idx >= type_len { let _ = fail_bad_handle(mut v, "Type", res.ty.index); return 0 }
+        if (types[r_idx].flags & TF_CONSTRUCTIBLE) == 0 {
+            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NON_CONSTRUCTIBLE_RET, 0, 0)
+            return 0
+        }
+        if !entry_point && res.binding is .Some(_) {
+            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_PIPELINE_OUT_REG, 0, 0)
+            return 0
+        }
+    }
+
+    if l_len > 0 {
+        for i in 0u64..l_len {
+            let lv = locals[i]
+            if lv.ty.index.to_u64() >= type_len { let _ = fail_bad_handle(mut v, "Type", lv.ty.index); return 0 }
+            if lv.init is .Some(init_h) && init_h.index.to_u64() >= e_len {
+                let _ = fail_bad_handle(mut v, "Expression", init_h.index)
+                return 0
+            }
+        }
+    }
+
+    // `read_mask_sh` / `write_mask_sh` store `1 << ag` where `ag == 0` -> bit 0 (discarded by `>> 1`),
+    // `ag == g + 1` -> bit `g + 1` -> bit `g` after `>> 1`! Branchless 2-instruction global tracking!
+    let read_mask_sh: u64 = 0
+    let write_mask_sh: u64 = 0
+    let valid_mask: u64 = 0
+    let needs_visit_mask: u64 = 0
+    let call_result_mask: u64 = 0
+    let req_expr_mask: u64 = 0
+    let const_mask: u64 = 0
+    let stages: u16 = STAGE_ALL
+    let caps = v.capabilities
+    let has_locals = l_len > 0
+
+    for i in 0u64..e_len {
+        let idx = i.to_u32()
+        let bit: u64 = 1u64 << idx
+        let res_ty: u64 = 0
+        let res_nur: u32 = 0
+        let res_ag_req: u32 = 0
+
+        match exprs[i] {
+            .Literal { value } => {
+                valid_mask |= bit
+                const_mask |= bit
+                res_ty = match value {
+                    .F32 { v: fv } => {
+                        let exp_mask: u32 = 0x7F80_0000
+                        if (fv & exp_mask) == exp_mask {
+                            let code: u8 = if (fv & 0x007F_FFFF) != 0 { 1 } else { 2 }
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, code, value)
+                            return 0
+                        }
+                        pack_scalar(SK_FLOAT, 4)
+                    }
+                    .U32 { .. } => pack_scalar(SK_UINT, 4)
+                    .I32 { .. } => pack_scalar(SK_SINT, 4)
+                    .Bool { .. } => pack_scalar(SK_BOOL, BOOL_WIDTH)
+                    .F64 { v: fv } => {
+                        if !caps.contains(CAP_FLOAT64) {
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, 5, value)
+                            return 0
+                        }
+                        let exp_mask: u64 = 0x7FF0_0000_0000_0000
+                        if (fv & exp_mask) == exp_mask {
+                            let code: u8 = if (fv & 0x000F_FFFF_FFFF_FFFF) != 0 { 1 } else { 2 }
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, code, value)
+                            return 0
+                        }
+                        pack_scalar(SK_FLOAT, 8)
+                    }
+                    .U64 { .. } => {
+                        if !caps.contains(CAP_SHADER_INT64) {
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, 7, value)
+                            return 0
+                        }
+                        pack_scalar(SK_UINT, 8)
+                    }
+                    .I64 { .. } => {
+                        if !caps.contains(CAP_SHADER_INT64) {
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, 7, value)
+                            return 0
+                        }
+                        pack_scalar(SK_SINT, 8)
+                    }
+                }
+            }
+            .Constant { handle: ch } => {
+                let _ = fail_bad_handle(mut v, "Constant", ch.index)
+                return 0
+            }
+            .ZeroValue { ty } => {
+                let t_idx = ty.index.to_u64()
+                if t_idx >= type_len { let _ = fail_bad_handle(mut v, "Type", ty.index); return 0 }
+                valid_mask |= bit
+                const_mask |= bit
+                let ct = types[t_idx]
+                if (ct.flags & TF_CONSTRUCTIBLE) == 0 {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ZERO, ty.index, 0)
+                    return 0
+                }
+                res_ty = ct.packed
+            }
+            .Compose { ty, components } => {
+                let t_idx = ty.index.to_u64()
+                if t_idx >= type_len { let _ = fail_bad_handle(mut v, "Type", ty.index); return 0 }
+                let nur: u32 = 0
+                let all_const = has_locals
+                for c in 0u64..components.len() {
+                    let c_idx = components[c].index
+                    if c_idx >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, c_idx); return 0 }
+                    if all_const && (const_mask & (1u64 << c_idx)) == 0 { all_const = false }
+                    let ce = expr_slice[c_idx.to_u64()]
+                    read_mask_sh |= 1u64 << ce.ag_and_req
+                    nur = or_u32(nur, ce.non_uniform_plus1)
+                }
+                if all_const { const_mask |= bit }
+                match validate_compose(ty, types, module, components, expr_slice) {
+                    .Ok(_) => ()
+                    .Err(source) => { let _ = fail_expr_compose(mut v, entry_point, fn_idx, fun, idx, source); return 0 }
+                }
+                res_ty = types[t_idx].packed
+                res_nur = nur
+            }
+            .FunctionArgument { index } => {
+                let a_u64 = index.to_u64()
+                if a_u64 >= a_len {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_FN_ARG_NOT_FOUND, index, 0)
+                    return 0
+                }
+                valid_mask |= bit
+                let arg = args[a_u64]
+                let uniform = match arg.binding {
+                    .Some(.BuiltIn { builtin: .WorkGroupId | .NumWorkGroups }) => true
+                    _ => false
+                }
+                res_ty = types[arg.ty.index.to_u64()].packed
+                res_nur = if uniform { 0 } else { idx + 1 }
+            }
+            .GlobalVariable { handle: gh } => {
+                let g_idx = gh.index.to_u64()
+                if g_idx >= g_len { let _ = fail_bad_handle(mut v, "GlobalVariable", gh.index); return 0 }
+                valid_mask |= bit
+                let gvar = g_vars[g_idx]
+                res_ty = if gvar.space is .Handle {
+                    types[gvar.ty.index.to_u64()].packed
+                } else {
+                    pack_pointer_canonical(gvar.ty.index, encode_space(gvar.space), types)
+                }
+                let uniform = match gvar.space {
+                    .Function | .Private | .Handle => false
+                    .WorkGroup | .Uniform | .PushConstant => true
+                    .Storage { access } => (access & naga_ir_core.STORAGE_ACCESS_STORE) == 0
+                }
+                res_nur = if uniform { 0 } else { idx + 1 }
+                res_ag_req = pack_ag_req(gh.index + 1, UR_NONE)
+            }
+            .LocalVariable { handle: lh } => {
+                let l_idx = lh.index.to_u64()
+                if l_idx >= l_len { let _ = fail_bad_handle(mut v, "LocalVariable", lh.index); return 0 }
+                valid_mask |= bit
+                let lv_ty = locals[l_idx].ty.index
+                if lv_ty.to_u64() >= type_len { let _ = fail_bad_handle(mut v, "Type", lv_ty); return 0 }
+                res_ty = pack_pointer_canonical(lv_ty, SP_FUNCTION << 20, types)
+                res_nur = idx + 1
+            }
+            .Access { base, index } => {
+                if base.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, base.index); return 0 }
+                if index.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, index.index); return 0 }
+                let be = expr_slice[base.index.to_u64()]
+                let ie = expr_slice[index.index.to_u64()]
+                let ag = be.ag_and_req & 0x00FF_FFFF
+                read_mask_sh |= 1u64 << ie.ag_and_req
+                let bpt = be.ty
+                let bt = pt_tag(bpt)
+                res_ty = if bt == PT_ARRAY {
+                    if m_types[pt_handle(bpt).to_u64()].inner is .Array { base: elem_ty, .. } {
+                        types[elem_ty.index.to_u64()].packed
+                    } else {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 0)
+                        return 0
+                    }
+                } else if bt == PT_MATRIX {
+                    pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_VECTOR {
+                    pack_scalar(pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_VALUE_POINTER && pt_rows(bpt) != 0 {
+                    pack_value_pointer(0, pt_sk(bpt), pt_width(bpt), pt_space_bits(bpt))
+                } else if bt == PT_POINTER {
+                    let bh = pt_handle(bpt)
+                    let inner_pt = types[bh.to_u64()].packed
+                    let itag = pt_tag(inner_pt)
+                    let sp = pt_space_bits(bpt)
+                    if itag == PT_ARRAY {
+                        if m_types[bh.to_u64()].inner is .Array { base: elem_ty, .. } {
+                            pack_pointer_canonical(elem_ty.index, sp, types)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 0)
+                            return 0
+                        }
+                    } else if itag == PT_VECTOR {
+                        pack_value_pointer(0, pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_MATRIX {
+                        pack_value_pointer(pt_rows(inner_pt), pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 0)
+                        return 0
+                    }
+                } else {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 0)
+                    return 0
+                }
+                let ipt = ie.ty
+                if pt_tag(ipt) != PT_SCALAR || (pt_sk(ipt) != SK_SINT && pt_sk(ipt) != SK_UINT) {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_INDEX_TY, index.index, 0)
+                    return 0
+                }
+                match get_const_u32(index, exprs, types) {
+                    .Val { v: val } => {
+                        let lim = indexable_known_length(bpt, types)
+                        if lim != 0xFFFF_FFFF && val >= lim {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, val)
+                            return 0
+                        }
+                    }
+                    .Negative => { let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_NEG_INDEX, base.index, 0); return 0 }
+                    .NonConst => ()
+                    .InvalidType => { let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_INDEX_TY, index.index, 0); return 0 }
+                }
+                res_nur = or_u32(be.non_uniform_plus1, ie.non_uniform_plus1)
+                res_ag_req = pack_ag_req(ag, UR_NONE)
+            }
+            .AccessIndex { base, index } => {
+                if base.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, base.index); return 0 }
+                let be = expr_slice[base.index.to_u64()]
+                let ag = be.ag_and_req & 0x00FF_FFFF
+                let bpt = be.ty
+                let bt = pt_tag(bpt)
+                res_ty = if bt == PT_VECTOR {
+                    if index >= vs_code_len(pt_rows(bpt)) {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        return 0
+                    }
+                    pack_scalar(pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_MATRIX {
+                    if index >= vs_code_len(pt_cols(bpt)) {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        return 0
+                    }
+                    pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_ARRAY {
+                    let ah = pt_handle(bpt)
+                    if (bpt & 16) != 0 && index >= types[ah.to_u64()].aux {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                        return 0
+                    }
+                    if m_types[ah.to_u64()].inner is .Array { base: elem_ty, .. } {
+                        types[elem_ty.index.to_u64()].packed
+                    } else {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                        return 0
+                    }
+                } else if bt == PT_STRUCT {
+                    let sh = pt_handle(bpt)
+                    if index >= types[sh.to_u64()].aux {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        return 0
+                    }
+                    if m_types[sh.to_u64()].inner is .Struct { members, .. } {
+                        types[members[index.to_u64()].ty.index.to_u64()].packed
+                    } else {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                        return 0
+                    }
+                } else if bt == PT_VALUE_POINTER && pt_rows(bpt) != 0 {
+                    if index >= vs_code_len(pt_rows(bpt)) {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        return 0
+                    }
+                    pack_value_pointer(0, pt_sk(bpt), pt_width(bpt), pt_space_bits(bpt))
+                } else if bt == PT_POINTER {
+                    let bh = pt_handle(bpt)
+                    let inner_ct = types[bh.to_u64()]
+                    let inner_pt = inner_ct.packed
+                    let itag = pt_tag(inner_pt)
+                    let sp = pt_space_bits(bpt)
+                    if itag == PT_ARRAY {
+                        if (inner_pt & 16) != 0 && index >= inner_ct.aux {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                            return 0
+                        }
+                        if m_types[bh.to_u64()].inner is .Array { base: elem_ty, .. } {
+                            pack_pointer_canonical(elem_ty.index, sp, types)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                            return 0
+                        }
+                    } else if itag == PT_VECTOR {
+                        if index >= vs_code_len(pt_rows(inner_pt)) {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                            return 0
+                        }
+                        pack_value_pointer(0, pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_MATRIX {
+                        if index >= vs_code_len(pt_cols(inner_pt)) {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                            return 0
+                        }
+                        pack_value_pointer(pt_rows(inner_pt), pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_STRUCT {
+                        if index >= inner_ct.aux {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                            return 0
+                        }
+                        if m_types[bh.to_u64()].inner is .Struct { members, .. } {
+                            pack_pointer_canonical(members[index.to_u64()].ty.index, sp, types)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                            return 0
+                        }
+                    } else {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                        return 0
+                    }
+                } else {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                    return 0
+                }
+                res_nur = be.non_uniform_plus1
+                res_ag_req = pack_ag_req(ag, UR_NONE)
+            }
+            .Load { pointer } => {
+                if pointer.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, pointer.index); return 0 }
+                let pe = expr_slice[pointer.index.to_u64()]
+                read_mask_sh |= 1u64 << pe.ag_and_req
+                res_nur = pe.non_uniform_plus1
+                let ppt = pe.ty
+                let pt = pt_tag(ppt)
+                res_ty = if pt == PT_VALUE_POINTER {
+                    if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                        return 0
+                    }
+                    let rows = pt_rows(ppt)
+                    if rows != 0 { pack_vector(rows, pt_sk(ppt), pt_width(ppt)) } else { pack_scalar(pt_sk(ppt), pt_width(ppt)) }
+                } else if pt == PT_POINTER {
+                    let bct = types[pt_handle(ppt).to_u64()]
+                    if (bct.flags & (TF_SIZED | TF_DATA)) != (TF_SIZED | TF_DATA) {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                        return 0
+                    }
+                    if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                        return 0
+                    }
+                    if pt_tag(bct.packed) == PT_ATOMIC {
+                        pack_scalar(pt_sk(bct.packed), pt_width(bct.packed))
+                    } else {
+                        bct.packed
+                    }
+                } else {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR, pointer.index, 0)
+                    return 0
+                }
+            }
+            .Unary { op, expr: inner_e } => {
+                if inner_e.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, inner_e.index); return 0 }
+                let ie = expr_slice[inner_e.index.to_u64()]
+                read_mask_sh |= 1u64 << ie.ag_and_req
+                res_nur = ie.non_uniform_plus1
+                let ipt = ie.ty
+                let it = pt_tag(ipt)
+                let sk = pt_sk(ipt)
+                let ok = (it == PT_SCALAR || it == PT_VECTOR) && match op {
+                    .Negate => sk == SK_FLOAT || sk == SK_SINT
+                    .LogicalNot => sk == SK_BOOL
+                    .BitwiseNot => sk == SK_SINT || sk == SK_UINT
+                }
+                if !ok {
+                    let _ = fail_expr_unary(mut v, entry_point, fn_idx, fun, idx, op, inner_e.index)
+                    return 0
+                }
+                res_ty = ipt
+            }
+            .Binary { op, left, right } => {
+                if left.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, left.index); return 0 }
+                if right.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, right.index); return 0 }
+                let le = expr_slice[left.index.to_u64()]
+                let re = expr_slice[right.index.to_u64()]
+                read_mask_sh |= (1u64 << le.ag_and_req) | (1u64 << re.ag_and_req)
+                let lpt = le.ty
+                let rpt = re.ty
+                let lt = pt_tag(lpt)
+                let rt = pt_tag(rpt)
+
+                res_ty = lpt
+                let good = true
+                match op {
+                    .Add | .Subtract => {
+                        good = lpt == rpt && (if lt == PT_SCALAR || lt == PT_VECTOR { pt_is_numeric_sk(pt_sk(lpt)) } else { lt == PT_MATRIX })
+                    }
+                    .Divide | .Modulo => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && pt_is_numeric_sk(pt_sk(lpt))
+                        if good {
+                            let sk = pt_sk(lpt)
+                            if (sk == SK_SINT || sk == SK_UINT) && const_expr_contains_zero(right, exprs) {
+                                let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_DIV_ZERO, 0, 0)
+                                return 0
+                            }
+                        }
+                    }
+                    .Multiply => {
+                        let lw = pt_width(lpt)
+                        let rw = pt_width(rpt)
+                        let lsk = pt_sk(lpt)
+                        let rsk = pt_sk(rpt)
+                        if lt == PT_SCALAR {
+                            res_ty = rpt
+                            good = lw != 0 && lw == rw && pt_is_numeric_sk(lsk) && (if rt == PT_SCALAR || rt == PT_VECTOR { lsk == rsk } else if rt == PT_MATRIX { lsk == SK_FLOAT } else { false })
+                        } else if rt == PT_SCALAR {
+                            res_ty = lpt
+                            good = lw != 0 && lw == rw && pt_is_numeric_sk(lsk) && (if lt == PT_VECTOR { lsk == rsk } else if lt == PT_MATRIX { rsk == SK_FLOAT } else { false })
+                        } else if lt == PT_VECTOR && rt == PT_VECTOR {
+                            res_ty = lpt
+                            good = lpt == rpt && pt_is_numeric_sk(lsk)
+                        } else if lt == PT_MATRIX && rt == PT_MATRIX {
+                            res_ty = pack_matrix(pt_cols(rpt), pt_rows(lpt), lsk, lw)
+                            good = lw == rw && pt_cols(lpt) == pt_rows(rpt)
+                        } else if lt == PT_MATRIX && rt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), lsk, lw)
+                            good = lw == rw && rsk == SK_FLOAT && pt_cols(lpt) == pt_rows(rpt)
+                        } else if lt == PT_VECTOR && rt == PT_MATRIX {
+                            res_ty = pack_vector(pt_cols(rpt), rsk, rw)
+                            good = lw == rw && lsk == SK_FLOAT && pt_rows(lpt) == pt_rows(rpt)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                    }
+                    .Equal | .NotEqual => {
+                        if lt == PT_SCALAR {
+                            res_ty = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        } else if lt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), SK_BOOL, BOOL_WIDTH)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                        good = lpt == rpt && pt_is_sized(lpt)
+                    }
+                    .Less | .LessEqual | .Greater | .GreaterEqual => {
+                        if lt == PT_SCALAR {
+                            res_ty = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        } else if lt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), SK_BOOL, BOOL_WIDTH)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                        good = lpt == rpt && pt_is_numeric_sk(pt_sk(lpt))
+                    }
+                    .LogicalAnd | .LogicalOr => {
+                        let bool_pt = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        if lpt != bool_pt {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                        res_ty = bool_pt
+                        good = rpt == bool_pt
+                    }
+                    .And | .InclusiveOr => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_BOOL || pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                    }
+                    .ExclusiveOr => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                    }
+                    .ShiftLeft | .ShiftRight => {
+                        let l_ok = (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                        let r_ok = rt == lt && pt_sk(rpt) == SK_UINT && (lt == PT_SCALAR || pt_rows(lpt) == pt_rows(rpt))
+                        good = l_ok && r_ok
+                        if good && is_overflowing_shift(lpt, right, exprs, types) {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SHIFT_LARGE, right.index, 0)
+                            return 0
+                        }
+                    }
+                }
+                if !good {
+                    let _ = fail_expr_binary(mut v, entry_point, fn_idx, fun, idx, op, left.index, right.index)
+                    return 0
+                }
+                res_nur = or_u32(le.non_uniform_plus1, re.non_uniform_plus1)
+            }
+            .Select { condition, accept, reject } => {
+                if condition.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, condition.index); return 0 }
+                if accept.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, accept.index); return 0 }
+                if reject.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, reject.index); return 0 }
+                let ce = expr_slice[condition.index.to_u64()]
+                let ae = expr_slice[accept.index.to_u64()]
+                let re = expr_slice[reject.index.to_u64()]
+                read_mask_sh |= (1u64 << ce.ag_and_req) | (1u64 << ae.ag_and_req) | (1u64 << re.ag_and_req)
+                let apt = ae.ty
+                if !compare_packed_types(apt, re.ty, module) {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SELECT_MISMATCH, 0, 0)
+                    return 0
+                }
+                let cpt = ce.ty
+                let ct = pt_tag(cpt)
+                let at = pt_tag(apt)
+                let cond_good = if ct == PT_SCALAR && pt_sk(cpt) == SK_BOOL {
+                    at == PT_SCALAR || at == PT_VECTOR
+                } else if ct == PT_VECTOR && pt_sk(cpt) == SK_BOOL {
+                    at == PT_VECTOR && pt_rows(cpt) == pt_rows(apt)
+                } else {
+                    false
+                }
+                if !cond_good {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SELECT_COND, 0, 0)
+                    return 0
+                }
+                res_ty = apt
+                res_nur = or_u32(or_u32(ce.non_uniform_plus1, ae.non_uniform_plus1), re.non_uniform_plus1)
+            }
+            .As { expr: inner_e, kind, convert } => {
+                if inner_e.index >= idx { let _ = fail_fwd_dep(mut v, "Expression", idx, inner_e.index); return 0 }
+                let ie = expr_slice[inner_e.index.to_u64()]
+                read_mask_sh |= 1u64 << ie.ag_and_req
+                res_nur = ie.non_uniform_plus1
+                let spt = ie.ty
+                let st = pt_tag(spt)
+                let sk = encode_sk(kind)
+                res_ty = match convert {
+                    .Some(width) => {
+                        let src_ok = st == PT_SCALAR || st == PT_VECTOR || (st == PT_MATRIX && (kind is .Float))
+                        if !src_ok || check_width_fast(caps, kind, width) >= 2 {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_CAST, 0, 0)
+                            return 0
+                        }
+                        if st == PT_SCALAR {
+                            pack_scalar(sk, width)
+                        } else if st == PT_VECTOR {
+                            pack_vector(pt_rows(spt), sk, width)
+                        } else if st == PT_MATRIX {
+                            pack_matrix(pt_cols(spt), pt_rows(spt), sk, width)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                    }
+                    .None => {
+                        let sw = pt_width(spt)
+                        if !scalar_kind_is_numeric(kind) || (st != PT_SCALAR && st != PT_VECTOR) || !pt_is_numeric_sk(pt_sk(spt)) || check_width_fast(caps, kind, sw) >= 2 {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_CAST, 0, 0)
+                            return 0
+                        }
+                        if st == PT_SCALAR {
+                            pack_scalar(sk, sw)
+                        } else if st == PT_VECTOR {
+                            pack_vector(pt_rows(spt), sk, sw)
+                        } else {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                            return 0
+                        }
+                    }
+                }
+            }
+            .CallResult { function } => {
+                let f_u64 = function.index.to_u64()
+                if f_u64 >= fn_len { let _ = fail_bad_handle(mut v, "Function", function.index); return 0 }
+                if optimistic_order && function.index >= fn_idx {
+                    if function.index == fn_idx {
+                        let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CALL_CYCLE, function.index, 0)
+                        return 0
+                    }
+                    return 2
+                }
+                if f_u64 >= fn_sum_len { return 0 }
+                let .Some(fres) = m_fns[f_u64].result else {
+                    let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_FN_RETURNS_VOID, 0, 0)
+                    return 0
+                }
+                let cs = fn_summaries[f_u64]
+                call_result_mask |= bit
+                needs_visit_mask |= bit
+                if !cs.uniformity.requirements.is_empty() { req_expr_mask |= bit }
+                stages &= cs.available_stages.bits
+                res_ty = types[fres.ty.index.to_u64()].packed
+                res_nur = match cs.uniformity.non_uniform_result {
+                    .Some(h) => h.index + 1
+                    .None => 0
+                }
+                res_ag_req = pack_ag_req(0, cs.uniformity.requirements.bits)
+            }
+        }
+
+        expr_slice[i] = ExpressionInfo {
+            ty: res_ty,
+            non_uniform_plus1: res_nur,
+            ag_and_req: res_ag_req,
+        }
+    }
+
+    if has_locals {
+        for i in 0u64..l_len {
+            let lv = locals[i]
+            let ty_idx = lv.ty.index.to_u64()
+            if ty_idx >= type_len { let _ = fail_bad_handle(mut v, "Type", lv.ty.index); return 0 }
+            let lct = types[ty_idx]
+            if lv.init is .Some(init_h) {
+                let ih_u64 = init_h.index.to_u64()
+                if ih_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", init_h.index); return 0 }
+                let ie = expr_slice[ih_u64]
+                read_mask_sh |= 1u64 << ie.ag_and_req
+                if (lct.flags & TF_CONSTRUCTIBLE) == 0 {
+                    let _ = fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 1, lv.ty.index)
+                    return 0
+                }
+                if !compare_packed_types(lct.packed, ie.ty, module) {
+                    let _ = fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 2, 0)
+                    return 0
+                }
+                if (const_mask & (1u64 << init_h.index)) == 0 {
+                    let _ = fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 3, 0)
+                    return 0
+                }
+            } else if (lct.flags & TF_CONSTRUCTIBLE) == 0 {
+                let _ = fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 1, lv.ty.index)
+                return 0
+            }
+        }
+    }
+
+    let stmts: [naga_ir_core.Statement] = fun.body
+    let combined_nur: u32 = 0
+    let combined_req: u8 = UR_NONE
+    let combined_exit: u8 = EXIT_NONE
+    let cur_dis_tag: u8 = DIS_NONE
+
+    for i in 0u64..stmts.len() {
+        let st_exit: u8 = EXIT_NONE
+        match stmts[i] {
+            .Emit { start, end } => {
+                if start > end || end.to_u64() > e_len {
+                    let _ = fail_bad_range(mut v, start, end, e_len.to_u32())
+                    return 0
+                }
+                let count = end - start
+                if count > 0 {
+                    let rmask: u64 = if count == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1u64 << count) - 1) << start }
+                    let bad_cr = call_result_mask & rmask
+                    if bad_cr != 0 {
+                        let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_EMIT_RESULT, std.u64.trailing_zeros(bad_cr).to_u32(), 0)
+                        return 0
+                    }
+                    let bad_dup = valid_mask & rmask
+                    if bad_dup != 0 {
+                        let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_ALREADY_IN_SCOPE, std.u64.trailing_zeros(bad_dup).to_u32(), 0)
+                        return 0
+                    }
+                    valid_mask |= rmask
+                    if (req_expr_mask & rmask) != 0 {
+                        for e in start..end {
+                            let ereq = expr_slice[e.to_u64()].uniformity_req()
+                            if ereq != 0 && cur_dis_tag != DIS_NONE {
+                                let _ = fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, ereq, e + 1, cur_dis_tag, 0)
+                                return 0
+                            }
+                            combined_req |= ereq
+                        }
+                    }
+                }
+            }
+            .Return { value } => {
+                match value {
+                    .Some(val_h) => {
+                        let v_u64 = val_h.index.to_u64()
+                        if v_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", val_h.index); return 0 }
+                        let ve = expr_slice[v_u64]
+                        read_mask_sh |= 1u64 << ve.ag_and_req
+                        combined_nur = or_u32(combined_nur, ve.non_uniform_plus1)
+                        if (valid_mask & (1u64 << val_h.index)) == 0 {
+                            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, val_h.index, 0)
+                            return 0
+                        }
+                        let okay = match fun.result {
+                            .Some(fr) => compare_packed_types(ve.ty, types[fr.ty.index.to_u64()].packed, module)
+                            .None => false
+                        }
+                        if !okay {
+                            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_RETURN_SOME, val_h.index, 0)
+                            return 0
+                        }
+                    }
+                    .None => {
+                        if fun.result is .Some(_) {
+                            let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_RETURN_NONE, 0, 0)
+                            return 0
+                        }
+                    }
+                }
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_RETURN }
+            }
+            .Call { function, arguments, result } => {
+                let f_u64 = function.index.to_u64()
+                if f_u64 >= fn_len { let _ = fail_bad_handle(mut v, "Function", function.index); return 0 }
+                if optimistic_order && function.index >= fn_idx {
+                    if function.index == fn_idx {
+                        let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CALL_CYCLE, function.index, 0)
+                        return 0
+                    }
+                    return 2
+                }
+                if f_u64 >= fn_sum_len { return 0 }
+                let c_args: [naga_ir_core.Handle] = arguments
+                let c_arg_len = c_args.len()
+                let callee = m_fns[f_u64]
+                if callee.arguments.len() != c_arg_len {
+                    let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_COUNT, callee.arguments.len().to_u32(), c_arg_len.to_u32(), 0)
+                    return 0
+                }
+                for a in 0u64..c_arg_len {
+                    let arg_idx = c_args[a].index
+                    let a_u64 = arg_idx.to_u64()
+                    if a_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", arg_idx); return 0 }
+                    let ae = expr_slice[a_u64]
+                    read_mask_sh |= 1u64 << ae.ag_and_req
+                    if (valid_mask & (1u64 << arg_idx)) == 0 {
+                        let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_NOT_IN_SCOPE, a.to_u32(), 0, 0)
+                        return 0
+                    }
+                    let req_ty = callee.arguments[a].ty
+                    if !compare_packed_types(types[req_ty.index.to_u64()].packed, ae.ty, module) {
+                        let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_ARG_TYPE, a.to_u32(), req_ty.index, arg_idx)
+                        return 0
+                    }
+                }
+                match result {
+                    .Some(res_expr) => {
+                        let r_u32 = res_expr.index
+                        let r_u64 = r_u32.to_u64()
+                        if r_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", r_u32); return 0 }
+                        let rbit: u64 = 1u64 << r_u32
+                        if (valid_mask & rbit) != 0 {
+                            let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_RES_IN_SCOPE, r_u32, 0, 0)
+                            return 0
+                        }
+                        valid_mask |= rbit
+                        match exprs[r_u64] {
+                            .CallResult { function: cr_fn } if (callee.result is .Some(_)) && cr_fn == function => {
+                                if (needs_visit_mask & rbit) == 0 {
+                                    let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_RES_POPULATED, r_u32, 0, 0)
+                                    return 0
+                                }
+                                needs_visit_mask &= ~rbit
+                            }
+                            _ => { let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_EXPR_MISMATCH_SOME, r_u32, 0, 0); return 0 }
+                        }
+                    }
+                    .None => {
+                        if callee.result is .Some(_) {
+                            let _ = fail_fn_call(mut v, entry_point, fn_idx, fun, function.index, CE_EXPR_MISMATCH_NONE, 0, 0, 0)
+                            return 0
+                        }
+                    }
+                }
+                let callee_sum = fn_summaries[f_u64]
+                read_mask_sh |= callee_sum.read_mask << 1
+                write_mask_sh |= callee_sum.write_mask << 1
+                if !callee_sum.uniformity.requirements.is_empty() && cur_dis_tag != DIS_NONE {
+                    let _ = fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, callee_sum.uniformity.requirements.bits, 0, cur_dis_tag, 0)
+                    return 0
+                }
+                if callee_sum.uniformity.non_uniform_result is .Some(h) {
+                    combined_nur = or_u32(combined_nur, h.index + 1)
+                }
+                combined_req |= callee_sum.uniformity.requirements.bits
+                if callee_sum.may_kill { st_exit = EXIT_MAY_KILL }
+                stages &= callee_sum.available_stages.bits
+            }
+            .Store { pointer, value } => {
+                let p_u64 = pointer.index.to_u64()
+                let v_u64 = value.index.to_u64()
+                if p_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", pointer.index); return 0 }
+                if v_u64 >= e_len { let _ = fail_bad_handle(mut v, "Expression", value.index); return 0 }
+                let pe = expr_slice[p_u64]
+                let ve = expr_slice[v_u64]
+                write_mask_sh |= 1u64 << pe.ag_and_req
+                read_mask_sh |= 1u64 << ve.ag_and_req
+                let cur = pointer.index
+                loop {
+                    match exprs[cur.to_u64()] {
+                        .Access { base, .. } | .AccessIndex { base, .. } => cur = base.index
+                        .LocalVariable { .. } | .GlobalVariable { .. } | .FunctionArgument { .. } => break
+                        _ => { let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_PTR, cur, 0); return 0 }
+                    }
+                }
+                if (valid_mask & (1u64 << value.index)) == 0 {
+                    let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NOT_IN_SCOPE, value.index, 0)
+                    return 0
+                }
+                let vpt = ve.ty
+                let vt = pt_tag(vpt)
+                if vt == PT_IMAGE || vt == PT_SAMPLER {
+                    let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_TEX, value.index, 0)
+                    return 0
+                }
+                let ppt = pe.ty
+                let pt = pt_tag(ppt)
+                let good = if pt == PT_VALUE_POINTER {
+                    let rows = pt_rows(ppt)
+                    let base_pt = if rows != 0 { pack_vector(rows, pt_sk(ppt), pt_width(ppt)) } else { pack_scalar(pt_sk(ppt), pt_width(ppt)) }
+                    vpt == base_pt
+                } else if pt == PT_POINTER {
+                    let base_pt = types[pt_handle(ppt).to_u64()].packed
+                    if pt_tag(base_pt) == PT_ATOMIC {
+                        vpt == pack_scalar(pt_sk(base_pt), pt_width(base_pt))
+                    } else {
+                        compare_packed_types(vpt, base_pt, module)
+                    }
+                } else {
+                    false
+                }
+                if !good {
+                    let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_TYPES, pointer.index, value.index)
+                    return 0
+                }
+                if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+                    let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_STORE_PTR, pointer.index, 0)
+                    return 0
+                }
+            }
+            .Barrier { flags } => {
+                if (flags & BARRIER_SUB_GROUP) != 0 {
+                    let req_cap = CAP_SUBGROUP | CAP_SUBGROUP_BARRIER
+                    if !v.capabilities.contains(req_cap) {
+                        let _ = fail_fn_cap(mut v, entry_point, fn_idx, fun, req_cap)
+                        return 0
+                    }
+                    if !v.subgroup_operations.contains(SG_BASIC) {
+                        let _ = fail_fn_cap(mut v, entry_point, fn_idx, fun, CAP_SUBGROUP_BARRIER)
+                        return 0
+                    }
+                }
+                if cur_dis_tag != DIS_NONE {
+                    let _ = fail_fn_non_uniform(mut v, entry_point, fn_idx, fun, UR_WORK_GROUP_BARRIER, 0, cur_dis_tag, 0)
+                    return 0
+                }
+                combined_req |= UR_WORK_GROUP_BARRIER
+                stages &= STAGE_COMPUTE
+            }
+            .Kill => {
+                stages &= STAGE_FRAGMENT
+                if cur_dis_tag != DIS_NONE { st_exit = EXIT_MAY_KILL }
+            }
+            .Break => { let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_BREAK_OUTSIDE, 0, 0); return 0 }
+            .Continue => { let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CONTINUE_OUTSIDE, 0, 0); return 0 }
+            .Loop { .. } | .Block { .. } | .If { .. } => {
+                let fs = FastFnState {
+                    read_mask: read_mask_sh >> 1,
+                    write_mask: write_mask_sh >> 1,
+                    query_mask: 0,
+                    atomic_mask: 0,
+                    valid_mask,
+                    needs_visit_mask,
+                    call_result_mask,
+                    req_expr_mask,
+                    const_mask,
+                    fn_idx,
+                    non_uniform_plus1: 0,
+                    stages: STAGE_ALL,
+                    req_bits: UR_NONE,
+                    exit_bits: EXIT_NONE,
+                    entry_point,
+                    optimistic_order,
+                    saw_forward: false,
+                }
+                if !validate_nested_stmt(mut v, mut fs, stmts[i], expr_slice, types, fn_summaries, fun, module, cur_dis_tag) {
+                    return if fs.saw_forward { 2 } else { 0 }
+                }
+                read_mask_sh = fs.read_mask << 1
+                write_mask_sh = fs.write_mask << 1
+                needs_visit_mask = fs.needs_visit_mask
+                combined_nur = or_u32(combined_nur, fs.non_uniform_plus1)
+                combined_req |= fs.req_bits
+                st_exit = fs.exit_bits
+                stages &= fs.stages
+            }
+        }
+        if cur_dis_tag == DIS_NONE && st_exit != EXIT_NONE {
+            cur_dis_tag = exit_to_disruptor_tag(st_exit)
+        }
+        combined_exit |= st_exit
+    }
+
+    if needs_visit_mask != 0 {
+        let _ = fail_fn_code(mut v, entry_point, fn_idx, fun, FE_UNVISITED, std.u64.trailing_zeros(needs_visit_mask).to_u32(), 0)
+        return 0
+    }
+
+    let nur_opt: Option<naga_ir_core.Handle> = if combined_nur == 0 {
+        .None
+    } else {
+        .Some(naga_ir_core.Handle { index: combined_nur - 1 })
+    }
+    let summary_val = FunctionSummary {
+        flags: ValidationFlags { bits: VAL_ALL },
+        available_stages: ShaderStages { bits: stages },
+        uniformity: Uniformity {
+            non_uniform_result: nur_opt,
+            requirements: UniformityRequirements { bits: combined_req },
+        },
+        may_kill: (combined_exit & EXIT_MAY_KILL) != 0,
+        read_mask: read_mask_sh >> 1,
+        write_mask: write_mask_sh >> 1,
+        query_mask: 0,
+        atomic_mask: 0,
+        overflow_globals_offset: 0,
+        overflow_globals_len: 0,
+        exprs_offset: expr_base,
+        exprs_len: e_len.to_u32(),
+    }
+    if !entry_point && fn_idx.to_u64() < fn_sum_len {
+        fn_summaries[fn_idx.to_u64()] = summary_val
+    } else {
+        out_summary = summary_val
+    }
+    1
+}
+
+@cold
+@overflow(wrap)
+priv fn validate_function_general(
+    mut v: Validator,
+    mut overflow_uses: Vec<GlobalUse>,
+    mut expr_slice: [ExpressionInfo],
+    types: [CompactType],
+    fn_summaries: [FunctionSummary],
+    fun: naga_ir_core.Function,
+    module: naga_ir_core.Module,
+    entry_point: bool,
+    fn_idx: u32,
+    expr_base: u32,
+    optimistic_order: bool,
+    mut saw_forward: bool,
+    mut out_summary: FunctionSummary,
+) -> bool {
+    let type_len = types.len()
+    let g_len = module.global_variables.len()
+    let fn_len = module.functions.len()
+    let exprs: [naga_ir_core.Expression] = fun.expressions
+    let e_len = exprs.len()
+    let locals: [naga_ir_core.LocalVariable] = fun.local_variables
+    let l_len = locals.len()
+    let args: [naga_ir_core.FunctionArgument] = fun.arguments
+    let a_len = args.len()
+
+    for i in 0u64..a_len {
+        let arg = args[i]
+        let ty_idx = arg.ty.index.to_u64()
+        if ty_idx >= type_len { return fail_bad_handle(mut v, "Type", arg.ty.index) }
+        let ct = types[ty_idx]
+        let atag = pt_tag(ct.packed)
+        if atag == PT_POINTER || atag == PT_VALUE_POINTER {
+            let sp = (ct.packed >> 20) & 7
+            if sp != SP_PRIVATE && sp != SP_FUNCTION {
+                return fail_fn_arg_ptr_space(mut v, entry_point, fn_idx, fun, i.to_u32(), ct.packed)
+            }
+        }
+        if (ct.flags & TF_ARGUMENT) == 0 {
+            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_INVALID_ARG_TY, i.to_u32(), 0)
+        }
+        if !entry_point && arg.binding is .Some(_) {
+            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_PIPELINE_IN_REG, i.to_u32(), 0)
+        }
+    }
+
+    if fun.result is .Some(res) {
+        let r_idx = res.ty.index.to_u64()
+        if r_idx >= type_len { return fail_bad_handle(mut v, "Type", res.ty.index) }
+        if (types[r_idx].flags & TF_CONSTRUCTIBLE) == 0 {
+            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_NON_CONSTRUCTIBLE_RET, 0, 0)
+        }
+        if !entry_point && res.binding is .Some(_) {
+            return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_PIPELINE_OUT_REG, 0, 0)
+        }
+    }
+
+    for i in 0u64..l_len {
+        let lv = locals[i]
+        if lv.ty.index.to_u64() >= type_len { return fail_bad_handle(mut v, "Type", lv.ty.index) }
+        if lv.init is .Some(init_h) && init_h.index.to_u64() >= e_len {
+            return fail_bad_handle(mut v, "Expression", init_h.index)
+        }
+    }
+
+    let overflow_offset = overflow_uses.len().to_u32()
+    let overflow_len: u32 = if g_len > 64 { (g_len - 64).to_u32() } else { 0 }
+    if overflow_len > 0 {
+        overflow_uses.reserve(overflow_len.to_u64())
+        for _ in 0u32..overflow_len {
+            overflow_uses.push(GlobalUse.empty())
+        }
+    }
+
+    let has_locals = l_len > 0
+    let fast_scope = e_len <= 64
+    let gen: u32 = if fast_scope { 0 } else { begin_large_scope(mut v, e_len, has_locals) }
+    let const_mask: u64 = 0
+
+    let bs = BlockState {
+        read_mask: 0,
+        write_mask: 0,
+        query_mask: 0,
+        atomic_mask: 0,
+        valid_mask: 0,
+        needs_visit_mask: 0,
+        call_result_mask: 0,
+        req_expr_mask: 0,
+        gen,
+        overflow_offset,
+        overflow_len,
+        non_uniform_plus1: 0,
+        disruptor_expr: 0,
+        disruptor_tag: DIS_NONE,
+        abilities: CF_RETURN,
+        req_bits: UR_NONE,
+        exit_bits: EXIT_NONE,
+        stages: STAGE_ALL,
+        nested: false,
+        saw_forward: false,
+    }
+
+    let stages: u16 = STAGE_ALL
+    let check_exprs = v.flags.contains(VAL_EXPRESSIONS)
+    let check_blocks = v.flags.contains(VAL_BLOCKS)
+    let caps = v.capabilities
+
+    for i in 0u64..e_len {
+        let idx = i.to_u32()
+        let bit: u64 = if fast_scope { 1u64 << idx } else { 0 }
+        let res_ty: u64 = 0
+        let res_nur: u32 = 0
+        let res_ag_req: u32 = 0
+
+        match exprs[i] {
+            .Literal { value } => {
+                if fast_scope {
+                    bs.valid_mask |= bit
+                    const_mask |= bit
+                } else {
+                    v.valid_gen[i] = gen
+                    if has_locals { v.const_gen[i] = gen }
+                }
+                if check_exprs {
+                    let code = validate_literal_fast(caps, value)
+                    if code != 0 {
+                        return fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, code, value)
+                    }
+                }
+                res_ty = literal_packed_type(value)
+            }
+            .Constant { handle: ch } => {
+                return fail_bad_handle(mut v, "Constant", ch.index)
+            }
+            .ZeroValue { ty } => {
+                let t_idx = ty.index.to_u64()
+                if t_idx >= type_len { return fail_bad_handle(mut v, "Type", ty.index) }
+                if fast_scope {
+                    bs.valid_mask |= bit
+                    const_mask |= bit
+                } else {
+                    v.valid_gen[i] = gen
+                    if has_locals { v.const_gen[i] = gen }
+                }
+                let ct = types[t_idx]
+                if check_exprs && (ct.flags & TF_CONSTRUCTIBLE) == 0 {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ZERO, ty.index, 0)
+                }
+                res_ty = ct.packed
+            }
+            .Compose { ty, components } => {
+                let t_idx = ty.index.to_u64()
+                if t_idx >= type_len { return fail_bad_handle(mut v, "Type", ty.index) }
+                let nur: u32 = 0
+                let all_const = has_locals
+                for c in 0u64..components.len() {
+                    let c_idx = components[c].index
+                    if c_idx >= idx { return fail_fwd_dep(mut v, "Expression", idx, c_idx) }
+                    if all_const {
+                        let c_ok = if fast_scope { (const_mask & (1u64 << c_idx)) != 0 } else { v.const_gen[c_idx.to_u64()] == gen }
+                        if !c_ok { all_const = false }
+                    }
+                    let ce = expr_slice[c_idx.to_u64()]
+                    nur = or_u32(nur, record_expr_ref(ce, mut bs, mut overflow_uses, GU_READ))
+                }
+                if all_const {
+                    if fast_scope { const_mask |= bit } else { v.const_gen[i] = gen }
+                }
+                if check_exprs {
+                    match validate_compose(ty, types, module, components, expr_slice) {
+                        .Ok(_) => ()
+                        .Err(source) => return fail_expr_compose(mut v, entry_point, fn_idx, fun, idx, source)
+                    }
+                }
+                res_ty = types[t_idx].packed
+                res_nur = nur
+            }
+            .FunctionArgument { index } => {
+                if index.to_u64() >= a_len {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_FN_ARG_NOT_FOUND, index, 0)
+                }
+                if fast_scope { bs.valid_mask |= bit } else { v.valid_gen[i] = gen }
+                let arg = args[index.to_u64()]
+                let uniform = match arg.binding {
+                    .Some(.BuiltIn { builtin: .WorkGroupId | .NumWorkGroups }) => true
+                    _ => false
+                }
+                res_ty = types[arg.ty.index.to_u64()].packed
+                res_nur = if uniform { 0 } else { idx + 1 }
+            }
+            .GlobalVariable { handle: gh } => {
+                let g_idx = gh.index.to_u64()
+                if g_idx >= g_len { return fail_bad_handle(mut v, "GlobalVariable", gh.index) }
+                if fast_scope { bs.valid_mask |= bit } else { v.valid_gen[i] = gen }
+                let gvar = module.global_variables[g_idx]
+                res_ty = if gvar.space is .Handle {
+                    types[gvar.ty.index.to_u64()].packed
+                } else {
+                    pack_pointer_canonical(gvar.ty.index, encode_space(gvar.space), types)
+                }
+                let uniform = match gvar.space {
+                    .Function | .Private | .Handle => false
+                    .WorkGroup | .Uniform | .PushConstant => true
+                    .Storage { access } => (access & naga_ir_core.STORAGE_ACCESS_STORE) == 0
+                }
+                res_nur = if uniform { 0 } else { idx + 1 }
+                res_ag_req = pack_ag_req(gh.index + 1, UR_NONE)
+            }
+            .LocalVariable { handle: lh } => {
+                let l_idx = lh.index.to_u64()
+                if l_idx >= l_len { return fail_bad_handle(mut v, "LocalVariable", lh.index) }
+                if fast_scope { bs.valid_mask |= bit } else { v.valid_gen[i] = gen }
+                res_ty = pack_pointer_canonical(locals[l_idx].ty.index, SP_FUNCTION << 20, types)
+                res_nur = idx + 1
+            }
+            .Access { base, index } => {
+                if base.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, base.index) }
+                if index.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, index.index) }
+                let be = expr_slice[base.index.to_u64()]
+                let ie = expr_slice[index.index.to_u64()]
+                let ag = be.ag_and_req & 0x00FF_FFFF
+                let ni = record_expr_ref(ie, mut bs, mut overflow_uses, GU_READ)
+                let bpt = be.ty
+                let bt = pt_tag(bpt)
+                res_ty = if bt == PT_ARRAY {
+                    if module.types[pt_handle(bpt).to_u64()].inner is .Array { base: elem_ty, .. } {
+                        types[elem_ty.index.to_u64()].packed
+                    } else {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 0)
+                    }
+                } else if bt == PT_MATRIX {
+                    pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_VECTOR {
+                    pack_scalar(pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_VALUE_POINTER && pt_rows(bpt) != 0 {
+                    pack_value_pointer(0, pt_sk(bpt), pt_width(bpt), pt_space_bits(bpt))
+                } else if bt == PT_POINTER {
+                    let bh = pt_handle(bpt)
+                    let inner_pt = types[bh.to_u64()].packed
+                    let itag = pt_tag(inner_pt)
+                    let sp = pt_space_bits(bpt)
+                    if itag == PT_ARRAY {
+                        if module.types[bh.to_u64()].inner is .Array { base: elem_ty, .. } {
+                            pack_pointer_canonical(elem_ty.index, sp, types)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 0)
+                        }
+                    } else if itag == PT_VECTOR {
+                        pack_value_pointer(0, pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_MATRIX {
+                        pack_value_pointer(pt_rows(inner_pt), pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 0)
+                    }
+                } else {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 0)
+                }
+                if check_exprs {
+                    let ipt = ie.ty
+                    if pt_tag(ipt) != PT_SCALAR || (pt_sk(ipt) != SK_SINT && pt_sk(ipt) != SK_UINT) {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_INDEX_TY, index.index, 0)
+                    }
+                    match get_const_u32(index, exprs, types) {
+                        .Val { v: val } => {
+                            let lim = indexable_known_length(bpt, types)
+                            if lim != 0xFFFF_FFFF && val >= lim {
+                                return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, val)
+                            }
+                        }
+                        .Negative => return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_NEG_INDEX, base.index, 0)
+                        .NonConst => ()
+                        .InvalidType => return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_INDEX_TY, index.index, 0)
+                    }
+                }
+                res_nur = or_u32(be.non_uniform_plus1, ni)
+                res_ag_req = pack_ag_req(ag, UR_NONE)
+            }
+            .AccessIndex { base, index } => {
+                if base.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, base.index) }
+                let be = expr_slice[base.index.to_u64()]
+                let ag = be.ag_and_req & 0x00FF_FFFF
+                let bpt = be.ty
+                let bt = pt_tag(bpt)
+                res_ty = if bt == PT_VECTOR {
+                    if index >= vs_code_len(pt_rows(bpt)) {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                    }
+                    pack_scalar(pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_MATRIX {
+                    if index >= vs_code_len(pt_cols(bpt)) {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                    }
+                    pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_ARRAY {
+                    let ah = pt_handle(bpt)
+                    if check_exprs && (bpt & 16) != 0 && index >= types[ah.to_u64()].aux {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                    }
+                    if module.types[ah.to_u64()].inner is .Array { base: elem_ty, .. } {
+                        types[elem_ty.index.to_u64()].packed
+                    } else {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                    }
+                } else if bt == PT_STRUCT {
+                    let sh = pt_handle(bpt)
+                    if index >= types[sh.to_u64()].aux {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                    }
+                    if module.types[sh.to_u64()].inner is .Struct { members, .. } {
+                        types[members[index.to_u64()].ty.index.to_u64()].packed
+                    } else {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                    }
+                } else if bt == PT_VALUE_POINTER && pt_rows(bpt) != 0 {
+                    if index >= vs_code_len(pt_rows(bpt)) {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                    }
+                    pack_value_pointer(0, pt_sk(bpt), pt_width(bpt), pt_space_bits(bpt))
+                } else if bt == PT_POINTER {
+                    let bh = pt_handle(bpt)
+                    let inner_ct = types[bh.to_u64()]
+                    let inner_pt = inner_ct.packed
+                    let itag = pt_tag(inner_pt)
+                    let sp = pt_space_bits(bpt)
+                    if itag == PT_ARRAY {
+                        if check_exprs && (inner_pt & 16) != 0 && index >= inner_ct.aux {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                        }
+                        if module.types[bh.to_u64()].inner is .Array { base: elem_ty, .. } {
+                            pack_pointer_canonical(elem_ty.index, sp, types)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                        }
+                    } else if itag == PT_VECTOR {
+                        if index >= vs_code_len(pt_rows(inner_pt)) {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        }
+                        pack_value_pointer(0, pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_MATRIX {
+                        if index >= vs_code_len(pt_cols(inner_pt)) {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        }
+                        pack_value_pointer(pt_rows(inner_pt), pt_sk(inner_pt), pt_width(inner_pt), sp)
+                    } else if itag == PT_STRUCT {
+                        if index >= inner_ct.aux {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
+                        }
+                        if module.types[bh.to_u64()].inner is .Struct { members, .. } {
+                            pack_pointer_canonical(members[index.to_u64()].ty.index, sp, types)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                        }
+                    } else {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_SUB_ACCESS, bh, 1)
+                    }
+                } else {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_ACCESS, base.index, 1)
+                }
+                res_nur = be.non_uniform_plus1
+                res_ag_req = pack_ag_req(ag, UR_NONE)
+            }
+            .Load { pointer } => {
+                if pointer.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, pointer.index) }
+                let pe = expr_slice[pointer.index.to_u64()]
+                res_nur = record_expr_ref(pe, mut bs, mut overflow_uses, GU_READ)
+                let ppt = pe.ty
+                let pt = pt_tag(ppt)
+                res_ty = if pt == PT_VALUE_POINTER {
+                    if check_exprs && (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                    }
+                    let rows = pt_rows(ppt)
+                    if rows != 0 { pack_vector(rows, pt_sk(ppt), pt_width(ppt)) } else { pack_scalar(pt_sk(ppt), pt_width(ppt)) }
+                } else if pt == PT_POINTER {
+                    let bct = types[pt_handle(ppt).to_u64()]
+                    if check_exprs {
+                        if (bct.flags & (TF_SIZED | TF_DATA)) != (TF_SIZED | TF_DATA) {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                        }
+                        if (pt_pointer_space_access(ppt) & naga_ir_core.STORAGE_ACCESS_LOAD) == 0 {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR_TY, pointer.index, 0)
+                        }
+                    }
+                    if pt_tag(bct.packed) == PT_ATOMIC {
+                        pack_scalar(pt_sk(bct.packed), pt_width(bct.packed))
+                    } else {
+                        bct.packed
+                    }
+                } else {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_PTR, pointer.index, 0)
+                }
+            }
+            .Unary { op, expr: inner_e } => {
+                if inner_e.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, inner_e.index) }
+                let ie = expr_slice[inner_e.index.to_u64()]
+                res_nur = record_expr_ref(ie, mut bs, mut overflow_uses, GU_READ)
+                let ipt = ie.ty
+                if check_exprs {
+                    let it = pt_tag(ipt)
+                    let sk = pt_sk(ipt)
+                    let ok = (it == PT_SCALAR || it == PT_VECTOR) && match op {
+                        .Negate => sk == SK_FLOAT || sk == SK_SINT
+                        .LogicalNot => sk == SK_BOOL
+                        .BitwiseNot => sk == SK_SINT || sk == SK_UINT
+                    }
+                    if !ok {
+                        return fail_expr_unary(mut v, entry_point, fn_idx, fun, idx, op, inner_e.index)
+                    }
+                }
+                res_ty = ipt
+            }
+            .Binary { op, left, right } => {
+                if left.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, left.index) }
+                if right.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, right.index) }
+                let le = expr_slice[left.index.to_u64()]
+                let re = expr_slice[right.index.to_u64()]
+                let nl = record_expr_ref(le, mut bs, mut overflow_uses, GU_READ)
+                let nr = record_expr_ref(re, mut bs, mut overflow_uses, GU_READ)
+                let lpt = le.ty
+                let rpt = re.ty
+                let lt = pt_tag(lpt)
+                let rt = pt_tag(rpt)
+
+                res_ty = lpt
+                let good = true
+                match op {
+                    .Add | .Subtract => {
+                        good = lpt == rpt && (if lt == PT_SCALAR || lt == PT_VECTOR { pt_is_numeric_sk(pt_sk(lpt)) } else { lt == PT_MATRIX })
+                    }
+                    .Divide | .Modulo => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && pt_is_numeric_sk(pt_sk(lpt))
+                        if good && check_exprs {
+                            let sk = pt_sk(lpt)
+                            if (sk == SK_SINT || sk == SK_UINT) && const_expr_contains_zero(right, exprs) {
+                                return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_DIV_ZERO, 0, 0)
+                            }
+                        }
+                    }
+                    .Multiply => {
+                        let lw = pt_width(lpt)
+                        let rw = pt_width(rpt)
+                        let lsk = pt_sk(lpt)
+                        let rsk = pt_sk(rpt)
+                        if lt == PT_SCALAR {
+                            res_ty = rpt
+                            good = lw != 0 && lw == rw && pt_is_numeric_sk(lsk) && (if rt == PT_SCALAR || rt == PT_VECTOR { lsk == rsk } else if rt == PT_MATRIX { lsk == SK_FLOAT } else { false })
+                        } else if rt == PT_SCALAR {
+                            res_ty = lpt
+                            good = lw != 0 && lw == rw && pt_is_numeric_sk(lsk) && (if lt == PT_VECTOR { lsk == rsk } else if lt == PT_MATRIX { rsk == SK_FLOAT } else { false })
+                        } else if lt == PT_VECTOR && rt == PT_VECTOR {
+                            res_ty = lpt
+                            good = lpt == rpt && pt_is_numeric_sk(lsk)
+                        } else if lt == PT_MATRIX && rt == PT_MATRIX {
+                            res_ty = pack_matrix(pt_cols(rpt), pt_rows(lpt), lsk, lw)
+                            good = lw == rw && pt_cols(lpt) == pt_rows(rpt)
+                        } else if lt == PT_MATRIX && rt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), lsk, lw)
+                            good = lw == rw && rsk == SK_FLOAT && pt_cols(lpt) == pt_rows(rpt)
+                        } else if lt == PT_VECTOR && rt == PT_MATRIX {
+                            res_ty = pack_vector(pt_cols(rpt), rsk, rw)
+                            good = lw == rw && lsk == SK_FLOAT && pt_rows(lpt) == pt_rows(rpt)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                    }
+                    .Equal | .NotEqual => {
+                        if lt == PT_SCALAR {
+                            res_ty = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        } else if lt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), SK_BOOL, BOOL_WIDTH)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                        good = lpt == rpt && pt_is_sized(lpt)
+                    }
+                    .Less | .LessEqual | .Greater | .GreaterEqual => {
+                        if lt == PT_SCALAR {
+                            res_ty = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        } else if lt == PT_VECTOR {
+                            res_ty = pack_vector(pt_rows(lpt), SK_BOOL, BOOL_WIDTH)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                        good = lpt == rpt && pt_is_numeric_sk(pt_sk(lpt))
+                    }
+                    .LogicalAnd | .LogicalOr => {
+                        let bool_pt = pack_scalar(SK_BOOL, BOOL_WIDTH)
+                        if lpt != bool_pt {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                        res_ty = bool_pt
+                        good = rpt == bool_pt
+                    }
+                    .And | .InclusiveOr => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_BOOL || pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                    }
+                    .ExclusiveOr => {
+                        good = lpt == rpt && (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                    }
+                    .ShiftLeft | .ShiftRight => {
+                        let l_ok = (lt == PT_SCALAR || lt == PT_VECTOR) && (pt_sk(lpt) == SK_SINT || pt_sk(lpt) == SK_UINT)
+                        let r_ok = rt == lt && pt_sk(rpt) == SK_UINT && (lt == PT_SCALAR || pt_rows(lpt) == pt_rows(rpt))
+                        good = l_ok && r_ok
+                        if good && check_exprs && is_overflowing_shift(lpt, right, exprs, types) {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SHIFT_LARGE, right.index, 0)
+                        }
+                    }
+                }
+                if check_exprs && !good {
+                    return fail_expr_binary(mut v, entry_point, fn_idx, fun, idx, op, left.index, right.index)
+                }
+                res_nur = or_u32(nl, nr)
+            }
+            .Select { condition, accept, reject } => {
+                if condition.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, condition.index) }
+                if accept.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, accept.index) }
+                if reject.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, reject.index) }
+                let ce = expr_slice[condition.index.to_u64()]
+                let ae = expr_slice[accept.index.to_u64()]
+                let re = expr_slice[reject.index.to_u64()]
+                let nc = record_expr_ref(ce, mut bs, mut overflow_uses, GU_READ)
+                let na = record_expr_ref(ae, mut bs, mut overflow_uses, GU_READ)
+                let nr = record_expr_ref(re, mut bs, mut overflow_uses, GU_READ)
+                let apt = ae.ty
+                if check_exprs {
+                    if !compare_packed_types(apt, re.ty, module) {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SELECT_MISMATCH, 0, 0)
+                    }
+                    let cpt = ce.ty
+                    let ct = pt_tag(cpt)
+                    let at = pt_tag(apt)
+                    let cond_good = if ct == PT_SCALAR && pt_sk(cpt) == SK_BOOL {
+                        at == PT_SCALAR || at == PT_VECTOR
+                    } else if ct == PT_VECTOR && pt_sk(cpt) == SK_BOOL {
+                        at == PT_VECTOR && pt_rows(cpt) == pt_rows(apt)
+                    } else {
+                        false
+                    }
+                    if !cond_good {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_SELECT_COND, 0, 0)
+                    }
+                }
+                res_ty = apt
+                res_nur = or_u32(or_u32(nc, na), nr)
+            }
+            .As { expr: inner_e, kind, convert } => {
+                if inner_e.index >= idx { return fail_fwd_dep(mut v, "Expression", idx, inner_e.index) }
+                let ie = expr_slice[inner_e.index.to_u64()]
+                res_nur = record_expr_ref(ie, mut bs, mut overflow_uses, GU_READ)
+                let spt = ie.ty
+                let st = pt_tag(spt)
+                let sk = encode_sk(kind)
+                res_ty = match convert {
+                    .Some(width) => {
+                        if check_exprs {
+                            let src_ok = st == PT_SCALAR || st == PT_VECTOR || (st == PT_MATRIX && (kind is .Float))
+                            if !src_ok || check_width_fast(caps, kind, width) >= 2 {
+                                return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_CAST, 0, 0)
+                            }
+                        }
+                        if st == PT_SCALAR {
+                            pack_scalar(sk, width)
+                        } else if st == PT_VECTOR {
+                            pack_vector(pt_rows(spt), sk, width)
+                        } else if st == PT_MATRIX {
+                            pack_matrix(pt_cols(spt), pt_rows(spt), sk, width)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                    }
+                    .None => {
+                        let sw = pt_width(spt)
+                        if check_exprs {
+                            if !scalar_kind_is_numeric(kind) || (st != PT_SCALAR && st != PT_VECTOR) || !pt_is_numeric_sk(pt_sk(spt)) || check_width_fast(caps, kind, sw) >= 2 {
+                                return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INVALID_CAST, 0, 0)
+                            }
+                        }
+                        if st == PT_SCALAR {
+                            pack_scalar(sk, sw)
+                        } else if st == PT_VECTOR {
+                            pack_vector(pt_rows(spt), sk, sw)
+                        } else {
+                            return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INCOMPAT_OPS, 0, 0)
+                        }
+                    }
+                }
+            }
+            .CallResult { function } => {
+                if function.index.to_u64() >= fn_len { return fail_bad_handle(mut v, "Function", function.index) }
+                if optimistic_order && function.index >= fn_idx {
+                    if function.index == fn_idx {
+                        return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_CALL_CYCLE, function.index, 0)
+                    }
+                    saw_forward = true
+                    return false
+                }
+                let .Some(fres) = module.functions[function.index.to_u64()].result else {
+                    return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_FN_RETURNS_VOID, 0, 0)
+                }
+                let cs = fn_summaries[function.index.to_u64()]
+                if fast_scope {
+                    bs.call_result_mask |= bit
+                    if check_exprs { bs.needs_visit_mask |= bit }
+                    if !cs.uniformity.requirements.is_empty() { bs.req_expr_mask |= bit }
+                } else if check_exprs {
+                    v.needs_visit_gen[i] = gen
+                    v.needs_visit_list.push(idx)
+                }
+                if check_exprs {
+                    stages &= cs.available_stages.bits
+                }
+                res_ty = types[fres.ty.index.to_u64()].packed
+                res_nur = match cs.uniformity.non_uniform_result {
+                    .Some(h) => h.index + 1
+                    .None => 0
+                }
+                res_ag_req = pack_ag_req(0, cs.uniformity.requirements.bits)
+            }
+        }
+
+        expr_slice[i] = ExpressionInfo {
+            ty: res_ty,
+            non_uniform_plus1: res_nur,
+            ag_and_req: res_ag_req,
+        }
+    }
+
+    if has_locals {
+        for i in 0u64..l_len {
+            let lv = locals[i]
+            let lct = types[lv.ty.index.to_u64()]
+            if lv.init is .Some(init_h) {
+                let _ = record_expr_ref(expr_slice[init_h.index.to_u64()], mut bs, mut overflow_uses, GU_READ)
+            }
+            if (lct.flags & TF_CONSTRUCTIBLE) == 0 {
+                return fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 1, lv.ty.index)
+            }
+            if lv.init is .Some(init_h) {
+                let init_pt = expr_slice[init_h.index.to_u64()].ty
+                if !compare_packed_types(lct.packed, init_pt, module) {
+                    return fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 2, 0)
+                }
+                let is_c = if fast_scope { (const_mask & (1u64 << init_h.index)) != 0 } else { v.const_gen[init_h.index.to_u64()] == gen }
+                if !is_c {
+                    return fail_fn_local(mut v, entry_point, fn_idx, fun, i.to_u32(), 3, 0)
+                }
+            }
+        }
+    }
+
+    let ctx = FnCtx {
+        fn_idx,
+        flags_bits: v.flags.bits,
+        entry_point,
+        optimistic_order,
+        fast_scope,
+    }
+    if !validate_block_impl_fused(mut v, mut overflow_uses, mut bs, ctx, fun.body, expr_slice, types, fn_summaries, fun, module) {
+        saw_forward = bs.saw_forward
+        return false
+    }
+    stages &= bs.stages
+
+    if check_blocks && check_exprs {
+        if fast_scope {
+            if bs.needs_visit_mask != 0 {
+                let unv = std.u64.trailing_zeros(bs.needs_visit_mask).to_u32()
+                return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_UNVISITED, unv, 0)
+            }
+        } else {
+            for k in 0u64..v.needs_visit_list.len() {
+                let idx = v.needs_visit_list[k]
+                if v.needs_visit_gen[idx.to_u64()] == gen {
+                    return fail_fn_code(mut v, entry_point, fn_idx, fun, FE_UNVISITED, idx, 0)
+                }
+            }
+        }
+    }
+
+    let nur_opt: Option<naga_ir_core.Handle> = if bs.non_uniform_plus1 == 0 {
+        .None
+    } else {
+        .Some(naga_ir_core.Handle { index: bs.non_uniform_plus1 - 1 })
+    }
+    out_summary = FunctionSummary {
+        flags: v.flags,
+        available_stages: ShaderStages { bits: stages },
+        uniformity: Uniformity {
+            non_uniform_result: nur_opt,
+            requirements: UniformityRequirements { bits: bs.req_bits },
+        },
+        may_kill: (bs.exit_bits & EXIT_MAY_KILL) != 0,
+        read_mask: bs.read_mask,
+        write_mask: bs.write_mask,
+        query_mask: bs.query_mask,
+        atomic_mask: bs.atomic_mask,
+        overflow_globals_offset: bs.overflow_offset,
+        overflow_globals_len: bs.overflow_len,
+        exprs_offset: expr_base,
+        exprs_len: e_len.to_u32(),
+    }
+    true
+}

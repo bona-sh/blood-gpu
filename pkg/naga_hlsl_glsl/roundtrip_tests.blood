@@ -1,0 +1,312 @@
+/// Exhaustive GLSL 450 frontend + full round-trip tests (`GLSL -> IR -> WGSL/HLSL/GLSL -> IR`).
+namespace naga_hlsl_glsl
+
+test "glsl_preprocessor_defines_and_conditionals" {
+    let src = """
+#version 450 core
+#define SCALE 2.0
+#ifdef USE_DOUBLE_BIAS
+#define BIAS 0.5
+#else
+#define BIAS 0.25
+#endif
+
+layout(location = 0) in vec4 in_col;
+layout(location = 0) out vec4 out_col;
+
+void main() {
+    // Scale and bias color
+    out_col = in_col * SCALE + vec4(BIAS);
+}
+"""
+    // Default (USE_DOUBLE_BIAS not defined -> BIAS = 0.25)
+    let m1 = parse_glsl(src, .Fragment)?
+    let wgsl1 = write_wgsl(m1)?
+    assert wgsl1.contains("2.0f")
+    assert wgsl1.contains("0.25f")
+    assert !wgsl1.contains("0.5f")
+
+    // With USE_DOUBLE_BIAS defined -> BIAS = 0.5
+    let opts = GlslParseOptions.from_stage(.Fragment)
+    opts.defines.insert("USE_DOUBLE_BIAS", "1")
+    let m2 = parse_glsl_with_options(src, opts)?
+    let wgsl2 = write_wgsl(m2)?
+    assert wgsl2.contains("0.5f")
+    assert !wgsl2.contains("0.25f")
+}
+
+test "roundtrip_vertex_shader_glsl_to_wgsl_hlsl_glsl" {
+    let glsl_vs = """
+#version 450 core
+
+layout(std140, set = 0, binding = 0) uniform Camera {
+    mat4 view_proj;
+    vec4 tint;
+} cam;
+
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec2 in_uv;
+
+layout(location = 0) out vec2 v_uv;
+layout(location = 1) out vec4 v_color;
+
+void main() {
+    vec4 world_pos = vec4(in_pos.x, in_pos.y, in_pos.z, 1.0);
+    gl_Position = cam.view_proj * world_pos;
+    v_uv = in_uv;
+    v_color = cam.tint;
+}
+"""
+    let module = parse_glsl(glsl_vs, .Vertex)?
+    assert module.entry_points.len() == 1
+    assert module.entry_points[0].stage == .Vertex
+    assert module.global_variables.len() == 1
+
+    // 1. Emit WGSL
+    let wgsl = write_wgsl(module)?
+    assert wgsl.contains("@vertex")
+    assert wgsl.contains("@group(0) @binding(0) var<uniform> cam: Camera;")
+    assert wgsl.contains("@location(0) in_pos: vec3<f32>")
+    assert wgsl.contains("@location(1) in_uv: vec2<f32>")
+    assert wgsl.contains("@builtin(position)")
+    assert wgsl.contains("cam.view_proj * world_pos")
+
+    // 2. Emit HLSL SM 5.1
+    let hlsl = write_hlsl(module, HlslOptions.default())?
+    assert hlsl.contains("cbuffer cam_block_0 : register(b0, space0)")
+    assert hlsl.contains("row_major float4x4 view_proj;")
+    assert hlsl.contains("SV_Position")
+    assert hlsl.contains("LOC0")
+    assert hlsl.contains("LOC1")
+    assert hlsl.contains("mul(world_pos, cam.view_proj)")
+
+    // 3. Emit GLSL 450 & re-parse emitted GLSL!
+    let glsl_out = write_glsl(module, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" })?
+    assert glsl_out.contains("#version 450 core")
+    assert glsl_out.contains("gl_Position = ")
+    assert glsl_out.contains("gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);")
+
+    let reparsed = parse_glsl(glsl_out, .Vertex)?
+    let wgsl_rt = write_wgsl(reparsed)?
+    assert wgsl_rt.contains("@vertex")
+    assert wgsl_rt.contains("@builtin(position)")
+}
+
+test "roundtrip_fragment_shader_helper_discard_swizzle_bitcast" {
+    let glsl_fs = """
+#version 450 core
+
+layout(std140, set = 0, binding = 0) uniform Params {
+    vec4 base_color;
+    float alpha_cutoff;
+} params;
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 out_color;
+
+vec3 shade(vec3 c, float boost) {
+    return c * boost;
+}
+
+void main() {
+    float a = params.base_color.w;
+    if (a < params.alpha_cutoff) {
+        discard;
+    }
+    float gain = gl_FrontFacing ? 1.5 : 0.75;
+    vec3 lit = shade(params.base_color.xyz, gain);
+    uint bits = floatBitsToUint(lit.x);
+    float rt = uintBitsToFloat(bits);
+    out_color = vec4(rt, lit.y, lit.z, a);
+}
+"""
+    let module = parse_glsl(glsl_fs, .Fragment)?
+    assert module.functions.len() == 1
+    assert module.entry_points.len() == 1
+
+    // WGSL
+    let wgsl = write_wgsl(module)?
+    assert wgsl.contains("fn shade(c: vec3<f32>, boost: f32) -> vec3<f32>")
+    assert wgsl.contains("@fragment")
+    assert wgsl.contains("@builtin(front_facing)")
+    assert wgsl.contains("discard;")
+    assert wgsl.contains("select(0.75f, 1.5f, gl_FrontFacing)")
+    assert wgsl.contains("bitcast<u32>(lit.x)")
+    assert wgsl.contains("bitcast<f32>(bits)")
+
+    // HLSL
+    let hlsl = write_hlsl(module, HlslOptions.default())?
+    assert hlsl.contains("float3 shade(float3 c, float boost)")
+    assert hlsl.contains("SV_IsFrontFace")
+    assert hlsl.contains("SV_Target0")
+    assert hlsl.contains("discard;")
+    // `lit` is an HLSL intrinsic so HlslNamer escapes it to `lit_`
+    assert hlsl.contains("asuint(lit_.x)")
+    assert hlsl.contains("asfloat(bits)")
+
+    // GLSL ES 310 round-trip
+    let es_opts = GlslOptions.default()
+    es_opts.version = GlslVersion.es(310)
+    let glsl_es = write_glsl(module, es_opts, GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" })?
+    assert glsl_es.contains("#version 310 es")
+    assert glsl_es.contains("precision highp float;")
+    assert glsl_es.contains("discard;")
+    assert glsl_es.contains("floatBitsToUint(lit.x)")
+    assert glsl_es.contains("uintBitsToFloat(bits)")
+
+    let reparsed = parse_glsl(glsl_es, .Fragment)?
+    assert reparsed.functions.len() == 1
+    assert reparsed.entry_points.len() == 1
+}
+
+test "roundtrip_compute_shader_ssbo_loops_barriers" {
+    let glsl_cs = """
+#version 450 core
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float inputs[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) buffer OutputBuf {
+    float outputs[];
+} out_buf;
+
+shared float tile[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationIndex;
+    float acc = in_buf.inputs[gid];
+    for (int i = 0; i < 4; i++) {
+        acc += 1.0;
+    }
+    tile[lid] = acc;
+    memoryBarrierShared();
+    barrier();
+    out_buf.outputs[gid] = tile[lid] * 2.0;
+}
+"""
+    let module = parse_glsl(glsl_cs, .Compute)?
+    assert module.entry_points.len() == 1
+    assert module.entry_points[0].workgroup_size_x == 64
+    assert module.entry_points[0].workgroup_size_y == 1
+    assert module.entry_points[0].workgroup_size_z == 1
+
+    // WGSL
+    let wgsl = write_wgsl(module)?
+    assert wgsl.contains("@compute @workgroup_size(64, 1, 1)")
+    assert wgsl.contains("var<storage> in_buf: InputBuf;")
+    assert wgsl.contains("var<storage, read_write> out_buf: OutputBuf;")
+    assert wgsl.contains("var<workgroup> tile: array<f32, 64>;")
+    assert wgsl.contains("@builtin(global_invocation_id)")
+    assert wgsl.contains("@builtin(local_invocation_index)")
+    assert wgsl.contains("workgroupBarrier();")
+
+    // HLSL SM 5.1
+    let hlsl = write_hlsl(module, HlslOptions.default())?
+    assert hlsl.contains("ByteAddressBuffer in_buf : register(t0, space0);")
+    assert hlsl.contains("RWByteAddressBuffer out_buf : register(u1, space0);")
+    assert hlsl.contains("groupshared float tile[64];")
+    assert hlsl.contains("[numthreads(64, 1, 1)]")
+    assert hlsl.contains("SV_DispatchThreadID")
+    assert hlsl.contains("SV_GroupIndex")
+    assert hlsl.contains("asfloat(in_buf.Load((gid) * 4))")
+    assert hlsl.contains("out_buf.Store((gid) * 4, asuint(")
+    assert hlsl.contains("GroupMemoryBarrierWithGroupSync();")
+
+    // GLSL 450 round-trip
+    let glsl_out = write_glsl(module, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" })?
+    assert glsl_out.contains("layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;")
+    assert glsl_out.contains("layout(std430, binding = 0) readonly buffer")
+    assert glsl_out.contains("layout(std430, binding = 1) buffer")
+    assert glsl_out.contains("shared float tile[64];")
+
+    let reparsed = parse_glsl(glsl_out, .Compute)?
+    assert reparsed.entry_points[0].workgroup_size_x == 64
+}
+
+test "glsl_parser_error_diagnostics" {
+    let bad_syntax = "#version 450 core\nvoid main( { }\n"
+    let r1 = try parse_glsl(bad_syntax, .Vertex)
+    assert r1 is .Err(.SyntaxError { .. })
+
+    let bad_ident = "#version 450 core\nvoid main() { float x = unknown_var; }\n"
+    let r2 = try parse_glsl(bad_ident, .Fragment)
+    let got_ident_err = match r2 {
+        .Err(.UnknownIdentifier { name, .. }) => name == "unknown_var",
+        _ => false,
+    }
+    assert got_ident_err
+
+    let bad_type = "#version 450 core\nvoid main() { BogusType x; }\n"
+    let r3 = try parse_glsl(bad_type, .Compute)
+    assert r3.is_err()
+}
+
+test "convenience_pipeline_helpers" {
+    let src = """
+#version 450 core
+layout(location = 0) in vec4 a_pos;
+void main() {
+    gl_Position = a_pos;
+}
+"""
+    let h = glsl_to_hlsl(src, .Vertex, HlslOptions.default())?
+    let w = glsl_to_wgsl(src, .Vertex)?
+    let g = glsl_to_glsl(src, .Vertex, GlslOptions.default())?
+    assert h.contains("SV_Position")
+    assert w.contains("@builtin(position)")
+    assert g.contains("gl_Position")
+}
+
+test "glsl_parser_while_dowhile_inout_anon_ubo_and_hex" {
+    let src = """
+#version 450 core
+
+layout(std140, set = 0, binding = 0) uniform GlobalParams {
+    vec4 color_a;
+    uint mask;
+};
+
+layout(location = 0) out vec4 out_col;
+
+void accum(inout float x, float step_v) {
+    int i = 0;
+    while (i < 3) {
+        x += step_v;
+        ++i;
+    }
+    do {
+        x *= 0.5;
+    } while (x > 4.0);
+}
+
+void main() {
+    float v = 1.0;
+    accum(v, 0.25);
+    uint m = mask & 0xFFu;
+    vec4 res = vec4(v, float(m), color_a.z, 1.0);
+    res.rg = vec2(0.1, 0.2);
+    out_col = res;
+}
+"""
+    let module = parse_glsl(src, .Fragment)?
+    assert module.functions.len() == 1
+    assert module.global_variables.len() == 1
+
+    let wgsl = write_wgsl(module)?
+    assert wgsl.contains("ptr<function, f32>")
+    assert wgsl.contains("loop {")
+    assert wgsl.contains("break if")
+    assert wgsl.contains("255u")
+
+    let hlsl = write_hlsl(module, HlslOptions.default())?
+    assert hlsl.contains("inout float x")
+    assert hlsl.contains("while(true)")
+    assert hlsl.contains("SV_Target0")
+
+    let glsl = write_glsl(module, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" })?
+    assert glsl.contains("inout float x")
+    assert glsl.contains("while(true)")
+}

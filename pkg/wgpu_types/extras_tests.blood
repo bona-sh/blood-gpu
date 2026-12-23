@@ -1,0 +1,265 @@
+/// Exhaustive tests for ray tracing, compilation info UTF-8<->UTF-16 mapping,
+/// errors, external images/textures, backend/instance options, poll types, and counters.
+namespace wgpu_types
+
+test "Ray tracing alignment constants and AccelerationStructureFlags bit positions" {
+    assert AABB_GEOMETRY_MIN_STRIDE == 24
+    assert TRANSFORM_BUFFER_ALIGNMENT == 16
+    assert INSTANCE_BUFFER_ALIGNMENT == 16
+
+    assert AccelerationStructureFlags.allow_update().bits == 1
+    assert AccelerationStructureFlags.allow_compaction().bits == 2
+    assert AccelerationStructureFlags.prefer_fast_trace().bits == 4
+    assert AccelerationStructureFlags.prefer_fast_build().bits == 8
+    assert AccelerationStructureFlags.low_memory().bits == 16
+    assert AccelerationStructureFlags.use_transform().bits == 32
+    assert AccelerationStructureFlags.allow_ray_hit_vertex_return().bits == 64
+    assert AccelerationStructureFlags.all().bits == 0x7F
+    assert AccelerationStructureFlags.from_bits(0x80).is_none()
+    assert AccelerationStructureFlags.from_bits_truncate(0xFF) == AccelerationStructureFlags.all()
+
+    let f = AccelerationStructureFlags.prefer_fast_trace().union(AccelerationStructureFlags.allow_compaction())
+    assert f.contains(AccelerationStructureFlags.prefer_fast_trace())
+    assert f.difference(AccelerationStructureFlags.prefer_fast_trace()) == AccelerationStructureFlags.allow_compaction()
+}
+
+test "AccelerationStructureGeometryFlags, InstanceFlags, and BLAS/TLAS descriptors" {
+    assert AccelerationStructureGeometryFlags.opaque().bits == 1
+    assert AccelerationStructureGeometryFlags.no_duplicate_any_hit_invocation().bits == 2
+    assert AccelerationStructureGeometryFlags.all().bits == 3
+
+    assert AccelerationStructureInstanceFlags.front_face_ccw().bits == 1
+    assert AccelerationStructureInstanceFlags.force_opaque().bits == 2
+    assert AccelerationStructureInstanceFlags.force_no_opaque().bits == 4
+    assert AccelerationStructureInstanceFlags.all().bits == 7
+
+    let tri = BlasTriangleGeometrySizeDescriptor {
+        vertex_format: .Float32x3,
+        vertex_count: 1024,
+        index_format: .Some(.Uint32),
+        index_count: .Some(3072),
+        flags: AccelerationStructureGeometryFlags.opaque(),
+    }
+    let aabb = BlasAABBGeometrySizeDescriptor {
+        primitive_count: 64,
+        flags: AccelerationStructureGeometryFlags.empty(),
+    }
+    let blas = CreateBlasDescriptor {
+        label: .Some("scene_blas"),
+        flags: AccelerationStructureFlags.prefer_fast_trace(),
+        update_mode: .Build,
+    }
+    let tlas = CreateTlasDescriptor {
+        label: .Some("scene_tlas"),
+        max_instances: 128,
+        flags: AccelerationStructureFlags.allow_update(),
+        update_mode: .PreferUpdate,
+    }
+    assert tri.vertex_count == 1024 && aabb.primitive_count == 64
+    assert blas.update_mode == .Build && tlas.max_instances == 128
+}
+
+test "CompilationInfo SourceLocation UTF-8 <-> UTF-16 roundtrip on ASCII multi-line WGSL" {
+    let src = "fn main() {\n    let x = 42;\n}"
+    // "let x" starts at line 2, col 5, byte offset 16, length 5
+    let loc = SourceLocation { line_number: 2, line_position: 5, offset: 16, length: 5 }
+    let u16 = loc.to_utf16(src)
+    assert u16 == Utf16SourceLocation { line_number: 2, line_position: 5, offset: 16, length: 5 }
+    assert u16.to_utf8(src) == loc
+}
+
+test "CompilationInfo SourceLocation UTF-8 <-> UTF-16 roundtrip with multibyte & emoji surrogate pairs" {
+    // "a\n🦀中b":
+    //   'a' (1B, 1 u16) at 0
+    //   '\n' (1B, 1 u16) at 1
+    //   '🦀' (4B, 2 u16 surrogate pair!) at 2..6
+    //   '中' (3B, 1 u16) at 6..9
+    //   'b' (1B, 1 u16) at 9..10
+    let src = "a\n🦀中b"
+    // Span covering "中b": UTF-8 offset 6, len 4, line 2, UTF-8 col 5 (4 bytes of 🦀 + 1)
+    let loc = SourceLocation { line_number: 2, line_position: 5, offset: 6, length: 4 }
+    let u16 = loc.to_utf16(src)
+    // UTF-16 offset: 'a'(1) + '\n'(1) + '🦀'(2) = 4
+    // UTF-16 line_position: '🦀'(2) + 1 = 3
+    // UTF-16 length: '中'(1) + 'b'(1) = 2
+    assert u16.line_number == 2
+    assert u16.offset == 4
+    assert u16.line_position == 3
+    assert u16.length == 2
+    assert u16.to_utf8(src) == loc
+}
+
+test "CompilationInfo default and CompilationMessage construction" {
+    let info = CompilationInfo.default()
+    assert info.messages.len() == 0
+    let msg = CompilationMessage {
+        message: "unused variable",
+        message_type: .Warning,
+        location: .Some(SourceLocation { line_number: 1, line_position: 1, offset: 0, length: 3 }),
+    }
+    assert msg.message_type == .Warning
+}
+
+test "ErrorType, ErrorFilter, and GpuError classification" {
+    let e_oom = GpuError.OutOfMemory { source: "buffer alloc" }
+    let e_val = GpuError.Validation { source: "create_texture", description: "width == 0" }
+    let e_int = GpuError.Internal { source: "hal", description: "driver reset" }
+    assert e_oom.webgpu_error_type() == .OutOfMemory
+    assert e_val.webgpu_error_type() == .Validation
+    assert e_int.webgpu_error_type() == .Internal
+}
+
+test "CopyExternalImageDestInfo and TexelCopyTextureInfo tagged/untagged roundtrip" {
+    let base = TexelCopyTextureInfo {
+        texture_id: 42,
+        mip_level: 1,
+        origin: Origin3d { x: 4, y: 8, z: 0 },
+        aspect: .All,
+    }
+    let tagged = base.to_tagged(.DisplayP3, true)
+    assert tagged.color_space == .DisplayP3 && tagged.premultiplied_alpha
+    assert tagged.to_untagged() == base
+}
+
+test "ExternalTextureDescriptor num_planes for Rgba, Nv12, and Yu12" {
+    let tf = ExternalTextureTransferFunction.default()
+    assert tf.a == 1.0 && tf.b == 1.0 && tf.g == 1.0 && tf.k == 1.0
+    let yuv: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let gamut: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let xform: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+    let rgba = ExternalTextureDescriptor {
+        label: .Some("ext_rgba"), width: 1920, height: 1080, format: .Rgba,
+        yuv_conversion_matrix: yuv, gamut_conversion_matrix: gamut,
+        src_transfer_function: tf, dst_transfer_function: tf,
+        sample_transform: xform, load_transform: xform,
+    }
+    let nv12 = ExternalTextureDescriptor {
+        label: .Some("ext_nv12"), width: 1920, height: 1080, format: .Nv12,
+        yuv_conversion_matrix: yuv, gamut_conversion_matrix: gamut,
+        src_transfer_function: tf, dst_transfer_function: tf,
+        sample_transform: xform, load_transform: xform,
+    }
+    let yu12 = ExternalTextureDescriptor {
+        label: .Some("ext_yu12"), width: 1920, height: 1080, format: .Yu12,
+        yuv_conversion_matrix: yuv, gamut_conversion_matrix: gamut,
+        src_transfer_function: tf, dst_transfer_function: tf,
+        sample_transform: xform, load_transform: xform,
+    }
+    assert rgba.num_planes() == 1
+    assert nv12.num_planes() == 2
+    assert yu12.num_planes() == 3
+}
+
+test "DxcShaderModel version mapping and Dx12Compiler parsing" {
+    assert DxcShaderModel.from_parts(6, 0) == .V6_0
+    assert DxcShaderModel.from_parts(6, 5) == .V6_5
+    assert DxcShaderModel.from_parts(6, 8) == .V6_8
+    assert DxcShaderModel.from_parts(6, 9) == .V6_9
+    assert DxcShaderModel.from_parts(6, 12) == .V6_9
+    assert DxcShaderModel.from_parts(7, 0) == .V6_9
+    assert DxcShaderModel.from_dxc_version(1, 7) == .V6_7
+    assert DxcShaderModel.from_dxc_version(2, 0) == .V6_9
+
+    assert Dx12Compiler.from_str("fxc") == .Fxc
+    assert Dx12Compiler.from_str("FXC") == .Fxc
+    assert Dx12Compiler.from_str("dxc") == .DynamicDxc { dxc_path: "dxcompiler.dll" }
+    assert Dx12Compiler.from_str("DynamicDxc") == .DynamicDxc { dxc_path: "dxcompiler.dll" }
+    assert Dx12Compiler.from_str("StaticDxc") == .StaticDxc
+    assert Dx12Compiler.from_str("auto") == .Auto
+    assert Dx12Compiler.from_str("/opt/dxc/libdxcompiler.so") == .DynamicDxc { dxc_path: "/opt/dxc/libdxcompiler.so" }
+}
+
+test "BackendOptions, GlFenceBehavior, and InstanceDescriptor defaults" {
+    assert GlFenceBehavior.Normal.is_normal() && !GlFenceBehavior.Normal.is_auto_finish()
+    assert GlFenceBehavior.AutoFinish.is_auto_finish() && !GlFenceBehavior.AutoFinish.is_normal()
+
+    let inst = InstanceDescriptor.default()
+    assert inst.backends == Backends.all()
+    assert inst.flags.bits == 0
+    assert inst.memory_budget_thresholds.for_resource_creation.is_none()
+    assert inst.backend_options.gl.gles_minor_version == .Automatic
+    assert inst.backend_options.dx12.shader_compiler == .Auto
+    assert inst.backend_options.dx12.latency_waitable_object == .Wait
+    assert inst.backend_options.vulkan.swapchain_kind == .Native
+    assert !inst.backend_options.noop.enable
+}
+
+test "PollType, PollError, InternalCounter, HalCounters, and AllocatorReport" {
+    assert PollType.wait_indefinitely().is_wait()
+    assert !PollType.Poll.is_wait()
+    let pe = PollError.WrongSubmissionIndex { requested: 5, successful: 3 }
+    assert pe == .WrongSubmissionIndex { requested: 5, successful: 3 }
+
+    let c = InternalCounter.new()
+    assert c.read() == 0
+    c.add(10)
+    c.sub(3)
+    assert c.read() == 7
+    assert c.take() == 7
+    assert c.read() == 0
+    c.set(99)
+    assert c.read() == 99
+
+    let hal = HalCounters.default()
+    assert hal.buffers.read() == 0 && hal.textures.read() == 0 && hal.buffer_memory.read() == 0
+    let rep = AllocatorReport.empty()
+    assert rep.allocations.len() == 0 && rep.blocks.len() == 0 && rep.total_allocated_bytes == 0
+}
+
+test "SourceLocation UTF-8 <-> UTF-16 edge cases: empty, start, end, and out-of-bounds" {
+    let empty_loc = SourceLocation { line_number: 1, line_position: 1, offset: 0, length: 0 }
+    assert empty_loc.to_utf16("") == Utf16SourceLocation { line_number: 1, line_position: 1, offset: 0, length: 0 }
+    assert Utf16SourceLocation { line_number: 1, line_position: 1, offset: 0, length: 0 }.to_utf8("") == empty_loc
+
+    // Out-of-bounds UTF-16 offset returns std.u32.MAX (matching wgpu-types 31.0.1)
+    let oob = Utf16SourceLocation { line_number: 1, line_position: 1, offset: 99, length: 1 }.to_utf8("abc")
+    assert oob.offset == std.u32.MAX
+}
+
+test "BlasGeometrySizeDescriptors Triangles and AABBs variants and ray-tracing enums" {
+    let t = BlasGeometrySizeDescriptors.Triangles {
+        descriptors: [BlasTriangleGeometrySizeDescriptor {
+            vertex_format: .Float32x3,
+            vertex_count: 3,
+            index_format: .None,
+            index_count: .None,
+            flags: AccelerationStructureGeometryFlags.opaque(),
+        }],
+    }
+    let a = BlasGeometrySizeDescriptors.AABBs {
+        descriptors: [BlasAABBGeometrySizeDescriptor {
+            primitive_count: 1,
+            flags: AccelerationStructureGeometryFlags.no_duplicate_any_hit_invocation(),
+        }],
+    }
+    assert t != a
+    assert AccelerationStructureCopy.Clone != .Compact
+    assert AccelerationStructureType.Triangles != .AABBs && AccelerationStructureType.AABBs != .Instances
+}
+
+test "Backend option enums and MemoryBudgetThresholds" {
+    assert VulkanSwapchainKind.Native != .DxgiFromHwnd && VulkanSwapchainKind.DxgiFromHwnd != .DxgiFromVisual
+    assert Dx12SwapchainKind.DxgiFromHwnd != .DxgiFromVisual
+    assert Dx12UseFrameLatencyWaitableObject.Wait != .DontWait && Dx12UseFrameLatencyWaitableObject.None != .Wait
+    assert GlDebugFns.Auto != .Enabled && GlDebugFns.Enabled != .Disabled
+    assert Gles3MinorVersion.Automatic != .Version2
+    let mb = MemoryBudgetThresholds { for_resource_creation: .Some(80), for_device_loss: .Some(95) }
+    assert mb.for_resource_creation == .Some(80) && mb.for_device_loss == .Some(95)
+}
+
+test "AllocatorReport populated allocations and memory block slices" {
+    let rep = AllocatorReport {
+        allocations: [
+            AllocationReport { name: "vbo", offset: 0, size: 1024 },
+            AllocationReport { name: "ibo", offset: 1024, size: 512 },
+        ],
+        blocks: [MemoryBlockReport { size: 65536, alloc_start: 0, alloc_end: 2 }],
+        total_allocated_bytes: 1536,
+        total_reserved_bytes: 65536,
+    }
+    assert rep.allocations.len() == 2
+    assert rep.blocks.len() == 1
+    assert rep.total_allocated_bytes == 1536
+    assert rep.total_reserved_bytes == 65536
+}

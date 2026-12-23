@@ -1,0 +1,3020 @@
+/// High-performance O(n) structural SPIR-V 1.0–1.6 verifier and disassembler.
+/// Features reusable zero-alloc `SpvVerifier`, O(1) direct-indexed ID tables
+/// (with adversarial huge-bound fallback), O(1) `.rodata` opcode metadata,
+/// 64-bit bitset dominators, OpPhi/merge/CFG validation, and `spirv-dis` disassembler.
+namespace naga_spv
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+pub struct VerifyReport {
+    pub valid: bool
+    pub errors: Vec<str>
+    pub version_major: u8
+    pub version_minor: u8
+    pub generator: u32
+    pub bound: u32
+    pub instruction_count: u64
+    pub function_count: u64
+    pub entry_point_count: u64
+}
+
+pub struct VerifyFailed {
+    pub report: VerifyReport
+}
+
+// ============================================================================
+// Internal Flat Verification Structures
+// ============================================================================
+
+priv const MAX_DIRECT_BOUND: u32 = 65_536
+
+priv const ID_UNDEF: u8 = 0
+priv const ID_GLOBAL: u8 = 1
+priv const ID_LOCAL: u8 = 2
+priv const ID_LABEL: u8 = 3
+
+@derive(Copy, Eq)
+priv struct InstSpan {
+    op: u32
+    meta: u16
+    start: u32
+    wc: u32
+    result_type: u32
+    result_id: u32
+}
+
+@derive(Copy, Eq)
+priv struct FlatBlock {
+    label_id: u32
+    inst_start: u32
+    inst_end: u32
+    succ_start: u32
+    succ_end: u32
+}
+
+// ============================================================================
+// Reusable Zero-Alloc SPIR-V Verifier
+// ============================================================================
+
+pub struct SpvVerifier {
+    // Direct-indexed ID tables (0..capacity), O(1) reset via epoch counters (zero clearing loops!)
+    priv id_kind: Vec<u8>
+    priv id_gen: Vec<u32>
+    priv epoch: u32
+    priv id_def_block: Vec<u32>
+    priv id_def_inst: Vec<u32>
+    priv label_to_block: Vec<u32>
+    priv label_gen: Vec<u32>
+    priv label_epoch: u32
+    priv touched_ids: Vec<u32>
+    priv touched_labels: Vec<u32>
+    priv fwd_refs: Vec<u32>
+    priv merge_targets: Vec<u32>
+
+    // Flat instruction & CFG buffers (reused across runs)
+    priv insts: Vec<InstSpan>
+    priv blocks: Vec<FlatBlock>
+    priv succs: Vec<u32>
+    priv pred_head: Vec<u32>
+    priv pred_next: Vec<u32>
+    priv pred_src: Vec<u32>
+    priv bfs_queue: Vec<u32>
+    priv dom_small: [u64; 64]
+    priv succ_mask: [u64; 64]
+    priv pred_mask: [u64; 64]
+    priv dom_wide: Vec<u64>
+    priv reach_wide: Vec<u8>
+    priv param_ids: Vec<u32>
+}
+
+priv fn verifier_with_cap(init_cap: u64) -> SpvVerifier {
+    let id_kind = Vec.with_capacity<u8>(init_cap)
+    let id_gen = Vec.with_capacity<u32>(init_cap)
+    let id_def_block = Vec.with_capacity<u32>(init_cap)
+    let id_def_inst = Vec.with_capacity<u32>(init_cap)
+    let label_to_block = Vec.with_capacity<u32>(init_cap)
+    let label_gen = Vec.with_capacity<u32>(init_cap)
+    for _ in 0..init_cap {
+        id_kind.push(ID_UNDEF)
+        id_gen.push(0)
+        id_def_block.push(0)
+        id_def_inst.push(0)
+        label_to_block.push(0xFFFF_FFFF)
+        label_gen.push(0)
+    }
+    SpvVerifier {
+        id_kind,
+        id_gen,
+        epoch: 1,
+        id_def_block,
+        id_def_inst,
+        label_to_block,
+        label_gen,
+        label_epoch: 1,
+        touched_ids: Vec.with_capacity<u32>(init_cap),
+        touched_labels: Vec.with_capacity<u32>(32),
+        fwd_refs: Vec.with_capacity<u32>(64),
+        merge_targets: Vec.with_capacity<u32>(16),
+        insts: Vec.with_capacity<InstSpan>(init_cap),
+        blocks: Vec.with_capacity<FlatBlock>(16),
+        succs: Vec.with_capacity<u32>(32),
+        pred_head: Vec.with_capacity<u32>(16),
+        pred_next: Vec.with_capacity<u32>(32),
+        pred_src: Vec.with_capacity<u32>(32),
+        bfs_queue: Vec.with_capacity<u32>(16),
+        dom_small: [0; 64],
+        succ_mask: [0; 64],
+        pred_mask: [0; 64],
+        dom_wide: Vec.new<u64>(),
+        reach_wide: Vec.new<u8>(),
+        param_ids: Vec.with_capacity<u32>(8),
+    }
+}
+
+/// Create a reusable SPIR-V verifier with pre-allocated flat buffers.
+pub fn SpvVerifier.new() -> SpvVerifier {
+    verifier_with_cap(512)
+}
+
+priv fn SpvVerifier.ensure_direct_cap(mut v: SpvVerifier, bound: u32) {
+    let need = bound.to_u64()
+    while v.id_kind.len() < need {
+        v.id_kind.push(ID_UNDEF)
+        v.id_gen.push(0)
+        v.id_def_block.push(0)
+        v.id_def_inst.push(0)
+        v.label_to_block.push(0xFFFF_FFFF)
+        v.label_gen.push(0)
+    }
+}
+
+@overflow(wrap)
+priv fn SpvVerifier.bump_epoch(mut v: SpvVerifier) -> u32 {
+    v.epoch += 1
+    if v.epoch >= 0xE000_0000 {
+        let i: u64 = 0
+        let n = v.id_gen.len()
+        while i < n {
+            v.id_gen[i] = 0
+            i += 1
+        }
+        v.epoch = 1
+    }
+    v.epoch
+}
+
+priv fn SpvVerifier.clear_fn_local_defs(mut v: SpvVerifier) {
+    let lim = v.id_def_block.len()
+    for pid in v.param_ids {
+        if pid.to_u64() < lim {
+            v.id_def_block[pid.to_u64()] = 0xFFFF_FFFF
+        }
+    }
+    for blk in v.blocks {
+        let k = blk.inst_start.to_u64()
+        let iend = blk.inst_end.to_u64()
+        while k < iend {
+            let rid = v.insts[k].result_id
+            if rid != 0 && rid.to_u64() < lim {
+                v.id_def_block[rid.to_u64()] = 0xFFFF_FFFF
+            }
+            k += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn SpvVerifier.bump_label_epoch(mut v: SpvVerifier) -> u32 {
+    v.label_epoch += 1
+    if v.label_epoch >= 0xFFFF_FFFE {
+        let i: u64 = 0
+        let n = v.label_gen.len()
+        while i < n {
+            v.label_gen[i] = 0
+            i += 1
+        }
+        v.label_epoch = 1
+    }
+    v.label_epoch
+}
+
+priv fn SpvVerifier.clear_touched_ids(mut v: SpvVerifier) {
+    for id in v.touched_ids {
+        let idx = id.to_u64()
+        v.id_kind[idx] = ID_UNDEF
+    }
+    v.touched_ids.clear()
+}
+
+priv fn SpvVerifier.clear_touched_labels(mut v: SpvVerifier) {
+    for lbl in v.touched_labels {
+        v.label_to_block[lbl.to_u64()] = 0xFFFF_FFFF
+    }
+    v.touched_labels.clear()
+}
+
+// ============================================================================
+// Inline Operand ID Checker (Zero Allocations!)
+// ============================================================================
+
+@overflow(wrap)
+@inline
+priv fn SpvVerifier.check_single_operand(
+    v: SpvVerifier,
+    ref_id: u32,
+    bound: u32,
+    in_fn: bool,
+    cur_blk: u32,
+    cur_inst: u32,
+    op: u32,
+    blk_reachable: bool,
+    nb: u64,
+    dom_row_u64: u64,
+    wide_row_off: u64,
+    collect_errors: bool,
+    mut errors: Vec<str>,
+) -> bool {
+    if ref_id == 0 || ref_id >= bound {
+        if collect_errors {
+            errors.push("Operand ID %${ref_id} out of bounds (bound=${bound}) in ${opcode_name(op)}")
+        }
+        return false
+    }
+    let kind = v.id_kind[ref_id.to_u64()]
+    if kind == ID_UNDEF {
+        if collect_errors {
+            errors.push("Undefined ID %${ref_id} referenced in ${opcode_name(op)}")
+        }
+        return false
+    }
+    if !in_fn && cur_blk == 0xFFFF_FFFF && cur_inst != 0 {
+        if kind != ID_GLOBAL || v.id_def_inst[ref_id.to_u64()] >= cur_inst {
+            if collect_errors {
+                errors.push("Forward or non-global reference to %${ref_id} in ${opcode_name(op)}")
+            }
+            return false
+        }
+    }
+    if in_fn && op != OP_PHI && op != OP_SELECTION_MERGE && op != OP_LOOP_MERGE && op != OP_BRANCH && op != OP_SWITCH {
+        if kind == ID_LABEL {
+            if collect_errors {
+                errors.push("Label ID %${ref_id} used as value operand in ${opcode_name(op)}")
+            }
+            return false
+        }
+        if kind == ID_LOCAL {
+            let dblk = v.id_def_block[ref_id.to_u64()]
+            if dblk >= nb.to_u32() {
+                if collect_errors {
+                    errors.push("Cross-function SSA use: %${ref_id} is not defined in this function (${opcode_name(op)})")
+                }
+                return false
+            }
+            if blk_reachable {
+                let ok = if dblk == cur_blk {
+                    v.id_def_inst[ref_id.to_u64()] < cur_inst
+                } else if nb <= 64 {
+                    ((dom_row_u64 >> dblk.to_u64()) & 1) != 0
+                } else {
+                    let widx = wide_row_off + (dblk.to_u64() >> 6)
+                    ((v.dom_wide[widx] >> (dblk.to_u64() & 63)) & 1) != 0
+                }
+                if !ok {
+                    if collect_errors {
+                        errors.push("SSA dominance violation: %${ref_id} (block #${dblk}) does not dominate use in block #${cur_blk} (${opcode_name(op)})")
+                    }
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn SpvVerifier.check_inst_operands(
+    v: SpvVerifier,
+    words: [u32],
+    sp: InstSpan,
+    bound: u32,
+    in_fn: bool,
+    cur_blk: u32,
+    cur_inst: u32,
+    blk_reachable: bool,
+    nb: u64,
+    dom_row_u64: u64,
+    wide_row_off: u64,
+    collect_errors: bool,
+    mut errors: Vec<str>,
+) -> bool {
+    let ok = true
+    let start = sp.start.to_u64()
+    let wc = sp.wc.to_u64()
+    let op = sp.op
+    let has_ty = (sp.meta & OP_META_HAS_RESULT_TYPE) != 0
+    let has_id = (sp.meta & OP_META_HAS_RESULT_ID) != 0
+
+    if has_ty && wc > 1 {
+        let rty_id = words[start + 1]
+        if !v.check_single_operand(rty_id, bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+            ok = false
+            if !collect_errors { return false }
+        } else if v.id_kind[rty_id.to_u64()] != ID_GLOBAL {
+            if collect_errors {
+                errors.push("Result type %${rty_id} in ${opcode_name(op)} is not a global type ID")
+            }
+            ok = false
+            if !collect_errors { return false }
+        }
+    }
+
+    let first_op: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+    match op {
+        // Zero ID operands beyond type/result
+        0 | 1 | 2 | 3 | 4 | 7 | 10 | 11 | 14 | 17 | 19 | 20 | 21 | 22 | 26 | 41 | 42 | 43 | 46 | 48 | 49 | 50 | 55 | 56 | 248 | 252 | 253 | 255 | 317 | 330 | 4416 | 5380 => {}
+        74 => {
+            // OpGroupDecorate %group %t0 %t1 ...
+            let k: u64 = 1
+            while k < wc {
+                if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                k += 1
+            }
+        }
+        75 => {
+            // OpGroupMemberDecorate %group (%s0 m0) (%s1 m1) ...
+            if wc > 1 && !v.check_single_operand(words[start + 1], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+            }
+            let k: u64 = 2
+            while k + 1 < wc {
+                if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                k += 2
+            }
+        }
+        5 | 6 | 71 | 72 | 332 | 5632 | 5633 => {
+            if wc > 1 && !v.check_single_operand(words[start + 1], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        16 | 331 => {
+            if wc > 1 {
+                let tid = words[start + 1]
+                if !v.check_single_operand(tid, bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                    ok = false
+                } else if v.id_kind[tid.to_u64()] != ID_GLOBAL {
+                    if collect_errors { errors.push("OpExecutionMode target %${tid} must be a global function ID") }
+                    ok = false
+                }
+            }
+        }
+        15 => {
+            if wc > 2 {
+                let fid = words[start + 2]
+                if !v.check_single_operand(fid, bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                } else if v.id_kind[fid.to_u64()] != ID_GLOBAL {
+                    if collect_errors { errors.push("OpEntryPoint function %${fid} must be a global function ID") }
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                let (_, consumed) = validate_string_words(words, start + 3, start + wc)
+                let k = start + 3 + consumed
+                while k < start + wc {
+                    let iid = words[k]
+                    if !v.check_single_operand(iid, bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                        ok = false
+                        if !collect_errors { return false }
+                    } else if v.id_kind[iid.to_u64()] != ID_GLOBAL {
+                        if collect_errors { errors.push("OpEntryPoint interface %${iid} must be a global variable ID") }
+                        ok = false
+                        if !collect_errors { return false }
+                    }
+                    k += 1
+                }
+            }
+        }
+        23 | 24 | 25 | 27 | 29 => {
+            if wc > 2 && !v.check_single_operand(words[start + 2], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        28 => {
+            if wc > 3 {
+                if !v.check_single_operand(words[start + 2], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 3], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+            }
+        }
+        30 | 33 => {
+            let k: u64 = 2
+            while k < wc {
+                if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                k += 1
+            }
+        }
+        32 => {
+            if wc > 3 && !v.check_single_operand(words[start + 3], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        52 => {
+            // OpSpecConstantOp %ty %id Opcode [operands...]: word 3 is an opcode literal, NOT an ID!
+            if wc > 4 {
+                let sub_op = words[start + 3]
+                if sub_op == OP_COMPOSITE_EXTRACT {
+                    if !v.check_single_operand(words[start + 4], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                } else if sub_op == OP_COMPOSITE_INSERT || sub_op == OP_VECTOR_SHUFFLE {
+                    if !v.check_single_operand(words[start + 4], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                    if wc > 5 && !v.check_single_operand(words[start + 5], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                } else {
+                    let k: u64 = 4
+                    while k < wc {
+                        if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                            ok = false
+                            if !collect_errors { return false }
+                        }
+                        k += 1
+                    }
+                }
+            }
+        }
+        54 => {
+            if wc > 4 && !v.check_single_operand(words[start + 4], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        59 => {
+            if wc > 4 && !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        61 | 81 => {
+            if wc > 3 && !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        62 => {
+            if wc > 2 {
+                if !v.check_single_operand(words[start + 1], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 2], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        79 | 82 => {
+            if wc > 4 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        12 => {
+            if wc > 3 && !v.check_single_operand(words[start + 3], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors { return false }
+            }
+            let k: u64 = 5
+            while k < wc {
+                if !v.check_single_operand(words[start + k], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                k += 1
+            }
+        }
+        247 | 249 | 254 => {
+            if wc > 1 && !v.check_single_operand(words[start + 1], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) {
+                ok = false
+            }
+        }
+        246 => {
+            if wc > 2 {
+                if !v.check_single_operand(words[start + 1], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 2], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+            }
+        }
+        250 => {
+            if wc > 3 {
+                if !v.check_single_operand(words[start + 1], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 2], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 3], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+            }
+        }
+        251 => {
+            if wc > 2 {
+                if !v.check_single_operand(words[start + 1], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 2], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                let k: u64 = 4
+                while k < wc {
+                    if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                    k += 2
+                }
+            }
+        }
+        245 => {
+            // OpPhi %ty %id (%val %pred_lbl)...
+            if (wc - 3) % 2 != 0 {
+                if collect_errors {
+                    errors.push("OpPhi at word ${start} has odd operand count (must be value/label pairs)")
+                }
+                return false
+            }
+            let k: u64 = 3
+            while k + 1 < wc {
+                if !v.check_single_operand(words[start + k], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + k + 1], bound, false, cur_blk, cur_inst, op, false, nb, 0, 0, collect_errors, mut errors) { ok = false }
+                k += 2
+            }
+        }
+        // Image sample/fetch/gather/read/write: check image + coord (+ dref/comp) IDs (skip optional image operands literal mask)
+        87 | 91 | 95 | 98 => {
+            if wc > 4 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        88 | 92 => {
+            if wc > 4 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+            if wc > 6 && !v.check_single_operand(words[start + 6], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+        }
+        89 | 90 | 93 | 94 | 96 | 97 => {
+            if wc > 5 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 5], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        4450 | 4451 | 4452 => {
+            // OpSDot/OpUDot/OpSUDot: word 5 is optional PackedVectorFormat literal, NOT an ID!
+            if wc > 4 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 4], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        99 => {
+            if wc > 3 {
+                if !v.check_single_operand(words[start + 1], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 2], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        // GroupNonUniform reductions: word 4 is GroupOperation literal (0..3), NOT an ID!
+        349 | 350 | 351 | 352 | 353 | 354 | 355 | 356 | 357 | 358 | 359 | 360 | 361 | 362 | 363 | 364 => {
+            if wc > 5 {
+                if !v.check_single_operand(words[start + 3], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+                if !v.check_single_operand(words[start + 5], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) { ok = false }
+            }
+        }
+        _ => {
+            let k = first_op
+            while k < wc {
+                if !v.check_single_operand(words[start + k], bound, in_fn, cur_blk, cur_inst, op, blk_reachable, nb, dom_row_u64, wide_row_off, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors { return false }
+                }
+                k += 1
+            }
+        }
+    }
+    ok
+}
+
+// ============================================================================
+// Function CFG + Bitset Dominator Verification (Zero Heap Allocs for nb <= 64!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn SpvVerifier.verify_function(
+    mut v: SpvVerifier,
+    words: [u32],
+    fn_id: u32,
+    bound: u32,
+    collect_errors: bool,
+    mut errors: Vec<str>,
+) -> bool {
+    let nb = v.blocks.len()
+    if nb == 0 { return true }
+    let ok = true
+
+    // Register params at (block 0, inst 0) and block label -> block_idx map
+    for pid in v.param_ids {
+        if pid > 0 && pid < bound {
+            v.id_def_block[pid.to_u64()] = 0
+            v.id_def_inst[pid.to_u64()] = 0
+        }
+    }
+    v.clear_touched_labels()
+    let bi: u64 = 0
+    while bi < nb {
+        let lbl = v.blocks[bi].label_id
+        if lbl > 0 && lbl < bound {
+            v.label_to_block[lbl.to_u64()] = bi.to_u32()
+            v.touched_labels.push(lbl)
+        }
+        bi += 1
+    }
+
+    // Build flat predecessor linked lists (only needed if nb > 1)
+    v.pred_head.clear()
+    v.pred_next.clear()
+    v.pred_src.clear()
+    if nb > 1 {
+        for _ in 0..nb { v.pred_head.push(0xFFFF_FFFF) }
+    }
+
+    // Validate block-level rules (OpVariable, OpPhi, Merge, Terminators, Def positions)
+    bi = 0
+    while bi < nb {
+        let blk = v.blocks[bi]
+        let istart = blk.inst_start.to_u64()
+        let iend = blk.inst_end.to_u64()
+        if istart >= iend {
+            if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id} has no terminator") }
+            ok = false
+            if !collect_errors { return false }
+            bi += 1
+            continue
+        }
+
+        let seen_non_var = false
+        let seen_non_phi = false
+        let k = istart
+        while k < iend {
+            let sp = v.insts[k]
+            let op = sp.op
+            if op == OP_VARIABLE {
+                if bi != 0 {
+                    if collect_errors { errors.push("Function %${fn_id}: OpVariable %${sp.result_id} in non-entry block %${blk.label_id}") }
+                    ok = false
+                    if !collect_errors { return false }
+                } else if seen_non_var {
+                    if collect_errors { errors.push("Function %${fn_id}: OpVariable %${sp.result_id} after non-variable instruction") }
+                    ok = false
+                    if !collect_errors { return false }
+                }
+            } else if op == OP_PHI {
+                seen_non_var = true
+                if seen_non_phi {
+                    if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id}: OpPhi after non-Phi instruction") }
+                    ok = false
+                    if !collect_errors { return false }
+                }
+            } else if op != OP_LINE && op != OP_NO_LINE {
+                seen_non_var = true
+                seen_non_phi = true
+            }
+
+            if op == OP_SELECTION_MERGE || op == OP_LOOP_MERGE {
+                if k + 2 != iend {
+                    if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id}: ${opcode_name(op)} must immediately precede terminator") }
+                    ok = false
+                    if !collect_errors { return false }
+                } else {
+                    let top = v.insts[iend - 1].op
+                    if top != OP_BRANCH && top != OP_BRANCH_CONDITIONAL && top != OP_SWITCH {
+                        if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id}: ${opcode_name(op)} must precede branch terminator") }
+                        ok = false
+                        if !collect_errors { return false }
+                    }
+                }
+                let s = sp.start.to_u64()
+                if sp.wc > 1 {
+                    let m_lbl = words[s + 1]
+                    if m_lbl == 0 || m_lbl >= bound || v.label_to_block[m_lbl.to_u64()] == 0xFFFF_FFFF {
+                        if collect_errors { errors.push("Function %${fn_id}: merge target %${m_lbl} not a label in function") }
+                        ok = false
+                        if !collect_errors { return false }
+                    }
+                }
+                if op == OP_LOOP_MERGE && sp.wc > 2 {
+                    let c_lbl = words[s + 2]
+                    if c_lbl == 0 || c_lbl >= bound || v.label_to_block[c_lbl.to_u64()] == 0xFFFF_FFFF {
+                        if collect_errors { errors.push("Function %${fn_id}: continue target %${c_lbl} not a label in function") }
+                        ok = false
+                        if !collect_errors { return false }
+                    }
+                }
+            }
+
+            if k + 1 < iend && (sp.meta & OP_META_IS_TERMINATOR) != 0 {
+                if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id}: premature terminator ${opcode_name(op)}") }
+                ok = false
+                if !collect_errors { return false }
+            }
+
+            if sp.result_id > 0 && sp.result_id < bound {
+                v.id_def_block[sp.result_id.to_u64()] = bi.to_u32()
+                v.id_def_inst[sp.result_id.to_u64()] = (k - istart + 1).to_u32()
+            }
+            k += 1
+        }
+
+        let last = v.insts[iend - 1]
+        if (last.meta & OP_META_IS_TERMINATOR) == 0 {
+            if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id} does not end with a terminator") }
+            ok = false
+            if !collect_errors { return false }
+        }
+
+        // Wire successors into flat predecessor list
+        let si = blk.succ_start.to_u64()
+        let send = blk.succ_end.to_u64()
+        while si < send {
+            let slbl = v.succs[si]
+            if slbl == 0 || slbl >= bound || v.label_to_block[slbl.to_u64()] == 0xFFFF_FFFF {
+                if collect_errors { errors.push("Function %${fn_id} block %${blk.label_id}: branch target %${slbl} not in function") }
+                ok = false
+                if !collect_errors { return false }
+            } else if nb > 1 {
+                let sidx = v.label_to_block[slbl.to_u64()].to_u64()
+                let edge_id = v.pred_src.len().to_u32()
+                v.pred_src.push(bi.to_u32())
+                v.pred_next.push(v.pred_head[sidx])
+                v.pred_head[sidx] = edge_id
+            }
+            si += 1
+        }
+        bi += 1
+    }
+
+    // Fast path: 1-block function (no dominator calculation needed!)
+    if nb == 1 {
+        let blk = v.blocks[0]
+        let k = blk.inst_start.to_u64()
+        let iend = blk.inst_end.to_u64()
+        while k < iend {
+            let sp = v.insts[k]
+            let cur_i = (k - blk.inst_start.to_u64() + 1).to_u32()
+            if !v.check_inst_operands(words, sp, bound, true, 0, cur_i, true, 1, 1, 0, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors { return false }
+            }
+            k += 1
+        }
+        return ok
+    }
+
+    // Multi-block fast path: nb <= 64 -> single u64 bitmask per block!
+    if nb <= 64 {
+        let reach_mask: u64 = 1u64
+        v.bfs_queue.clear()
+        v.bfs_queue.push(0)
+        let qh: u64 = 0
+        while qh < v.bfs_queue.len() {
+            let cb = v.bfs_queue[qh].to_u64()
+            qh += 1
+            let si = v.blocks[cb].succ_start.to_u64()
+            let send = v.blocks[cb].succ_end.to_u64()
+            while si < send {
+                let slbl = v.succs[si]
+                if slbl < bound {
+                    let sidx = v.label_to_block[slbl.to_u64()]
+                    if sidx != 0xFFFF_FFFF {
+                        let bit = 1u64 << sidx.to_u64()
+                        if (reach_mask & bit) == 0 {
+                            reach_mask |= bit
+                            v.bfs_queue.push(sidx)
+                        }
+                    }
+                }
+                si += 1
+            }
+        }
+
+        let all_mask: u64 = if nb == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << nb) - 1 }
+        v.dom_small[0] = 1u64
+        bi = 1
+        while bi < nb {
+            v.dom_small[bi] = all_mask
+            bi += 1
+        }
+
+        let changed = true
+        while changed {
+            changed = false
+            bi = 1
+            while bi < nb {
+                if ((reach_mask >> bi) & 1) == 0 {
+                    bi += 1
+                    continue
+                }
+                let acc = all_mask
+                let has_rp = false
+                let e = v.pred_head[bi]
+                while e != 0xFFFF_FFFF {
+                    let p = v.pred_src[e.to_u64()].to_u64()
+                    if ((reach_mask >> p) & 1) != 0 {
+                        has_rp = true
+                        acc &= v.dom_small[p]
+                    }
+                    e = v.pred_next[e.to_u64()]
+                }
+                let new_d = (if has_rp { acc } else { 0 }) | (1u64 << bi)
+                if v.dom_small[bi] != new_d {
+                    v.dom_small[bi] = new_d
+                    changed = true
+                }
+                bi += 1
+            }
+        }
+
+        bi = 0
+        while bi < nb {
+            let blk = v.blocks[bi]
+            let is_reach = ((reach_mask >> bi) & 1) != 0
+            let drow = v.dom_small[bi]
+            let k = blk.inst_start.to_u64()
+            let iend = blk.inst_end.to_u64()
+            while k < iend {
+                let sp = v.insts[k]
+                let cur_i = (k - blk.inst_start.to_u64() + 1).to_u32()
+                if !v.check_inst_operands(words, sp, bound, true, bi.to_u32(), cur_i, is_reach, nb, drow, 0, collect_errors, mut errors) {
+                    ok = false
+                    if !collect_errors {
+                        v.clear_fn_local_defs()
+                        return false
+                    }
+                }
+                k += 1
+            }
+            bi += 1
+        }
+        v.clear_fn_local_defs()
+        return ok
+    }
+
+    // General multi-block path (nb > 64): flat Vec<u64> bitset dominators
+    let stride = (nb + 63) / 64
+    v.reach_wide.clear()
+    for _ in 0..nb { v.reach_wide.push(0) }
+    v.reach_wide[0] = 1
+    v.bfs_queue.clear()
+    v.bfs_queue.push(0)
+    let qh: u64 = 0
+    while qh < v.bfs_queue.len() {
+        let cb = v.bfs_queue[qh].to_u64()
+        qh += 1
+        let si = v.blocks[cb].succ_start.to_u64()
+        let send = v.blocks[cb].succ_end.to_u64()
+        while si < send {
+            let slbl = v.succs[si]
+            if slbl < bound {
+                let sidx = v.label_to_block[slbl.to_u64()]
+                if sidx != 0xFFFF_FFFF && v.reach_wide[sidx.to_u64()] == 0 {
+                    v.reach_wide[sidx.to_u64()] = 1
+                    v.bfs_queue.push(sidx)
+                }
+            }
+            si += 1
+        }
+    }
+
+    v.dom_wide.clear()
+    let total_dom_w = nb * stride
+    for _ in 0..total_dom_w { v.dom_wide.push(0xFFFF_FFFF_FFFF_FFFF) }
+    let wi: u64 = 0
+    while wi < stride {
+        v.dom_wide[wi] = if wi == 0 { 1u64 } else { 0u64 }
+        wi += 1
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        bi = 1
+        while bi < nb {
+            if v.reach_wide[bi] == 0 { bi += 1; continue }
+            let row_off = bi * stride
+            let w: u64 = 0
+            while w < stride {
+                let acc: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                let has_rp = false
+                let e = v.pred_head[bi]
+                while e != 0xFFFF_FFFF {
+                    let p = v.pred_src[e.to_u64()].to_u64()
+                    if v.reach_wide[p] != 0 {
+                        has_rp = true
+                        acc &= v.dom_wide[p * stride + w]
+                    }
+                    e = v.pred_next[e.to_u64()]
+                }
+                let new_w = if has_rp { acc } else { 0u64 }
+                if (bi >> 6) == w { new_w |= 1u64 << (bi & 63) }
+                if v.dom_wide[row_off + w] != new_w {
+                    v.dom_wide[row_off + w] = new_w
+                    changed = true
+                }
+                w += 1
+            }
+            bi += 1
+        }
+    }
+
+    bi = 0
+    while bi < nb {
+        let blk = v.blocks[bi]
+        let is_reach = v.reach_wide[bi] != 0
+        let row_off = bi * stride
+        let k = blk.inst_start.to_u64()
+        let iend = blk.inst_end.to_u64()
+        while k < iend {
+            let sp = v.insts[k]
+            let cur_i = (k - blk.inst_start.to_u64() + 1).to_u32()
+            if !v.check_inst_operands(words, sp, bound, true, bi.to_u32(), cur_i, is_reach, nb, 0, row_off, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors {
+                    v.clear_fn_local_defs()
+                    return false
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    v.clear_fn_local_defs()
+    ok
+}
+
+// ============================================================================
+// Core Verification Driver (Fast Zero-Alloc Path + Full Report Path)
+// ============================================================================
+
+priv fn SpvVerifier.run_verify(
+    mut v: SpvVerifier,
+    words: [u32],
+    collect_errors: bool,
+    mut errors: Vec<str>,
+) -> (bool, u64, u64, u64) {
+    if words.len() < 5 {
+        if collect_errors { errors.push("SPIR-V stream too short: expected >= 5 header words, got ${words.len()}") }
+        return (false, 0, 0, 0)
+    }
+
+    let magic = words[0]
+    let ver = words[1]
+    let bound = words[3]
+    let schema = words[4]
+
+    let hdr_ok = true
+    if magic == MAGIC_NUMBER_SWAPPED {
+        if collect_errors { errors.push("Invalid SPIR-V magic: found byte-swapped 0x03022307 (expected 0x07230203)") }
+        hdr_ok = false
+    } else if magic != MAGIC_NUMBER {
+        if collect_errors { errors.push("Invalid SPIR-V magic: expected 0x07230203, got ${magic}") }
+        hdr_ok = false
+    }
+    if !is_valid_version(ver) {
+        if collect_errors { errors.push("Invalid SPIR-V version word: ${ver}") }
+        hdr_ok = false
+    }
+    if bound == 0 {
+        if collect_errors { errors.push("Invalid SPIR-V ID bound: must be >= 1") }
+        hdr_ok = false
+    }
+    if schema != 0 {
+        if collect_errors { errors.push("Invalid SPIR-V schema: expected 0, got ${schema}") }
+        hdr_ok = false
+    }
+    if !hdr_ok {
+        return (false, 0, 0, 0)
+    }
+
+    // Guard against adversarial huge-bound inputs (e.g., bound = 0x7FFF_FFFF on a 10-word stream)
+    if bound > MAX_DIRECT_BOUND {
+        if bound.to_u64() > words.len() * 4 + 4096 {
+            if collect_errors { errors.push("Implausible SPIR-V ID bound ${bound} for ${words.len()}-word stream") }
+            return (false, 0, 0, 0)
+        }
+    }
+    v.ensure_direct_cap(bound)
+    v.clear_touched_ids()
+    v.insts.clear()
+
+    let ok = true
+    let cursor: u64 = 5
+    let cur_sec: u32 = 0
+    let in_fn = false
+    let mem_model_count: u64 = 0
+    let cap_count: u64 = 0
+    let fn_count: u64 = 0
+    let ep_count: u64 = 0
+    let wlen = words.len()
+
+    // Pass 1: Frame instructions, check word counts, strings, section ordering, ID bounds, single-def SSA
+    while cursor < wlen {
+        let head = words[cursor]
+        let wc = unpack_word_count(head).to_u64()
+        let op = unpack_opcode(head)
+        if wc == 0 {
+            if collect_errors { errors.push("Zero word count at word offset ${cursor}") }
+            ok = false
+            break
+        }
+        if cursor + wc > wlen {
+            if collect_errors { errors.push("Truncated instruction ${opcode_name(op)} at word offset ${cursor}") }
+            ok = false
+            break
+        }
+        let meta = opcode_meta(op)
+        let min_w = (meta & OP_META_MIN_WORDS_MASK).to_u64()
+        if min_w > 0 && wc < min_w {
+            if collect_errors { errors.push("Invalid word count for ${opcode_name(op)} at offset ${cursor}: got ${wc}, min ${min_w}") }
+            ok = false
+            if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+        }
+
+        // Zero-alloc string validation
+        if op == OP_EXTENSION && wc >= 2 {
+            let (sv, _) = validate_string_words(words, cursor + 1, cursor + wc)
+            if !sv {
+                if collect_errors { errors.push("Invalid string in OpExtension at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+        } else if op == OP_EXT_INST_IMPORT && wc >= 3 {
+            let (sv, _) = validate_string_words(words, cursor + 2, cursor + wc)
+            if !sv {
+                if collect_errors { errors.push("Invalid string in OpExtInstImport at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+        } else if op == OP_ENTRY_POINT && wc >= 4 {
+            let (sv, _) = validate_string_words(words, cursor + 3, cursor + wc)
+            if !sv {
+                if collect_errors { errors.push("Invalid string in OpEntryPoint at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+        } else if op == OP_NAME && wc >= 3 {
+            let (sv, _) = validate_string_words(words, cursor + 2, cursor + wc)
+            if !sv {
+                if collect_errors { errors.push("Invalid string in OpName at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+        } else if op == OP_MEMBER_NAME && wc >= 4 {
+            let (sv, _) = validate_string_words(words, cursor + 3, cursor + wc)
+            if !sv {
+                if collect_errors { errors.push("Invalid string in OpMemberName at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+        }
+
+        if op == OP_FUNCTION {
+            if in_fn {
+                if collect_errors { errors.push("Nested OpFunction at word offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+            cur_sec = SECTION_FUNCTION
+            in_fn = true
+            fn_count += 1
+        } else if op == OP_FUNCTION_END {
+            if !in_fn {
+                if collect_errors { errors.push("Stray OpFunctionEnd outside function at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            }
+            in_fn = false
+        } else if !in_fn {
+            let sec = ((meta >> OP_META_SECTION_SHIFT) & OP_META_SECTION_MASK).to_u32()
+            if sec == 0 {
+                if collect_errors { errors.push("Instruction ${opcode_name(op)} (op=${op}) invalid at module top level (offset ${cursor})") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            } else if sec < cur_sec {
+                if collect_errors { errors.push("Section ordering violation at offset ${cursor}: ${opcode_name(op)}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            } else {
+                cur_sec = sec
+            }
+            if op == OP_CAPABILITY { cap_count += 1 }
+            if op == OP_MEMORY_MODEL { mem_model_count += 1 }
+            if op == OP_ENTRY_POINT { ep_count += 1 }
+        }
+
+        let has_ty = (meta & OP_META_HAS_RESULT_TYPE) != 0
+        let has_id = (meta & OP_META_HAS_RESULT_ID) != 0
+        let rty: u32 = if has_ty && wc > 1 { words[cursor + 1] } else { 0 }
+        let rid: u32 = if has_id {
+            let rpos: u64 = if has_ty { 2 } else { 1 }
+            if wc > rpos { words[cursor + rpos] } else { 0 }
+        } else {
+            0
+        }
+
+        if has_ty && (rty == 0 || rty >= bound) {
+            if collect_errors { errors.push("Result type %${rty} out of bounds (bound=${bound}) at offset ${cursor}") }
+            ok = false
+            if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+        }
+        if has_id {
+            if rid == 0 || rid >= bound {
+                if collect_errors { errors.push("Result ID %${rid} out of bounds (bound=${bound}) at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            } else if v.id_kind[rid.to_u64()] != ID_UNDEF {
+                if collect_errors { errors.push("Duplicate SSA definition of ID %${rid} at offset ${cursor}") }
+                ok = false
+                if !collect_errors { return (false, v.insts.len(), fn_count, ep_count) }
+            } else {
+                let kind: u8 = if op == OP_LABEL {
+                    ID_LABEL
+                } else if !in_fn || op == OP_FUNCTION {
+                    ID_GLOBAL
+                } else {
+                    ID_LOCAL
+                }
+                v.id_kind[rid.to_u64()] = kind
+                if kind == ID_GLOBAL {
+                    v.id_def_inst[rid.to_u64()] = (v.insts.len() + 1).to_u32()
+                } else if kind == ID_LOCAL {
+                    v.id_def_block[rid.to_u64()] = 0xFFFF_FFFF
+                }
+                v.touched_ids.push(rid)
+            }
+        }
+
+        v.insts.push(InstSpan {
+            op,
+            meta,
+            start: cursor.to_u32(),
+            wc: wc.to_u32(),
+            result_type: rty,
+            result_id: rid,
+        })
+        cursor += wc
+    }
+
+    if in_fn {
+        if collect_errors { errors.push("Unterminated OpFunction: missing OpFunctionEnd") }
+        ok = false
+    }
+    if mem_model_count != 1 {
+        if collect_errors { errors.push("Module must have exactly 1 OpMemoryModel, found ${mem_model_count}") }
+        ok = false
+    }
+    if cap_count == 0 {
+        if collect_errors { errors.push("Module must declare at least 1 OpCapability") }
+        ok = false
+    }
+    if !ok && !collect_errors {
+        return (false, v.insts.len(), fn_count, ep_count)
+    }
+
+    // Pass 2: Validate top-level operand IDs and per-function CFG + SSA dominance
+    let ninsts = v.insts.len()
+    let idx: u64 = 0
+    while idx < ninsts {
+        let sp = v.insts[idx]
+        if sp.op == OP_FUNCTION {
+            let fn_id = sp.result_id
+            if !v.check_inst_operands(words, sp, bound, false, 0xFFFF_FFFF, (idx + 1).to_u32(), false, 0, 0, 0, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+            }
+            idx += 1
+            v.param_ids.clear()
+            v.blocks.clear()
+            v.succs.clear()
+            let seen_label = false
+
+            while idx < ninsts && v.insts[idx].op != OP_FUNCTION_END {
+                let fsp = v.insts[idx]
+                if fsp.op == OP_FUNCTION_PARAMETER {
+                    if seen_label {
+                        if collect_errors { errors.push("Function %${fn_id}: OpFunctionParameter after OpLabel") }
+                        ok = false
+                        if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+                    }
+                    if fsp.result_type == 0 || fsp.result_type >= bound || v.id_kind[fsp.result_type.to_u64()] != ID_GLOBAL {
+                        if collect_errors { errors.push("Function %${fn_id}: OpFunctionParameter has invalid/non-global type %${fsp.result_type}") }
+                        ok = false
+                        if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+                    }
+                    v.param_ids.push(fsp.result_id)
+                } else if fsp.op == OP_LABEL {
+                    if !v.blocks.is_empty() {
+                        let prev_b = v.blocks.len() - 1
+                        v.blocks[prev_b].inst_end = idx.to_u32()
+                        v.blocks[prev_b].succ_end = v.succs.len().to_u32()
+                    }
+                    seen_label = true
+                    let sstart = v.succs.len().to_u32()
+                    v.blocks.push(FlatBlock {
+                        label_id: fsp.result_id,
+                        inst_start: (idx + 1).to_u32(),
+                        inst_end: (idx + 1).to_u32(),
+                        succ_start: sstart,
+                        succ_end: sstart,
+                    })
+                } else if !v.blocks.is_empty() {
+                    let s = fsp.start.to_u64()
+                    if fsp.op == OP_BRANCH && fsp.wc >= 2 {
+                        v.succs.push(words[s + 1])
+                    } else if fsp.op == OP_BRANCH_CONDITIONAL && fsp.wc >= 4 {
+                        v.succs.push(words[s + 2])
+                        v.succs.push(words[s + 3])
+                    } else if fsp.op == OP_SWITCH && fsp.wc >= 3 {
+                        v.succs.push(words[s + 2])
+                        let si: u64 = 4
+                        while si < fsp.wc.to_u64() {
+                            v.succs.push(words[s + si])
+                            si += 2
+                        }
+                    }
+                } else {
+                    if collect_errors { errors.push("Function %${fn_id}: instruction ${opcode_name(fsp.op)} before first OpLabel") }
+                    ok = false
+                    if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+                }
+                idx += 1
+            }
+            if !v.blocks.is_empty() {
+                let last_b = v.blocks.len() - 1
+                v.blocks[last_b].inst_end = idx.to_u32()
+                v.blocks[last_b].succ_end = v.succs.len().to_u32()
+            }
+            if !v.verify_function(words, fn_id, bound, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+            }
+            if idx < ninsts && v.insts[idx].op == OP_FUNCTION_END {
+                idx += 1
+            }
+        } else {
+            let sec = ((sp.meta >> OP_META_SECTION_SHIFT) & OP_META_SECTION_MASK).to_u32()
+            let decl_blk: u32 = if sec == SECTION_DECLARATION { 0xFFFF_FFFF } else { 0 }
+            let decl_inst: u32 = if sec == SECTION_DECLARATION { (idx + 1).to_u32() } else { 0 }
+            if !v.check_inst_operands(words, sp, bound, false, decl_blk, decl_inst, false, 0, 0, 0, collect_errors, mut errors) {
+                ok = false
+                if !collect_errors { return (false, ninsts, fn_count, ep_count) }
+            }
+            idx += 1
+        }
+    }
+
+    (ok, ninsts, fn_count, ep_count)
+}
+
+@overflow(wrap)
+@inline
+priv fn check_fn_op_fast(
+    v: SpvVerifier,
+    ref_id: u32,
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    cur_blk: u32,
+    cur_inst: u32,
+    drow: u64,
+    blk_reachable: bool,
+    check_dom: bool,
+    nb: u64,
+    wide_row_off: u64,
+) -> bool {
+    if (ref_id - 1) >= bound_m1 { return false }
+    let tag = v.id_gen[ref_id.to_u64()]
+    if check_dom {
+        if tag != ep_base && tag != local_tag { return false }
+        if blk_reachable && tag == local_tag {
+            let dblk = v.id_def_block[ref_id.to_u64()]
+            if dblk == cur_blk {
+                return v.id_def_inst[ref_id.to_u64()] < cur_inst
+            }
+            if nb <= 64 {
+                return ((drow >> dblk.to_u64()) & 1) != 0
+            }
+            let widx = wide_row_off + (dblk.to_u64() >> 6)
+            return ((v.dom_wide[widx] >> (dblk.to_u64() & 63)) & 1) != 0
+        }
+    } else if tag < ep_base {
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn SpvVerifier.verify_fn_words_fast(
+    v: SpvVerifier,
+    words: [u32],
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    wstart: u64,
+    wend: u64,
+    cur_blk: u32,
+    drow: u64,
+    blk_reachable: bool,
+    nb: u64,
+    wide_row_off: u64,
+) -> bool {
+    let s = wstart
+    let cur_i: u32 = 0
+    while s < wend {
+        let head = words[s]
+        let wc = (head >> 16).to_u64()
+        let op = head & 0xFFFF
+        cur_i += 1
+
+        // Fast path 1: 5-word binary arithmetic/matrix/compare/bit ops (3 range checks instead of 14!)
+        if wc == 5 && ((op >= 128 && op <= 152) || (op >= 170 && op <= 191) || (op >= 194 && op <= 199)) {
+            let tid = words[s + 1]
+            if (tid - 1) >= bound_m1 || v.id_gen[tid.to_u64()] != ep_base { return false }
+            if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            if !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            s += 5
+            continue
+        }
+        // Fast path 2: OpLoad (4 words) & OpStore (3 words) & OpAccessChain
+        if op == OP_LOAD {
+            let tid = words[s + 1]
+            if (tid - 1) >= bound_m1 || v.id_gen[tid.to_u64()] != ep_base { return false }
+            if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            s += wc
+            continue
+        }
+        if op == OP_STORE {
+            if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            if !check_fn_op_fast(v, words[s + 2], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            s += wc
+            continue
+        }
+        if op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN {
+            let tid = words[s + 1]
+            if (tid - 1) >= bound_m1 || v.id_gen[tid.to_u64()] != ep_base { return false }
+            let j: u64 = 3
+            while j < wc {
+                if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                j += 1
+            }
+            s += wc
+            continue
+        }
+
+        let meta = opcode_meta(op)
+        let has_ty = (meta & OP_META_HAS_RESULT_TYPE) != 0
+        let has_id = (meta & OP_META_HAS_RESULT_ID) != 0
+        if has_ty {
+            let tid = words[s + 1]
+            if (tid - 1) >= bound_m1 || v.id_gen[tid.to_u64()] != ep_base { return false }
+        }
+
+        let first_op: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+        if op >= 109 && op <= 225 {
+            let j = first_op
+            while j < wc {
+                if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) {
+                    return false
+                }
+                j += 1
+            }
+            s += wc
+            continue
+        }
+
+        match op {
+            0 | 1 | 55 | 56 | 248 | 252 | 253 | 255 | 317 | 4416 | 5380 => {}
+            59 => {
+                if wc > 4 && !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            81 => {
+                if wc > 3 && !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            79 | 82 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            12 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                let j: u64 = 5
+                while j < wc {
+                    if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                    j += 1
+                }
+            }
+            247 | 249 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+            }
+            254 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            246 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 2], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+            }
+            250 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 2], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+            }
+            251 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 2], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                let j: u64 = 4
+                while j < wc {
+                    if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                    j += 2
+                }
+            }
+            245 => {
+                if (wc - 3) % 2 != 0 { return false }
+                let j: u64 = 3
+                while j + 1 < wc {
+                    if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                    if !check_fn_op_fast(v, words[s + j + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, false, nb, wide_row_off) { return false }
+                    j += 2
+                }
+            }
+            87 | 91 | 95 | 98 | 4450 | 4451 | 4452 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            88 | 92 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if wc > 6 && !check_fn_op_fast(v, words[s + 6], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            89 | 90 | 93 | 94 | 96 | 97 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 4], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 5], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            99 => {
+                if !check_fn_op_fast(v, words[s + 1], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 2], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            349 | 350 | 351 | 352 | 353 | 354 | 355 | 356 | 357 | 358 | 359 | 360 | 361 | 362 | 363 | 364 => {
+                if !check_fn_op_fast(v, words[s + 3], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                if !check_fn_op_fast(v, words[s + 5], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+            }
+            _ => {
+                let j = first_op
+                while j < wc {
+                    if !check_fn_op_fast(v, words[s + j], bound_m1, ep_base, local_tag, cur_blk, cur_i, drow, blk_reachable, true, nb, wide_row_off) { return false }
+                    j += 1
+                }
+            }
+        }
+        s += wc
+    }
+    true
+}
+
+/// True single-pass zero-allocation O(n) structural SPIR-V verifier with O(1) epoch reset.
+/// Uses tight section-specialized loops over fixed `[u32]` slices (eliminating bounds checks
+/// and Vec reloads), single-pass streaming for 1-block AND structured multi-block functions,
+/// and falls back to bitset CFG+dominators only on cross-block SSA / OpPhi / malformed inputs.
+@overflow(wrap)
+pub fn SpvVerifier.verify_fast(mut v: SpvVerifier, words: [u32]) -> bool {
+    let wlen = words.len()
+    if wlen < 5 { return false }
+    if words[0] != MAGIC_NUMBER { return false }
+    if !is_valid_version(words[1]) { return false }
+    let bound = words[3]
+    if bound == 0 || words[4] != 0 { return false }
+    if bound > MAX_DIRECT_BOUND && bound.to_u64() > wlen * 4 + 4096 { return false }
+
+    let bound_u64 = bound.to_u64()
+    if v.id_gen.len() < bound_u64 {
+        v.ensure_direct_cap(bound)
+    }
+    let bound_m1: u32 = bound - 1
+    let fwd_tag: u32 = v.bump_epoch()
+    v.epoch += 1
+    let ep_base: u32 = v.epoch
+    let global_tag: u32 = ep_base
+    v.fwd_refs.clear()
+
+    // Phase 1: Section-specialized streaming over Sections 1..11 (zero OP_META lookups on common ops!)
+    let (p1_ok, cursor) = verify_phase1_fast(
+        words,
+        bound_m1,
+        fwd_tag,
+        ep_base,
+        global_tag,
+        mut v.id_gen.items.slice_mut(0, bound_u64),
+        mut v.fwd_refs,
+    )
+    if !p1_ok { return false }
+
+    // Phase 2: Functions — unique per-function local_tag/label_tag prevents cross-function SSA leakage in O(1)!
+    while cursor < wlen {
+        v.epoch += 2
+        let local_tag: u32 = v.epoch - 1
+        let label_tag: u32 = v.epoch
+        let fhead = words[cursor]
+        if fhead != ((5u32 << 16) | OP_FUNCTION) || cursor + 5 > wlen { return false }
+        let ret_ty = words[cursor + 1]
+        let fn_id = words[cursor + 2]
+        let fn_ty = words[cursor + 4]
+        if (ret_ty - 1) >= bound_m1 || v.id_gen[ret_ty.to_u64()] != ep_base { return false }
+        if (fn_ty - 1) >= bound_m1 || v.id_gen[fn_ty.to_u64()] != ep_base { return false }
+        if (fn_id - 1) >= bound_m1 || v.id_gen[fn_id.to_u64()] >= ep_base { return false }
+        v.id_gen[fn_id.to_u64()] = global_tag
+        cursor += 5
+
+        while cursor < wlen {
+            let h = words[cursor]
+            if (h & 0xFFFF) != OP_FUNCTION_PARAMETER { break }
+            if h != ((3u32 << 16) | OP_FUNCTION_PARAMETER) || cursor + 3 > wlen { return false }
+            let pty = words[cursor + 1]
+            let pid = words[cursor + 2]
+            if (pty - 1) >= bound_m1 || v.id_gen[pty.to_u64()] != ep_base { return false }
+            if (pid - 1) >= bound_m1 || v.id_gen[pid.to_u64()] >= ep_base { return false }
+            v.id_gen[pid.to_u64()] = local_tag
+            v.id_def_block[pid.to_u64()] = 0
+            v.id_def_inst[pid.to_u64()] = 0
+            cursor += 3
+        }
+
+        if cursor >= wlen { return false }
+        let first_h = words[cursor]
+        if first_h == ((1u32 << 16) | OP_FUNCTION_END) {
+            cursor += 1
+            continue
+        }
+        if first_h != ((2u32 << 16) | OP_LABEL) || cursor + 2 > wlen { return false }
+        let b0_lbl = words[cursor + 1]
+        if (b0_lbl - 1) >= bound_m1 || v.id_gen[b0_lbl.to_u64()] >= ep_base { return false }
+        v.id_gen[b0_lbl.to_u64()] = label_tag
+        cursor += 2
+
+        let (b0_ok, next_c, is_multi, b0_ml, b0_cl) = verify_block0_fast(
+            words,
+            cursor,
+            b0_lbl,
+            bound_m1,
+            ep_base,
+            local_tag,
+            mut v.id_gen.items.slice_mut(0, bound_u64),
+            mut v.id_def_block.items.slice_mut(0, bound_u64),
+            mut v.id_def_inst.items.slice_mut(0, bound_u64),
+            mut v.succs,
+            mut v.fwd_refs,
+        )
+        if !b0_ok { return false }
+        cursor = next_c
+        if is_multi {
+            let (mb_ok, mb_next) = v.verify_multiblock_stream_fast(words, cursor, b0_lbl, bound_m1, ep_base, local_tag, label_tag, b0_ml, b0_cl)
+            if !mb_ok { return false }
+            cursor = mb_next
+        }
+    }
+
+    let id_gen_view = v.id_gen.items.slice_mut(0, bound_u64)
+    for enc_fid in v.fwd_refs {
+        let must_global = (enc_fid & 1) != 0
+        let fid = enc_fid >> 1
+        let tag = id_gen_view[fid.to_u64()]
+        if must_global {
+            if tag != ep_base { return false }
+        } else if tag < ep_base {
+            return false
+        }
+    }
+    true
+}
+
+/// Section-specialized single-pass verifier for SPIR-V Sections 1..11 using fixed-length `id_gen` slice.
+@overflow(wrap)
+priv fn verify_phase1_fast(
+    words: [u32],
+    bound_m1: u32,
+    fwd_tag: u32,
+    ep_base: u32,
+    global_tag: u32,
+    mut id_gen: [u32],
+    mut fwd_refs: Vec<u32>,
+) -> (bool, u64) {
+    let wlen = words.len()
+    let cursor: u64 = 5
+
+    // Section 1: OpCapability (at least 1 required)
+    let cap_count: u32 = 0
+    while cursor < wlen {
+        let h = words[cursor]
+        if (h & 0xFFFF) != OP_CAPABILITY { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 2 || cursor + wc > wlen { return (false, cursor) }
+        cap_count += 1
+        cursor += wc
+    }
+    if cap_count == 0 { return (false, cursor) }
+
+    // Section 2: OpExtension (optional)
+    while cursor < wlen {
+        let h = words[cursor]
+        if (h & 0xFFFF) != OP_EXTENSION { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 2 || cursor + wc > wlen { return (false, cursor) }
+        let (sv, _) = validate_string_words(words, cursor + 1, cursor + wc)
+        if !sv { return (false, cursor) }
+        cursor += wc
+    }
+
+    // Section 3: OpExtInstImport (optional)
+    while cursor < wlen {
+        let h = words[cursor]
+        if (h & 0xFFFF) != OP_EXT_INST_IMPORT { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+        let rid = words[cursor + 1]
+        if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+        id_gen[rid.to_u64()] = global_tag
+        let (sv, _) = validate_string_words(words, cursor + 2, cursor + wc)
+        if !sv { return (false, cursor) }
+        cursor += wc
+    }
+
+    // Section 4: OpMemoryModel (exactly 1 required)
+    if cursor >= wlen { return (false, cursor) }
+    let mm_h = words[cursor]
+    let mm_wc = (mm_h >> 16).to_u64()
+    if (mm_h & 0xFFFF) != OP_MEMORY_MODEL || mm_wc < 3 || cursor + mm_wc > wlen { return (false, cursor) }
+    cursor += mm_wc
+
+    // Section 5: OpEntryPoint (optional)
+    while cursor < wlen {
+        let h = words[cursor]
+        if (h & 0xFFFF) != OP_ENTRY_POINT { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 4 || cursor + wc > wlen { return (false, cursor) }
+        let fn_id = words[cursor + 2]
+        if (fn_id - 1) >= bound_m1 { return (false, cursor) }
+        if id_gen[fn_id.to_u64()] < fwd_tag { id_gen[fn_id.to_u64()] = fwd_tag; fwd_refs.push((fn_id << 1) | 1) }
+        let (sv, consumed) = validate_string_words(words, cursor + 3, cursor + wc)
+        if !sv { return (false, cursor) }
+        let k = cursor + 3 + consumed
+        while k < cursor + wc {
+            let iid = words[k]
+            if (iid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[iid.to_u64()] < fwd_tag { id_gen[iid.to_u64()] = fwd_tag; fwd_refs.push((iid << 1) | 1) }
+            k += 1
+        }
+        cursor += wc
+    }
+
+    // Section 6: OpExecutionMode / OpExecutionModeId
+    while cursor < wlen {
+        let h = words[cursor]
+        let op = h & 0xFFFF
+        if op != OP_EXECUTION_MODE && op != OP_EXECUTION_MODE_ID { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+        let tid = words[cursor + 1]
+        if (tid - 1) >= bound_m1 { return (false, cursor) }
+        if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push((tid << 1) | 1) }
+        cursor += wc
+    }
+
+    // Section 7: OpString, OpSourceExtension, OpSource, OpSourceContinued
+    while cursor < wlen {
+        let h = words[cursor]
+        let op = h & 0xFFFF
+        if op == OP_STRING {
+            let wc = (h >> 16).to_u64()
+            if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+            let rid = words[cursor + 1]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_SOURCE || op == OP_SOURCE_EXTENSION || op == OP_SOURCE_CONTINUED {
+            let wc = (h >> 16).to_u64()
+            let min_w: u64 = if op == OP_SOURCE { 3 } else { 2 }
+            if wc < min_w || cursor + wc > wlen { return (false, cursor) }
+            cursor += wc
+            continue
+        }
+        break
+    }
+
+    // Section 8: OpName, OpMemberName
+    while cursor < wlen {
+        let h = words[cursor]
+        let op = h & 0xFFFF
+        if op == OP_NAME {
+            let wc = (h >> 16).to_u64()
+            if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+            let tid = words[cursor + 1]
+            if (tid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+            let (sv, _) = validate_string_words(words, cursor + 2, cursor + wc)
+            if !sv { return (false, cursor) }
+            cursor += wc
+            continue
+        }
+        if op == OP_MEMBER_NAME {
+            let wc = (h >> 16).to_u64()
+            if wc < 4 || cursor + wc > wlen { return (false, cursor) }
+            let tid = words[cursor + 1]
+            if (tid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+            let (sv, _) = validate_string_words(words, cursor + 3, cursor + wc)
+            if !sv { return (false, cursor) }
+            cursor += wc
+            continue
+        }
+        break
+    }
+
+    // Section 9: OpModuleProcessed
+    while cursor < wlen {
+        let h = words[cursor]
+        if (h & 0xFFFF) != OP_MODULE_PROCESSED { break }
+        let wc = (h >> 16).to_u64()
+        if wc < 2 || cursor + wc > wlen { return (false, cursor) }
+        cursor += wc
+    }
+
+    // Section 10: Annotations (OpDecorate, OpMemberDecorate, OpDecorationGroup, OpGroupDecorate, OpGroupMemberDecorate, OpDecorateId, OpDecorateString*)
+    while cursor < wlen {
+        let h = words[cursor]
+        let op = h & 0xFFFF
+        if op == OP_DECORATE {
+            let wc = (h >> 16).to_u64()
+            if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+            let tid = words[cursor + 1]
+            if (tid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+            cursor += wc
+            continue
+        }
+        if op == OP_MEMBER_DECORATE {
+            let wc = (h >> 16).to_u64()
+            if wc < 4 || cursor + wc > wlen { return (false, cursor) }
+            let tid = words[cursor + 1]
+            if (tid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+            cursor += wc
+            continue
+        }
+        if op == OP_DECORATION_GROUP {
+            let wc = (h >> 16).to_u64()
+            if wc < 2 || cursor + wc > wlen { return (false, cursor) }
+            let rid = words[cursor + 1]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_GROUP_DECORATE {
+            let wc = (h >> 16).to_u64()
+            if wc < 3 || cursor + wc > wlen { return (false, cursor) }
+            let k: u64 = 1
+            while k < wc {
+                let tid = words[cursor + k]
+                if (tid - 1) >= bound_m1 { return (false, cursor) }
+                if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+                k += 1
+            }
+            cursor += wc
+            continue
+        }
+        if op == OP_GROUP_MEMBER_DECORATE {
+            let wc = (h >> 16).to_u64()
+            if wc < 4 || cursor + wc > wlen { return (false, cursor) }
+            let gid = words[cursor + 1]
+            if (gid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[gid.to_u64()] < fwd_tag { id_gen[gid.to_u64()] = fwd_tag; fwd_refs.push(gid << 1) }
+            let k: u64 = 2
+            while k + 1 < wc {
+                let sid = words[cursor + k]
+                if (sid - 1) >= bound_m1 { return (false, cursor) }
+                if id_gen[sid.to_u64()] < fwd_tag { id_gen[sid.to_u64()] = fwd_tag; fwd_refs.push(sid << 1) }
+                k += 2
+            }
+            cursor += wc
+            continue
+        }
+        if op == OP_DECORATE_ID || op == OP_DECORATE_STRING || op == OP_MEMBER_DECORATE_STRING {
+            let wc = (h >> 16).to_u64()
+            let min_w: u64 = if op == OP_DECORATE_ID { 3 } else if op == OP_DECORATE_STRING { 4 } else { 5 }
+            if wc < min_w || cursor + wc > wlen { return (false, cursor) }
+            let tid = words[cursor + 1]
+            if (tid - 1) >= bound_m1 { return (false, cursor) }
+            if id_gen[tid.to_u64()] < fwd_tag { id_gen[tid.to_u64()] = fwd_tag; fwd_refs.push(tid << 1) }
+            cursor += wc
+            continue
+        }
+        break
+    }
+
+    // Section 11: Types, Constants, Global Variables (until OpFunction)
+    while cursor < wlen {
+        let head = words[cursor]
+        let op = head & 0xFFFF
+        if op == OP_FUNCTION { break }
+        let wc = (head >> 16).to_u64()
+        if wc == 0 || cursor + wc > wlen { return (false, cursor) }
+
+        // Direct fast paths for all common Section 11 declarations (zero OP_META loads!)
+        if op == OP_TYPE_POINTER {
+            if wc < 4 { return (false, cursor) }
+            let p = words[cursor + 3]
+            let rid = words[cursor + 1]
+            if (p - 1) >= bound_m1 || id_gen[p.to_u64()] < ep_base { return (false, cursor) }
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_CONSTANT {
+            if wc < 4 { return (false, cursor) }
+            let rty = words[cursor + 1]
+            let rid = words[cursor + 2]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] < ep_base { return (false, cursor) }
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_VARIABLE {
+            if wc < 4 { return (false, cursor) }
+            let rty = words[cursor + 1]
+            let rid = words[cursor + 2]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] < ep_base { return (false, cursor) }
+            if wc > 4 {
+                let ini = words[cursor + 4]
+                if (ini - 1) >= bound_m1 || id_gen[ini.to_u64()] < ep_base { return (false, cursor) }
+            }
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op >= OP_TYPE_VOID && op <= OP_TYPE_FLOAT {
+            let min_w: u64 = if op == OP_TYPE_INT { 4 } else if op == OP_TYPE_FLOAT { 3 } else { 2 }
+            if wc < min_w { return (false, cursor) }
+            let rid = words[cursor + 1]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_TYPE_VECTOR || op == OP_TYPE_MATRIX || op == OP_TYPE_RUNTIME_ARRAY {
+            let min_w: u64 = if op == OP_TYPE_RUNTIME_ARRAY { 3 } else { 4 }
+            if wc < min_w { return (false, cursor) }
+            let e = words[cursor + 2]
+            let rid = words[cursor + 1]
+            if (e - 1) >= bound_m1 || id_gen[e.to_u64()] < ep_base { return (false, cursor) }
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_TYPE_STRUCT || op == OP_TYPE_FUNCTION {
+            let min_w: u64 = if op == OP_TYPE_STRUCT { 2 } else { 3 }
+            if wc < min_w { return (false, cursor) }
+            let k: u64 = 2
+            while k < wc {
+                let m = words[cursor + k]
+                if (m - 1) >= bound_m1 || id_gen[m.to_u64()] < ep_base { return (false, cursor) }
+                k += 1
+            }
+            let rid = words[cursor + 1]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+        if op == OP_CONSTANT_NULL || op == OP_CONSTANT_TRUE || op == OP_CONSTANT_FALSE {
+            if wc < 3 { return (false, cursor) }
+            let rty = words[cursor + 1]
+            let rid = words[cursor + 2]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] < ep_base { return (false, cursor) }
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+            cursor += wc
+            continue
+        }
+
+        let meta = opcode_meta(op)
+        let min_w = (meta & OP_META_MIN_WORDS_MASK).to_u64()
+        if min_w > 0 && wc < min_w { return (false, cursor) }
+        let sec = ((meta >> OP_META_SECTION_SHIFT) & OP_META_SECTION_MASK).to_u32()
+        if sec != SECTION_DECLARATION { return (false, cursor) }
+
+        let has_ty = (meta & OP_META_HAS_RESULT_TYPE) != 0
+        let has_id = (meta & OP_META_HAS_RESULT_ID) != 0
+        if has_ty {
+            let rty = words[cursor + 1]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] < ep_base { return (false, cursor) }
+        }
+        match op {
+            23 | 24 | 25 | 27 | 29 => {
+                let e = words[cursor + 2]
+                if (e - 1) >= bound_m1 || id_gen[e.to_u64()] < ep_base { return (false, cursor) }
+            }
+            28 => {
+                let e = words[cursor + 2]
+                let l = words[cursor + 3]
+                if (e - 1) >= bound_m1 || id_gen[e.to_u64()] < ep_base { return (false, cursor) }
+                if (l - 1) >= bound_m1 || id_gen[l.to_u64()] < ep_base { return (false, cursor) }
+            }
+            30 | 33 => {
+                let k: u64 = 2
+                while k < wc {
+                    let m = words[cursor + k]
+                    if (m - 1) >= bound_m1 || id_gen[m.to_u64()] < ep_base { return (false, cursor) }
+                    k += 1
+                }
+            }
+            44 | 51 => {
+                let k: u64 = 3
+                while k < wc {
+                    let c = words[cursor + k]
+                    if (c - 1) >= bound_m1 || id_gen[c.to_u64()] < ep_base { return (false, cursor) }
+                    k += 1
+                }
+            }
+            52 => {
+                if wc > 4 {
+                    let sub_op = words[cursor + 3]
+                    if sub_op == OP_COMPOSITE_EXTRACT {
+                        let c = words[cursor + 4]
+                        if (c - 1) >= bound_m1 || id_gen[c.to_u64()] < ep_base { return (false, cursor) }
+                    } else if sub_op == OP_COMPOSITE_INSERT || sub_op == OP_VECTOR_SHUFFLE {
+                        let a = words[cursor + 4]
+                        if (a - 1) >= bound_m1 || id_gen[a.to_u64()] < ep_base { return (false, cursor) }
+                        if wc > 5 {
+                            let b = words[cursor + 5]
+                            if (b - 1) >= bound_m1 || id_gen[b.to_u64()] < ep_base { return (false, cursor) }
+                        }
+                    } else {
+                        let k: u64 = 4
+                        while k < wc {
+                            let c = words[cursor + k]
+                            if (c - 1) >= bound_m1 || id_gen[c.to_u64()] < ep_base { return (false, cursor) }
+                            k += 1
+                        }
+                    }
+                }
+            }
+            12 => {
+                let sid = words[cursor + 3]
+                if (sid - 1) >= bound_m1 || id_gen[sid.to_u64()] < ep_base { return (false, cursor) }
+            }
+            _ => {}
+        }
+        if has_id {
+            let rid = words[cursor + (if has_ty { 2 } else { 1 })]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor) }
+            id_gen[rid.to_u64()] = global_tag
+        }
+        cursor += wc
+    }
+
+    (true, cursor)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn is_val_id_ok(id_gen: [u32], id: u32, bound_m1: u32, ep_base: u32, local_tag: u32) -> bool {
+    if (id - 1) >= bound_m1 { return false }
+    let t = id_gen[id.to_u64()]
+    t == ep_base || t == local_tag
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn mb_val_needs_dom(id_gen: [u32], id_def_block: [u32], id: u32, ep_base: u32, local_tag: u32, cur_bi: u32) -> bool {
+    let t = id_gen[id.to_u64()]
+    if t == ep_base { return false }
+    if t != local_tag { return true }
+    let db = id_def_block[id.to_u64()]
+    db != 0 && db != cur_bi
+}
+
+/// Ultra-hot single-block (entry block 0) streaming verifier operating on fixed-length slices.
+/// Returns `(ok, next_cursor, is_multiblock, b0_merge_lbl, b0_cont_lbl)`.
+@overflow(wrap)
+priv fn verify_block0_fast(
+    words: [u32],
+    start_cursor: u64,
+    b0_lbl: u32,
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    mut id_gen: [u32],
+    mut id_def_block: [u32],
+    mut id_def_inst: [u32],
+    mut succs: Vec<u32>,
+    mut fwd_refs: Vec<u32>,
+) -> (bool, u64, bool, u32, u32) {
+    let wlen = words.len()
+    let cursor = start_cursor
+    let seen_non_var = false
+    let seen_non_phi = false
+    let b0_inst_no: u32 = 0
+    let b0_prev_was_merge = false
+    let b0_terminated = false
+    let b0_is_branch = false
+    let b0_merge_lbl: u32 = 0
+    let b0_cont_lbl: u32 = 0
+    succs.clear()
+
+    while cursor < wlen {
+        let h = words[cursor]
+        let wc = (h >> 16).to_u64()
+        let op = h & 0xFFFF
+        if wc == 0 || cursor + wc > wlen { return (false, cursor, false, 0, 0) }
+
+        if !b0_terminated && !b0_prev_was_merge {
+            // ULTRA-HOT FAST PATH 1: 5-word binary arithmetic/matrix/compare/bit ops
+            if wc == 5 && ((op >= 128 && op <= 152) || (op >= 170 && op <= 191) || (op >= 194 && op <= 199)) {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                let a = words[cursor + 3]
+                let b = words[cursor + 4]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false, 0, 0) }
+                if !is_val_id_ok(id_gen, a, bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                if !is_val_id_ok(id_gen, b, bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false, 0, 0) }
+                b0_inst_no += 1
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = 0
+                id_def_inst[rid.to_u64()] = b0_inst_no
+                seen_non_var = true
+                seen_non_phi = true
+                cursor += 5
+                continue
+            }
+            // ULTRA-HOT FAST PATH 2: OpLoad / OpCompositeExtract
+            if (op == OP_LOAD || op == OP_COMPOSITE_EXTRACT) && wc >= 4 {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                let src = words[cursor + 3]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false, 0, 0) }
+                if !is_val_id_ok(id_gen, src, bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false, 0, 0) }
+                b0_inst_no += 1
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = 0
+                id_def_inst[rid.to_u64()] = b0_inst_no
+                seen_non_var = true
+                seen_non_phi = true
+                cursor += wc
+                continue
+            }
+            // ULTRA-HOT FAST PATH 3: OpAccessChain / OpInBoundsAccessChain
+            if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false, 0, 0) }
+                let j: u64 = 3
+                while j < wc {
+                    if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                    j += 1
+                }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false, 0, 0) }
+                b0_inst_no += 1
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = 0
+                id_def_inst[rid.to_u64()] = b0_inst_no
+                seen_non_var = true
+                seen_non_phi = true
+                cursor += wc
+                continue
+            }
+            // ULTRA-HOT FAST PATH 4: OpStore
+            if op == OP_STORE && wc >= 3 {
+                if !is_val_id_ok(id_gen, words[cursor + 1], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                if !is_val_id_ok(id_gen, words[cursor + 2], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                b0_inst_no += 1
+                seen_non_var = true
+                seen_non_phi = true
+                cursor += wc
+                continue
+            }
+        }
+
+        if op == OP_FUNCTION_END || op == OP_LABEL { break }
+        if b0_terminated { return (false, cursor, false, 0, 0) }
+        let meta = opcode_meta(op)
+        let min_w = (meta & OP_META_MIN_WORDS_MASK).to_u64()
+        if min_w > 0 && wc < min_w { return (false, cursor, false, 0, 0) }
+        if op == OP_FUNCTION || op == OP_FUNCTION_PARAMETER { return (false, cursor, false, 0, 0) }
+
+        b0_inst_no += 1
+        if op == OP_VARIABLE {
+            if seen_non_var { return (false, cursor, false, 0, 0) }
+        } else if op == OP_PHI {
+            seen_non_var = true
+            if seen_non_phi || (wc - 3) % 2 != 0 { return (false, cursor, false, 0, 0) }
+        } else if op != OP_LINE && op != OP_NO_LINE {
+            seen_non_var = true
+            seen_non_phi = true
+        }
+
+        let is_term = (meta & OP_META_IS_TERMINATOR) != 0
+        if b0_prev_was_merge {
+            if op != OP_BRANCH && op != OP_BRANCH_CONDITIONAL && op != OP_SWITCH { return (false, cursor, false, 0, 0) }
+            b0_prev_was_merge = false
+        }
+
+        let has_ty = (meta & OP_META_HAS_RESULT_TYPE) != 0
+        let has_id = (meta & OP_META_HAS_RESULT_ID) != 0
+        if has_ty {
+            let rty = words[cursor + 1]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false, 0, 0) }
+        }
+
+        if op >= 109 && op <= 225 {
+            let j: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+            while j < wc {
+                if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                j += 1
+            }
+        } else if op == OP_COMPOSITE_CONSTRUCT || op == OP_VECTOR_EXTRACT_DYNAMIC || op == OP_ATOMIC_LOAD || op == OP_ATOMIC_STORE {
+            let j: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+            while j < wc {
+                if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                j += 1
+            }
+        } else if op == OP_FUNCTION_CALL {
+            let callee = words[cursor + 3]
+            if (callee - 1) >= bound_m1 { return (false, cursor, false, 0, 0) }
+            let ct = id_gen[callee.to_u64()]
+            if ct < ep_base {
+                fwd_refs.push((callee << 1) | 1)
+            } else if ct != ep_base {
+                return (false, cursor, false, 0, 0)
+            }
+            let j: u64 = 4
+            while j < wc {
+                if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                j += 1
+            }
+        } else if op == OP_RETURN_VALUE {
+            if !is_val_id_ok(id_gen, words[cursor + 1], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else if op == OP_RETURN || op == OP_KILL || op == OP_UNREACHABLE || op == OP_TERMINATE_INVOCATION || op == OP_DEMOTE_TO_HELPER_INVOCATION || op == OP_VARIABLE || op == OP_NOP || op == OP_LINE || op == OP_NO_LINE {
+            if op == OP_VARIABLE && wc > 4 {
+                if !is_val_id_ok(id_gen, words[cursor + 4], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            }
+        } else if op == OP_SELECTION_MERGE {
+            b0_prev_was_merge = true
+            b0_merge_lbl = words[cursor + 1]
+            if (b0_merge_lbl - 1) >= bound_m1 { return (false, cursor, false, 0, 0) }
+        } else if op == OP_LOOP_MERGE {
+            b0_prev_was_merge = true
+            b0_merge_lbl = words[cursor + 1]
+            b0_cont_lbl = words[cursor + 2]
+            if (b0_merge_lbl - 1) >= bound_m1 || (b0_cont_lbl - 1) >= bound_m1 { return (false, cursor, false, 0, 0) }
+        } else if op == OP_BRANCH {
+            b0_is_branch = true
+            succs.push(words[cursor + 1])
+        } else if op == OP_BRANCH_CONDITIONAL {
+            b0_is_branch = true
+            if !is_val_id_ok(id_gen, words[cursor + 1], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            succs.push(words[cursor + 2])
+            succs.push(words[cursor + 3])
+        } else if op == OP_SWITCH {
+            b0_is_branch = true
+            if !is_val_id_ok(id_gen, words[cursor + 1], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            succs.push(words[cursor + 2])
+            let si: u64 = 4
+            while si < wc { succs.push(words[cursor + si]); si += 2 }
+        } else if op == OP_EXT_INST {
+            let sid = words[cursor + 3]
+            if (sid - 1) >= bound_m1 || id_gen[sid.to_u64()] != ep_base { return (false, cursor, false, 0, 0) }
+            let j: u64 = 5
+            while j < wc {
+                if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                j += 1
+            }
+        } else if op == OP_PHI {
+            let j: u64 = 3
+            while j + 1 < wc {
+                let val = words[cursor + j]
+                let plbl = words[cursor + j + 1]
+                if (val - 1) >= bound_m1 || (plbl - 1) >= bound_m1 { return (false, cursor, false, 0, 0) }
+                fwd_refs.push(val << 1)
+                fwd_refs.push(plbl << 1)
+                j += 2
+            }
+        } else if op == OP_VECTOR_SHUFFLE || op == OP_COMPOSITE_INSERT || op == OP_IMAGE_SAMPLE_IMPLICIT_LOD || op == OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD || op == OP_IMAGE_FETCH || op == OP_IMAGE_READ || op == OP_S_DOT || op == OP_U_DOT || op == OP_SU_DOT {
+            if !is_val_id_ok(id_gen, words[cursor + 3], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 4], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else if op == OP_IMAGE_SAMPLE_EXPLICIT_LOD || op == OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD {
+            if !is_val_id_ok(id_gen, words[cursor + 3], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 4], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if wc > 6 && !is_val_id_ok(id_gen, words[cursor + 6], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else if op == OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD || op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD || op == OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD || op == OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD || op == OP_IMAGE_GATHER || op == OP_IMAGE_DREF_GATHER {
+            if !is_val_id_ok(id_gen, words[cursor + 3], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 4], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 5], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else if op == OP_IMAGE_WRITE {
+            if !is_val_id_ok(id_gen, words[cursor + 1], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 2], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 3], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else if op >= 349 && op <= 364 {
+            if !is_val_id_ok(id_gen, words[cursor + 3], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+            if !is_val_id_ok(id_gen, words[cursor + 5], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+        } else {
+            let j: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+            while j < wc {
+                if !is_val_id_ok(id_gen, words[cursor + j], bound_m1, ep_base, local_tag) { return (false, cursor, false, 0, 0) }
+                j += 1
+            }
+        }
+
+        if has_id {
+            let rid = words[cursor + (if has_ty { 2 } else { 1 })]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false, 0, 0) }
+            id_gen[rid.to_u64()] = local_tag
+            id_def_block[rid.to_u64()] = 0
+            id_def_inst[rid.to_u64()] = b0_inst_no
+        }
+        if is_term { b0_terminated = true }
+        cursor += wc
+    }
+
+    if !b0_terminated || b0_prev_was_merge || cursor >= wlen { return (false, cursor, false, 0, 0) }
+    if words[cursor] == ((1u32 << 16) | OP_FUNCTION_END) {
+        if b0_merge_lbl != 0 { return (false, cursor, false, 0, 0) }
+        if b0_is_branch {
+            for sl in succs {
+                if sl != b0_lbl { return (false, cursor, false, 0, 0) }
+            }
+        }
+        return (true, cursor + 1, false, 0, 0)
+    }
+    (true, cursor, true, b0_merge_lbl, b0_cont_lbl)
+}
+
+/// Separate multi-block streaming verifier operating on fixed-length slices (zero Vec bounds checks!).
+@overflow(wrap)
+priv fn SpvVerifier.verify_multiblock_stream_fast(
+    mut v: SpvVerifier,
+    words: [u32],
+    start_cursor: u64,
+    b0_lbl: u32,
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    label_tag: u32,
+    b0_merge_lbl: u32,
+    b0_cont_lbl: u32,
+) -> (bool, u64) {
+    let bound_u64 = bound_m1.to_u64() + 1
+    let lep = v.bump_label_epoch()
+    let (ok, cursor, needs_dom) = verify_multiblock_scan_slices(
+        words,
+        start_cursor,
+        b0_lbl,
+        bound_m1,
+        ep_base,
+        local_tag,
+        label_tag,
+        lep,
+        b0_merge_lbl,
+        b0_cont_lbl,
+        mut v.id_gen.items.slice_mut(0, bound_u64),
+        mut v.id_def_block.items.slice_mut(0, bound_u64),
+        mut v.id_def_inst.items.slice_mut(0, bound_u64),
+        mut v.label_to_block.items.slice_mut(0, bound_u64),
+        mut v.label_gen.items.slice_mut(0, bound_u64),
+        mut v.blocks,
+        mut v.succs,
+        mut v.merge_targets,
+    )
+    if !ok { return (false, cursor) }
+    if !needs_dom { return (true, cursor) }
+    if !v.verify_multiblock_tail_fast(words, bound_m1, ep_base, local_tag, lep) {
+        return (false, cursor)
+    }
+    (true, cursor)
+}
+
+@overflow(wrap)
+priv fn verify_multiblock_scan_slices(
+    words: [u32],
+    start_cursor: u64,
+    b0_lbl: u32,
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    label_tag: u32,
+    lep: u32,
+    b0_merge_lbl: u32,
+    b0_cont_lbl: u32,
+    mut id_gen: [u32],
+    mut id_def_block: [u32],
+    mut id_def_inst: [u32],
+    mut label_to_block: [u32],
+    mut label_gen: [u32],
+    mut blocks: Vec<FlatBlock>,
+    mut succs: Vec<u32>,
+    mut merge_targets: Vec<u32>,
+) -> (bool, u64, bool) {
+    let wlen = words.len()
+    let cursor = start_cursor
+    blocks.clear()
+    merge_targets.clear()
+    if b0_merge_lbl != 0 { merge_targets.push(b0_merge_lbl) }
+    if b0_cont_lbl != 0 { merge_targets.push(b0_cont_lbl) }
+    label_to_block[b0_lbl.to_u64()] = 0
+    label_gen[b0_lbl.to_u64()] = lep
+    let b0_succ_end = succs.len().to_u32()
+    blocks.push(FlatBlock { label_id: b0_lbl, inst_start: 0, inst_end: 0, succ_start: 0, succ_end: b0_succ_end })
+
+    let closed = false
+    let needs_dom = false
+    let cur_bi: u32 = 0
+    let blk_inst_no: u32 = 0
+    let blk_seen_non_phi = false
+    let blk_prev_was_merge = false
+    let blk_terminated = true
+    while cursor < wlen {
+        let h = words[cursor]
+        let wc = (h >> 16).to_u64()
+        let op = h & 0xFFFF
+        if wc == 0 || cursor + wc > wlen { return (false, cursor, false) }
+        if op == OP_FUNCTION_END {
+            if wc != 1 { return (false, cursor, false) }
+            if !blk_terminated || blk_prev_was_merge || blk_inst_no == 0 { return (false, cursor, false) }
+            let last_b = blocks.len() - 1
+            blocks[last_b].inst_end = cursor.to_u32()
+            blocks[last_b].succ_end = succs.len().to_u32()
+            cursor += 1
+            closed = true
+            break
+        }
+        if op == OP_LABEL {
+            if wc != 2 { return (false, cursor, false) }
+            if cur_bi > 0 && (!blk_terminated || blk_prev_was_merge || blk_inst_no == 0) { return (false, cursor, false) }
+            if cur_bi > 0 {
+                let prev_b = blocks.len() - 1
+                blocks[prev_b].inst_end = cursor.to_u32()
+                blocks[prev_b].succ_end = succs.len().to_u32()
+            }
+            let lbl = words[cursor + 1]
+            if (lbl - 1) >= bound_m1 || id_gen[lbl.to_u64()] >= ep_base { return (false, cursor, false) }
+            id_gen[lbl.to_u64()] = label_tag
+            cur_bi = blocks.len().to_u32()
+            label_to_block[lbl.to_u64()] = cur_bi
+            label_gen[lbl.to_u64()] = lep
+            let sstart = succs.len().to_u32()
+            blocks.push(FlatBlock { label_id: lbl, inst_start: (cursor + 2).to_u32(), inst_end: (cursor + 2).to_u32(), succ_start: sstart, succ_end: sstart })
+            blk_inst_no = 0
+            blk_seen_non_phi = false
+            blk_prev_was_merge = false
+            blk_terminated = false
+            cursor += 2
+            continue
+        }
+        if blk_terminated { return (false, cursor, false) }
+
+        if !blk_prev_was_merge {
+            if wc == 5 && ((op >= 128 && op <= 152) || (op >= 170 && op <= 191) || (op >= 194 && op <= 199)) {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false) }
+                if !needs_dom {
+                    let a = words[cursor + 3]
+                    let b = words[cursor + 4]
+                    if (a - 1) >= bound_m1 || (b - 1) >= bound_m1 { return (false, cursor, false) }
+                    if mb_val_needs_dom(id_gen, id_def_block, a, ep_base, local_tag, cur_bi)
+                        || mb_val_needs_dom(id_gen, id_def_block, b, ep_base, local_tag, cur_bi)
+                    {
+                        needs_dom = true
+                    }
+                }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false) }
+                blk_inst_no += 1
+                blk_seen_non_phi = true
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = cur_bi
+                id_def_inst[rid.to_u64()] = blk_inst_no
+                cursor += 5
+                continue
+            }
+            if (op == OP_LOAD || op == OP_COMPOSITE_EXTRACT) && wc >= 4 {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false) }
+                if !needs_dom {
+                    let src = words[cursor + 3]
+                    if (src - 1) >= bound_m1 { return (false, cursor, false) }
+                    if mb_val_needs_dom(id_gen, id_def_block, src, ep_base, local_tag, cur_bi) {
+                        needs_dom = true
+                    }
+                }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false) }
+                blk_inst_no += 1
+                blk_seen_non_phi = true
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = cur_bi
+                id_def_inst[rid.to_u64()] = blk_inst_no
+                cursor += wc
+                continue
+            }
+            if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 {
+                let rty = words[cursor + 1]
+                let rid = words[cursor + 2]
+                if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false) }
+                if !needs_dom {
+                    let j: u64 = 3
+                    while j < wc {
+                        let ref_id = words[cursor + j]
+                        if (ref_id - 1) >= bound_m1 { return (false, cursor, false) }
+                        if mb_val_needs_dom(id_gen, id_def_block, ref_id, ep_base, local_tag, cur_bi) {
+                            needs_dom = true
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false) }
+                blk_inst_no += 1
+                blk_seen_non_phi = true
+                id_gen[rid.to_u64()] = local_tag
+                id_def_block[rid.to_u64()] = cur_bi
+                id_def_inst[rid.to_u64()] = blk_inst_no
+                cursor += wc
+                continue
+            }
+            if op == OP_STORE && wc >= 3 {
+                if !needs_dom {
+                    let p = words[cursor + 1]
+                    let o = words[cursor + 2]
+                    if (p - 1) >= bound_m1 || (o - 1) >= bound_m1 { return (false, cursor, false) }
+                    if mb_val_needs_dom(id_gen, id_def_block, p, ep_base, local_tag, cur_bi)
+                        || mb_val_needs_dom(id_gen, id_def_block, o, ep_base, local_tag, cur_bi)
+                    {
+                        needs_dom = true
+                    }
+                }
+                blk_inst_no += 1
+                blk_seen_non_phi = true
+                cursor += wc
+                continue
+            }
+        }
+
+        let meta = opcode_meta(op)
+        let min_w = (meta & OP_META_MIN_WORDS_MASK).to_u64()
+        if min_w > 0 && wc < min_w { return (false, cursor, false) }
+        if op == OP_FUNCTION || op == OP_FUNCTION_PARAMETER || op == OP_VARIABLE { return (false, cursor, false) }
+
+        blk_inst_no += 1
+        if op == OP_PHI {
+            if blk_seen_non_phi || (wc - 3) % 2 != 0 { return (false, cursor, false) }
+            needs_dom = true
+        } else if op != OP_LINE && op != OP_NO_LINE {
+            blk_seen_non_phi = true
+        }
+        if blk_prev_was_merge {
+            if op != OP_BRANCH && op != OP_BRANCH_CONDITIONAL && op != OP_SWITCH { return (false, cursor, false) }
+            blk_prev_was_merge = false
+        }
+        let has_ty = (meta & OP_META_HAS_RESULT_TYPE) != 0
+        let has_id = (meta & OP_META_HAS_RESULT_ID) != 0
+        if has_ty {
+            let rty = words[cursor + 1]
+            if (rty - 1) >= bound_m1 || id_gen[rty.to_u64()] != ep_base { return (false, cursor, false) }
+        }
+        if op == OP_SELECTION_MERGE {
+            blk_prev_was_merge = true
+            let ml = words[cursor + 1]
+            if (ml - 1) >= bound_m1 { return (false, cursor, false) }
+            merge_targets.push(ml)
+        } else if op == OP_LOOP_MERGE {
+            blk_prev_was_merge = true
+            let ml = words[cursor + 1]
+            let cl = words[cursor + 2]
+            if (ml - 1) >= bound_m1 || (cl - 1) >= bound_m1 { return (false, cursor, false) }
+            merge_targets.push(ml)
+            merge_targets.push(cl)
+        } else if op == OP_BRANCH {
+            succs.push(words[cursor + 1])
+        } else if op == OP_BRANCH_CONDITIONAL {
+            if !needs_dom {
+                let cond = words[cursor + 1]
+                if (cond - 1) >= bound_m1 { return (false, cursor, false) }
+                if mb_val_needs_dom(id_gen, id_def_block, cond, ep_base, local_tag, cur_bi) { needs_dom = true }
+            }
+            succs.push(words[cursor + 2])
+            succs.push(words[cursor + 3])
+        } else if op == OP_SWITCH {
+            if !needs_dom {
+                let sel = words[cursor + 1]
+                if (sel - 1) >= bound_m1 { return (false, cursor, false) }
+                if mb_val_needs_dom(id_gen, id_def_block, sel, ep_base, local_tag, cur_bi) { needs_dom = true }
+            }
+            succs.push(words[cursor + 2])
+            let si: u64 = 4
+            while si < wc { succs.push(words[cursor + si]); si += 2 }
+        } else if op == OP_RETURN || op == OP_KILL || op == OP_UNREACHABLE || op == OP_TERMINATE_INVOCATION || op == OP_DEMOTE_TO_HELPER_INVOCATION || op == OP_NOP || op == OP_LINE || op == OP_NO_LINE {
+        } else if op == OP_RETURN_VALUE {
+            if !needs_dom {
+                let rv = words[cursor + 1]
+                if (rv - 1) >= bound_m1 { return (false, cursor, false) }
+                if mb_val_needs_dom(id_gen, id_def_block, rv, ep_base, local_tag, cur_bi) { needs_dom = true }
+            }
+        } else if (op >= 109 && op <= 225) || op == OP_COMPOSITE_CONSTRUCT || op == OP_VECTOR_EXTRACT_DYNAMIC || op == OP_COPY_OBJECT || op == OP_ATOMIC_LOAD || op == OP_ATOMIC_STORE {
+            if !needs_dom {
+                let j: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+                while j < wc {
+                    let ref_id = words[cursor + j]
+                    if (ref_id - 1) >= bound_m1 { return (false, cursor, false) }
+                    if mb_val_needs_dom(id_gen, id_def_block, ref_id, ep_base, local_tag, cur_bi) {
+                        needs_dom = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+        } else if op == OP_EXT_INST {
+            if !needs_dom {
+                let sid = words[cursor + 3]
+                if (sid - 1) >= bound_m1 || id_gen[sid.to_u64()] != ep_base { return (false, cursor, false) }
+                let j: u64 = 5
+                while j < wc {
+                    let ref_id = words[cursor + j]
+                    if (ref_id - 1) >= bound_m1 { return (false, cursor, false) }
+                    if mb_val_needs_dom(id_gen, id_def_block, ref_id, ep_base, local_tag, cur_bi) {
+                        needs_dom = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+        } else if op == OP_ARRAY_LENGTH {
+            if !needs_dom {
+                let sp = words[cursor + 3]
+                if (sp - 1) >= bound_m1 { return (false, cursor, false) }
+                if mb_val_needs_dom(id_gen, id_def_block, sp, ep_base, local_tag, cur_bi) { needs_dom = true }
+            }
+        } else if op == OP_VECTOR_SHUFFLE || op == OP_COMPOSITE_INSERT || op == OP_S_DOT || op == OP_U_DOT || op == OP_SU_DOT {
+            if !needs_dom {
+                let a = words[cursor + 3]
+                let b = words[cursor + 4]
+                if (a - 1) >= bound_m1 || (b - 1) >= bound_m1 { return (false, cursor, false) }
+                if mb_val_needs_dom(id_gen, id_def_block, a, ep_base, local_tag, cur_bi)
+                    || mb_val_needs_dom(id_gen, id_def_block, b, ep_base, local_tag, cur_bi)
+                {
+                    needs_dom = true
+                }
+            }
+        } else if op == OP_FUNCTION_CALL {
+            if !needs_dom {
+                let callee = words[cursor + 3]
+                if (callee - 1) >= bound_m1 { return (false, cursor, false) }
+                if id_gen[callee.to_u64()] != ep_base {
+                    needs_dom = true
+                } else {
+                    let j: u64 = 4
+                    while j < wc {
+                        let ref_id = words[cursor + j]
+                        if (ref_id - 1) >= bound_m1 { return (false, cursor, false) }
+                        if mb_val_needs_dom(id_gen, id_def_block, ref_id, ep_base, local_tag, cur_bi) {
+                            needs_dom = true
+                            break
+                        }
+                        j += 1
+                    }
+                }
+            }
+        } else {
+            needs_dom = true
+        }
+
+        if has_id {
+            let rid = words[cursor + (if has_ty { 2 } else { 1 })]
+            if (rid - 1) >= bound_m1 || id_gen[rid.to_u64()] >= ep_base { return (false, cursor, false) }
+            id_gen[rid.to_u64()] = local_tag
+            id_def_block[rid.to_u64()] = cur_bi
+            id_def_inst[rid.to_u64()] = blk_inst_no
+        }
+        if (meta & OP_META_IS_TERMINATOR) != 0 { blk_terminated = true }
+        cursor += wc
+    }
+    if !closed { return (false, cursor, false) }
+
+    if !needs_dom {
+        for ml in merge_targets {
+            if label_gen[ml.to_u64()] != lep { return (false, cursor, false) }
+        }
+        for sl in succs {
+            if (sl - 1) >= bound_m1 || label_gen[sl.to_u64()] != lep { return (false, cursor, false) }
+        }
+    }
+    (true, cursor, needs_dom)
+}
+
+/// Bitset CFG + SSA dominance verification for multi-block functions (where Block 0 is already verified).
+@overflow(wrap)
+priv fn SpvVerifier.verify_multiblock_tail_fast(
+    mut v: SpvVerifier,
+    words: [u32],
+    bound_m1: u32,
+    ep_base: u32,
+    local_tag: u32,
+    lep: u32,
+) -> bool {
+    let nb = v.blocks.len()
+    let bi: u64 = 0
+    for ml in v.merge_targets {
+        if v.label_gen[ml.to_u64()] != lep { return false }
+    }
+
+    // Ultra-fast u64 bitmask CFG + dominators for nb <= 64 (zero pred linked-list, zero bfs_queue!)
+    if nb <= 64 {
+        bi = 0
+        while bi < nb {
+            v.succ_mask[bi] = 0
+            v.pred_mask[bi] = 0
+            bi += 1
+        }
+        bi = 0
+        while bi < nb {
+            let si = v.blocks[bi].succ_start.to_u64()
+            let send = v.blocks[bi].succ_end.to_u64()
+            let sm: u64 = 0
+            let bbit = 1u64 << bi
+            while si < send {
+                let slbl = v.succs[si]
+                if (slbl - 1) >= bound_m1 || v.label_gen[slbl.to_u64()] != lep { return false }
+                let sidx = v.label_to_block[slbl.to_u64()].to_u64()
+                sm |= 1u64 << sidx
+                v.pred_mask[sidx] |= bbit
+                si += 1
+            }
+            v.succ_mask[bi] = sm
+            bi += 1
+        }
+
+        // Pure bitmask reachability BFS
+        let reach_mask: u64 = 1u64
+        let frontier: u64 = 1u64
+        while frontier != 0 {
+            let next_f: u64 = 0
+            let f = frontier
+            let k: u64 = 0
+            while f != 0 {
+                if (f & 1) != 0 { next_f |= v.succ_mask[k] }
+                f >>= 1
+                k += 1
+            }
+            let newly = next_f & (reach_mask ^ 0xFFFF_FFFF_FFFF_FFFF)
+            reach_mask |= newly
+            frontier = newly
+        }
+
+        let all_mask: u64 = if nb == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << nb) - 1 }
+        v.dom_small[0] = 1u64
+        bi = 1
+        while bi < nb { v.dom_small[bi] = all_mask; bi += 1 }
+        let changed = true
+        while changed {
+            changed = false
+            bi = 1
+            while bi < nb {
+                if ((reach_mask >> bi) & 1) == 0 { bi += 1; continue }
+                let pm = v.pred_mask[bi] & reach_mask
+                let acc: u64 = if pm == 0 { 0 } else { all_mask }
+                let p: u64 = 0
+                while pm != 0 {
+                    if (pm & 1) != 0 { acc &= v.dom_small[p] }
+                    pm >>= 1
+                    p += 1
+                }
+                let new_d = acc | (1u64 << bi)
+                if v.dom_small[bi] != new_d {
+                    v.dom_small[bi] = new_d
+                    changed = true
+                }
+                bi += 1
+            }
+        }
+        bi = 1
+        while bi < nb {
+            let blk = v.blocks[bi]
+            let is_reach = ((reach_mask >> bi) & 1) != 0
+            if !v.verify_fn_words_fast(words, bound_m1, ep_base, local_tag, blk.inst_start.to_u64(), blk.inst_end.to_u64(), bi.to_u32(), v.dom_small[bi], is_reach, nb, 0) {
+                return false
+            }
+            bi += 1
+        }
+        return true
+    }
+
+    // General path (nb > 64)
+    v.pred_head.clear()
+    v.pred_next.clear()
+    v.pred_src.clear()
+    for _ in 0..nb { v.pred_head.push(0xFFFF_FFFF) }
+    bi = 0
+    while bi < nb {
+        let si = v.blocks[bi].succ_start.to_u64()
+        let send = v.blocks[bi].succ_end.to_u64()
+        while si < send {
+            let slbl = v.succs[si]
+            if (slbl - 1) >= bound_m1 || v.label_gen[slbl.to_u64()] != lep { return false }
+            let sidx = v.label_to_block[slbl.to_u64()].to_u64()
+            let eid = v.pred_src.len().to_u32()
+            v.pred_src.push(bi.to_u32())
+            v.pred_next.push(v.pred_head[sidx])
+            v.pred_head[sidx] = eid
+            si += 1
+        }
+        bi += 1
+    }
+
+    let stride = (nb + 63) / 64
+    v.reach_wide.clear()
+    for _ in 0..nb { v.reach_wide.push(0) }
+    v.reach_wide[0] = 1
+    v.bfs_queue.clear()
+    v.bfs_queue.push(0)
+    let qh: u64 = 0
+    while qh < v.bfs_queue.len() {
+        let cb = v.bfs_queue[qh].to_u64()
+        qh += 1
+        let si = v.blocks[cb].succ_start.to_u64()
+        let send = v.blocks[cb].succ_end.to_u64()
+        while si < send {
+            let sidx = v.label_to_block[v.succs[si].to_u64()]
+            if v.reach_wide[sidx.to_u64()] == 0 {
+                v.reach_wide[sidx.to_u64()] = 1
+                v.bfs_queue.push(sidx)
+            }
+            si += 1
+        }
+    }
+    v.dom_wide.clear()
+    for _ in 0..(nb * stride) { v.dom_wide.push(0xFFFF_FFFF_FFFF_FFFF) }
+    let wi: u64 = 0
+    while wi < stride {
+        v.dom_wide[wi] = if wi == 0 { 1u64 } else { 0u64 }
+        wi += 1
+    }
+    let changed = true
+    while changed {
+        changed = false
+        bi = 1
+        while bi < nb {
+            if v.reach_wide[bi] == 0 { bi += 1; continue }
+            let row_off = bi * stride
+            let w: u64 = 0
+            while w < stride {
+                let acc: u64 = 0xFFFF_FFFF_FFFF_FFFF
+                let has_rp = false
+                let e = v.pred_head[bi]
+                while e != 0xFFFF_FFFF {
+                    let p = v.pred_src[e.to_u64()].to_u64()
+                    if v.reach_wide[p] != 0 {
+                        has_rp = true
+                        acc &= v.dom_wide[p * stride + w]
+                    }
+                    e = v.pred_next[e.to_u64()]
+                }
+                let new_w = if has_rp { acc } else { 0u64 }
+                if (bi >> 6) == w { new_w |= 1u64 << (bi & 63) }
+                if v.dom_wide[row_off + w] != new_w {
+                    v.dom_wide[row_off + w] = new_w
+                    changed = true
+                }
+                w += 1
+            }
+            bi += 1
+        }
+    }
+    bi = 1
+    while bi < nb {
+        let blk = v.blocks[bi]
+        let is_reach = v.reach_wide[bi] != 0
+        if !v.verify_fn_words_fast(words, bound_m1, ep_base, local_tag, blk.inst_start.to_u64(), blk.inst_end.to_u64(), bi.to_u32(), 0, is_reach, nb, bi * stride) {
+            return false
+        }
+        bi += 1
+    }
+    true
+}
+
+/// Full diagnostic structural verification on a reusable `SpvVerifier`.
+pub fn SpvVerifier.verify(mut v: SpvVerifier, words: [u32]) -> VerifyReport {
+    let errors = Vec.new<str>()
+    let (ok, icount, fcount, epcount) = v.run_verify(words, true, mut errors)
+    let vmaj: u8 = if words.len() >= 2 { version_major(words[1]) } else { 0 }
+    let vmin: u8 = if words.len() >= 2 { version_minor(words[1]) } else { 0 }
+    let gen: u32 = if words.len() >= 3 { words[2] } else { 0 }
+    let bnd: u32 = if words.len() >= 4 { words[3] } else { 0 }
+    VerifyReport {
+        valid: ok && errors.is_empty(),
+        errors,
+        version_major: vmaj,
+        version_minor: vmin,
+        generator: gen,
+        bound: bnd,
+        instruction_count: icount,
+        function_count: fcount,
+        entry_point_count: epcount,
+    }
+}
+
+/// Structurally verify a SPIR-V binary word stream, returning a full diagnostic report.
+pub fn verify(words: [u32]) -> VerifyReport {
+    let cap: u64 = if words.len() >= 4 && words[3] > 0 && words[3] <= MAX_DIRECT_BOUND {
+        words[3].to_u64()
+    } else {
+        32
+    }
+    let v = verifier_with_cap(cap)
+    v.verify(words)
+}
+
+/// Strictly verify a SPIR-V word stream, failing with `VerifyFailed` if any error is found.
+pub fn verify_strict(words: [u32]) -> VerifyReport fails { VerifyFailed } {
+    let report = verify(words)
+    if !report.valid {
+        fail VerifyFailed { report }
+    }
+    report
+}
+
+// ============================================================================
+// SPIR-V Disassembler
+// ============================================================================
+
+/// Disassemble a SPIR-V binary word stream into readable SPIR-V assembly (`spirv-dis` style).
+pub fn disassemble(words: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    if words.len() < 5 {
+        b.push_str("; Invalid SPIR-V stream (< 5 words)\n")
+        return (try b.to_str()).ok() ?? ""
+    }
+    let ver = words[1]
+    let gen = words[2]
+    let bound = words[3]
+    let schema = words[4]
+    let gen_label = if gen == GENERATOR_NAGA { "Naga (28)" } else { "${gen}" }
+
+    b.push_str("; SPIR-V\n")
+    b.push_str("; Version: ${version_major(ver)}.${version_minor(ver)}\n")
+    b.push_str("; Generator: ${gen_label}\n")
+    b.push_str("; Bound: ${bound}\n")
+    b.push_str("; Schema: ${schema}\n")
+
+    let glsl_set_id: u32 = 0
+    let cursor: u64 = 5
+    while cursor < words.len() {
+        let head = words[cursor]
+        let wc = unpack_word_count(head).to_u64()
+        let op = unpack_opcode(head)
+        if wc == 0 || cursor + wc > words.len() {
+            b.push_str("; <truncated instruction at word ${cursor}>\n")
+            break
+        }
+
+        let has_ty = opcode_has_result_type(op)
+        let has_id = opcode_has_result_id(op)
+        let op_str = opcode_name(op)
+
+        if has_id {
+            let rid = if has_ty && wc > 2 {
+                words[cursor + 2]
+            } else if wc > 1 {
+                words[cursor + 1]
+            } else {
+                0
+            }
+            b.push_str("  %${rid} = ${op_str}")
+            if has_ty && wc > 1 {
+                b.push_str(" %${words[cursor + 1]}")
+            }
+        } else {
+            b.push_str("  ${op_str}")
+        }
+
+        match op {
+            17 => { if wc > 1 { b.push_str(" ${capability_name(words[cursor + 1])}") } }
+            10 => {
+                let ds = decode_string_words(words, cursor + 1, cursor + wc)
+                b.push_str(" \"${ds.text}\"")
+            }
+            11 => {
+                let ds = decode_string_words(words, cursor + 2, cursor + wc)
+                if ds.text == GLSL_STD_450_NAME && wc > 1 { glsl_set_id = words[cursor + 1] }
+                b.push_str(" \"${ds.text}\"")
+            }
+            14 => {
+                if wc > 2 { b.push_str(" ${addressing_model_name(words[cursor + 1])} ${memory_model_name(words[cursor + 2])}") }
+            }
+            15 => {
+                if wc > 3 {
+                    let ds = decode_string_words(words, cursor + 3, cursor + wc)
+                    b.push_str(" ${execution_model_name(words[cursor + 1])} %${words[cursor + 2]} \"${ds.text}\"")
+                    let k = cursor + 3 + ds.words_consumed
+                    while k < cursor + wc {
+                        b.push_str(" %${words[k]}")
+                        k += 1
+                    }
+                }
+            }
+            16 => {
+                if wc > 2 {
+                    b.push_str(" %${words[cursor + 1]} ${execution_mode_name(words[cursor + 2])}")
+                    let k: u64 = 3
+                    while k < wc { b.push_str(" ${words[cursor + k]}"); k += 1 }
+                }
+            }
+            5 => {
+                if wc > 2 {
+                    let ds = decode_string_words(words, cursor + 2, cursor + wc)
+                    b.push_str(" %${words[cursor + 1]} \"${ds.text}\"")
+                }
+            }
+            6 => {
+                if wc > 3 {
+                    let ds = decode_string_words(words, cursor + 3, cursor + wc)
+                    b.push_str(" %${words[cursor + 1]} ${words[cursor + 2]} \"${ds.text}\"")
+                }
+            }
+            71 => {
+                if wc > 2 {
+                    let dec = words[cursor + 2]
+                    b.push_str(" %${words[cursor + 1]} ${decoration_name(dec)}")
+                    if dec == DEC_BUILT_IN && wc > 3 {
+                        b.push_str(" ${builtin_name(words[cursor + 3])}")
+                    } else {
+                        let k: u64 = 3
+                        while k < wc { b.push_str(" ${words[cursor + k]}"); k += 1 }
+                    }
+                }
+            }
+            72 => {
+                if wc > 3 {
+                    let dec = words[cursor + 3]
+                    b.push_str(" %${words[cursor + 1]} ${words[cursor + 2]} ${decoration_name(dec)}")
+                    let k: u64 = 4
+                    while k < wc { b.push_str(" ${words[cursor + k]}"); k += 1 }
+                }
+            }
+            21 => { if wc > 3 { b.push_str(" ${words[cursor + 2]} ${words[cursor + 3]}") } }
+            22 => { if wc > 2 { b.push_str(" ${words[cursor + 2]}") } }
+            23 | 24 => { if wc > 3 { b.push_str(" %${words[cursor + 2]} ${words[cursor + 3]}") } }
+            25 => {
+                if wc > 8 {
+                    b.push_str(" %${words[cursor + 2]} ${dim_name(words[cursor + 3])} ${words[cursor + 4]} ${words[cursor + 5]} ${words[cursor + 6]} ${words[cursor + 7]} ${image_format_name(words[cursor + 8])}")
+                }
+            }
+            32 => { if wc > 3 { b.push_str(" ${storage_class_name(words[cursor + 2])} %${words[cursor + 3]}") } }
+            59 => {
+                if wc > 3 { b.push_str(" ${storage_class_name(words[cursor + 3])}") }
+                if wc > 4 { b.push_str(" %${words[cursor + 4]}") }
+            }
+            43 => {
+                let k: u64 = 3
+                while k < wc { b.push_str(" ${words[cursor + k]}"); k += 1 }
+            }
+            54 => { if wc > 4 { b.push_str(" ${words[cursor + 3]} %${words[cursor + 4]}") } }
+            12 => {
+                if wc > 4 {
+                    let set_id = words[cursor + 3]
+                    let ext_op = words[cursor + 4]
+                    if set_id == glsl_set_id && glsl_set_id != 0 {
+                        b.push_str(" %${set_id} ${glsl_op_name(ext_op)}")
+                    } else {
+                        b.push_str(" %${set_id} ${ext_op}")
+                    }
+                    let k: u64 = 5
+                    while k < wc { b.push_str(" %${words[cursor + k]}"); k += 1 }
+                }
+            }
+            81 => {
+                if wc > 3 { b.push_str(" %${words[cursor + 3]}") }
+                let k: u64 = 4
+                while k < wc { b.push_str(" ${words[cursor + k]}"); k += 1 }
+            }
+            246 => { if wc > 3 { b.push_str(" %${words[cursor + 1]} %${words[cursor + 2]} ${words[cursor + 3]}") } }
+            247 => { if wc > 2 { b.push_str(" %${words[cursor + 1]} ${words[cursor + 2]}") } }
+            _ => {
+                let start_op: u64 = 1 + (if has_ty { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+                let k = start_op
+                while k < wc { b.push_str(" %${words[cursor + k]}"); k += 1 }
+            }
+        }
+        b.push_byte('\n')
+        cursor += wc
+    }
+
+    (try b.to_str()).ok() ?? ""
+}

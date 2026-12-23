@@ -1,0 +1,1990 @@
+/// Unified wgpu-hal 31.0.1 abstraction layer in Blood.
+/// Mirrors `wgpu-hal 31.0.1` (`src/lib.rs`, `src/auxil/mod.rs`) + `wgpu-types 31.0.1` HAL flags,
+/// plus a high-throughput packed binary command tape (`PackedCommandTape`) with 1-byte opcodes
+/// and flat `u32` word payloads for cache-line-dense encoding.
+namespace wgpu_hal
+
+// ============================================================================
+// Constants (wgpu-hal 31.0.1 src/lib.rs & auxil/mod.rs)
+// ============================================================================
+
+pub const MAX_CONCURRENT_SHADER_STAGES: u32 = 3
+pub const MAX_ANISOTROPY: u16 = 16
+pub const MAX_BIND_GROUPS: u32 = 8
+pub const MAX_VERTEX_BUFFERS: u32 = 16
+pub const MAX_COLOR_ATTACHMENTS: u32 = 8
+pub const MAX_MIP_LEVELS: u32 = 16
+pub const QUERY_SIZE: u64 = 8
+pub const EXTERNAL_TEXTURE_PARAMS_SIZE: u64 = 208
+pub const UNIVERSAL_BUFFER_SIZE_ALIGNMENT: u64 = 256
+pub const MAX_I32_BINDING_SIZE: u32 = 2147483647
+pub const STORAGE_BINDING_SIZE_ALIGNMENT: u32 = 4
+pub const VERTEX_ALIGNMENT: u32 = 4
+
+// PCI Vendor IDs (auxil::db)
+pub const VENDOR_AMD: u32 = 0x1002
+pub const VENDOR_APPLE: u32 = 0x106B
+pub const VENDOR_ARM: u32 = 0x13B5
+pub const VENDOR_BROADCOM: u32 = 0x14E4
+pub const VENDOR_IMGTEC: u32 = 0x1010
+pub const VENDOR_INTEL: u32 = 0x8086
+pub const VENDOR_MESA: u32 = 0x10005
+pub const VENDOR_NVIDIA: u32 = 0x10DE
+pub const VENDOR_QUALCOMM: u32 = 0x5143
+pub const VENDOR_VERISILICON: u32 = 0x10002
+
+// ============================================================================
+// Resource Handle Newtypes
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct BufferId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct TextureId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct TextureViewId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct SamplerId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct QuerySetId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct FenceId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct BindGroupLayoutId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct BindGroupId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct PipelineLayoutId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ShaderModuleId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct RenderPipelineId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ComputePipelineId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct AccelerationStructureId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct PipelineCacheId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct CommandBufferId {
+    pub raw: u32
+}
+
+// ============================================================================
+// Error Types (wgpu-hal 31.0.1)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum DeviceError {
+    OutOfMemory
+    Lost
+    Unexpected
+}
+
+@derive(Eq)
+pub enum ShaderError {
+    Compilation { message: str }
+    Device { err: DeviceError }
+}
+
+@derive(Eq)
+pub enum PipelineError {
+    Linkage { stages: wgpu_types_core.ShaderStages, message: str }
+    EntryPoint { stage: naga_ir_core.ShaderStage }
+    Device { err: DeviceError }
+    PipelineConstants { stages: wgpu_types_core.ShaderStages, message: str }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PipelineCacheError {
+    Device { err: DeviceError }
+}
+
+@derive(Eq)
+pub enum SurfaceError {
+    Lost
+    Outdated
+    Timeout
+    Occluded
+    Device { err: DeviceError }
+    Other { message: str }
+}
+
+@derive(Eq)
+pub struct InstanceError {
+    pub message: str
+}
+
+// ============================================================================
+// AllocationSizes & MemoryHints (wgpu-hal 31.0.1 src/lib.rs)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum MemoryHints {
+    Performance
+    MemoryUsage
+    Manual { min_block_size: u64, max_block_size: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct AllocationSizes {
+    pub min_device_memblock_size: u64
+    pub max_device_memblock_size: u64
+    pub min_host_memblock_size: u64
+    pub max_host_memblock_size: u64
+}
+
+pub fn AllocationSizes.from_memory_hints(hints: MemoryHints) -> AllocationSizes {
+    let mb: u64 = 1048576
+    match hints {
+        .Performance => AllocationSizes {
+            min_device_memblock_size: 128 * mb,
+            max_device_memblock_size: 256 * mb,
+            min_host_memblock_size: 64 * mb,
+            max_host_memblock_size: 128 * mb,
+        }
+        .MemoryUsage => AllocationSizes {
+            min_device_memblock_size: 8 * mb,
+            max_device_memblock_size: 64 * mb,
+            min_host_memblock_size: 4 * mb,
+            max_host_memblock_size: 32 * mb,
+        }
+        .Manual { min_block_size, max_block_size } => {
+            let lo = 4 * mb
+            let hi = 256 * mb
+            let dev_min = std.num.clamp(min_block_size, lo, hi)
+            let dev_max = std.num.clamp(max_block_size, lo, hi)
+            let host_min = std.num.clamp(min_block_size / 2, lo, hi)
+            let host_max = std.num.clamp(max_block_size / 2, lo, hi)
+            AllocationSizes {
+                min_device_memblock_size: dev_min,
+                max_device_memblock_size: dev_max,
+                min_host_memblock_size: host_min,
+                max_host_memblock_size: host_max,
+            }
+        }
+    }
+}
+
+pub fn AllocationSizes.transient(s: AllocationSizes) -> AllocationSizes {
+    AllocationSizes {
+        min_device_memblock_size: s.min_device_memblock_size / 4,
+        max_device_memblock_size: s.max_device_memblock_size,
+        min_host_memblock_size: s.min_host_memblock_size / 4,
+        max_host_memblock_size: s.max_host_memblock_size,
+    }
+}
+
+// ============================================================================
+// BufferUses (wgpu-types 31.0.1 src/buffer.rs, u16 bitflags)
+// ============================================================================
+
+pub const BUFFER_USE_EMPTY: u16 = 0
+pub const BUFFER_USE_MAP_READ: u16 = 1
+pub const BUFFER_USE_MAP_WRITE: u16 = 2
+pub const BUFFER_USE_COPY_SRC: u16 = 4
+pub const BUFFER_USE_COPY_DST: u16 = 8
+pub const BUFFER_USE_INDEX: u16 = 16
+pub const BUFFER_USE_VERTEX: u16 = 32
+pub const BUFFER_USE_UNIFORM: u16 = 64
+pub const BUFFER_USE_STORAGE_READ_ONLY: u16 = 128
+pub const BUFFER_USE_STORAGE_READ_WRITE: u16 = 256
+pub const BUFFER_USE_INDIRECT: u16 = 512
+pub const BUFFER_USE_QUERY_RESOLVE: u16 = 1024
+pub const BUFFER_USE_ACCELERATION_STRUCTURE_SCRATCH: u16 = 2048
+pub const BUFFER_USE_BOTTOM_LEVEL_AS_INPUT: u16 = 4096
+pub const BUFFER_USE_TOP_LEVEL_AS_INPUT: u16 = 8192
+pub const BUFFER_USE_ACCELERATION_STRUCTURE_QUERY: u16 = 16384
+pub const BUFFER_USE_RAY_TRACING_SHADER_DATA: u16 = 32768
+
+pub const BUFFER_USE_INCLUSIVE: u16 =
+    BUFFER_USE_MAP_READ
+    | BUFFER_USE_COPY_SRC
+    | BUFFER_USE_INDEX
+    | BUFFER_USE_VERTEX
+    | BUFFER_USE_UNIFORM
+    | BUFFER_USE_STORAGE_READ_ONLY
+    | BUFFER_USE_INDIRECT
+    | BUFFER_USE_BOTTOM_LEVEL_AS_INPUT
+    | BUFFER_USE_TOP_LEVEL_AS_INPUT
+    | BUFFER_USE_RAY_TRACING_SHADER_DATA
+
+pub const BUFFER_USE_EXCLUSIVE: u16 =
+    BUFFER_USE_MAP_WRITE
+    | BUFFER_USE_COPY_DST
+    | BUFFER_USE_STORAGE_READ_WRITE
+    | BUFFER_USE_ACCELERATION_STRUCTURE_SCRATCH
+
+@derive(Copy, Eq, Hash)
+pub struct BufferUses {
+    pub bits: u16
+}
+
+@inline
+pub fn BufferUses.empty() -> BufferUses {
+    BufferUses { bits: 0 }
+}
+
+@inline
+pub fn BufferUses.from_bits(bits: u16) -> BufferUses {
+    BufferUses { bits }
+}
+
+@inline
+pub fn BufferUses.is_empty(u: BufferUses) -> bool {
+    u.bits == 0
+}
+
+@inline
+pub fn BufferUses.contains(u: BufferUses, mask: u16) -> bool {
+    (u.bits & mask) == mask
+}
+
+@inline
+pub fn BufferUses.intersects(u: BufferUses, mask: u16) -> bool {
+    (u.bits & mask) != 0
+}
+
+@inline
+pub fn BufferUses.union(a: BufferUses, b: BufferUses) -> BufferUses {
+    BufferUses { bits: a.bits | b.bits }
+}
+
+@inline
+pub fn BufferUses.remove(u: BufferUses, mask: u16) -> BufferUses {
+    BufferUses { bits: u.bits & (~mask) }
+}
+
+// ============================================================================
+// TextureUses (wgpu-types 31.0.1 src/texture.rs, u32 bitflags)
+// ============================================================================
+
+pub const TEXTURE_USE_EMPTY: u32 = 0
+pub const TEXTURE_USE_UNINITIALIZED: u32 = 1
+pub const TEXTURE_USE_PRESENT: u32 = 2
+pub const TEXTURE_USE_COPY_SRC: u32 = 4
+pub const TEXTURE_USE_COPY_DST: u32 = 8
+pub const TEXTURE_USE_RESOURCE: u32 = 16
+pub const TEXTURE_USE_COLOR_TARGET: u32 = 32
+pub const TEXTURE_USE_DEPTH_READ: u32 = 64
+pub const TEXTURE_USE_DEPTH_WRITE: u32 = 128
+pub const TEXTURE_USE_STENCIL_READ: u32 = 256
+pub const TEXTURE_USE_STENCIL_WRITE: u32 = 512
+pub const TEXTURE_USE_STORAGE_READ_ONLY: u32 = 1024
+pub const TEXTURE_USE_STORAGE_WRITE_ONLY: u32 = 2048
+pub const TEXTURE_USE_STORAGE_READ_WRITE: u32 = 4096
+pub const TEXTURE_USE_STORAGE_ATOMIC: u32 = 8192
+pub const TEXTURE_USE_TRANSIENT: u32 = 16384
+pub const TEXTURE_USE_COMPLEX: u32 = 32768
+pub const TEXTURE_USE_UNKNOWN: u32 = 65536
+pub const TEXTURE_USE_DEPTH_SAMPLED: u32 = 131072
+pub const TEXTURE_USE_STENCIL_SAMPLED: u32 = 262144
+
+pub const TEXTURE_USE_INCLUSIVE: u32 =
+    TEXTURE_USE_COPY_SRC
+    | TEXTURE_USE_RESOURCE
+    | TEXTURE_USE_DEPTH_READ
+    | TEXTURE_USE_STENCIL_READ
+    | TEXTURE_USE_STORAGE_READ_ONLY
+
+pub const TEXTURE_USE_EXCLUSIVE: u32 =
+    TEXTURE_USE_COPY_DST
+    | TEXTURE_USE_COLOR_TARGET
+    | TEXTURE_USE_STORAGE_WRITE_ONLY
+    | TEXTURE_USE_STORAGE_READ_WRITE
+    | TEXTURE_USE_STORAGE_ATOMIC
+    | TEXTURE_USE_PRESENT
+
+@derive(Copy, Eq, Hash)
+pub struct TextureUses {
+    pub bits: u32
+}
+
+@inline
+pub fn TextureUses.empty() -> TextureUses {
+    TextureUses { bits: 0 }
+}
+
+@inline
+pub fn TextureUses.from_bits(bits: u32) -> TextureUses {
+    TextureUses { bits }
+}
+
+@inline
+pub fn TextureUses.is_empty(u: TextureUses) -> bool {
+    u.bits == 0
+}
+
+@inline
+pub fn TextureUses.contains(u: TextureUses, mask: u32) -> bool {
+    (u.bits & mask) == mask
+}
+
+@inline
+pub fn TextureUses.intersects(u: TextureUses, mask: u32) -> bool {
+    (u.bits & mask) != 0
+}
+
+@inline
+pub fn TextureUses.union(a: TextureUses, b: TextureUses) -> TextureUses {
+    TextureUses { bits: a.bits | b.bits }
+}
+
+@inline
+pub fn TextureUses.remove(u: TextureUses, mask: u32) -> TextureUses {
+    TextureUses { bits: u.bits & (~mask) }
+}
+
+// ============================================================================
+// MemoryFlags, AttachmentOps, FormatAspects, Capabilities, Layout Flags
+// ============================================================================
+
+pub const MEMORY_FLAG_NONE: u32 = 0
+pub const MEMORY_FLAG_TRANSIENT: u32 = 1
+pub const MEMORY_FLAG_PREFER_COHERENT: u32 = 2
+
+@derive(Copy, Eq, Hash)
+pub struct MemoryFlags {
+    pub bits: u32
+}
+
+pub fn MemoryFlags.empty() -> MemoryFlags {
+    MemoryFlags { bits: 0 }
+}
+
+pub fn MemoryFlags.contains(f: MemoryFlags, mask: u32) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub const ATTACHMENT_OP_LOAD: u8 = 1
+pub const ATTACHMENT_OP_LOAD_CLEAR: u8 = 2
+pub const ATTACHMENT_OP_LOAD_DONT_CARE: u8 = 4
+pub const ATTACHMENT_OP_STORE: u8 = 8
+pub const ATTACHMENT_OP_STORE_DISCARD: u8 = 16
+
+@derive(Copy, Eq, Hash)
+pub struct AttachmentOps {
+    pub bits: u8
+}
+
+pub fn AttachmentOps.empty() -> AttachmentOps {
+    AttachmentOps { bits: 0 }
+}
+
+@inline
+pub fn AttachmentOps.contains(o: AttachmentOps, mask: u8) -> bool {
+    (o.bits & mask) == mask
+}
+
+pub const FORMAT_ASPECT_EMPTY: u8 = 0
+pub const FORMAT_ASPECT_COLOR: u8 = 1
+pub const FORMAT_ASPECT_DEPTH: u8 = 2
+pub const FORMAT_ASPECT_STENCIL: u8 = 4
+pub const FORMAT_ASPECT_PLANE_0: u8 = 8
+pub const FORMAT_ASPECT_PLANE_1: u8 = 16
+pub const FORMAT_ASPECT_PLANE_2: u8 = 32
+pub const FORMAT_ASPECT_DEPTH_STENCIL: u8 = FORMAT_ASPECT_DEPTH | FORMAT_ASPECT_STENCIL
+
+@derive(Copy, Eq, Hash)
+pub struct FormatAspects {
+    pub bits: u8
+}
+
+pub fn FormatAspects.empty() -> FormatAspects {
+    FormatAspects { bits: 0 }
+}
+
+pub fn FormatAspects.from_format(format: wgpu_types_core.TextureFormat) -> FormatAspects {
+    match format {
+        .Stencil8 => FormatAspects { bits: FORMAT_ASPECT_STENCIL }
+        .Depth16Unorm | .Depth32Float | .Depth24Plus => FormatAspects { bits: FORMAT_ASPECT_DEPTH }
+        .Depth32FloatStencil8 | .Depth24PlusStencil8 => FormatAspects { bits: FORMAT_ASPECT_DEPTH_STENCIL }
+        _ => FormatAspects { bits: FORMAT_ASPECT_COLOR }
+    }
+}
+
+pub fn FormatAspects.new(format: wgpu_types_core.TextureFormat, aspect: wgpu_types_core.TextureAspect) -> FormatAspects {
+    let aspect_mask: u8 = match aspect {
+        .All => 63
+        .DepthOnly => FORMAT_ASPECT_DEPTH
+        .StencilOnly => FORMAT_ASPECT_STENCIL
+    }
+    FormatAspects { bits: FormatAspects.from_format(format).bits & aspect_mask }
+}
+
+@inline
+pub fn FormatAspects.contains(a: FormatAspects, mask: u8) -> bool {
+    (a.bits & mask) == mask
+}
+
+@inline
+pub fn FormatAspects.is_one(a: FormatAspects) -> bool {
+    a.bits != 0 && (a.bits & (a.bits - 1)) == 0
+}
+
+pub fn FormatAspects.to_texture_aspect(a: FormatAspects) -> wgpu_types_core.TextureAspect {
+    if a.bits == FORMAT_ASPECT_DEPTH {
+        .DepthOnly
+    } else if a.bits == FORMAT_ASPECT_STENCIL {
+        .StencilOnly
+    } else {
+        .All
+    }
+}
+
+pub const PIPELINE_LAYOUT_FLAG_NONE: u32 = 0
+pub const PIPELINE_LAYOUT_FLAG_FIRST_VERTEX_INSTANCE: u32 = 1
+pub const PIPELINE_LAYOUT_FLAG_NUM_WORK_GROUPS: u32 = 2
+pub const PIPELINE_LAYOUT_FLAG_INDIRECT_BUILTIN_UPDATE: u32 = 4
+
+@derive(Copy, Eq, Hash)
+pub struct PipelineLayoutFlags {
+    pub bits: u32
+}
+
+pub fn PipelineLayoutFlags.empty() -> PipelineLayoutFlags {
+    PipelineLayoutFlags { bits: 0 }
+}
+
+pub fn PipelineLayoutFlags.contains(f: PipelineLayoutFlags, mask: u32) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn PipelineLayoutFlags.intersects(f: PipelineLayoutFlags, mask: u32) -> bool {
+    (f.bits & mask) != 0
+}
+
+pub const BIND_GROUP_LAYOUT_FLAG_NONE: u32 = 0
+pub const BIND_GROUP_LAYOUT_FLAG_PARTIALLY_BOUND: u32 = 1
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupLayoutFlags {
+    pub bits: u32
+}
+
+pub const TEX_CAP_SAMPLED: u32 = 1
+pub const TEX_CAP_SAMPLED_LINEAR: u32 = 2
+pub const TEX_CAP_SAMPLED_MINMAX: u32 = 4
+pub const TEX_CAP_STORAGE_READ_ONLY: u32 = 8
+pub const TEX_CAP_STORAGE_WRITE_ONLY: u32 = 16
+pub const TEX_CAP_STORAGE_READ_WRITE: u32 = 32
+pub const TEX_CAP_STORAGE_ATOMIC: u32 = 64
+pub const TEX_CAP_COLOR_ATTACHMENT: u32 = 128
+pub const TEX_CAP_COLOR_ATTACHMENT_BLEND: u32 = 256
+pub const TEX_CAP_DEPTH_STENCIL_ATTACHMENT: u32 = 512
+pub const TEX_CAP_MULTISAMPLE_X2: u32 = 1024
+pub const TEX_CAP_MULTISAMPLE_X4: u32 = 2048
+pub const TEX_CAP_MULTISAMPLE_X8: u32 = 4096
+pub const TEX_CAP_MULTISAMPLE_X16: u32 = 8192
+pub const TEX_CAP_MULTISAMPLE_RESOLVE: u32 = 16384
+pub const TEX_CAP_COPY_SRC: u32 = 32768
+pub const TEX_CAP_COPY_DST: u32 = 65536
+
+@derive(Copy, Eq, Hash)
+pub struct TextureFormatCapabilities {
+    pub bits: u32
+}
+
+pub const COLOR_WRITE_RED: u8 = 1
+pub const COLOR_WRITE_GREEN: u8 = 2
+pub const COLOR_WRITE_BLUE: u8 = 4
+pub const COLOR_WRITE_ALPHA: u8 = 8
+pub const COLOR_WRITE_ALL: u8 = 15
+
+@derive(Copy, Eq, Hash)
+pub struct ColorWrites {
+    pub bits: u8
+}
+
+@inline
+pub fn ColorWrites.all() -> ColorWrites {
+    ColorWrites { bits: COLOR_WRITE_ALL }
+}
+
+@inline
+pub fn ColorWrites.contains(w: ColorWrites, mask: u8) -> bool {
+    (w.bits & mask) == mask
+}
+
+// ============================================================================
+// Geometry, Ranges, Transitions, Barriers, Copies (auxil/mod.rs parity)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct MemoryRange {
+    pub start: u64
+    pub end: u64
+}
+
+@inline
+pub fn MemoryRange.len(r: MemoryRange) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0 }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RectU32 {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RectI32 {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(Copy, Eq)
+pub struct RectF32 {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferStateTransition {
+    pub from: BufferUses
+    pub to: BufferUses
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureStateTransition {
+    pub from: TextureUses
+    pub to: TextureUses
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ImageSubresourceRange {
+    pub aspect: wgpu_types_core.TextureAspect = .All
+    pub base_mip_level: u32 = 0
+    pub mip_level_count: Option<u32> = .None
+    pub base_array_layer: u32 = 0
+    pub array_layer_count: Option<u32> = .None
+}
+
+pub fn ImageSubresourceRange.full() -> ImageSubresourceRange {
+    ImageSubresourceRange {
+        aspect: .All,
+        base_mip_level: 0,
+        mip_level_count: .None,
+        base_array_layer: 0,
+        array_layer_count: .None,
+    }
+}
+
+pub fn ImageSubresourceRange.mip_end(r: ImageSubresourceRange, total_mips: u32) -> u32 {
+    match r.mip_level_count {
+        .Some(c) => r.base_mip_level + c
+        .None => total_mips
+    }
+}
+
+pub fn ImageSubresourceRange.layer_end(r: ImageSubresourceRange, total_layers: u32) -> u32 {
+    match r.array_layer_count {
+        .Some(c) => r.base_array_layer + c
+        .None => total_layers
+    }
+}
+
+pub fn ImageSubresourceRange.is_full_resource(
+    r: ImageSubresourceRange,
+    total_mips: u32,
+    total_layers: u32,
+) -> bool {
+    let mips_ok = r.base_mip_level == 0 && r.mip_end(total_mips) == total_mips
+    let layers_ok = r.base_array_layer == 0 && r.layer_end(total_layers) == total_layers
+    r.aspect == .All && mips_ok && layers_ok
+}
+
+@derive(Copy, Eq, Hash)
+pub enum QueueFamily {
+    Explicit { index: u32 }
+    External
+    Foreign
+}
+
+@derive(Copy, Eq, Hash)
+pub struct QueueFamilyOwnershipTransfer {
+    pub src: QueueFamily
+    pub dst: QueueFamily
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferBarrier {
+    pub buffer: BufferId
+    pub usage: BufferStateTransition
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureBarrier {
+    pub texture: TextureId
+    pub range: ImageSubresourceRange
+    pub usage: TextureStateTransition
+    pub queue_family_ownership_transfer: Option<QueueFamilyOwnershipTransfer> = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferCopy {
+    pub src_offset: u64
+    pub dst_offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CopyExtent {
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+}
+
+pub fn CopyExtent.from_extent3d(e: wgpu_types_core.Extent3d) -> CopyExtent {
+    CopyExtent { width: e.width, height: e.height, depth: e.depth_or_array_layers }
+}
+
+pub fn CopyExtent.to_extent3d(e: CopyExtent) -> wgpu_types_core.Extent3d {
+    wgpu_types_core.Extent3d { width: e.width, height: e.height, depth_or_array_layers: e.depth }
+}
+
+pub fn CopyExtent.map_extent_to_copy_size(
+    e: wgpu_types_core.Extent3d,
+    dim: wgpu_types_core.TextureDimension,
+) -> CopyExtent {
+    match dim {
+        .D1 => CopyExtent { width: e.width, height: 1, depth: 1 }
+        .D2 => CopyExtent { width: e.width, height: e.height, depth: 1 }
+        .D3 => CopyExtent { width: e.width, height: e.height, depth: e.depth_or_array_layers }
+    }
+}
+
+pub fn CopyExtent.min(a: CopyExtent, b: CopyExtent) -> CopyExtent {
+    CopyExtent {
+        width: std.num.min(a.width, b.width),
+        height: std.num.min(a.height, b.height),
+        depth: std.num.min(a.depth, b.depth),
+    }
+}
+
+pub fn CopyExtent.at_mip_level(e: CopyExtent, level: u32) -> CopyExtent {
+    let shift = if level >= 31 { 31 } else { level }
+    let w = e.width >> shift
+    let h = e.height >> shift
+    let d = e.depth >> shift
+    CopyExtent {
+        width: if w == 0 { 1 } else { w },
+        height: if h == 0 { 1 } else { h },
+        depth: if d == 0 { 1 } else { d },
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureCopyBase {
+    pub mip_level: u32
+    pub array_layer: u32
+    pub origin: wgpu_types_core.Origin3d
+    pub aspect: FormatAspects
+}
+
+pub fn TextureCopyBase.max_copy_size(base: TextureCopyBase, full_size: CopyExtent) -> CopyExtent {
+    let mip = full_size.at_mip_level(base.mip_level)
+    CopyExtent {
+        width: if mip.width >= base.origin.x { mip.width - base.origin.x } else { 0 },
+        height: if mip.height >= base.origin.y { mip.height - base.origin.y } else { 0 },
+        depth: if mip.depth >= base.origin.z { mip.depth - base.origin.z } else { 0 },
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyBufferLayout {
+    pub offset: u64
+    pub bytes_per_row: Option<u32>
+    pub rows_per_image: Option<u32>
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureCopy {
+    pub src_base: TextureCopyBase
+    pub dst_base: TextureCopyBase
+    pub size: CopyExtent
+}
+
+pub fn TextureCopy.clamped_to_virtual(
+    copy: TextureCopy,
+    full_src_size: CopyExtent,
+    full_dst_size: CopyExtent,
+) -> TextureCopy {
+    let max_src = copy.src_base.max_copy_size(full_src_size)
+    let max_dst = copy.dst_base.max_copy_size(full_dst_size)
+    TextureCopy {
+        src_base: copy.src_base,
+        dst_base: copy.dst_base,
+        size: copy.size.min(max_src).min(max_dst),
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferTextureCopy {
+    pub buffer_layout: TexelCopyBufferLayout
+    pub texture_base: TextureCopyBase
+    pub size: CopyExtent
+}
+
+pub fn BufferTextureCopy.clamped_to_virtual(
+    copy: BufferTextureCopy,
+    full_size: CopyExtent,
+) -> BufferTextureCopy {
+    let max_size = copy.texture_base.max_copy_size(full_size)
+    BufferTextureCopy {
+        buffer_layout: copy.buffer_layout,
+        texture_base: copy.texture_base,
+        size: copy.size.min(max_size),
+    }
+}
+
+// ============================================================================
+// Limits Adjustment & Capability Guarantees (auxil/mod.rs parity)
+// ============================================================================
+
+/// Evenly caps `limits` so their sum does not exceed `sum_limit`.
+/// Mirrors `auxil::cap_limits_to_be_under_the_sum_limit`.
+pub fn cap_limits_to_be_under_sum(limits: [u32], sum_limit: u32) -> Vec<u32> {
+    let n = limits.len()
+    if n == 0 {
+        return []
+    }
+    // Track original indices via pairs (val, idx), insertion sort ascending by val
+    let vals: Vec<u32> = Vec.with_capacity(n)
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        vals.push(limits[i])
+        idxs.push(i)
+    }
+    for i in 1..n {
+        let key_v = vals[i]
+        let key_i = idxs[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key_v {
+            vals[j] = vals[j - 1]
+            idxs[j] = idxs[j - 1]
+            j -= 1
+        }
+        vals[j] = key_v
+        idxs[j] = key_i
+    }
+    let rem = sum_limit
+    let divisor = n.to_u32()
+    for i in 0..n {
+        let cap = rem / divisor
+        if vals[i] > cap {
+            vals[i] = cap
+        }
+        rem -= vals[i]
+        divisor -= 1
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0)
+    }
+    for i in 0..n {
+        out[idxs[i]] = vals[i]
+    }
+    out
+}
+
+/// Adjusts `limits` to honor HAL-imposed maximums and WebGPU adapter capability guarantees.
+/// Mirrors `auxil::adjust_raw_limits`.
+pub fn adjust_raw_limits(raw: wgpu_types_core.Limits) -> wgpu_types_core.Limits {
+    let max_bind_groups = std.num.min(raw.max_bind_groups, MAX_BIND_GROUPS)
+    let max_vertex_buffers = std.num.min(raw.max_vertex_buffers, MAX_VERTEX_BUFFERS)
+    let max_color_attachments = std.num.min(raw.max_color_attachments, MAX_COLOR_ATTACHMENTS)
+
+    let max_per_stage = raw.max_bindings_per_bind_group / 2
+    let capped = cap_limits_to_be_under_sum(
+        [
+            raw.max_sampled_textures_per_shader_stage,
+            raw.max_uniform_buffers_per_shader_stage,
+            raw.max_storage_textures_per_shader_stage,
+            raw.max_storage_buffers_per_shader_stage,
+            raw.max_samplers_per_shader_stage,
+        ],
+        max_per_stage,
+    )
+    let sampled_tex = capped[0]
+    let uniform_buf = capped[1]
+    let storage_tex = capped[2]
+    let storage_buf = capped[3]
+    let samplers = capped[4]
+
+    let max_dyn_uniform = std.num.min(raw.max_dynamic_uniform_buffers_per_pipeline_layout, uniform_buf)
+    let max_dyn_storage = std.num.min(raw.max_dynamic_storage_buffers_per_pipeline_layout, storage_buf)
+
+    let min_ubo_align = std.num.max(raw.min_uniform_buffer_offset_alignment, 32)
+    let min_ssbo_align = std.num.max(raw.min_storage_buffer_offset_alignment, 32)
+
+    let max_buf_u32 = if raw.max_buffer_size > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        raw.max_buffer_size.to_u32()
+    }
+    let max_ubo_size = std.num.min(raw.max_uniform_buffer_binding_size, max_buf_u32)
+    let max_ssbo_size = std.num.min(raw.max_storage_buffer_binding_size, max_buf_u32)
+        & (~(STORAGE_BINDING_SIZE_ALIGNMENT - 1))
+    let max_vstride = raw.max_vertex_buffer_array_stride & (~(VERTEX_ALIGNMENT - 1))
+
+    let wx = std.num.min(raw.max_compute_workgroup_size_x, raw.max_compute_invocations_per_workgroup)
+    let wy = std.num.min(raw.max_compute_workgroup_size_y, raw.max_compute_invocations_per_workgroup)
+    let wz = std.num.min(raw.max_compute_workgroup_size_z, raw.max_compute_invocations_per_workgroup)
+    let prod = wx.to_u64() * wy.to_u64() * wz.to_u64()
+    let max_inv = if prod < raw.max_compute_invocations_per_workgroup.to_u64() {
+        prod.to_u32()
+    } else {
+        raw.max_compute_invocations_per_workgroup
+    }
+
+    wgpu_types_core.Limits {
+        max_bind_groups,
+        max_vertex_buffers,
+        max_color_attachments,
+        max_sampled_textures_per_shader_stage: sampled_tex,
+        max_uniform_buffers_per_shader_stage: uniform_buf,
+        max_storage_textures_per_shader_stage: storage_tex,
+        max_storage_buffers_per_shader_stage: storage_buf,
+        max_samplers_per_shader_stage: samplers,
+        max_dynamic_uniform_buffers_per_pipeline_layout: max_dyn_uniform,
+        max_dynamic_storage_buffers_per_pipeline_layout: max_dyn_storage,
+        min_uniform_buffer_offset_alignment: min_ubo_align,
+        min_storage_buffer_offset_alignment: min_ssbo_align,
+        max_uniform_buffer_binding_size: max_ubo_size,
+        max_storage_buffer_binding_size: max_ssbo_size,
+        max_vertex_buffer_array_stride: max_vstride,
+        max_compute_workgroup_size_x: wx,
+        max_compute_workgroup_size_y: wy,
+        max_compute_workgroup_size_z: wz,
+        max_compute_invocations_per_workgroup: max_inv,
+        ..raw
+    }
+}
+
+pub fn is_power_of_two_u32(v: u32) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+/// Validates that adapter limits and downlevel capabilities satisfy WebGPU core requirements.
+/// Mirrors `auxil::supports_core_features_and_limits`.
+pub fn supports_core_features_and_limits(
+    limits: wgpu_types_core.Limits,
+    downlevel: DownlevelCapabilities,
+) -> bool {
+    if !is_power_of_two_u32(limits.min_uniform_buffer_offset_alignment) {
+        return false
+    }
+    if !is_power_of_two_u32(limits.min_storage_buffer_offset_alignment) {
+        return false
+    }
+    if !downlevel.is_webgpu_compliant() {
+        return false
+    }
+    let req = wgpu_types_core.default_limits()
+    limits.max_texture_dimension_1d >= req.max_texture_dimension_1d
+        && limits.max_texture_dimension_2d >= req.max_texture_dimension_2d
+        && limits.max_texture_dimension_3d >= req.max_texture_dimension_3d
+        && limits.max_texture_array_layers >= req.max_texture_array_layers
+        && limits.max_bind_groups >= req.max_bind_groups
+        && limits.max_bindings_per_bind_group >= req.max_bindings_per_bind_group
+        && limits.max_buffer_size >= req.max_buffer_size
+        && limits.min_uniform_buffer_offset_alignment <= req.min_uniform_buffer_offset_alignment
+        && limits.min_storage_buffer_offset_alignment <= req.min_storage_buffer_offset_alignment
+}
+
+// ============================================================================
+// Format Helpers & Math Alignment
+// ============================================================================
+
+@inline
+pub fn align_to_u32(value: u32, alignment: u32) -> u32 {
+    if alignment <= 1 {
+        value
+    } else {
+        let rem = value % alignment
+        if rem == 0 { value } else { value + (alignment - rem) }
+    }
+}
+
+@inline
+pub fn align_to_u64(value: u64, alignment: u64) -> u64 {
+    if alignment <= 1 {
+        value
+    } else {
+        let rem = value % alignment
+        if rem == 0 { value } else { value + (alignment - rem) }
+    }
+}
+
+pub fn format_bytes_per_pixel(format: wgpu_types_core.TextureFormat) -> u32 {
+    match format {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .Stencil8 => 1
+        .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R16Float
+        | .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint
+        | .Depth16Unorm => 2
+        .R32Uint | .R32Sint | .R32Float
+        | .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Float
+        | .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint
+        | .Bgra8Unorm | .Bgra8UnormSrgb
+        | .Rgb9e5Ufloat | .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat
+        | .Depth24Plus | .Depth24PlusStencil8 | .Depth32Float => 4
+        .Rg32Uint | .Rg32Sint | .Rg32Float
+        | .Rgba16Uint | .Rgba16Sint | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float
+        | .Depth32FloatStencil8 => 8
+        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => 16
+    }
+}
+
+pub fn format_is_depth_stencil(format: wgpu_types_core.TextureFormat) -> bool {
+    match format {
+        .Stencil8 | .Depth16Unorm | .Depth24Plus | .Depth24PlusStencil8
+        | .Depth32Float | .Depth32FloatStencil8 => true
+        _ => false
+    }
+}
+
+pub fn format_has_depth(format: wgpu_types_core.TextureFormat) -> bool {
+    match format {
+        .Depth16Unorm | .Depth24Plus | .Depth24PlusStencil8
+        | .Depth32Float | .Depth32FloatStencil8 => true
+        _ => false
+    }
+}
+
+pub fn format_has_stencil(format: wgpu_types_core.TextureFormat) -> bool {
+    match format {
+        .Stencil8 | .Depth24PlusStencil8 | .Depth32FloatStencil8 => true
+        _ => false
+    }
+}
+
+pub fn format_is_combined_depth_stencil(format: wgpu_types_core.TextureFormat) -> bool {
+    match format {
+        .Depth24PlusStencil8 | .Depth32FloatStencil8 => true
+        _ => false
+    }
+}
+
+pub fn format_is_srgb(format: wgpu_types_core.TextureFormat) -> bool {
+    match format {
+        .Rgba8UnormSrgb | .Bgra8UnormSrgb => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FormatSampleKind {
+    Float
+    Uint
+    Sint
+    Depth
+}
+
+pub fn format_sample_kind(format: wgpu_types_core.TextureFormat) -> FormatSampleKind {
+    match format {
+        .R8Uint | .R16Uint | .Rg8Uint | .R32Uint | .Rg16Uint
+        | .Rgba8Uint | .Rgb10a2Uint | .Rg32Uint | .Rgba16Uint | .Rgba32Uint
+        | .Stencil8 => .Uint
+        .R8Sint | .R16Sint | .Rg8Sint | .R32Sint | .Rg16Sint
+        | .Rgba8Sint | .Rg32Sint | .Rgba16Sint | .Rgba32Sint => .Sint
+        .Depth16Unorm | .Depth24Plus | .Depth24PlusStencil8
+        | .Depth32Float | .Depth32FloatStencil8 => .Depth
+        _ => .Float
+    }
+}
+
+// ============================================================================
+// Resource, Binding, Pipeline, Pass & Ray-Tracing Descriptors
+// ============================================================================
+
+@derive(Eq)
+pub struct BufferDescriptor {
+    pub label: Option<str> = .None
+    pub size: u64
+    pub usage: BufferUses
+    pub memory_flags: MemoryFlags = MemoryFlags { bits: 0 }
+}
+
+@derive(Eq)
+pub struct TextureDescriptor {
+    pub label: Option<str> = .None
+    pub size: wgpu_types_core.Extent3d
+    pub mip_level_count: u32 = 1
+    pub sample_count: u32 = 1
+    pub dimension: wgpu_types_core.TextureDimension = .D2
+    pub format: wgpu_types_core.TextureFormat
+    pub usage: TextureUses
+    pub memory_flags: MemoryFlags = MemoryFlags { bits: 0 }
+    pub texture_binding_view_dimension: Option<wgpu_types_core.TextureViewDimension> = .None
+    pub view_formats: Vec<wgpu_types_core.TextureFormat> = []
+}
+
+pub fn TextureDescriptor.copy_extent(d: TextureDescriptor) -> CopyExtent {
+    CopyExtent.map_extent_to_copy_size(d.size, d.dimension)
+}
+
+pub fn TextureDescriptor.is_cube_compatible(d: TextureDescriptor) -> bool {
+    d.dimension == .D2
+        && (d.size.depth_or_array_layers % 6) == 0
+        && d.sample_count == 1
+        && d.size.width == d.size.height
+}
+
+pub fn TextureDescriptor.array_layer_count(d: TextureDescriptor) -> u32 {
+    match d.dimension {
+        .D1 | .D3 => 1
+        .D2 => d.size.depth_or_array_layers
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ComponentSwizzle {
+    Zero
+    One
+    R
+    G
+    B
+    A
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureComponentSwizzle {
+    pub r: ComponentSwizzle = .R
+    pub g: ComponentSwizzle = .G
+    pub b: ComponentSwizzle = .B
+    pub a: ComponentSwizzle = .A
+}
+
+pub fn TextureComponentSwizzle.identity() -> TextureComponentSwizzle {
+    TextureComponentSwizzle { r: .R, g: .G, b: .B, a: .A }
+}
+
+priv fn swizzle_select(base: TextureComponentSwizzle, comp: ComponentSwizzle) -> ComponentSwizzle {
+    match comp {
+        .Zero => .Zero
+        .One => .One
+        .R => base.r
+        .G => base.g
+        .B => base.b
+        .A => base.a
+    }
+}
+
+/// Composes `self` followed by `other`, matching `wgpu_types::TextureComponentSwizzle::compose`.
+pub fn TextureComponentSwizzle.compose(
+    base: TextureComponentSwizzle,
+    other: TextureComponentSwizzle,
+) -> TextureComponentSwizzle {
+    TextureComponentSwizzle {
+        r: swizzle_select(base, other.r),
+        g: swizzle_select(base, other.g),
+        b: swizzle_select(base, other.b),
+        a: swizzle_select(base, other.a),
+    }
+}
+
+@derive(Eq)
+pub struct TextureViewDescriptor {
+    pub label: Option<str> = .None
+    pub format: wgpu_types_core.TextureFormat
+    pub dimension: wgpu_types_core.TextureViewDimension = .D2
+    pub usage: TextureUses
+    pub range: ImageSubresourceRange = ImageSubresourceRange.full()
+    pub swizzle: TextureComponentSwizzle = TextureComponentSwizzle.identity()
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MipmapFilterMode {
+    Nearest
+    Linear
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SamplerBorderColor {
+    TransparentBlack
+    OpaqueBlack
+    OpaqueWhite
+    Zero
+}
+
+@derive(Eq)
+pub struct SamplerDescriptor {
+    pub label: Option<str> = .None
+    pub address_u: wgpu_types_core.AddressMode = .ClampToEdge
+    pub address_v: wgpu_types_core.AddressMode = .ClampToEdge
+    pub address_w: wgpu_types_core.AddressMode = .ClampToEdge
+    pub mag_filter: wgpu_types_core.FilterMode = .Nearest
+    pub min_filter: wgpu_types_core.FilterMode = .Nearest
+    pub mipmap_filter: MipmapFilterMode = .Nearest
+    pub lod_min_clamp: f32 = 0.0
+    pub lod_max_clamp: f32 = 32.0
+    pub compare: Option<wgpu_types_core.CompareFunction> = .None
+    pub anisotropy_clamp: u16 = 1
+    pub border_color: Option<SamplerBorderColor> = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BufferBindingType {
+    Uniform
+    Storage { read_only: bool }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SamplerBindingType {
+    Filtering
+    NonFiltering
+    Comparison
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TextureSampleType {
+    Float { filterable: bool }
+    Depth
+    Sint
+    Uint
+}
+
+@derive(Copy, Eq, Hash)
+pub enum StorageTextureAccess {
+    WriteOnly
+    ReadOnly
+    ReadWrite
+    Atomic
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BindingType {
+    Buffer { ty: BufferBindingType, has_dynamic_offset: bool, min_binding_size: u64 }
+    Sampler { ty: SamplerBindingType }
+    Texture { sample_type: TextureSampleType, view_dimension: wgpu_types_core.TextureViewDimension, multisampled: bool }
+    StorageTexture { access: StorageTextureAccess, format: wgpu_types_core.TextureFormat, view_dimension: wgpu_types_core.TextureViewDimension }
+    ExternalTexture
+    AccelerationStructure
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupLayoutEntry {
+    pub binding: u32
+    pub visibility: wgpu_types_core.ShaderStages
+    pub ty: BindingType
+    pub count: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct BindGroupLayoutDescriptor {
+    pub label: Option<str> = .None
+    pub flags: BindGroupLayoutFlags = BindGroupLayoutFlags { bits: 0 }
+    pub entries: Vec<BindGroupLayoutEntry>
+}
+
+@derive(Eq)
+pub struct PipelineLayoutDescriptor {
+    pub label: Option<str> = .None
+    pub flags: PipelineLayoutFlags = PipelineLayoutFlags { bits: 0 }
+    pub bind_group_layouts: Vec<Option<BindGroupLayoutId>>
+    pub immediate_size: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferBinding {
+    pub buffer: BufferId
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureBinding {
+    pub view: TextureViewId
+    pub usage: TextureUses
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupEntry {
+    pub binding: u32
+    pub resource_index: u32
+    pub count: u32
+}
+
+@derive(Eq)
+pub struct BindGroupDescriptor {
+    pub label: Option<str> = .None
+    pub layout: BindGroupLayoutId
+    pub buffers: Vec<BufferBinding> = []
+    pub samplers: Vec<SamplerId> = []
+    pub textures: Vec<TextureBinding> = []
+    pub entries: Vec<BindGroupEntry> = []
+}
+
+@derive(Eq)
+pub enum ShaderInput {
+    Wgsl { source: str }
+    Hlsl { source: str }
+    Glsl { source: str }
+    SpirV { words: Vec<u32> }
+    Dxil { bytes: Vec<u8> }
+}
+
+@derive(Eq)
+pub struct ShaderModuleDescriptor {
+    pub label: Option<str> = .None
+    pub bounds_checks: bool = true
+    pub force_loop_bounding: bool = true
+}
+
+@derive(Eq)
+pub struct ProgrammableStage {
+    pub module: ShaderModuleId
+    pub entry_point: str
+    pub zero_initialize_workgroup_memory: bool = true
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VertexAttribute {
+    pub format: wgpu_types_core.VertexFormat
+    pub offset: u64
+    pub shader_location: u32
+}
+
+@derive(Eq)
+pub struct VertexBufferLayout {
+    pub array_stride: u64
+    pub step_mode: wgpu_types_core.VertexStepMode = .Vertex
+    pub attributes: Vec<VertexAttribute>
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PolygonMode {
+    Fill
+    Line
+    Point
+}
+
+@derive(Copy, Eq, Hash)
+pub struct PrimitiveState {
+    pub topology: wgpu_types_core.PrimitiveTopology = .TriangleList
+    pub strip_index_format: Option<wgpu_types_core.IndexFormat> = .None
+    pub front_face: wgpu_types_core.FrontFace = .Ccw
+    pub cull_mode: Option<wgpu_types_core.Face> = .None
+    pub unclipped_depth: bool = false
+    pub polygon_mode: PolygonMode = .Fill
+    pub conservative: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum StencilOperation {
+    Keep
+    Zero
+    Replace
+    Invert
+    IncrementClamp
+    DecrementClamp
+    IncrementWrap
+    DecrementWrap
+}
+
+@derive(Copy, Eq, Hash)
+pub struct StencilFaceState {
+    pub compare: wgpu_types_core.CompareFunction = .Always
+    pub fail_op: StencilOperation = .Keep
+    pub depth_fail_op: StencilOperation = .Keep
+    pub pass_op: StencilOperation = .Keep
+}
+
+pub fn StencilFaceState.ignore() -> StencilFaceState {
+    StencilFaceState { compare: .Always, fail_op: .Keep, depth_fail_op: .Keep, pass_op: .Keep }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct StencilState {
+    pub front: StencilFaceState = StencilFaceState.ignore()
+    pub back: StencilFaceState = StencilFaceState.ignore()
+    pub read_mask: u32 = 0
+    pub write_mask: u32 = 0
+}
+
+pub fn StencilState.is_enabled(s: StencilState) -> bool {
+    let front_active = s.front.compare != .Always
+        || s.front.fail_op != .Keep
+        || s.front.depth_fail_op != .Keep
+        || s.front.pass_op != .Keep
+    let back_active = s.back.compare != .Always
+        || s.back.fail_op != .Keep
+        || s.back.depth_fail_op != .Keep
+        || s.back.pass_op != .Keep
+    front_active || back_active
+}
+
+@derive(Copy, Eq)
+pub struct DepthBiasState {
+    pub constant: i32 = 0
+    pub slope_scale: f32 = 0.0
+    pub clamp: f32 = 0.0
+}
+
+pub fn DepthBiasState.is_enabled(b: DepthBiasState) -> bool {
+    b.constant != 0 || b.slope_scale != 0.0
+}
+
+@derive(Copy, Eq)
+pub struct DepthStencilState {
+    pub format: wgpu_types_core.TextureFormat
+    pub depth_write_enabled: bool = false
+    pub depth_compare: wgpu_types_core.CompareFunction = .Always
+    pub stencil: StencilState = StencilState {}
+    pub bias: DepthBiasState = DepthBiasState {}
+}
+
+pub fn DepthStencilState.is_depth_enabled(ds: DepthStencilState) -> bool {
+    ds.depth_compare != .Always || ds.depth_write_enabled
+}
+
+@derive(Copy, Eq, Hash)
+pub struct MultisampleState {
+    pub count: u32 = 1
+    pub mask: u64 = 0xFFFFFFFFFFFFFFFF
+    pub alpha_to_coverage_enabled: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BlendComponent {
+    pub src_factor: wgpu_types_core.BlendFactor = .One
+    pub dst_factor: wgpu_types_core.BlendFactor = .Zero
+    pub operation: wgpu_types_core.BlendOperation = .Add
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BlendState {
+    pub color: BlendComponent = BlendComponent {}
+    pub alpha: BlendComponent = BlendComponent {}
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ColorTargetState {
+    pub format: wgpu_types_core.TextureFormat
+    pub blend: Option<BlendState> = .None
+    pub write_mask: ColorWrites = ColorWrites.all()
+}
+
+@derive(Eq)
+pub struct RenderPipelineDescriptor {
+    pub label: Option<str> = .None
+    pub layout: PipelineLayoutId
+    pub vertex_buffers: Vec<Option<VertexBufferLayout>> = []
+    pub vertex_stage: ProgrammableStage
+    pub primitive: PrimitiveState = PrimitiveState {}
+    pub depth_stencil: Option<DepthStencilState> = .None
+    pub multisample: MultisampleState = MultisampleState {}
+    pub fragment_stage: Option<ProgrammableStage> = .None
+    pub color_targets: Vec<Option<ColorTargetState>> = []
+    pub multiview_mask: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct ComputePipelineDescriptor {
+    pub label: Option<str> = .None
+    pub layout: PipelineLayoutId
+    pub stage: ProgrammableStage
+}
+
+// Ray tracing & acceleration structure descriptors (wgpu-hal 31.0.1)
+@derive(Copy, Eq, Hash)
+pub enum AccelerationStructureFormat {
+    TopLevel
+    BottomLevel
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AccelerationStructureBuildMode {
+    Build
+    Update
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AccelerationStructureCopy {
+    Clone
+    Compact
+}
+
+pub const AS_FLAG_ALLOW_COMPACTION: u32 = 1
+pub const AS_FLAG_ALLOW_UPDATE: u32 = 2
+pub const AS_FLAG_LOW_MEMORY: u32 = 4
+pub const AS_FLAG_PREFER_FAST_BUILD: u32 = 8
+pub const AS_FLAG_PREFER_FAST_TRACE: u32 = 16
+
+pub const AS_GEOM_FLAG_OPAQUE: u32 = 1
+pub const AS_GEOM_FLAG_NO_DUPLICATE_ANY_HIT: u32 = 2
+
+pub const AS_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE: u8 = 1
+pub const AS_INSTANCE_FLAG_FRONT_FACE_CCW: u8 = 2
+pub const AS_INSTANCE_FLAG_FORCE_OPAQUE: u8 = 4
+pub const AS_INSTANCE_FLAG_FORCE_NO_OPAQUE: u8 = 8
+
+@derive(Eq)
+pub struct AccelerationStructureDescriptor {
+    pub label: Option<str> = .None
+    pub size: u64
+    pub format: AccelerationStructureFormat
+    pub allow_compaction: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub struct AccelerationStructureBuildSizes {
+    pub acceleration_structure_size: u64 = 0
+    pub update_scratch_size: u64 = 0
+    pub build_scratch_size: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub enum QueryType {
+    Occlusion
+    Timestamp
+}
+
+@derive(Eq)
+pub struct QuerySetDescriptor {
+    pub label: Option<str> = .None
+    pub ty: QueryType
+    pub count: u32
+}
+
+// ============================================================================
+// Render & Compute Pass Attachments / Descriptors
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct Attachment {
+    pub view: TextureViewId
+    pub usage: TextureUses
+}
+
+@derive(Copy, Eq)
+pub struct ColorAttachment {
+    pub target: Attachment
+    pub depth_slice: Option<u32> = .None
+    pub resolve_target: Option<Attachment> = .None
+    pub ops: AttachmentOps
+    pub clear_value: wgpu_types_core.Color = wgpu_types_core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+@derive(Copy, Eq)
+pub struct DepthStencilAttachment {
+    pub target: Attachment
+    pub depth_ops: AttachmentOps
+    pub stencil_ops: AttachmentOps
+    pub depth_read_only: bool = false
+    pub stencil_read_only: bool = false
+    pub clear_depth: f32 = 1.0
+    pub clear_stencil: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct PassTimestampWrites {
+    pub query_set: QuerySetId
+    pub beginning_of_pass_write_index: Option<u32> = .None
+    pub end_of_pass_write_index: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct RenderPassDescriptor {
+    pub label: Option<str> = .None
+    pub extent: wgpu_types_core.Extent3d
+    pub sample_count: u32 = 1
+    pub color_attachments: Vec<Option<ColorAttachment>> = []
+    pub depth_stencil_attachment: Option<DepthStencilAttachment> = .None
+    pub multiview_mask: Option<u32> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+    pub occlusion_query_set: Option<QuerySetId> = .None
+}
+
+@derive(Eq)
+pub struct ComputePassDescriptor {
+    pub label: Option<str> = .None
+    pub timestamp_writes: Option<PassTimestampWrites> = .None
+}
+
+// ============================================================================
+// HalCapabilities, Alignments & Surface Types
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct HalAlignments {
+    pub buffer_copy_offset: u64 = 1
+    pub buffer_copy_pitch: u64 = 1
+    pub uniform_bounds_check_alignment: u64 = 1
+    pub raw_tlas_instance_size: u32 = 0
+    pub ray_tracing_scratch_buffer_alignment: u32 = 1
+    pub ray_tracing_pipeline_group_data_size: u32 = 1
+    pub ray_tracing_pipeline_group_data_alignment: u32 = 1
+    pub ray_tracing_pipeline_data_offset_alignment: u32 = 1
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ShaderModel {
+    Sm2
+    Sm4
+    Sm5
+}
+
+pub const DOWNLEVEL_FLAG_COMPUTE_SHADERS: u32 = 1
+pub const DOWNLEVEL_FLAG_FRAGMENT_WRITABLE_STORAGE: u32 = 2
+pub const DOWNLEVEL_FLAG_INDIRECT_EXECUTION: u32 = 4
+pub const DOWNLEVEL_FLAG_BASE_VERTEX: u32 = 8
+pub const DOWNLEVEL_FLAG_READ_ONLY_DEPTH_STENCIL: u32 = 16
+pub const DOWNLEVEL_FLAG_NON_POWER_OF_TWO_MIPMAPPED_TEXTURES: u32 = 32
+pub const DOWNLEVEL_FLAG_CUBE_ARRAY_TEXTURES: u32 = 64
+pub const DOWNLEVEL_FLAG_COMPARISON_SAMPLERS: u32 = 128
+pub const DOWNLEVEL_FLAG_INDEPENDENT_BLEND: u32 = 256
+pub const DOWNLEVEL_FLAG_VERTEX_STORAGE: u32 = 512
+pub const DOWNLEVEL_FLAG_ANISOTROPIC_FILTERING: u32 = 1024
+pub const DOWNLEVEL_FLAG_BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED: u32 = 2048
+pub const DOWNLEVEL_FLAG_UNRESTRICTED_INDEX_BUFFER: u32 = 4096
+pub const DOWNLEVEL_FLAG_FULL_DRAW_INDEX_UINT32: u32 = 8192
+pub const DOWNLEVEL_FLAG_VIEW_FORMATS: u32 = 16384
+pub const DOWNLEVEL_FLAG_UNRESTRICTED_EXTERNAL_TEXTURE_COPIES: u32 = 32768
+pub const DOWNLEVEL_FLAG_SURFACE_VIEW_FORMATS: u32 = 65536
+pub const DOWNLEVEL_FLAG_NON_ZERO_ENTRY_POINT_NAME: u32 = 131072
+pub const DOWNLEVEL_FLAG_ARBITRARY_BINDING_VIEW_DIMENSIONS: u32 = 262144
+pub const DOWNLEVEL_FLAG_ALL: u32 = 524287
+pub const DOWNLEVEL_FLAG_COMPLIANT: u32 =
+    DOWNLEVEL_FLAG_COMPUTE_SHADERS
+    | DOWNLEVEL_FLAG_FRAGMENT_WRITABLE_STORAGE
+    | DOWNLEVEL_FLAG_INDIRECT_EXECUTION
+    | DOWNLEVEL_FLAG_BASE_VERTEX
+    | DOWNLEVEL_FLAG_READ_ONLY_DEPTH_STENCIL
+    | DOWNLEVEL_FLAG_NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
+    | DOWNLEVEL_FLAG_CUBE_ARRAY_TEXTURES
+    | DOWNLEVEL_FLAG_COMPARISON_SAMPLERS
+    | DOWNLEVEL_FLAG_INDEPENDENT_BLEND
+    | DOWNLEVEL_FLAG_VERTEX_STORAGE
+    | DOWNLEVEL_FLAG_ANISOTROPIC_FILTERING
+    | DOWNLEVEL_FLAG_BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
+    | DOWNLEVEL_FLAG_UNRESTRICTED_INDEX_BUFFER
+    | DOWNLEVEL_FLAG_FULL_DRAW_INDEX_UINT32
+    | DOWNLEVEL_FLAG_VIEW_FORMATS
+    | DOWNLEVEL_FLAG_UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
+    | DOWNLEVEL_FLAG_NON_ZERO_ENTRY_POINT_NAME
+    | DOWNLEVEL_FLAG_ARBITRARY_BINDING_VIEW_DIMENSIONS
+
+@derive(Copy, Eq, Hash)
+pub struct DownlevelCapabilities {
+    pub flags: u32 = DOWNLEVEL_FLAG_ALL
+    pub shader_model: ShaderModel = .Sm5
+}
+
+pub fn DownlevelCapabilities.is_webgpu_compliant(d: DownlevelCapabilities) -> bool {
+    (d.flags & DOWNLEVEL_FLAG_COMPLIANT) == DOWNLEVEL_FLAG_COMPLIANT && d.shader_model == .Sm5
+}
+
+@derive(Eq)
+pub struct HalCapabilities {
+    pub limits: wgpu_types_core.Limits
+    pub alignments: HalAlignments
+    pub downlevel: DownlevelCapabilities
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PresentMode {
+    Fifo
+    FifoRelaxed
+    Immediate
+    Mailbox
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CompositeAlphaMode {
+    Auto
+    Opaque
+    PreMultiplied
+    PostMultiplied
+    Inherit
+}
+
+@derive(Eq)
+pub struct SurfaceConfiguration {
+    pub maximum_frame_latency: u32 = 2
+    pub present_mode: PresentMode = .Fifo
+    pub composite_alpha_mode: CompositeAlphaMode = .Auto
+    pub format: wgpu_types_core.TextureFormat = .Bgra8UnormSrgb
+    pub extent: wgpu_types_core.Extent3d
+    pub usage: TextureUses
+    pub view_formats: Vec<wgpu_types_core.TextureFormat> = []
+}
+
+@derive(Eq)
+pub struct SurfaceCapabilities {
+    pub formats: Vec<wgpu_types_core.TextureFormat>
+    pub min_frame_latency: u32
+    pub max_frame_latency: u32
+    pub current_extent: Option<wgpu_types_core.Extent3d>
+    pub usage: TextureUses
+    pub present_modes: Vec<PresentMode>
+    pub composite_alpha_modes: Vec<CompositeAlphaMode>
+}
+
+// ============================================================================
+// Canonical Command Tape & High-Throughput Packed Binary Tape
+// ============================================================================
+
+pub const CMD_TRANSITION_BUFFERS: u8 = 1
+pub const CMD_TRANSITION_TEXTURES: u8 = 2
+pub const CMD_CLEAR_BUFFER: u8 = 3
+pub const CMD_COPY_BUFFER_TO_BUFFER: u8 = 4
+pub const CMD_COPY_TEXTURE_TO_TEXTURE: u8 = 5
+pub const CMD_COPY_BUFFER_TO_TEXTURE: u8 = 6
+pub const CMD_COPY_TEXTURE_TO_BUFFER: u8 = 7
+pub const CMD_BEGIN_QUERY: u8 = 8
+pub const CMD_END_QUERY: u8 = 9
+pub const CMD_WRITE_TIMESTAMP: u8 = 10
+pub const CMD_RESET_QUERIES: u8 = 11
+pub const CMD_COPY_QUERY_RESULTS: u8 = 12
+pub const CMD_BEGIN_RENDER_PASS: u8 = 13
+pub const CMD_END_RENDER_PASS: u8 = 14
+pub const CMD_SET_RENDER_PIPELINE: u8 = 15
+pub const CMD_SET_BIND_GROUP: u8 = 16
+pub const CMD_SET_IMMEDIATES: u8 = 17
+pub const CMD_SET_INDEX_BUFFER: u8 = 18
+pub const CMD_SET_VERTEX_BUFFER: u8 = 19
+pub const CMD_SET_VIEWPORT: u8 = 20
+pub const CMD_SET_SCISSOR_RECT: u8 = 21
+pub const CMD_SET_STENCIL_REFERENCE: u8 = 22
+pub const CMD_SET_BLEND_CONSTANTS: u8 = 23
+pub const CMD_DRAW: u8 = 24
+pub const CMD_DRAW_INDEXED: u8 = 25
+pub const CMD_DRAW_INDIRECT: u8 = 26
+pub const CMD_DRAW_INDEXED_INDIRECT: u8 = 27
+pub const CMD_DRAW_INDIRECT_COUNT: u8 = 28
+pub const CMD_DRAW_INDEXED_INDIRECT_COUNT: u8 = 29
+pub const CMD_BEGIN_COMPUTE_PASS: u8 = 30
+pub const CMD_END_COMPUTE_PASS: u8 = 31
+pub const CMD_SET_COMPUTE_PIPELINE: u8 = 32
+pub const CMD_DISPATCH_WORKGROUPS: u8 = 33
+pub const CMD_DISPATCH_WORKGROUPS_INDIRECT: u8 = 34
+pub const CMD_INSERT_DEBUG_MARKER: u8 = 35
+pub const CMD_BEGIN_DEBUG_MARKER: u8 = 36
+pub const CMD_END_DEBUG_MARKER: u8 = 37
+
+@derive(Eq)
+pub enum HalCommand {
+    TransitionBuffers { barriers: Vec<BufferBarrier> }
+    TransitionTextures { barriers: Vec<TextureBarrier> }
+    ClearBuffer { buffer: BufferId, range: MemoryRange }
+    CopyBufferToBuffer { src: BufferId, dst: BufferId, regions: Vec<BufferCopy> }
+    CopyTextureToTexture { src: TextureId, src_usage: TextureUses, dst: TextureId, regions: Vec<TextureCopy> }
+    CopyBufferToTexture { src: BufferId, dst: TextureId, regions: Vec<BufferTextureCopy> }
+    CopyTextureToBuffer { src: TextureId, src_usage: TextureUses, dst: BufferId, regions: Vec<BufferTextureCopy> }
+    BeginQuery { set: QuerySetId, index: u32 }
+    EndQuery { set: QuerySetId, index: u32 }
+    WriteTimestamp { set: QuerySetId, index: u32 }
+    ResetQueries { set: QuerySetId, start: u32, end: u32 }
+    CopyQueryResults { set: QuerySetId, start: u32, end: u32, buffer: BufferId, offset: u64, stride: u64 }
+    BeginRenderPass { desc: RenderPassDescriptor }
+    EndRenderPass
+    SetRenderPipeline { pipeline: RenderPipelineId }
+    SetBindGroup { layout: PipelineLayoutId, index: u32, group: BindGroupId, dynamic_offsets: Vec<u32> }
+    SetImmediates { layout: PipelineLayoutId, offset_bytes: u32, data: Vec<u32> }
+    SetIndexBuffer { binding: BufferBinding, format: wgpu_types_core.IndexFormat }
+    SetVertexBuffer { index: u32, binding: BufferBinding }
+    SetViewport { rect: RectF32, depth_min: f32, depth_max: f32 }
+    SetScissorRect { rect: RectU32 }
+    SetStencilReference { value: u32 }
+    SetBlendConstants { r: f32, g: f32, b: f32, a: f32 }
+    Draw { first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32 }
+    DrawIndexed { first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32 }
+    DrawIndirect { buffer: BufferId, offset: u64, draw_count: u32 }
+    DrawIndexedIndirect { buffer: BufferId, offset: u64, draw_count: u32 }
+    DrawIndirectCount { buffer: BufferId, offset: u64, count_buffer: BufferId, count_offset: u64, max_count: u32 }
+    DrawIndexedIndirectCount { buffer: BufferId, offset: u64, count_buffer: BufferId, count_offset: u64, max_count: u32 }
+    BeginComputePass { desc: ComputePassDescriptor }
+    EndComputePass
+    SetComputePipeline { pipeline: ComputePipelineId }
+    DispatchWorkgroups { x: u32, y: u32, z: u32 }
+    DispatchWorkgroupsIndirect { buffer: BufferId, offset: u64 }
+    InsertDebugMarker { label: str }
+    BeginDebugMarker { label: str }
+    EndDebugMarker
+}
+
+pub fn HalCommand.opcode(cmd: HalCommand) -> u8 {
+    match cmd {
+        .TransitionBuffers { .. } => CMD_TRANSITION_BUFFERS
+        .TransitionTextures { .. } => CMD_TRANSITION_TEXTURES
+        .ClearBuffer { .. } => CMD_CLEAR_BUFFER
+        .CopyBufferToBuffer { .. } => CMD_COPY_BUFFER_TO_BUFFER
+        .CopyTextureToTexture { .. } => CMD_COPY_TEXTURE_TO_TEXTURE
+        .CopyBufferToTexture { .. } => CMD_COPY_BUFFER_TO_TEXTURE
+        .CopyTextureToBuffer { .. } => CMD_COPY_TEXTURE_TO_BUFFER
+        .BeginQuery { .. } => CMD_BEGIN_QUERY
+        .EndQuery { .. } => CMD_END_QUERY
+        .WriteTimestamp { .. } => CMD_WRITE_TIMESTAMP
+        .ResetQueries { .. } => CMD_RESET_QUERIES
+        .CopyQueryResults { .. } => CMD_COPY_QUERY_RESULTS
+        .BeginRenderPass { .. } => CMD_BEGIN_RENDER_PASS
+        .EndRenderPass => CMD_END_RENDER_PASS
+        .SetRenderPipeline { .. } => CMD_SET_RENDER_PIPELINE
+        .SetBindGroup { .. } => CMD_SET_BIND_GROUP
+        .SetImmediates { .. } => CMD_SET_IMMEDIATES
+        .SetIndexBuffer { .. } => CMD_SET_INDEX_BUFFER
+        .SetVertexBuffer { .. } => CMD_SET_VERTEX_BUFFER
+        .SetViewport { .. } => CMD_SET_VIEWPORT
+        .SetScissorRect { .. } => CMD_SET_SCISSOR_RECT
+        .SetStencilReference { .. } => CMD_SET_STENCIL_REFERENCE
+        .SetBlendConstants { .. } => CMD_SET_BLEND_CONSTANTS
+        .Draw { .. } => CMD_DRAW
+        .DrawIndexed { .. } => CMD_DRAW_INDEXED
+        .DrawIndirect { .. } => CMD_DRAW_INDIRECT
+        .DrawIndexedIndirect { .. } => CMD_DRAW_INDEXED_INDIRECT
+        .DrawIndirectCount { .. } => CMD_DRAW_INDIRECT_COUNT
+        .DrawIndexedIndirectCount { .. } => CMD_DRAW_INDEXED_INDIRECT_COUNT
+        .BeginComputePass { .. } => CMD_BEGIN_COMPUTE_PASS
+        .EndComputePass => CMD_END_COMPUTE_PASS
+        .SetComputePipeline { .. } => CMD_SET_COMPUTE_PIPELINE
+        .DispatchWorkgroups { .. } => CMD_DISPATCH_WORKGROUPS
+        .DispatchWorkgroupsIndirect { .. } => CMD_DISPATCH_WORKGROUPS_INDIRECT
+        .InsertDebugMarker { .. } => CMD_INSERT_DEBUG_MARKER
+        .BeginDebugMarker { .. } => CMD_BEGIN_DEBUG_MARKER
+        .EndDebugMarker => CMD_END_DEBUG_MARKER
+    }
+}
+
+@derive(Eq)
+pub struct CommandTape {
+    pub label: Option<str> = .None
+    pub commands: Vec<HalCommand> = []
+}
+
+pub fn CommandTape.new(label: Option<str>) -> CommandTape {
+    CommandTape { label: label.clone(), commands: [] }
+}
+
+pub fn CommandTape.with_capacity(label: Option<str>, cap: u64) -> CommandTape {
+    CommandTape { label: label.clone(), commands: Vec.with_capacity(cap) }
+}
+
+pub fn CommandTape.push(mut tape: CommandTape, move cmd: HalCommand) {
+    tape.commands.push(move cmd)
+}
+
+pub fn CommandTape.len(tape: CommandTape) -> u64 {
+    tape.commands.len()
+}
+
+pub fn CommandTape.is_empty(tape: CommandTape) -> bool {
+    tape.commands.is_empty()
+}
+
+pub fn CommandTape.clear(mut tape: CommandTape) {
+    tape.commands.clear()
+}
+
+@overflow(wrap)
+pub fn CommandTape.digest(tape: CommandTape) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for cmd in tape.commands {
+        h = (h ^ cmd.opcode().to_u64()) * prime
+        match cmd {
+            .ClearBuffer { buffer, range } => {
+                h = (h ^ buffer.raw.to_u64()) * prime
+                h = (h ^ range.start) * prime
+                h = (h ^ range.end) * prime
+            }
+            .CopyBufferToBuffer { src, dst, regions } => {
+                h = (h ^ src.raw.to_u64()) * prime
+                h = (h ^ dst.raw.to_u64()) * prime
+                h = (h ^ regions.len()) * prime
+            }
+            .Draw { first_vertex, vertex_count, first_instance, instance_count } => {
+                h = (h ^ first_vertex.to_u64()) * prime
+                h = (h ^ vertex_count.to_u64()) * prime
+                h = (h ^ first_instance.to_u64()) * prime
+                h = (h ^ instance_count.to_u64()) * prime
+            }
+            .DrawIndexed { first_index, index_count, base_vertex, first_instance, instance_count } => {
+                h = (h ^ first_index.to_u64()) * prime
+                h = (h ^ index_count.to_u64()) * prime
+                h = (h ^ base_vertex.to_u64()) * prime
+                h = (h ^ first_instance.to_u64()) * prime
+                h = (h ^ instance_count.to_u64()) * prime
+            }
+            .DispatchWorkgroups { x, y, z } => {
+                h = (h ^ x.to_u64()) * prime
+                h = (h ^ y.to_u64()) * prime
+                h = (h ^ z.to_u64()) * prime
+            }
+            _ => {}
+        }
+    }
+    h
+}
+
+/// Fixed 16-byte packed command entry (4 commands per 64-byte cache line, 1 NEON STP store).
+@derive(Copy, Eq, Hash)
+pub struct TapeCmd {
+    pub op: u8
+    pub aux: u8
+    pub tag: u16
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Cache-line-dense packed binary command tape.
+/// Hot commands encode in a single 16-byte `TapeCmd` push (zero extra capacity checks);
+/// variable-length descriptors & wide 64-bit payloads spill to compact side tables only when needed.
+@derive(Eq)
+pub struct PackedCommandTape {
+    pub label: Option<str> = .None
+    pub side_tables_dirty: u8 = 0
+    pub cmds: Vec<TapeCmd> = []
+    pub words: Vec<u32> = []
+    pub buffer_barriers: Vec<BufferBarrier> = []
+    pub texture_barriers: Vec<TextureBarrier> = []
+    pub buffer_copies: Vec<BufferCopy> = []
+    pub texture_copies: Vec<TextureCopy> = []
+    pub buffer_texture_copies: Vec<BufferTextureCopy> = []
+    pub render_passes: Vec<RenderPassDescriptor> = []
+    pub compute_passes: Vec<ComputePassDescriptor> = []
+    pub labels: Vec<str> = []
+}
+
+pub fn PackedCommandTape.new(label: Option<str>) -> PackedCommandTape {
+    PackedCommandTape { label: label.clone() }
+}
+
+pub fn PackedCommandTape.with_capacity(label: Option<str>, cmd_cap: u64) -> PackedCommandTape {
+    PackedCommandTape {
+        label: label.clone(),
+        cmds: Vec.with_capacity(cmd_cap),
+        words: Vec.with_capacity(cmd_cap),
+    }
+}
+
+@inline
+pub fn PackedCommandTape.len(tape: PackedCommandTape) -> u64 {
+    tape.cmds.len()
+}
+
+@inline
+pub fn PackedCommandTape.is_empty(tape: PackedCommandTape) -> bool {
+    tape.cmds.is_empty()
+}
+
+@cold
+priv fn clear_side_tables_slow(mut tape: PackedCommandTape) {
+    tape.side_tables_dirty = 0
+    if !tape.words.is_empty() {
+        tape.words.clear()
+    }
+    if !tape.buffer_barriers.is_empty() {
+        tape.buffer_barriers.clear()
+    }
+    if !tape.texture_barriers.is_empty() {
+        tape.texture_barriers.clear()
+    }
+    if !tape.buffer_copies.is_empty() {
+        tape.buffer_copies.clear()
+    }
+    if !tape.texture_copies.is_empty() {
+        tape.texture_copies.clear()
+    }
+    if !tape.buffer_texture_copies.is_empty() {
+        tape.buffer_texture_copies.clear()
+    }
+    if !tape.render_passes.is_empty() {
+        tape.render_passes.clear()
+    }
+    if !tape.compute_passes.is_empty() {
+        tape.compute_passes.clear()
+    }
+    if !tape.labels.is_empty() {
+        tape.labels.clear()
+    }
+}
+
+@inline
+pub fn PackedCommandTape.clear(mut tape: PackedCommandTape) {
+    tape.cmds.clear()
+    if tape.side_tables_dirty != 0 {
+        clear_side_tables_slow(mut tape)
+    }
+}
+
+@inline
+pub fn PackedCommandTape.push_u64(mut tape: PackedCommandTape, v: u64) {
+    tape.side_tables_dirty = 1
+    tape.words.push(v.to_u32())
+    tape.words.push((v >> 32).to_u32())
+}
+
+@inline
+pub fn PackedCommandTape.read_u64(tape: PackedCommandTape, word_idx: u64) -> u64 {
+    let lo = tape.words[word_idx].to_u64()
+    let hi = tape.words[word_idx + 1].to_u64()
+    lo | (hi << 32)
+}
+
+@overflow(wrap)
+pub fn PackedCommandTape.digest(tape: PackedCommandTape) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..tape.cmds.len() {
+        let e = tape.cmds[i]
+        let head = e.op.to_u64() | (e.aux.to_u64() << 8) | (e.tag.to_u64() << 16) | (e.a.to_u64() << 32)
+        let tail = e.b.to_u64() | (e.c.to_u64() << 32)
+        h = (h ^ head) * prime
+        h = (h ^ tail) * prime
+    }
+    for i in 0..tape.words.len() {
+        h = (h ^ tape.words[i].to_u64()) * prime
+    }
+    h
+}

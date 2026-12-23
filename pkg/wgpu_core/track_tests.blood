@@ -1,0 +1,249 @@
+/// Unit tests and seeded transition-soundness fuzz tests for `track.blood`.
+namespace wgpu_core
+
+@overflow(wrap)
+priv fn track_lcg(state: u64) -> u64 {
+    state * 2862933555777941757u64 + 3037000493u64
+}
+
+test "track_popcount_and_usage_validity" {
+    assert popcount_u32(0u32) == 0u32
+    assert popcount_u32(1u32) == 1u32
+    assert popcount_u32(0x5555_5555u32) == 16u32
+    assert popcount_u32(0xFFFF_FFFFu32) == 32u32
+
+    assert !buffer_uses_is_invalid(BUFFER_USE_VERTEX | BUFFER_USE_INDEX | BUFFER_USE_UNIFORM | BUFFER_USE_COPY_SRC | BUFFER_USE_STORAGE_READ_ONLY)
+    assert !buffer_uses_is_invalid(BUFFER_USE_COPY_DST)
+    assert !buffer_uses_is_invalid(BUFFER_USE_STORAGE_READ_WRITE)
+    assert buffer_uses_is_invalid(BUFFER_USE_STORAGE_READ_WRITE | BUFFER_USE_UNIFORM)
+    assert buffer_uses_is_invalid(BUFFER_USE_COPY_DST | BUFFER_USE_COPY_SRC)
+    assert buffer_uses_is_invalid(BUFFER_USE_COPY_DST | BUFFER_USE_MAP_WRITE)
+
+    assert !texture_uses_is_invalid(TEXTURE_USE_RESOURCE | TEXTURE_USE_COPY_SRC | TEXTURE_USE_DEPTH_READ)
+    assert !texture_uses_is_invalid(TEXTURE_USE_COLOR_TARGET)
+    assert !texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE)
+    assert !texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_READ)
+    assert !texture_uses_is_invalid(TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_DEPTH_READ)
+    assert !texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_STENCIL_READ)
+    assert !texture_uses_is_invalid(TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_READ)
+    assert !texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_STENCIL_READ | TEXTURE_USE_STENCIL_SAMPLED)
+    assert !texture_uses_is_invalid(TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_READ | TEXTURE_USE_DEPTH_SAMPLED)
+    assert texture_uses_is_invalid(TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_RESOURCE)
+    assert texture_uses_is_invalid(TEXTURE_USE_STORAGE_WRITE_ONLY | TEXTURE_USE_RESOURCE)
+    assert texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE | TEXTURE_USE_RESOURCE)
+    assert texture_uses_is_invalid(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_COLOR_TARGET)
+}
+
+test "track_skip_barrier_rules" {
+    assert skip_buffer_barrier(BUFFER_USE_VERTEX, BUFFER_USE_DEFAULT_ORDERED, BUFFER_USE_VERTEX)
+    assert !skip_buffer_barrier(BUFFER_USE_STORAGE_READ_WRITE, BUFFER_USE_DEFAULT_ORDERED, BUFFER_USE_STORAGE_READ_WRITE)
+    assert !skip_buffer_barrier(BUFFER_USE_COPY_DST, BUFFER_USE_DEFAULT_ORDERED, BUFFER_USE_VERTEX)
+
+    assert skip_texture_barrier(TEXTURE_USE_RESOURCE, TEXTURE_USE_DEFAULT_ORDERED, TEXTURE_USE_RESOURCE)
+    assert skip_texture_barrier(
+        TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_SAMPLED,
+        TEXTURE_USE_DEFAULT_ORDERED,
+        TEXTURE_USE_RESOURCE,
+    )
+    assert !skip_texture_barrier(TEXTURE_USE_COLOR_TARGET, TEXTURE_USE_DEFAULT_ORDERED, TEXTURE_USE_COLOR_TARGET)
+    assert !skip_texture_barrier(TEXTURE_USE_COLOR_TARGET, TEXTURE_USE_DEFAULT_ORDERED, TEXTURE_USE_RESOURCE)
+}
+
+test "track_ranged_states_isolate_and_coalesce" {
+    let rs = RangedStates {
+        ranges: [
+            RangedEntry { start: 1u32, end: 4u32, state: 9u32 },
+            RangedEntry { start: 4u32, end: 5u32, state: 9u32 },
+            RangedEntry { start: 5u32, end: 7u32, state: 1u32 },
+            RangedEntry { start: 8u32, end: 9u32, state: 1u32 },
+        ],
+    }
+    rs.coalesce()
+    assert rs.ranges.len() == 3u64
+    assert rs.ranges[0u64] == RangedEntry { start: 1u32, end: 5u32, state: 9u32 }
+    assert rs.ranges[1u64] == RangedEntry { start: 5u32, end: 7u32, state: 1u32 }
+    assert rs.ranges[2u64] == RangedEntry { start: 8u32, end: 9u32, state: 1u32 }
+
+    let (sp, ep) = rs.isolate(0u32, 6u32, 0u32)
+    assert sp == 0u64 && ep == 3u64
+    assert rs.ranges[0u64] == RangedEntry { start: 0u32, end: 1u32, state: 0u32 }
+    assert rs.ranges[1u64] == RangedEntry { start: 1u32, end: 5u32, state: 9u32 }
+    assert rs.ranges[2u64] == RangedEntry { start: 5u32, end: 6u32, state: 1u32 }
+
+    let (sp2, ep2) = rs.isolate(6u32, 9u32, 0u32)
+    assert ep2 - sp2 == 3u64
+    assert rs.ranges[sp2] == RangedEntry { start: 6u32, end: 7u32, state: 1u32 }
+    assert rs.ranges[sp2 + 1u64] == RangedEntry { start: 7u32, end: 8u32, state: 0u32 }
+    assert rs.ranges[sp2 + 2u64] == RangedEntry { start: 8u32, end: 9u32, state: 1u32 }
+}
+
+test "track_usage_scope_buffer_and_subresource_conflicts" {
+    let bscope = BufferUsageScope.new()
+    let b0 = BufferId.new(0u32, 1u32)
+    bscope.merge_single(b0, BUFFER_USE_VERTEX)?
+    bscope.merge_single(b0, BUFFER_USE_UNIFORM)?
+    assert bscope.states[0u64] == (BUFFER_USE_VERTEX | BUFFER_USE_UNIFORM)
+
+    let b_err = try bscope.merge_single(b0, BUFFER_USE_STORAGE_READ_WRITE)
+    assert b_err is .Err(.BufferUsageConflict { .. })
+
+    let tscope = TextureUsageScope.new()
+    let t0 = TextureId.new(0u32, 1u32)
+    tscope.merge_single(t0, TextureSelector.new(0u32, 1u32, 0u32, 2u32), 4u32, 6u32, TEXTURE_USE_COLOR_TARGET)?
+    tscope.merge_single(t0, TextureSelector.new(1u32, 4u32, 0u32, 6u32), 4u32, 6u32, TEXTURE_USE_RESOURCE)?
+    tscope.merge_single(t0, TextureSelector.new(0u32, 1u32, 2u32, 6u32), 4u32, 6u32, TEXTURE_USE_RESOURCE)?
+
+    let t_err = try tscope.merge_single(t0, TextureSelector.new(0u32, 1u32, 1u32, 3u32), 4u32, 6u32, TEXTURE_USE_RESOURCE)
+    assert t_err is .Err(.TextureUsageConflict {
+        selector: TextureSelector { mips_start: 0u32, mips_end: 1u32, layers_start: 1u32, layers_end: 2u32 },
+        current: TEXTURE_USE_COLOR_TARGET,
+        requested: TEXTURE_USE_RESOURCE,
+        ..
+    })
+}
+
+test "track_double_sided_buffer_and_texture_device_merge" {
+    let dt = DeviceTracker.new()
+    let b0 = BufferId.new(0u32, 1u32)
+    let t0 = TextureId.new(0u32, 1u32)
+    dt.buffers.insert_single(b0, BUFFER_USE_COPY_DST)
+    dt.textures.insert_single(t0, 2u32, 2u32, TEXTURE_USE_UNINITIALIZED)
+
+    let cb1 = CommandTracker.new()
+    cb1.buffers.set_single(b0, BUFFER_USE_VERTEX)
+    cb1.buffers.set_single(b0, BUFFER_USE_STORAGE_READ_WRITE)
+    let cb1_buf_bars = cb1.buffers.drain_barriers()
+    assert cb1_buf_bars.len() == 1u64
+    assert cb1_buf_bars[0u64].from == BUFFER_USE_VERTEX && cb1_buf_bars[0u64].to == BUFFER_USE_STORAGE_READ_WRITE
+
+    cb1.textures.set_single(t0, TextureSelector.new(0u32, 1u32, 0u32, 2u32), 2u32, 2u32, TEXTURE_USE_COLOR_TARGET)
+    assert cb1.textures.drain_barriers().is_empty()
+
+    let inter_b: Vec<BufferBarrier> = []
+    let inter_t: Vec<TextureBarrier> = []
+    dt.buffers.merge_command_tracker(cb1.buffers, mut inter_b)
+    dt.textures.merge_command_tracker(cb1.textures, mut inter_t)
+    assert inter_b.len() == 1u64
+    assert inter_b[0u64].from == BUFFER_USE_COPY_DST && inter_b[0u64].to == BUFFER_USE_VERTEX
+    assert dt.buffers.states[0u64] == BUFFER_USE_STORAGE_READ_WRITE
+    assert inter_t.len() == 1u64
+    assert inter_t[0u64].selector == TextureSelector.new(0u32, 1u32, 0u32, 2u32)
+    assert inter_t[0u64].from == TEXTURE_USE_UNINITIALIZED && inter_t[0u64].to == TEXTURE_USE_COLOR_TARGET
+
+    let cb2 = CommandTracker.new()
+    cb2.textures.set_single(t0, TextureSelector.full(2u32, 2u32), 2u32, 2u32, TEXTURE_USE_RESOURCE)
+    let inter_t2: Vec<TextureBarrier> = []
+    dt.textures.merge_command_tracker(cb2.textures, mut inter_t2)
+    assert inter_t2.len() == 2u64
+    assert inter_t2[0u64].from == TEXTURE_USE_COLOR_TARGET && inter_t2[0u64].to == TEXTURE_USE_RESOURCE
+    assert inter_t2[1u64].from == TEXTURE_USE_UNINITIALIZED && inter_t2[1u64].to == TEXTURE_USE_RESOURCE
+    assert dt.textures.simple[0u64] == TEXTURE_USE_RESOURCE
+}
+
+test "track_fuzz_subresource_barrier_soundness" (seed: u64) {
+    let mips: u32 = 4u32
+    let layers: u32 = 6u32
+    let total_subs: u64 = (mips * layers).to_u64()
+    let shadow = Vec.with_capacity<u32>(total_subs)
+    let k: u64 = 0u64
+    while k < total_subs {
+        shadow.push(TEXTURE_USE_UNINITIALIZED)
+        k += 1u64
+    }
+
+    let dt = DeviceTextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED)
+    let tid = TextureId.new(0u32, 1u32)
+    dt.insert_single(tid, mips, layers, TEXTURE_USE_UNINITIALIZED)
+
+    let states: [u32] = [
+        TEXTURE_USE_COPY_SRC,
+        TEXTURE_USE_COPY_DST,
+        TEXTURE_USE_RESOURCE,
+        TEXTURE_USE_COLOR_TARGET,
+        TEXTURE_USE_STORAGE_WRITE_ONLY,
+    ]
+    let rng: u64 = seed ^ 0xA5A5_5A5A_1234_5678u64
+
+    let round: u64 = 0u64
+    while round < 40u64 {
+        let ct = TextureTracker.new(TEXTURE_USE_DEFAULT_ORDERED)
+        let expected_after = Vec.with_capacity<u32>(total_subs)
+        let j: u64 = 0u64
+        while j < total_subs {
+            expected_after.push(shadow[j])
+            j += 1u64
+        }
+
+        rng = track_lcg(rng)
+        let ops_in_cb = 1u64 + ((rng >> 32u64) % 5u64)
+        let op: u64 = 0u64
+        while op < ops_in_cb {
+            rng = track_lcg(rng)
+            let m0 = ((rng >> 16u64) % mips.to_u64()).to_u32()
+            let m1 = m0 + 1u32 + (((rng >> 24u64) % (mips - m0).to_u64()).to_u32())
+            rng = track_lcg(rng)
+            let l0 = ((rng >> 16u64) % layers.to_u64()).to_u32()
+            let l1 = l0 + 1u32 + (((rng >> 24u64) % (layers - l0).to_u64()).to_u32())
+            let st = states[(rng >> 40u64) % states.len]
+            let sel = TextureSelector.new(m0, m1, l0, l1)
+
+            ct.set_single(tid, sel, mips, layers, st)
+
+            let mm = m0
+            while mm < m1 {
+                let ll = l0
+                while ll < l1 {
+                    expected_after[(mm * layers + ll).to_u64()] = st
+                    ll += 1u32
+                }
+                mm += 1u32
+            }
+            op += 1u64
+        }
+
+        let inter_bars: Vec<TextureBarrier> = []
+        dt.merge_command_tracker(ct, mut inter_bars)
+        let intra_bars = ct.drain_barriers()
+
+        let bi: u64 = 0u64
+        while bi < inter_bars.len() {
+            let b = inter_bars[bi]
+            let mm = b.selector.mips_start
+            while mm < b.selector.mips_end {
+                let ll = b.selector.layers_start
+                while ll < b.selector.layers_end {
+                    let sidx = (mm * layers + ll).to_u64()
+                    assert shadow[sidx] == b.from
+                    shadow[sidx] = b.to
+                    ll += 1u32
+                }
+                mm += 1u32
+            }
+            bi += 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < intra_bars.len() {
+            let b = intra_bars[ii]
+            let mm = b.selector.mips_start
+            while mm < b.selector.mips_end {
+                let ll = b.selector.layers_start
+                while ll < b.selector.layers_end {
+                    let sidx = (mm * layers + ll).to_u64()
+                    assert shadow[sidx] == b.from
+                    shadow[sidx] = b.to
+                    ll += 1u32
+                }
+                mm += 1u32
+            }
+            ii += 1u64
+        }
+
+        let chk: u64 = 0u64
+        while chk < total_subs {
+            assert shadow[chk] == expected_after[chk]
+            chk += 1u64
+        }
+        round += 1u64
+    }
+    assert round == 40u64
+}

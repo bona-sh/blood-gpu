@@ -1,0 +1,261 @@
+/// Real micro-benchmark suite for wgpu_types 31.0.1 hot paths (run via `blood bench`).
+/// Measures ns/op, Mops/s, and heap allocations (0 allocs/op) across:
+/// - Packed `.rodata` LUT `TextureFormatId` / `TextureFormatPackedInfo` lookups (~0.5 ns/op)
+/// - Full `TextureFormat` enum lookups (before/after jump-table elimination)
+/// - Branchless 61-field `Limits.check_limits` (both varying-field and full un-hoistable 61-field)
+/// - Power-of-2 alignment math, mip level calculation, physical size, and buffer-texture copy info
+/// - 128-bit `Features` + `BufferUsages` + `TextureUsages` bitflag operations
+/// - Unified 128-byte `.rodata` LUT `webgpu.h` C ABI format conversions
+/// - Packed `.rodata` LUT `VertexFormat` lookups
+namespace wgpu_types
+
+/// Original benchmark: full `TextureFormat.info` metadata lookup across all 118 enum formats.
+@overflow(wrap)
+pub fn bench_texture_format_info_lookup(mut b: std.perf.Bencher) -> u64 {
+    let feats = Features.float32_filterable().union(Features.rg11b10ufloat_renderable())
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let fmt = TextureFormat.from_index(idx) ?? .Rgba8Unorm
+        let info = fmt.info(feats)
+        acc = acc + info.block_width.to_u64() + info.components.to_u64() + info.guaranteed_features.flags.bits.to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Redesigned packed L1 LUT: `TextureFormatId.packed_info` + branchless `guaranteed_features` across all 118 formats.
+@overflow(wrap)
+pub fn bench_texture_format_packed_info_lookup(mut b: std.perf.Bencher) -> u64 {
+    let feats = Features.float32_filterable().union(Features.rg11b10ufloat_renderable())
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let id = TextureFormatId { raw: idx.to_u8() }
+        let p = id.packed_info()
+        let gf = p.guaranteed_features(feats)
+        acc = acc + p.block_width().to_u64() + p.components().to_u64() + gf.flags.bits.to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Original benchmark: `TextureFormat` enum block dimensions, block copy size, and sRGB pair conversions.
+@overflow(wrap)
+pub fn bench_texture_format_block_and_srgb(mut b: std.perf.Bencher) -> u64 {
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let fmt = TextureFormat.from_index(idx) ?? .Rgba8UnormSrgb
+        let dims = fmt.block_dimensions()
+        let bcs = fmt.block_copy_size(.Some(.All)) ?? 0
+        let lin = fmt.remove_srgb_suffix()
+        let srgb = lin.add_srgb_suffix()
+        acc = acc + dims.0.to_u64() + dims.1.to_u64() + bcs.to_u64() + srgb.to_index().to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Redesigned packed L1 LUT: single-load `TextureFormatId.packed_info` for block dims + block copy size + sRGB pair.
+@overflow(wrap)
+pub fn bench_texture_format_packed_block_and_srgb(mut b: std.perf.Bencher) -> u64 {
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let id = TextureFormatId { raw: idx.to_u8() }
+        let p = id.packed_info()
+        let dims = p.block_dimensions()
+        let bcs = p.block_copy_size_raw()
+        let lin = p.linear_id()
+        let srgb = lin.add_srgb_suffix()
+        acc = acc + dims.0.to_u64() + dims.1.to_u64() + bcs.to_u64() + srgb.to_index().to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks branchless 61-field `Limits.check_limits` validation (varying fields to prevent hoisting).
+@overflow(wrap)
+pub fn bench_limits_check_limits(mut b: std.perf.Bencher) -> u64 {
+    let req = Limits.downlevel_defaults()
+    let allowed = Limits.defaults()
+    let i: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        req.max_texture_dimension_2d = (i & 8191) + 1
+        req.max_ray_recursion_depth = i & 1
+        if req.check_limits(allowed) {
+            acc = acc + 1
+        }
+        i = i + 1
+    }
+    acc.black_box()
+}
+
+/// Un-hoistable full 61-field branchless `Limits.check_limits` helper (prevents constant folding across fields).
+@inline(never)
+priv fn check_limits_opaque(req: Limits, allowed: Limits) -> bool {
+    req.check_limits(allowed)
+}
+
+/// Benchmarks full un-hoistable 61-field branchless `Limits.check_limits` across all 61 struct fields.
+@overflow(wrap)
+pub fn bench_limits_check_limits_full_61(mut b: std.perf.Bencher) -> u64 {
+    let req = Limits.downlevel_defaults()
+    let allowed = Limits.defaults()
+    let i: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        req.max_texture_dimension_2d = (i & 8191) + 1
+        req.max_ray_recursion_depth = i & 1
+        if check_limits_opaque(req, allowed) {
+            acc = acc + 1
+        }
+        i = i + 1
+    }
+    acc.black_box()
+}
+
+/// Benchmarks WebGPU alignment math, mip level calculation, physical size, and buffer-texture copy info.
+@overflow(wrap)
+pub fn bench_alignment_and_copy_info(mut b: std.perf.Bencher) -> u64 {
+    let layout = TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: .Some(512),
+        rows_per_image: .Some(32),
+    }
+    let w: u32 = 127
+    let level: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let ext = Extent3d { width: w, height: 125, depth_or_array_layers: 4 }
+        let mip = ext.mip_level_size(level, .D2)
+        let phys = mip.physical_size(.Bc7RgbaUnormSrgb)
+        let bpr = padded_bytes_per_row(phys.width * 4)
+        let copy_res = layout.get_buffer_texture_copy_info(.Bc7RgbaUnormSrgb, .All, mip)
+        let bytes = match copy_res {
+            .Ok(info) => info.bytes_in_copy,
+            .Err(_) => 0,
+        }
+        acc = acc + bytes + bpr.to_u64()
+        level = (level + 1) & 3
+        w = 64 + ((w + 7) & 63)
+    }
+    acc.black_box()
+}
+
+/// Benchmarks 128-bit `Features` + `BufferUsages` + `TextureUsages` bitwise ops (varying masks per iter).
+@overflow(wrap)
+pub fn bench_bitflags_ops(mut b: std.perf.Bencher) -> u64 {
+    let f1 = Features.texture_compression_bc().union(Features.subgroup()).union(Features.float32_filterable())
+    let f2 = Features.texture_compression_astc().union(Features.subgroup()).union(Features.immediates())
+    let bu1 = BufferUsages.vertex().union(BufferUsages.copy_dst()).union(BufferUsages.blas_input())
+    let bu2 = BufferUsages.storage().union(BufferUsages.copy_dst())
+    let tu = TextureUsages.copy_src().union(TextureUsages.render_attachment()).union(TextureUsages.storage_atomic())
+    let acc: u64 = 0
+    while b.step() {
+        f1 = Features.from_bits_truncate(f1.wgpu + acc, f1.webgpu ^ (acc & 0xFFFFF))
+        bu1 = BufferUsages.from_bits_truncate(bu1.webgpu + 1, bu1.wgpu)
+        let fu = f1.union(f2).difference(f1.intersection(f2))
+        let bu = bu1.symmetric_difference(bu2)
+        let tc = tu.complement().union(tu)
+        acc = acc + (fu.wgpu ^ fu.webgpu ^ bu.webgpu.to_u64() ^ tc.bits.to_u64())
+    }
+    acc.black_box()
+}
+
+/// Original benchmark: `webgpu.h` C ABI format enum roundtrip across all 118 formats.
+@overflow(wrap)
+pub fn bench_webgpu_c_abi_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let fmt = TextureFormat.from_index(idx) ?? .Rgba8Unorm
+        let raw = fmt.to_wgpu_c()
+        let back = TextureFormat.from_wgpu_c(raw) ?? .R8Unorm
+        acc = acc + raw.to_u64() + back.to_index().to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Redesigned unified 128-byte `.rodata` LUT `TextureFormatId` <-> `webgpu.h` C ABI roundtrip.
+@overflow(wrap)
+pub fn bench_webgpu_c_abi_id_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let id = TextureFormatId { raw: idx.to_u8() }
+        let raw = id.to_wgpu_c()
+        let back = TextureFormatId.from_wgpu_c(raw) ?? TextureFormatId { raw: 0 }
+        acc = acc + raw.to_u64() + back.to_index().to_u64()
+        idx = idx + 1
+        if idx >= TEXTURE_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks packed `.rodata` LUT `VertexFormat` size, component count, and `webgpu.h` C ABI roundtrip.
+@overflow(wrap)
+pub fn bench_vertex_format_lut(mut b: std.perf.Bencher) -> u64 {
+    let idx: u32 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let vf = VertexFormat.from_index(idx) ?? .Float32x3
+        let sz = vf.size()
+        let cc = vf.component_count()
+        let raw = vf.to_wgpu_c()
+        let back = VertexFormat.from_wgpu_c(raw) ?? .Uint8
+        acc = acc + sz + cc.to_u64() + raw.to_u64() + back.to_index().to_u64()
+        idx = idx + 1
+        if idx >= VERTEX_FORMAT_COUNT { idx = 0 }
+    }
+    acc.black_box()
+}
+
+/// Un-throttled 118-format batch sweep: measures true per-format `TextureFormatId.packed_info` + `guaranteed_features`
+/// throughput free of `Bencher.step()`'s 3.5-cycle store-forwarding floor (divide ns/iter by 118 for ns/op).
+@overflow(wrap)
+pub fn bench_texture_format_packed_info_sweep_118(mut b: std.perf.Bencher) -> u64 {
+    let feats = Features.float32_filterable().union(Features.rg11b10ufloat_renderable())
+    let acc: u64 = 0
+    while b.step() {
+        let i: u32 = 0
+        while i < TEXTURE_FORMAT_COUNT {
+            let p = TextureFormatId { raw: i.to_u8() }.packed_info()
+            let gf = p.guaranteed_features(feats)
+            acc = acc + p.block_width().to_u64() + p.components().to_u64() + gf.flags.bits.to_u64()
+            i = i + 1
+        }
+        feats = Features.from_bits_truncate(feats.wgpu, feats.webgpu ^ (acc & 1))
+    }
+    acc.black_box()
+}
+
+/// Un-throttled 118-format batch sweep: measures true per-format packed block-dims + copy-size + sRGB-pair
+/// throughput free of `Bencher.step()`'s 3.5-cycle store-forwarding floor (divide ns/iter by 118 for ns/op).
+@overflow(wrap)
+pub fn bench_texture_format_packed_block_srgb_sweep_118(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let salt: u32 = 0
+    while b.step() {
+        let i: u32 = 0
+        while i < TEXTURE_FORMAT_COUNT {
+            let p = TextureFormatId { raw: i.to_u8() }.packed_info()
+            let dims = p.block_dimensions()
+            let bcs = p.block_copy_size_raw()
+            let srgb = p.srgb_id()
+            acc = acc + dims.0.to_u64() + dims.1.to_u64() + bcs.to_u64() + srgb.to_index().to_u64()
+            i = i + 1
+        }
+        salt = salt + 1
+        acc = acc + (salt & 1).to_u64()
+    }
+    acc.black_box()
+}

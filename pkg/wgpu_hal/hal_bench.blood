@@ -1,0 +1,456 @@
+/// Real timed benchmarks for `wgpu_hal`:
+/// 1. `bench_noop_tape_encode`: 64 packed binary commands encoded + read back
+/// 2. `bench_dx12_general_heap_alloc_free`: 64 slice allocs + 64 interleaved coalescing frees (2-level bitmap)
+/// 3. `bench_dx12_cpu_pool_alloc_free`: 64 bitmask allocs + 64 reverse frees (zero-div CpuPool)
+/// 4. `bench_gles_state_cache_filter`: 100 GL state checks (80% redundant / 20% dirty, inline fixed arrays)
+/// 5. `bench_dx12_barrier_batch_translate`: 64 buffer + depth-stencil texture barriers into mock D3D12
+/// 6. `bench_dx12_root_signature_compile`: full multi-bind-group root signature + HLSL register space compile
+/// 7. `bench_gles_render_pass_execute`: full render pass stream through GlStateCache -> GlMockDispatch
+/// 8. `bench_noop_encode_and_execute`: end-to-end Noop encode + CPU buffer/texture submit
+///
+/// Run with: `blood bench` or `blood bench --compare v1_baseline` (`-O3` release).
+namespace wgpu_hal
+
+/// Benchmark 1: Noop command tape encoding (64 commands per iter: 16 draw sequences x 4 cmds).
+pub fn bench_noop_tape_encode(mut b: std.perf.Bencher) -> u64 {
+    let enc = NoopCommandEncoder.with_capacity(64)
+    let acc: u64 = 0
+    let frame: u32 = 0
+    while b.step() {
+        frame = frame.wrapping_add(1)
+        let f = frame.to_u64().black_box().to_u32()
+        let _ = enc.begin_encoding(.None)
+        for i in 0u32..16 {
+            let id = f.wrapping_add(i)
+            enc.set_render_pipeline(RenderPipelineId { raw: id })
+            enc.set_vertex_buffer(0, BufferBinding { buffer: BufferId { raw: id }, offset: (i * 64).to_u64(), size: 1024 })
+            enc.set_scissor_rect(RectU32 { x: i, y: 0, w: 1280, h: 720 })
+            enc.draw(i, 36, f & 7, 1)
+        }
+        // Read encoded opcodes so LLVM cannot DCE the tape writes
+        let check: u64 = 0
+        for j in 0..enc.tape.cmds.len() {
+            check = check.wrapping_add(enc.tape.cmds[j].op.to_u64())
+        }
+        acc = acc.wrapping_add(check.black_box())
+        enc.discard_encoding()
+    }
+    acc.black_box()
+}
+
+/// Benchmark 2a: DX12 GeneralHeap (CBV/SRV/UAV) range alloc/free (64 allocs + 64 out-of-order frees = 128 ops/iter).
+@overflow(wrap)
+pub fn bench_dx12_general_heap_alloc_free(mut b: std.perf.Bencher) -> u64 {
+    let heap = Dx12GeneralHeap.new(1, .CbvSrvUav, 65536, 0x100000, 0x200000)
+    let handles: Vec<Dx12DualHandle> = Vec.with_capacity(64)
+    let acc: u64 = 0
+    let seed: u64 = 1
+    while b.step() {
+        seed = seed.wrapping_add(1).black_box()
+        handles.clear()
+        for i in 0u64..64 {
+            let sz = ((seed + i) & 7) + 1
+            if heap.allocate_slice(sz) is .Ok(h) {
+                acc = acc.wrapping_add(h.gpu_ptr)
+                handles.push(h)
+            }
+        }
+        let i: u64 = 0
+        while i < handles.len() {
+            heap.free_slice(handles[i])
+            i += 2
+        }
+        let j: u64 = 1
+        while j < handles.len() {
+            heap.free_slice(handles[j])
+            j += 2
+        }
+        acc = acc.wrapping_add(heap.allocated_handles)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 2b: DX12 CpuPool (RTV/DSV 64-slot bitmask) alloc/free (64 allocs + 64 frees = 128 ops/iter).
+pub fn bench_dx12_cpu_pool_alloc_free(mut b: std.perf.Bencher) -> u64 {
+    let pool = Dx12CpuPool.new(.Rtv, 0x400000)
+    let handles: Vec<Dx12CpuHandle> = Vec.with_capacity(64)
+    let acc: u64 = 0
+    while b.step() {
+        handles.clear()
+        for _ in 0u64..64 {
+            if pool.alloc_handle() is .Ok(h) {
+                acc = acc.wrapping_add(h.raw_ptr)
+                handles.push(h)
+            }
+        }
+        let k = handles.len()
+        while k > 0 {
+            k -= 1
+            let _ = pool.free_handle(handles[k])
+        }
+        acc = acc.wrapping_add(pool.allocated)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 2c: DX12 CpuPool batch alloc/free (64 allocs + 64 frees = 128 ops/iter, register-resident).
+pub fn bench_dx12_cpu_pool_batch(mut b: std.perf.Bencher) -> u64 {
+    let pool = Dx12CpuPool.new(.Rtv, 0x400000)
+    let handles: Vec<Dx12CpuHandle> = Vec.with_capacity(64)
+    let acc: u64 = 0
+    while b.step() {
+        handles.clear()
+        if pool.alloc_batch(64, mut handles) is .Ok(()) {
+            acc = acc.wrapping_add(handles[0].raw_ptr).wrapping_add(handles[63].raw_ptr)
+            let _ = pool.free_batch(handles)
+        }
+        acc = acc.wrapping_add(pool.allocated)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 2d: DX12 GeneralHeap batch alloc/free (64 slice allocs + 64 coalescing frees = 128 ops/iter).
+pub fn bench_dx12_general_heap_batch(mut b: std.perf.Bencher) -> u64 {
+    let heap = Dx12GeneralHeap.new(1, .CbvSrvUav, 65536, 0x100000, 0x200000)
+    let handles: Vec<Dx12DualHandle> = Vec.with_capacity(64)
+    let sizes: [u64; 64] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        handles.clear()
+        if heap.allocate_batch(sizes, mut handles) is .Ok(()) {
+            acc = acc.wrapping_add(handles[0].gpu_ptr).wrapping_add(handles[63].gpu_ptr)
+            heap.free_batch(handles)
+        }
+        acc = acc.wrapping_add(heap.allocated_handles)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 3: GLES state-cache redundant-state filtering (100 state submissions/iter, 80% filtered / 20% dirty).
+@overflow(wrap)
+pub fn bench_gles_state_cache_filter(mut b: std.perf.Bencher) -> u64 {
+    let cache = GlStateCache.new()
+    let gl = GlMockDispatch.counting_only()
+    let vp0 = RectI32 { x: 0, y: 0, w: 1920, h: 1080 }
+    let vp1 = RectI32 { x: 0, y: 0, w: 1280, h: 720 }
+    let ds_on = GlDepthState { enabled: true, func: GL_LESS, write_mask: true }
+
+    let progs: [u32; 10] = [1, 1, 1, 1, 2, 2, 2, 2, 1, 1]
+    let ubos: [u32; 10] = [10, 10, 10, 10, 10, 11, 11, 11, 11, 10]
+
+    let acc: u64 = 0
+    let iter_idx: u64 = 0
+    while b.step() {
+        iter_idx = iter_idx.wrapping_add(1).black_box()
+        let slot = iter_idx % 10
+        for _ in 0u64..10 {
+            let prog = progs[slot]
+            let ubo = ubos[slot]
+            let vp = if slot == 5 { vp1 } else { vp0 }
+            let _ = cache.use_program(prog, mut gl)
+            let _ = cache.bind_vao(1, mut gl)
+            let _ = cache.bind_framebuffer(GL_DRAW_FRAMEBUFFER, 1, mut gl)
+            let _ = cache.bind_ubo_range(0, ubo, 0, 256, mut gl)
+            let _ = cache.bind_ssbo_range(0, 20, 0, 1024, mut gl)
+            let _ = cache.bind_texture(0, GL_TEXTURE_2D, 30, mut gl)
+            let _ = cache.bind_sampler(0, 40, mut gl)
+            let _ = cache.set_viewport(vp, 0.0, 1.0, mut gl)
+            let _ = cache.set_scissor(vp, mut gl)
+            let _ = cache.set_depth_state(ds_on, mut gl)
+            slot += 1
+            if slot == 10 {
+                slot = 0
+            }
+        }
+        acc = acc.wrapping_add(cache.calls_filtered).wrapping_add(gl.emitted_count)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 4: DX12 barrier batching (32 buffer barriers + 16 split depth-stencil texture barriers).
+pub fn bench_dx12_barrier_batch_translate(mut b: std.perf.Bencher) -> u64 {
+    let enc = Dx12CommandEncoder.new(1, 10, 20)
+    let dispatch = Dx12MockDispatch.counting_only()
+    let buf_bars: Vec<BufferBarrier> = Vec.with_capacity(32)
+    for i in 0u32..32 {
+        let from_bits: u16 = if (i & 1) == 0 { BUFFER_USE_COPY_DST } else { BUFFER_USE_STORAGE_READ_WRITE }
+        let to_bits: u16 = if (i & 1) == 0 { BUFFER_USE_VERTEX } else { BUFFER_USE_STORAGE_READ_WRITE }
+        buf_bars.push(BufferBarrier {
+            buffer: BufferId { raw: i },
+            usage: BufferStateTransition {
+                from: BufferUses.from_bits(from_bits),
+                to: BufferUses.from_bits(to_bits),
+            },
+        })
+    }
+    let ds_meta = Dx12TextureMeta {
+        id: TextureId { raw: 99 },
+        format: .Depth24PlusStencil8,
+        mip_level_count: 1,
+        array_layer_count: 1,
+    }
+    let tex_bar = TextureBarrier {
+        texture: TextureId { raw: 99 },
+        range: ImageSubresourceRange.full(),
+        usage: TextureStateTransition {
+            from: TextureUses.from_bits(TEXTURE_USE_UNINITIALIZED),
+            to: TextureUses.from_bits(TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_READ),
+        },
+    }
+    let acc: u64 = 0
+    while b.step() {
+        dispatch.emitted_count = 0
+        enc.transition_buffers(buf_bars, mut dispatch)
+        for _ in 0u32..16 {
+            enc.transition_texture(ds_meta, tex_bar, mut dispatch)
+        }
+        acc = acc.wrapping_add(dispatch.emitted_count)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 5: DX12 root signature compilation matching Naga HLSL register spaces.
+pub fn bench_dx12_root_signature_compile(mut b: std.perf.Bencher) -> u64 {
+    let bgl0 = BindGroupLayoutDescriptor {
+        entries: [
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: 64 },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_VERTEX },
+                ty: .Buffer { ty: .Uniform, has_dynamic_offset: true, min_binding_size: 64 },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false },
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_FRAGMENT },
+                ty: .Sampler { ty: .Filtering },
+            },
+            BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu_types_core.ShaderStages { bits: wgpu_types_core.SHADER_STAGE_COMPUTE },
+                ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: true, min_binding_size: 16 },
+            },
+        ],
+    }
+    let bgls: Vec<Option<BindGroupLayoutDescriptor>> = [.Some(bgl0)]
+    let flags = PipelineLayoutFlags { bits: PIPELINE_LAYOUT_FLAG_FIRST_VERTEX_INSTANCE | PIPELINE_LAYOUT_FLAG_NUM_WORK_GROUPS }
+    let acc: u64 = 0
+    while b.step() {
+        if dx12_compile_root_signature(flags, 16, bgls) is .Ok(rs) {
+            acc = acc.wrapping_add(rs.total_dword_cost.to_u64())
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmark 6: GLES full render-pass command execution through GlStateCache -> GlMockDispatch.
+pub fn bench_gles_render_pass_execute(mut b: std.perf.Bencher) -> u64 {
+    let caps = GlPrivateCapabilities.es31_full()
+    let enc = GlCommandEncoder.new(caps, 5, 1)
+    enc.begin_encoding()
+    for i in 0u32..16 {
+        enc.set_render_pipeline(
+            1 + (i & 1),
+            PrimitiveState { topology: .TriangleList, front_face: .Ccw, cull_mode: .Some(.Back) },
+            [.Some(GlVertexBufferDesc { step: .Vertex, stride: 32 })],
+            .Some(DepthStencilState { format: .Depth24Plus, depth_write_enabled: true, depth_compare: .Less }),
+            .Some(ColorTargetState { format: .Rgba8Unorm }),
+            .None,
+        )
+        enc.set_vertex_buffer(0, 10, 0)
+        enc.set_bind_group_ubo(0, 20, 0, 256)
+        enc.draw(0, 36, 0, 1)
+    }
+    let cb = enc.end_encoding()
+    let cache = GlStateCache.new()
+    let gl = GlMockDispatch.counting_only()
+    let acc: u64 = 0
+    while b.step() {
+        gles_execute_command_buffer(cb, caps, mut cache, mut gl)
+        acc = acc.wrapping_add(gl.emitted_count).wrapping_add(cache.calls_filtered)
+    }
+    acc.black_box()
+}
+
+/// Benchmark 7: End-to-end Noop encode + CPU buffer submit (4 KB copy + clear + fence).
+pub fn bench_noop_encode_and_execute(mut b: std.perf.Bencher) -> u64 {
+    let dev = NoopDevice.new(NoopBackendOptions.default())
+    let .Ok((b0, _)) = dev.create_buffer(BufferDescriptor { size: 4096, usage: BufferUses.from_bits(BUFFER_USE_COPY_SRC | BUFFER_USE_COPY_DST) }) else {
+        return 0
+    }
+    let .Ok((b1, _)) = dev.create_buffer(BufferDescriptor { size: 4096, usage: BufferUses.from_bits(BUFFER_USE_COPY_DST) }) else {
+        return 0
+    }
+    let fence = dev.create_fence()
+    let enc = NoopCommandEncoder.with_capacity(16)
+    let acc: u64 = 0
+    let seq: u64 = 1
+    while b.step() {
+        let _ = enc.begin_encoding(.None)
+        enc.copy_buffer_to_buffer(b0, b1, [BufferCopy { src_offset: 0, dst_offset: 0, size: 1024 }])
+        enc.clear_buffer(b1, MemoryRange { start: 1024, end: 1536 })
+        if enc.end_encoding() is .Ok(cb) {
+            let _ = dev.submit([cb], fence, seq)
+            seq += 1
+            acc = acc.wrapping_add(dev.counters.bytes_copied)
+        }
+    }
+    acc.black_box()
+}
+
+@derive(Copy, Eq)
+pub struct HalBenchResult {
+    pub ops: u64
+    pub elapsed_ns: u64
+    pub ns_per_op: f64
+    pub mops_per_sec: f64
+    pub checksum: u64
+}
+
+priv fn make_bench_result(ops: u64, elapsed_ns: u64, checksum: u64) -> HalBenchResult {
+    let safe_ns = if elapsed_ns == 0 { 1 } else { elapsed_ns }
+    let ns_per_op = safe_ns.to_f64() / ops.to_f64()
+    let mops = (ops.to_f64() * 1000.0) / safe_ns.to_f64()
+    HalBenchResult {
+        ops,
+        elapsed_ns: safe_ns,
+        ns_per_op,
+        mops_per_sec: mops,
+        checksum,
+    }
+}
+
+pub fn measure_noop_tape_encode(iters: u64) -> HalBenchResult {
+    let enc = NoopCommandEncoder.with_capacity(64)
+    let ops = iters * 64
+    let checksum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for it in 0..iters {
+        let f = it.black_box().to_u32()
+        let _ = enc.begin_encoding(.None)
+        for i in 0u32..16 {
+            let id = f.wrapping_add(i)
+            enc.set_render_pipeline(RenderPipelineId { raw: id })
+            enc.set_vertex_buffer(0, BufferBinding { buffer: BufferId { raw: id }, offset: (i * 64).to_u64(), size: 1024 })
+            enc.set_scissor_rect(RectU32 { x: i, y: 0, w: 1280, h: 720 })
+            enc.draw(i, 36, f & 7, 1)
+        }
+        for j in 0..enc.tape.cmds.len() {
+            checksum = checksum.wrapping_add(enc.tape.cmds[j].op.to_u64())
+        }
+        enc.discard_encoding()
+    }
+    let dt = std.perf.now_ns() - t0
+    make_bench_result(ops, dt, checksum.black_box())
+}
+
+pub fn measure_dx12_general_heap(iters: u64) -> HalBenchResult {
+    let heap = Dx12GeneralHeap.new(1, .CbvSrvUav, 65536, 0x100000, 0x200000)
+    let handles: Vec<Dx12DualHandle> = Vec.with_capacity(64)
+    let ops = iters * 128
+    let checksum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for it in 0..iters {
+        let seed = it.black_box()
+        handles.clear()
+        for i in 0u64..64 {
+            let sz = ((seed + i) & 7) + 1
+            if heap.allocate_slice(sz) is .Ok(h) {
+                checksum = checksum.wrapping_add(h.gpu_ptr)
+                handles.push(h)
+            }
+        }
+        let i: u64 = 0
+        while i < handles.len() {
+            heap.free_slice(handles[i])
+            i += 2
+        }
+        let j: u64 = 1
+        while j < handles.len() {
+            heap.free_slice(handles[j])
+            j += 2
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    make_bench_result(ops, dt, checksum.black_box())
+}
+
+pub fn measure_dx12_cpu_pool(iters: u64) -> HalBenchResult {
+    let pool = Dx12CpuPool.new(.Rtv, 0x400000)
+    let handles: Vec<Dx12CpuHandle> = Vec.with_capacity(64)
+    let ops = iters * 128
+    let checksum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        handles.clear()
+        for _ in 0u64..64 {
+            if pool.alloc_handle() is .Ok(h) {
+                checksum = checksum.wrapping_add(h.raw_ptr)
+                handles.push(h)
+            }
+        }
+        let k = handles.len()
+        while k > 0 {
+            k -= 1
+            let _ = pool.free_handle(handles[k])
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    make_bench_result(ops, dt, checksum.black_box())
+}
+
+pub fn measure_gles_state_cache(iters: u64) -> HalBenchResult {
+    let cache = GlStateCache.new()
+    let gl = GlMockDispatch.counting_only()
+    let vp0 = RectI32 { x: 0, y: 0, w: 1920, h: 1080 }
+    let vp1 = RectI32 { x: 0, y: 0, w: 1280, h: 720 }
+    let ds_on = GlDepthState { enabled: true, func: GL_LESS, write_mask: true }
+    let progs: [u32; 10] = [1, 1, 1, 1, 2, 2, 2, 2, 1, 1]
+    let ubos: [u32; 10] = [10, 10, 10, 10, 10, 11, 11, 11, 11, 10]
+
+    let ops = iters * 100
+    let t0 = std.perf.now_ns()
+    for it in 0..iters {
+        let base = it.black_box()
+        for i in 0u64..10 {
+            let slot = (i + base) % 10
+            let vp = if slot == 5 { vp1 } else { vp0 }
+            let _ = cache.use_program(progs[slot], mut gl)
+            let _ = cache.bind_vao(1, mut gl)
+            let _ = cache.bind_framebuffer(GL_DRAW_FRAMEBUFFER, 1, mut gl)
+            let _ = cache.bind_ubo_range(0, ubos[slot], 0, 256, mut gl)
+            let _ = cache.bind_ssbo_range(0, 20, 0, 1024, mut gl)
+            let _ = cache.bind_texture(0, GL_TEXTURE_2D, 30, mut gl)
+            let _ = cache.bind_sampler(0, 40, mut gl)
+            let _ = cache.set_viewport(vp, 0.0, 1.0, mut gl)
+            let _ = cache.set_scissor(vp, mut gl)
+            let _ = cache.set_depth_state(ds_on, mut gl)
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    make_bench_result(ops, dt, cache.calls_filtered.black_box())
+}
+
+test "hal_benchmarks_smoke_and_invariants" {
+    let r1 = measure_noop_tape_encode(20)
+    let r2 = measure_dx12_general_heap(20)
+    let r3 = measure_dx12_cpu_pool(20)
+    let r4 = measure_gles_state_cache(20)
+    assert r1.ops == 1280 && r1.elapsed_ns > 0 && r1.checksum > 0
+    assert r2.ops == 2560 && r2.elapsed_ns > 0 && r2.checksum > 0
+    assert r3.ops == 2560 && r3.elapsed_ns > 0 && r3.checksum > 0
+    assert r4.ops == 2000 && r4.elapsed_ns > 0 && r4.checksum > 1500
+}

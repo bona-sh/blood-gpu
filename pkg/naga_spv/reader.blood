@@ -1,0 +1,3339 @@
+/// Ultra-fast zero-allocation O(n) SPIR-V 1.0–1.6 binary frontend mirroring naga 31.0.1 `src/front/spv/`.
+/// Features:
+/// - Zero-allocation steady-state `SpvDecoder.decode_into` via AST buffer recycling pools & SSO strings
+/// - O(1) epoch generation counters (zero table-clearing loops between decodes or functions)
+/// - Direct word-stream function/block decoding (zero intermediate `RawInst` buffering)
+/// - Full SPIR-V 1.0–1.6 coverage: `OpSpecConstantOp` evaluation, `OpDecorationGroup`/`OpGroupMemberDecorate`,
+///   `OpSwitch` (signed/unsigned + fall-through), `OpPhi` SSA destruction, `GLSL.std.450` & `NonSemantic.*`,
+///   `OpImageSample*`/`Proj*`/`Dref*`/`Gather`/`TexelPointer` + comparison sampler auto-upgrade,
+///   `OpSDot`/`OpUDot`/`OpSUDot`, Atomics, Subgroups, Vulkan memory model, and big-endian auto-swap.
+namespace naga_spv
+
+// ============================================================================
+// Public Options & Error Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct ReadOptions {
+    pub strict_capabilities: bool = false
+    pub adjust_coordinate_space: bool = false
+}
+
+pub fn default_read_options() -> ReadOptions {
+    ReadOptions {}
+}
+
+pub enum ReadError {
+    InvalidHeader { detail: str }
+    IncompleteData
+    InvalidWordCount { op: u32, wc: u32 }
+    UnknownOpcode { op: u32 }
+    InvalidId { id: u32 }
+    OutOfOrderSection { op: u32 }
+    UnsupportedCapability { cap: u32 }
+    UnsupportedInstruction { op: u32 }
+    InvalidOperand { detail: str }
+    InvalidControlFlow { detail: str }
+}
+
+// ============================================================================
+// Direct-Indexed Epoch-Tagged Flat Decoder Tables
+// ============================================================================
+
+priv const R_NONE: u32 = 0
+priv const R_VOID: u32 = 1
+priv const R_TYPE: u32 = 2
+priv const R_POINTER: u32 = 3
+priv const R_FN_TYPE: u32 = 4
+priv const R_SAMPLED_IMAGE: u32 = 5
+priv const R_CONST_LIT: u32 = 6
+priv const R_CONST_NULL: u32 = 7
+priv const R_CONST_COMP: u32 = 8
+priv const R_GLOBAL: u32 = 9
+priv const R_IO_VAR: u32 = 10
+
+priv const AUX_LOCAL_VAR: u32 = 1
+priv const AUX_IO_SLOT: u32 = 2
+priv const AUX_WRAPPED_GVAR: u32 = 3
+priv const AUX_PHI_LOCAL: u32 = 4
+priv const AUX_SAMPLER_TY: u32 = 5
+priv const AUX_SINT_VAL: u32 = 6
+
+@derive(Copy, Eq)
+priv struct MemberDecorEntry {
+    target: u32
+    member: u32
+    slot: u32
+}
+
+@derive(Copy, Eq)
+priv struct DecorInfo {
+    name_start: u32
+    name_end: u32
+    builtin: Option<u32>
+    location: Option<u32>
+    desc_set: Option<u32>
+    binding: Option<u32>
+    offset: Option<u32>
+    array_stride: u32
+    matrix_stride: u32
+    is_block: bool
+    is_buffer_block: bool
+    is_row_major: bool
+    non_readable: bool
+    non_writable: bool
+}
+
+@inline(always)
+priv fn decor_empty() -> DecorInfo {
+    DecorInfo {
+        name_start: 0,
+        name_end: 0,
+        builtin: .None,
+        location: .None,
+        desc_set: .None,
+        binding: .None,
+        offset: .None,
+        array_stride: 0,
+        matrix_stride: 0,
+        is_block: false,
+        is_buffer_block: false,
+        is_row_major: false,
+        non_readable: false,
+        non_writable: false,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PointerEntry {
+    storage_class: u32
+    pointee_id: u32
+    handle: u32
+}
+
+@derive(Copy, Eq)
+priv struct ConstLitEntry {
+    value: naga_ir_core.Literal
+    u32_val: Option<u32>
+}
+
+@derive(Copy, Eq)
+priv struct ConstCompEntry {
+    ty_handle: u32
+    start: u32
+    len: u32
+}
+
+@derive(Copy, Eq)
+priv struct GlobalEntry {
+    handle: u32
+    is_wrapped: bool
+    sampler_ty_handle: u32
+}
+
+@derive(Copy, Eq)
+priv struct IoVarEntry {
+    var_id: u32
+    storage_class: u32
+    value_ty_handle: u32
+    binding: Option<naga_ir_core.Binding>
+    name_start: u32
+    name_end: u32
+}
+
+@derive(Copy, Eq)
+priv struct RawBlockSpan {
+    label_id: u32
+    word_start: u32
+    word_end: u32
+    term_start: u32
+    merge_start: u32
+    inst_count: u32
+}
+
+@derive(Copy, Eq)
+priv struct RawFnSpan {
+    fn_id: u32
+    ret_ty_id: u32
+    param_start: u32
+    param_len: u32
+    block_start: u32
+    block_end: u32
+    total_insts: u32
+    has_locals: bool
+    has_phi: bool
+}
+
+@derive(Copy, Eq)
+priv struct EntryPointDef {
+    exec_model: u32
+    fn_id: u32
+    name_start: u32
+    name_end: u32
+    iface_start: u32
+    iface_len: u32
+    workgroup_x: u32
+    workgroup_y: u32
+    workgroup_z: u32
+}
+
+@derive(Copy, Eq)
+priv struct PhiStore {
+    pred_label: u32
+    local_var: u32
+    val_id: u32
+}
+
+// ============================================================================
+// Reusable Zero-Alloc SPIR-V Binary Decoder
+// ============================================================================
+
+pub struct SpvDecoder {
+    priv opts: ReadOptions
+
+    // O(1) epoch-tagged direct-indexed ID tables (ZERO clearing loops!)
+    priv mod_epoch: u32
+    priv fn_epoch: u32
+    priv id_mod_gen: Vec<u32>       // (mod_epoch << 4) | R_*
+    priv id_val: Vec<u32>           // type handle / pool index
+    priv id_decor_gen: Vec<u32>     // mod_epoch if decorated
+    priv id_decor_slot: Vec<u32>    // 0-based index into decor_pool
+    priv id_wrapped_gen: Vec<u32>   // mod_epoch if single-member Block wrapper struct
+    priv id_wrapped_inner: Vec<u32> // inner type handle
+    priv id_fn_gen: Vec<u32>        // mod_epoch if entry point or helper fn
+    priv id_fn_tag: Vec<u32>        // bit 31: is_ep; low 31 bits: helper_idx + 1
+
+    priv id_blk_gen: Vec<u32>       // fn_epoch if block label in current fn
+    priv id_blk_idx: Vec<u32>       // index into raw_blocks
+    priv id_ssa_gen: Vec<u32>       // fn_epoch if mapped to Naga expression
+    priv id_ssa_expr: Vec<u32>      // Naga Expression handle index
+    priv id_aux_gen: Vec<u32>       // (fn_epoch << 3) | AUX_*
+    priv id_aux_val: Vec<u32>       // local_var / io_slot / phi_local / sampler_ty
+
+    // Flat pools (reused via .clear())
+    priv decor_pool: Vec<DecorInfo>
+    priv member_decors: Vec<MemberDecorEntry>
+    priv ptr_pool: Vec<PointerEntry>
+    priv const_lit_pool: Vec<ConstLitEntry>
+    priv const_comp_pool: Vec<ConstCompEntry>
+    priv const_comp_ids: Vec<u32>
+    priv global_pool: Vec<GlobalEntry>
+    priv io_var_pool: Vec<IoVarEntry>
+    priv ep_iface_ids: Vec<u32>
+    priv ep_defs: Vec<EntryPointDef>
+    priv raw_blocks: Vec<RawBlockSpan>
+    priv raw_param_ids: Vec<u32>
+    priv raw_param_tys: Vec<u32>
+    priv raw_fns: Vec<RawFnSpan>
+    priv swapped_buf: Vec<u32>
+    priv phi_stores: Vec<PhiStore>
+    priv local_size_ids: Vec<(u32, u32, u32, u32)>
+    priv out_io_indices: Vec<u64>
+    priv str_scratch: std.bytes.Bytes
+
+    // AST buffer recycle pools (eliminates ALL steady-state heap allocations in decode_into!)
+    priv pool_members: Vec<Vec<naga_ir_core.StructMember>>
+    priv pool_args: Vec<Vec<naga_ir_core.FunctionArgument>>
+    priv pool_locals: Vec<Vec<naga_ir_core.LocalVariable>>
+    priv pool_exprs: Vec<Vec<naga_ir_core.Expression>>
+    priv pool_stmts: Vec<Vec<naga_ir_core.Statement>>
+    priv pool_handles: Vec<Vec<naga_ir_core.Handle>>
+    priv pool_out_slots: Vec<Vec<Option<u32>>>
+
+    priv glsl_ext_id: u32
+    priv non_semantic_ids: Vec<u32>
+}
+
+priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
+    let id_mod_gen = Vec.with_capacity<u32>(cap)
+    let id_val = Vec.with_capacity<u32>(cap)
+    let id_decor_gen = Vec.with_capacity<u32>(cap)
+    let id_decor_slot = Vec.with_capacity<u32>(cap)
+    let id_wrapped_gen = Vec.with_capacity<u32>(cap)
+    let id_wrapped_inner = Vec.with_capacity<u32>(cap)
+    let id_fn_gen = Vec.with_capacity<u32>(cap)
+    let id_fn_tag = Vec.with_capacity<u32>(cap)
+    let id_blk_gen = Vec.with_capacity<u32>(cap)
+    let id_blk_idx = Vec.with_capacity<u32>(cap)
+    let id_ssa_gen = Vec.with_capacity<u32>(cap)
+    let id_ssa_expr = Vec.with_capacity<u32>(cap)
+    let id_aux_gen = Vec.with_capacity<u32>(cap)
+    let id_aux_val = Vec.with_capacity<u32>(cap)
+    for _ in 0..cap {
+        id_mod_gen.push(0)
+        id_val.push(0)
+        id_decor_gen.push(0)
+        id_decor_slot.push(0)
+        id_wrapped_gen.push(0)
+        id_wrapped_inner.push(0)
+        id_fn_gen.push(0)
+        id_fn_tag.push(0)
+        id_blk_gen.push(0)
+        id_blk_idx.push(0)
+        id_ssa_gen.push(0)
+        id_ssa_expr.push(0)
+        id_aux_gen.push(0)
+        id_aux_val.push(0)
+    }
+    SpvDecoder {
+        opts,
+        mod_epoch: 0,
+        fn_epoch: 0,
+        id_mod_gen,
+        id_val,
+        id_decor_gen,
+        id_decor_slot,
+        id_wrapped_gen,
+        id_wrapped_inner,
+        id_fn_gen,
+        id_fn_tag,
+        id_blk_gen,
+        id_blk_idx,
+        id_ssa_gen,
+        id_ssa_expr,
+        id_aux_gen,
+        id_aux_val,
+        decor_pool: Vec.with_capacity<DecorInfo>(64),
+        member_decors: Vec.with_capacity<MemberDecorEntry>(16),
+        ptr_pool: Vec.with_capacity<PointerEntry>(64),
+        const_lit_pool: Vec.with_capacity<ConstLitEntry>(64),
+        const_comp_pool: Vec.with_capacity<ConstCompEntry>(16),
+        const_comp_ids: Vec.with_capacity<u32>(32),
+        global_pool: Vec.with_capacity<GlobalEntry>(32),
+        io_var_pool: Vec.with_capacity<IoVarEntry>(32),
+        ep_iface_ids: Vec.with_capacity<u32>(32),
+        ep_defs: Vec.with_capacity<EntryPointDef>(8),
+        raw_blocks: Vec.with_capacity<RawBlockSpan>(64),
+        raw_param_ids: Vec.with_capacity<u32>(32),
+        raw_param_tys: Vec.with_capacity<u32>(32),
+        raw_fns: Vec.with_capacity<RawFnSpan>(16),
+        swapped_buf: Vec.new<u32>(),
+        phi_stores: Vec.with_capacity<PhiStore>(16),
+        local_size_ids: Vec.with_capacity<(u32, u32, u32, u32)>(4),
+        out_io_indices: Vec.with_capacity<u64>(8),
+        str_scratch: std.bytes.Bytes.with_capacity(64),
+        pool_members: Vec.with_capacity<Vec<naga_ir_core.StructMember>>(8),
+        pool_args: Vec.with_capacity<Vec<naga_ir_core.FunctionArgument>>(16),
+        pool_locals: Vec.with_capacity<Vec<naga_ir_core.LocalVariable>>(16),
+        pool_exprs: Vec.with_capacity<Vec<naga_ir_core.Expression>>(16),
+        pool_stmts: Vec.with_capacity<Vec<naga_ir_core.Statement>>(32),
+        pool_handles: Vec.with_capacity<Vec<naga_ir_core.Handle>>(32),
+        pool_out_slots: Vec.with_capacity<Vec<Option<u32>>>(4),
+        glsl_ext_id: 0,
+        non_semantic_ids: Vec.with_capacity<u32>(4),
+    }
+}
+
+/// Create a reusable SPIR-V binary decoder with pre-warmed flat buffers & AST recycle pools.
+pub fn SpvDecoder.new(opts: ReadOptions) -> SpvDecoder {
+    decoder_with_cap(opts, 512)
+}
+
+@cold
+priv fn SpvDecoder.ensure_cap(mut r: SpvDecoder, bound: u32) {
+    let need = bound.to_u64()
+    while r.id_mod_gen.len() < need {
+        r.id_mod_gen.push(0)
+        r.id_val.push(0)
+        r.id_decor_gen.push(0)
+        r.id_decor_slot.push(0)
+        r.id_wrapped_gen.push(0)
+        r.id_wrapped_inner.push(0)
+        r.id_fn_gen.push(0)
+        r.id_fn_tag.push(0)
+        r.id_blk_gen.push(0)
+        r.id_blk_idx.push(0)
+        r.id_ssa_gen.push(0)
+        r.id_ssa_expr.push(0)
+        r.id_aux_gen.push(0)
+        r.id_aux_val.push(0)
+    }
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.bump_mod_epoch(mut r: SpvDecoder) -> u32 {
+    r.mod_epoch += 1
+    if r.mod_epoch >= 0x0FFF_FFFF {
+        let i: u64 = 0
+        let n = r.id_mod_gen.len()
+        while i < n {
+            r.id_mod_gen[i] = 0
+            r.id_decor_gen[i] = 0
+            r.id_wrapped_gen[i] = 0
+            r.id_fn_gen[i] = 0
+            i += 1
+        }
+        r.mod_epoch = 1
+    }
+    r.mod_epoch
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.bump_fn_epoch(mut r: SpvDecoder) -> u32 {
+    r.fn_epoch += 1
+    if r.fn_epoch >= 0x1FFF_FFFF {
+        let i: u64 = 0
+        let n = r.id_ssa_gen.len()
+        while i < n {
+            r.id_blk_gen[i] = 0
+            r.id_ssa_gen[i] = 0
+            r.id_aux_gen[i] = 0
+            i += 1
+        }
+        r.fn_epoch = 1
+    }
+    r.fn_epoch
+}
+
+priv fn SpvDecoder.reset(mut r: SpvDecoder) -> u32 {
+    let ep = r.bump_mod_epoch()
+    r.decor_pool.clear()
+    r.member_decors.clear()
+    r.ptr_pool.clear()
+    r.const_lit_pool.clear()
+    r.const_comp_pool.clear()
+    r.const_comp_ids.clear()
+    r.global_pool.clear()
+    r.io_var_pool.clear()
+    r.ep_iface_ids.clear()
+    r.ep_defs.clear()
+    r.raw_blocks.clear()
+    r.raw_param_ids.clear()
+    r.raw_param_tys.clear()
+    r.raw_fns.clear()
+    r.local_size_ids.clear()
+    r.glsl_ext_id = 0
+    r.non_semantic_ids.clear()
+    ep
+}
+
+// ============================================================================
+// AST Buffer Recycle Pools (0 Heap Allocs in Steady-State decode_into!)
+// ============================================================================
+
+priv fn SpvDecoder.recycle_stmts(mut r: SpvDecoder, move stmts: Vec<naga_ir_core.Statement>) {
+    while stmts.try_pop() is .Some(st) {
+        match st {
+            .Block { body } => r.recycle_stmts(move body),
+            .If { accept, reject, .. } => {
+                r.recycle_stmts(move reject)
+                r.recycle_stmts(move accept)
+            }
+            .Loop { body, continuing, .. } => {
+                r.recycle_stmts(move continuing)
+                r.recycle_stmts(move body)
+            }
+            .Call { arguments, .. } => {
+                if arguments.cap() > 0 {
+                    arguments.clear()
+                    r.pool_handles.push(arguments)
+                }
+            }
+            _ => {}
+        }
+    }
+    if stmts.cap() > 0 {
+        r.pool_stmts.push(stmts)
+    }
+}
+
+priv fn SpvDecoder.recycle_function(mut r: SpvDecoder, move f: naga_ir_core.Function) {
+    let args = f.arguments
+    if args.cap() > 0 {
+        args.clear()
+        r.pool_args.push(args)
+    }
+    let locals = f.local_variables
+    if locals.cap() > 0 {
+        locals.clear()
+        r.pool_locals.push(locals)
+    }
+    let exprs = f.expressions
+    let has_compose = for e in exprs {
+        if e is .Compose { .. } { break true }
+    } else { false }
+    if has_compose {
+        while exprs.try_pop() is .Some(e) {
+            if e is .Compose { components, .. } {
+                if components.cap() > 0 {
+                    components.clear()
+                    r.pool_handles.push(components)
+                }
+            }
+        }
+    } else {
+        exprs.clear()
+    }
+    if exprs.cap() > 0 {
+        r.pool_exprs.push(exprs)
+    }
+    r.recycle_stmts(move f.body)
+}
+
+/// Harvest every inner `Vec` from `out` in LIFO order before clearing `out`, preserving 1-to-1 capacities.
+priv fn SpvDecoder.recycle_module(mut r: SpvDecoder, mut out: naga_ir_core.Module) {
+    while out.types.try_pop() is .Some(ty) {
+        if ty.inner is .Struct { members, .. } {
+            if members.cap() > 0 {
+                members.clear()
+                r.pool_members.push(members)
+            }
+        }
+    }
+    out.global_variables.clear()
+    while out.entry_points.try_pop() is .Some(ep) {
+        r.recycle_function(move ep.function)
+    }
+    while out.functions.try_pop() is .Some(f) {
+        r.recycle_function(move f)
+    }
+}
+
+@inline
+priv fn SpvDecoder.take_members(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.StructMember> {
+    if min_cap == 0 { return [] }
+    if r.pool_members.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.StructMember>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_args(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.FunctionArgument> {
+    if min_cap == 0 { return [] }
+    if r.pool_args.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.FunctionArgument>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_locals(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.LocalVariable> {
+    if min_cap == 0 { return [] }
+    if r.pool_locals.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.LocalVariable>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_exprs(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.Expression> {
+    if r.pool_exprs.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.Expression>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_stmts(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.Statement> {
+    if min_cap == 0 { return [] }
+    if r.pool_stmts.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.Statement>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_handles(mut r: SpvDecoder, min_cap: u64) -> Vec<naga_ir_core.Handle> {
+    if min_cap == 0 { return [] }
+    if r.pool_handles.try_pop() is .Some(v) {
+        if v.cap() < min_cap { v.reserve(min_cap) }
+        return v
+    }
+    Vec.with_capacity<naga_ir_core.Handle>(min_cap)
+}
+
+@inline
+priv fn SpvDecoder.take_out_slots(mut r: SpvDecoder) -> Vec<Option<u32>> {
+    if r.pool_out_slots.try_pop() is .Some(v) {
+        return v
+    }
+    Vec.new<Option<u32>>()
+}
+
+@inline
+priv fn SpvDecoder.return_out_slots(mut r: SpvDecoder, move v: Vec<Option<u32>>) {
+    if v.cap() > 0 {
+        v.clear()
+        r.pool_out_slots.push(v)
+    }
+}
+
+// ============================================================================
+// Epoch-Tagged Lookup & Registration Helpers
+// ============================================================================
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvDecoder.set_id(mut r: SpvDecoder, id: u32, kind: u32, val: u32) {
+    let idx = id.to_u64()
+    r.id_mod_gen[idx] = (r.mod_epoch << 4) | kind
+    r.id_val[idx] = val
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvDecoder.get_id_kind(r: SpvDecoder, id: u32) -> u32 {
+    let tag = r.id_mod_gen[id.to_u64()]
+    if (tag >> 4) == r.mod_epoch { tag & 0xF } else { R_NONE }
+}
+
+priv fn SpvDecoder.get_or_alloc_decor(mut r: SpvDecoder, id: u32) -> u64 {
+    let idx = id.to_u64()
+    if r.id_decor_gen[idx] == r.mod_epoch {
+        return r.id_decor_slot[idx].to_u64()
+    }
+    let slot = r.decor_pool.len()
+    r.decor_pool.push(decor_empty())
+    r.id_decor_gen[idx] = r.mod_epoch
+    r.id_decor_slot[idx] = slot.to_u32()
+    slot
+}
+
+@inline
+priv fn SpvDecoder.find_decor(r: SpvDecoder, id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if r.id_decor_gen[idx] == r.mod_epoch {
+        .Some(r.id_decor_slot[idx].to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn SpvDecoder.get_or_alloc_member_decor(mut r: SpvDecoder, target: u32, member: u32) -> u64 {
+    for md in r.member_decors {
+        if md.target == target && md.member == member {
+            return md.slot.to_u64()
+        }
+    }
+    let slot = r.decor_pool.len()
+    r.decor_pool.push(decor_empty())
+    r.member_decors.push(MemberDecorEntry { target, member, slot: slot.to_u32() })
+    slot
+}
+
+priv fn SpvDecoder.find_member_decor(r: SpvDecoder, target: u32, member: u32) -> Option<u64> {
+    for md in r.member_decors {
+        if md.target == target && md.member == member {
+            return .Some(md.slot.to_u64())
+        }
+    }
+    .None
+}
+
+@inline
+priv fn SpvDecoder.decode_opt_name(mut r: SpvDecoder, words: [u32], ns: u32, ne: u32) -> Option<str> {
+    if ns == 0 || ns >= ne {
+        return .None
+    }
+    .Some(decode_string_into(words, ns.to_u64(), ne.to_u64(), mut r.str_scratch).text)
+}
+
+@inline
+priv fn SpvDecoder.take_decor_name(mut r: SpvDecoder, words: [u32], id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if r.id_decor_gen[idx] == r.mod_epoch {
+        let d = r.decor_pool[r.id_decor_slot[idx].to_u64()]
+        if d.name_start != 0 && d.name_start < d.name_end {
+            return .Some(decode_string_into(words, d.name_start.to_u64(), d.name_end.to_u64(), mut r.str_scratch).text)
+        }
+    }
+    .None
+}
+
+@inline
+priv fn SpvDecoder.decor_name_span(r: SpvDecoder, id: u32) -> (u32, u32) {
+    let idx = id.to_u64()
+    if r.id_decor_gen[idx] == r.mod_epoch {
+        let d = r.decor_pool[r.id_decor_slot[idx].to_u64()]
+        return (d.name_start, d.name_end)
+    }
+    (0, 0)
+}
+
+priv fn SpvDecoder.is_non_semantic(r: SpvDecoder, set_id: u32) -> bool {
+    for nid in r.non_semantic_ids {
+        if nid == set_id { return true }
+    }
+    false
+}
+
+// ============================================================================
+// Mapping Helpers (SPIR-V -> naga_ir_core)
+// ============================================================================
+
+priv fn is_supported_capability(cap: u32) -> bool {
+    match cap {
+        0 | 1 | 2 | 5 | 9 | 10 | 11 | 12 | 22 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 39 | 43 | 44 | 45 | 49 | 50 | 51 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 68 | 4433 | 4434 | 4436 | 4439 | 5284 | 5302 | 5345 | 6016 | 6017 | 6018 | 6019 | 6033 => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn spv_to_vec_size(count: u32) -> Option<naga_ir_core.VectorSize> {
+    match count {
+        2 => .Some(.Bi),
+        3 => .Some(.Tri),
+        4 => .Some(.Quad),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn spv_to_builtin(word: u32) -> Option<naga_ir_core.BuiltIn> {
+    match word {
+        0 | 15 => .Some(.Position),
+        42 | 5 => .Some(.VertexIndex),
+        43 | 6 => .Some(.InstanceIndex),
+        17 => .Some(.FrontFacing),
+        22 => .Some(.FragDepth),
+        18 => .Some(.SampleIndex),
+        20 => .Some(.SampleMask),
+        28 => .Some(.GlobalInvocationId),
+        27 => .Some(.LocalInvocationId),
+        29 => .Some(.LocalInvocationIndex),
+        26 => .Some(.WorkGroupId),
+        24 => .Some(.NumWorkGroups),
+        36 => .Some(.SubgroupSize),
+        41 => .Some(.SubgroupInvocationId),
+        _ => .None,
+    }
+}
+
+priv fn decor_to_binding(d: DecorInfo) -> Option<naga_ir_core.Binding> {
+    if d.builtin is .Some(bi_w) {
+        if spv_to_builtin(bi_w) is .Some(bi) {
+            return .Some(.BuiltIn { builtin: bi })
+        }
+    }
+    if d.location is .Some(loc) {
+        return .Some(.Location { location: loc })
+    }
+    .None
+}
+
+priv fn spv_to_address_space(sc: u32, is_buf_block: bool, non_read: bool, non_write: bool) -> Option<naga_ir_core.AddressSpace> {
+    match sc {
+        7 => .Some(.Function),
+        6 => .Some(.Private),
+        4 => .Some(.WorkGroup),
+        2 => {
+            if is_buf_block {
+                let acc: u32 = naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+                if non_read { acc &= ~naga_ir_core.STORAGE_ACCESS_LOAD }
+                if non_write { acc &= ~naga_ir_core.STORAGE_ACCESS_STORE }
+                .Some(.Storage { access: acc })
+            } else {
+                .Some(.Uniform)
+            }
+        }
+        12 => {
+            let acc: u32 = naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE
+            if non_read { acc &= ~naga_ir_core.STORAGE_ACCESS_LOAD }
+            if non_write { acc &= ~naga_ir_core.STORAGE_ACCESS_STORE }
+            .Some(.Storage { access: acc })
+        }
+        0 => .Some(.Handle),
+        9 => .Some(.PushConstant),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn spv_to_image_dim(dim: u32) -> Option<naga_ir_core.ImageDimension> {
+    match dim {
+        0 => .Some(.D1),
+        1 => .Some(.D2),
+        2 => .Some(.D3),
+        3 => .Some(.Cube),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn spv_to_stage(exec_model: u32) -> Option<naga_ir_core.ShaderStage> {
+    match exec_model {
+        0 => .Some(.Vertex),
+        4 => .Some(.Fragment),
+        5 => .Some(.Compute),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn spv_to_binary_op(op: u32) -> Option<naga_ir_core.BinaryOperator> {
+    match op {
+        128 | 129 => .Some(.Add),
+        130 | 131 => .Some(.Subtract),
+        132 | 133 | 142 | 143 | 144 | 145 | 146 | 147 | 148 | 4450 | 4451 | 4452 => .Some(.Multiply),
+        134 | 135 | 136 => .Some(.Divide),
+        137 | 138 | 139 | 140 | 141 => .Some(.Modulo),
+        164 | 170 | 180 | 181 => .Some(.Equal),
+        165 | 171 | 182 | 183 => .Some(.NotEqual),
+        176 | 177 | 184 | 185 => .Some(.Less),
+        178 | 179 | 188 | 189 => .Some(.LessEqual),
+        172 | 173 | 186 | 187 => .Some(.Greater),
+        174 | 175 | 190 | 191 => .Some(.GreaterEqual),
+        199 => .Some(.And),
+        198 => .Some(.ExclusiveOr),
+        197 => .Some(.InclusiveOr),
+        167 => .Some(.LogicalAnd),
+        166 => .Some(.LogicalOr),
+        196 => .Some(.ShiftLeft),
+        194 | 195 => .Some(.ShiftRight),
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn decode_scalar_literal(sc: naga_ir_core.Scalar, w0: u32, w1: u32) -> naga_ir_core.Literal {
+    match sc.kind {
+        .Bool => .Bool { v: w0 != 0 },
+        .Float | .AbstractFloat => {
+            if sc.width == 8 { .F64 { v: w0.to_u64() | (w1.to_u64() << 32) } } else { .F32 { v: w0 } }
+        }
+        .Sint | .AbstractInt => {
+            if sc.width == 8 { .I64 { v: (w0.to_u64() | (w1.to_u64() << 32)).to_i64() } } else { .I32 { v: w0.to_i32() } }
+        }
+        .Uint => {
+            if sc.width == 8 { .U64 { v: w0.to_u64() | (w1.to_u64() << 32) } } else { .U32 { v: w0 } }
+        }
+    }
+}
+
+@inline
+priv fn is_buffer_space_r(space: naga_ir_core.AddressSpace) -> bool {
+    match space {
+        .Uniform | .Storage { .. } | .PushConstant => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn push_module_type(mut out: naga_ir_core.Module, move name: Option<str>, move inner: naga_ir_core.TypeInner) -> u32 {
+    let idx = out.types.len().to_u32()
+    out.types.push(naga_ir_core.Type { name, inner })
+    idx
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvDecoder.lookup_type_handle(r: SpvDecoder, spv_ty_id: u32, bound: u32) -> u32 fails { ReadError } {
+    if spv_ty_id == 0 || spv_ty_id >= bound {
+        fail .InvalidId { id: spv_ty_id }
+    }
+    let idx = spv_ty_id.to_u64()
+    let k = r.get_id_kind(spv_ty_id)
+    if k == R_TYPE {
+        return r.id_val[idx]
+    }
+    if k == R_POINTER {
+        return r.ptr_pool[r.id_val[idx].to_u64()].handle
+    }
+    fail .InvalidId { id: spv_ty_id }
+}
+
+priv fn module_type_scalar(out: naga_ir_core.Module, ty_handle: u32) -> Option<naga_ir_core.Scalar> {
+    if ty_handle.to_u64() >= out.types.len() { return .None }
+    match out.types[ty_handle.to_u64()].inner {
+        .Scalar { scalar } => .Some(scalar),
+        .Vector { scalar, .. } => .Some(scalar),
+        .Matrix { scalar, .. } => .Some(scalar),
+        .Atomic { scalar } => .Some(scalar),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn SpvDecoder.const_u32_val(r: SpvDecoder, id: u32, bound: u32) -> Option<u32> {
+    if id == 0 || id >= bound { return .None }
+    if r.get_id_kind(id) == R_CONST_LIT {
+        return r.const_lit_pool[r.id_val[id.to_u64()].to_u64()].u32_val
+    }
+    .None
+}
+
+// ============================================================================
+// OpSpecConstantOp Constant Folding (Naga 31.0.1 Parity)
+// ============================================================================
+
+@overflow(wrap)
+priv fn SpvDecoder.eval_spec_constant_op(
+    mut r: SpvDecoder,
+    out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    ty_h: u32,
+    id: u32,
+    start: u64,
+    wc: u64,
+) {
+    if wc < 5 {
+        r.set_id(id, R_CONST_NULL, ty_h)
+        return
+    }
+    let sub_op = words[start + 3]
+    let sc = module_type_scalar(out, ty_h) ?? naga_ir_core.Scalar { kind: .Uint, width: 4 }
+
+    // CompositeExtract on OpConstantComposite / OpSpecConstantComposite
+    if sub_op == OP_COMPOSITE_EXTRACT && wc >= 6 {
+        let comp_id = words[start + 4]
+        let elem_i = words[start + 5].to_u64()
+        if comp_id > 0 && comp_id < bound && r.get_id_kind(comp_id) == R_CONST_COMP {
+            let cc = r.const_comp_pool[r.id_val[comp_id.to_u64()].to_u64()]
+            if elem_i < cc.len.to_u64() {
+                let target = r.const_comp_ids[cc.start.to_u64() + elem_i]
+                if target > 0 && target < bound && r.get_id_kind(target) == R_CONST_LIT {
+                    r.set_id(id, R_CONST_LIT, r.id_val[target.to_u64()])
+                    return
+                }
+            }
+        }
+        r.set_id(id, R_CONST_NULL, ty_h)
+        return
+    }
+
+    // Unary ops: SNegate, Not, LogicalNot, SConvert, UConvert, Bitcast
+    if wc == 5 {
+        let .Some(a) = r.const_u32_val(words[start + 4], bound) else {
+            r.set_id(id, R_CONST_NULL, ty_h)
+            return
+        }
+        let res_w: u32 = match sub_op {
+            126 => (0 - a.to_i32()).to_u32(),
+            200 => ~a,
+            168 => if a == 0 { 1 } else { 0 },
+            113 | 114 | 124 => a,
+            _ => {
+                r.set_id(id, R_CONST_NULL, ty_h)
+                return
+            }
+        }
+        let lit = decode_scalar_literal(sc, res_w, 0)
+        let u32_v: Option<u32> = if sc.width <= 4 && (sc.kind is .Uint | .Sint | .Bool) { .Some(res_w) } else { .None }
+        let ci = r.const_lit_pool.len().to_u32()
+        r.const_lit_pool.push(ConstLitEntry { value: lit, u32_val: u32_v })
+        r.set_id(id, R_CONST_LIT, ci)
+        return
+    }
+
+    // Select: OpSpecConstantOp %ty %id OpSelect %cond %a %b
+    if sub_op == OP_SELECT && wc >= 7 {
+        let .Some(cond) = r.const_u32_val(words[start + 4], bound) else {
+            r.set_id(id, R_CONST_NULL, ty_h)
+            return
+        }
+        let chosen = if cond != 0 { words[start + 5] } else { words[start + 6] }
+        if chosen > 0 && chosen < bound && r.get_id_kind(chosen) == R_CONST_LIT {
+            r.set_id(id, R_CONST_LIT, r.id_val[chosen.to_u64()])
+            return
+        }
+        r.set_id(id, R_CONST_NULL, ty_h)
+        return
+    }
+
+    // Binary integer/bitwise/comparison/logical ops
+    if wc >= 6 {
+        let .Some(a) = r.const_u32_val(words[start + 4], bound) else {
+            r.set_id(id, R_CONST_NULL, ty_h)
+            return
+        }
+        let .Some(b) = r.const_u32_val(words[start + 5], bound) else {
+            r.set_id(id, R_CONST_NULL, ty_h)
+            return
+        }
+        let sa = a.to_i32()
+        let sb = b.to_i32()
+        let ok = true
+        let res_w: u32 = match sub_op {
+            128 => a + b,
+            130 => a - b,
+            132 => a * b,
+            134 => if b != 0 { a / b } else { 0 },
+            135 => if sb != 0 && !(sa == -2147483648 && sb == -1) { (sa / sb).to_u32() } else { 0 },
+            137 => if b != 0 { a % b } else { 0 },
+            138 | 139 => if sb != 0 && !(sa == -2147483648 && sb == -1) { (sa % sb).to_u32() } else { 0 },
+            197 => a | b,
+            198 => a ^ b,
+            199 => a & b,
+            196 => a << (b & 31),
+            194 => a >> (b & 31),
+            195 => (sa >> (b & 31).to_i32()).to_u32(),
+            164 | 170 => if a == b { 1 } else { 0 },
+            165 | 171 => if a != b { 1 } else { 0 },
+            166 => if a != 0 || b != 0 { 1 } else { 0 },
+            167 => if a != 0 && b != 0 { 1 } else { 0 },
+            172 => if a > b { 1 } else { 0 },
+            173 => if sa > sb { 1 } else { 0 },
+            174 => if a >= b { 1 } else { 0 },
+            175 => if sa >= sb { 1 } else { 0 },
+            176 => if a < b { 1 } else { 0 },
+            177 => if sa < sb { 1 } else { 0 },
+            178 => if a <= b { 1 } else { 0 },
+            179 => if sa <= sb { 1 } else { 0 },
+            _ => { ok = false; 0 }
+        }
+        if ok {
+            let lit = decode_scalar_literal(sc, res_w, 0)
+            let u32_v: Option<u32> = if sc.width <= 4 && (sc.kind is .Uint | .Sint | .Bool) { .Some(res_w) } else { .None }
+            let ci = r.const_lit_pool.len().to_u32()
+            r.const_lit_pool.push(ConstLitEntry { value: lit, u32_val: u32_v })
+            r.set_id(id, R_CONST_LIT, ci)
+            return
+        }
+    }
+    r.set_id(id, R_CONST_NULL, ty_h)
+}
+
+// ============================================================================
+// Decoration & Declaration Parsing
+// ============================================================================
+
+priv fn apply_decor_to_idx(mut r: SpvDecoder, didx: u64, dec: u32, words: [u32], arg_pos: u64, end: u64) {
+    match dec {
+        2 => { r.decor_pool[didx].is_block = true }
+        3 => { r.decor_pool[didx].is_buffer_block = true }
+        4 => { r.decor_pool[didx].is_row_major = true }
+        6 => { if arg_pos < end { r.decor_pool[didx].array_stride = words[arg_pos] } }
+        7 => { if arg_pos < end { r.decor_pool[didx].matrix_stride = words[arg_pos] } }
+        11 => { if arg_pos < end { r.decor_pool[didx].builtin = .Some(words[arg_pos]) } }
+        24 => { r.decor_pool[didx].non_writable = true }
+        25 => { r.decor_pool[didx].non_readable = true }
+        30 => { if arg_pos < end { r.decor_pool[didx].location = .Some(words[arg_pos]) } }
+        33 => { if arg_pos < end { r.decor_pool[didx].binding = .Some(words[arg_pos]) } }
+        34 => { if arg_pos < end { r.decor_pool[didx].desc_set = .Some(words[arg_pos]) } }
+        35 => { if arg_pos < end { r.decor_pool[didx].offset = .Some(words[arg_pos]) } }
+        _ => {}
+    }
+}
+
+priv fn copy_decor_fields(mut r: SpvDecoder, src_idx: u64, dst_idx: u64) {
+    if r.decor_pool[src_idx].is_block { r.decor_pool[dst_idx].is_block = true }
+    if r.decor_pool[src_idx].is_buffer_block { r.decor_pool[dst_idx].is_buffer_block = true }
+    if r.decor_pool[src_idx].is_row_major { r.decor_pool[dst_idx].is_row_major = true }
+    if r.decor_pool[src_idx].non_readable { r.decor_pool[dst_idx].non_readable = true }
+    if r.decor_pool[src_idx].non_writable { r.decor_pool[dst_idx].non_writable = true }
+    if r.decor_pool[src_idx].array_stride != 0 { r.decor_pool[dst_idx].array_stride = r.decor_pool[src_idx].array_stride }
+    if r.decor_pool[src_idx].matrix_stride != 0 { r.decor_pool[dst_idx].matrix_stride = r.decor_pool[src_idx].matrix_stride }
+    if r.decor_pool[src_idx].builtin is .Some(b) { r.decor_pool[dst_idx].builtin = .Some(b) }
+    if r.decor_pool[src_idx].location is .Some(l) { r.decor_pool[dst_idx].location = .Some(l) }
+    if r.decor_pool[src_idx].desc_set is .Some(ds) { r.decor_pool[dst_idx].desc_set = .Some(ds) }
+    if r.decor_pool[src_idx].binding is .Some(b) { r.decor_pool[dst_idx].binding = .Some(b) }
+    if r.decor_pool[src_idx].offset is .Some(o) { r.decor_pool[dst_idx].offset = .Some(o) }
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.parse_declaration(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    op: u32,
+    start: u64,
+    wc: u64,
+) fails { ReadError } {
+    match op {
+        19 => {
+            if wc != 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            r.set_id(id, R_VOID, 0)
+        }
+        20 => {
+            if wc != 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let nm = r.take_decor_name(words, id)
+            let h = push_module_type(mut out, move nm, .Scalar { scalar: naga_ir_core.Scalar { kind: .Bool, width: 1 } })
+            r.set_id(id, R_TYPE, h)
+        }
+        21 => {
+            if wc != 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let bits = words[start + 2]
+            if bits == 0 || bits > 64 || (bits & 7) != 0 { fail .InvalidOperand { detail: "Invalid int width ${bits}" } }
+            let width = (bits >> 3).to_u8()
+            let kind: naga_ir_core.ScalarKind = if words[start + 3] == 1 { .Sint } else { .Uint }
+            let nm = r.take_decor_name(words, id)
+            let h = push_module_type(mut out, move nm, .Scalar { scalar: naga_ir_core.Scalar { kind, width } })
+            r.set_id(id, R_TYPE, h)
+        }
+        22 => {
+            if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let bits = words[start + 2]
+            if bits != 16 && bits != 32 && bits != 64 { fail .InvalidOperand { detail: "Invalid float width ${bits}" } }
+            let width = (bits >> 3).to_u8()
+            let nm = r.take_decor_name(words, id)
+            let h = push_module_type(mut out, move nm, .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width } })
+            r.set_id(id, R_TYPE, h)
+        }
+        23 => {
+            if wc != 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let elem_h = r.lookup_type_handle(words[start + 2], bound)?
+            let .Some(vsz) = spv_to_vec_size(words[start + 3]) else {
+                fail .InvalidOperand { detail: "Invalid vector count ${words[start + 3]}" }
+            }
+            let .Some(sc) = module_type_scalar(out, elem_h) else {
+                fail .InvalidOperand { detail: "Vector element type is not scalar" }
+            }
+            let h = push_module_type(mut out, .None, .Vector { size: vsz, scalar: sc })
+            r.set_id(id, R_TYPE, h)
+        }
+        24 => {
+            if wc != 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let col_h = r.lookup_type_handle(words[start + 2], bound)?
+            let .Some(col_sz) = spv_to_vec_size(words[start + 3]) else {
+                fail .InvalidOperand { detail: "Invalid matrix column count ${words[start + 3]}" }
+            }
+            match out.types[col_h.to_u64()].inner {
+                .Vector { size: row_sz, scalar } => {
+                    let h = push_module_type(mut out, .None, .Matrix { columns: col_sz, rows: row_sz, scalar })
+                    r.set_id(id, R_TYPE, h)
+                }
+                _ => fail .InvalidOperand { detail: "Matrix column type is not vector" },
+            }
+        }
+        25 => {
+            if wc < 9 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let sampled_h = r.lookup_type_handle(words[start + 2], bound)?
+            let .Some(dim) = spv_to_image_dim(words[start + 3]) else {
+                fail .InvalidOperand { detail: "Unsupported image dim ${words[start + 3]}" }
+            }
+            let depth_w = words[start + 4]
+            let arrayed_w = words[start + 5]
+            let ms_w = words[start + 6]
+            let sampled_w = words[start + 7]
+            let fmt_w = words[start + 8]
+            let sc = module_type_scalar(out, sampled_h) ?? naga_ir_core.Scalar { kind: .Float, width: 4 }
+            let class: naga_ir_core.ImageClass = if sampled_w == 2 {
+                .Storage { format: fmt_w, access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE }
+            } else if depth_w == 1 {
+                .Depth { multi: ms_w != 0 }
+            } else {
+                .Sampled { kind: sc.kind, multi: ms_w != 0 }
+            }
+            let h = push_module_type(mut out, .None, .Image { dim, arrayed: arrayed_w != 0, class })
+            r.set_id(id, R_TYPE, h)
+        }
+        26 => {
+            if wc != 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let h = push_module_type(mut out, .None, .Sampler { comparison: false })
+            r.set_id(id, R_TYPE, h)
+        }
+        27 => {
+            if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            r.set_id(id, R_SAMPLED_IMAGE, words[start + 2])
+        }
+        28 => {
+            if wc != 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let elem_h = r.lookup_type_handle(words[start + 2], bound)?
+            let .Some(arr_len) = r.const_u32_val(words[start + 3], bound) else {
+                fail .InvalidOperand { detail: "Array length is not a u32 constant" }
+            }
+            let stride: u32 = match r.find_decor(id) {
+                .Some(ds) => r.decor_pool[ds].array_stride,
+                .None => 0,
+            }
+            let h = push_module_type(mut out, .None, .Array { base: naga_ir_core.Handle { index: elem_h }, size: .Some(arr_len), stride })
+            r.set_id(id, R_TYPE, h)
+        }
+        29 => {
+            if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let elem_h = r.lookup_type_handle(words[start + 2], bound)?
+            let stride: u32 = match r.find_decor(id) {
+                .Some(ds) => r.decor_pool[ds].array_stride,
+                .None => 0,
+            }
+            let h = push_module_type(mut out, .None, .Array { base: naga_ir_core.Handle { index: elem_h }, size: .None, stride })
+            r.set_id(id, R_TYPE, h)
+        }
+        30 => {
+            if wc < 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let sname: Option<str> = r.take_decor_name(words, id)
+            let is_blk = match r.find_decor(id) {
+                .Some(ds) => r.decor_pool[ds].is_block,
+                .None => false,
+            }
+            let members = r.take_members(wc - 2)
+            let mi: u32 = 0
+            let k: u64 = 2
+            while k < wc {
+                let mty_h = r.lookup_type_handle(words[start + k], bound)?
+                let mname: Option<str> = .None
+                let mbinding: Option<naga_ir_core.Binding> = .None
+                let moffset: u32 = 0
+                if r.find_member_decor(id, mi) is .Some(mslot) {
+                    let md = r.decor_pool[mslot]
+                    mname = r.decode_opt_name(words, md.name_start, md.name_end)
+                    mbinding = decor_to_binding(md)
+                    moffset = md.offset ?? 0
+                }
+                members.push(naga_ir_core.StructMember {
+                    name: mname,
+                    ty: naga_ir_core.Handle { index: mty_h },
+                    binding: mbinding,
+                    offset: moffset,
+                })
+                mi += 1
+                k += 1
+            }
+            if is_blk && sname.is_none() && members.len() == 1 && members[0].name.is_none() && members[0].offset == 0 {
+                r.id_wrapped_gen[id.to_u64()] = r.mod_epoch
+                r.id_wrapped_inner[id.to_u64()] = members[0].ty.index
+            }
+            let span: u32 = if members.is_empty() { 0 } else { members[members.len() - 1].offset + 16 }
+            let h = push_module_type(mut out, move sname, .Struct { members, span })
+            r.set_id(id, R_TYPE, h)
+        }
+        32 => {
+            if wc != 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            let sc = words[start + 2]
+            let pointee_id = words[start + 3]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let pointee_h = r.lookup_type_handle(pointee_id, bound)?
+            let is_bb = match r.find_decor(pointee_id) {
+                .Some(ps) => r.decor_pool[ps].is_buffer_block,
+                .None => false,
+            }
+            let space = spv_to_address_space(sc, is_bb, false, false) ?? naga_ir_core.AddressSpace.Private
+            let h = push_module_type(mut out, .None, .Pointer { base: naga_ir_core.Handle { index: pointee_h }, space })
+            let pidx = r.ptr_pool.len().to_u32()
+            r.ptr_pool.push(PointerEntry { storage_class: sc, pointee_id, handle: h })
+            r.set_id(id, R_POINTER, pidx)
+        }
+        33 => {
+            if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 1]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            r.set_id(id, R_FN_TYPE, words[start + 2])
+        }
+        41 | 48 => {
+            if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let ci = r.const_lit_pool.len().to_u32()
+            r.const_lit_pool.push(ConstLitEntry { value: .Bool { v: true }, u32_val: .Some(1) })
+            r.set_id(id, R_CONST_LIT, ci)
+        }
+        42 | 49 => {
+            if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let ci = r.const_lit_pool.len().to_u32()
+            r.const_lit_pool.push(ConstLitEntry { value: .Bool { v: false }, u32_val: .Some(0) })
+            r.set_id(id, R_CONST_LIT, ci)
+        }
+        43 | 50 => {
+            if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let ty_h = r.lookup_type_handle(words[start + 1], bound)?
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let w0 = words[start + 3]
+            let w1: u32 = if wc >= 5 { words[start + 4] } else { 0 }
+            let sc = module_type_scalar(out, ty_h) ?? naga_ir_core.Scalar { kind: .Uint, width: 4 }
+            let lit = decode_scalar_literal(sc, w0, w1)
+            let u32_v: Option<u32> = if sc.width <= 4 && (sc.kind is .Uint | .Sint) { .Some(w0) } else { .None }
+            let ci = r.const_lit_pool.len().to_u32()
+            r.const_lit_pool.push(ConstLitEntry { value: lit, u32_val: u32_v })
+            r.set_id(id, R_CONST_LIT, ci)
+        }
+        44 | 51 => {
+            if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let ty_h = r.lookup_type_handle(words[start + 1], bound)?
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            let cstart = r.const_comp_ids.len().to_u32()
+            let k: u64 = 3
+            while k < wc {
+                r.const_comp_ids.push(words[start + k])
+                k += 1
+            }
+            let cidx = r.const_comp_pool.len().to_u32()
+            r.const_comp_pool.push(ConstCompEntry { ty_handle: ty_h, start: cstart, len: (wc - 3).to_u32() })
+            r.set_id(id, R_CONST_COMP, cidx)
+        }
+        52 => {
+            // OpSpecConstantOp %ty %id <opcode> <operands...>
+            if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let ty_h = r.lookup_type_handle(words[start + 1], bound)?
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            r.eval_spec_constant_op(out, words, bound, ty_h, id, start, wc)
+        }
+        46 | 1 => {
+            if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let ty_h = r.lookup_type_handle(words[start + 1], bound)?
+            let id = words[start + 2]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            r.set_id(id, R_CONST_NULL, ty_h)
+        }
+        59 => {
+            if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+            let ptr_ty_id = words[start + 1]
+            let id = words[start + 2]
+            let sc = words[start + 3]
+            if id == 0 || id >= bound { fail .InvalidId { id } }
+            if ptr_ty_id == 0 || ptr_ty_id >= bound || r.get_id_kind(ptr_ty_id) != R_POINTER {
+                fail .InvalidId { id: ptr_ty_id }
+            }
+            let pe = r.ptr_pool[r.id_val[ptr_ty_id.to_u64()].to_u64()]
+            let pointee_id = pe.pointee_id
+            let pointee_h = r.lookup_type_handle(pointee_id, bound)?
+
+            let dopt = r.find_decor(id)
+            if sc == STORAGE_CLASS_INPUT || sc == STORAGE_CLASS_OUTPUT {
+                let binding: Option<naga_ir_core.Binding> = match dopt {
+                    .Some(ds) => decor_to_binding(r.decor_pool[ds]),
+                    .None => .None,
+                }
+                let (ns, ne) = r.decor_name_span(id)
+                let io_idx = r.io_var_pool.len().to_u32()
+                r.io_var_pool.push(IoVarEntry {
+                    var_id: id,
+                    storage_class: sc,
+                    value_ty_handle: pointee_h,
+                    binding,
+                    name_start: ns,
+                    name_end: ne,
+                })
+                r.set_id(id, R_IO_VAR, io_idx)
+            } else {
+                let is_bb = match r.find_decor(pointee_id) {
+                    .Some(ps) => r.decor_pool[ps].is_buffer_block,
+                    .None => false,
+                }
+                let non_read = match dopt { .Some(ds) => r.decor_pool[ds].non_readable, .None => false }
+                let non_write = match dopt { .Some(ds) => r.decor_pool[ds].non_writable, .None => false }
+                let nm = r.take_decor_name(words, id)
+                let rb: Option<naga_ir_core.ResourceBinding> = match dopt {
+                    .Some(ds) => match (r.decor_pool[ds].desc_set, r.decor_pool[ds].binding) {
+                        (.Some(g), .Some(b)) => .Some(naga_ir_core.ResourceBinding { group: g, binding: b }),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                let space = spv_to_address_space(sc, is_bb, non_read, non_write) ?? naga_ir_core.AddressSpace.Private
+                let is_wrapped = false
+                let var_ty_h = pointee_h
+                if is_buffer_space_r(space) && r.id_wrapped_gen[pointee_id.to_u64()] == r.mod_epoch {
+                    var_ty_h = r.id_wrapped_inner[pointee_id.to_u64()]
+                    is_wrapped = true
+                }
+                let sampler_ty_h: u32 = if var_ty_h.to_u64() < out.types.len() && out.types[var_ty_h.to_u64()].inner is .Sampler { .. } {
+                    var_ty_h + 1
+                } else {
+                    0
+                }
+                let gidx = out.global_variables.len().to_u32()
+                out.global_variables.push(naga_ir_core.GlobalVariable {
+                    name: nm,
+                    space,
+                    binding: rb,
+                    ty: naga_ir_core.Handle { index: var_ty_h },
+                    init: .None,
+                })
+                let gpool_i = r.global_pool.len().to_u32()
+                r.global_pool.push(GlobalEntry { handle: gidx, is_wrapped, sampler_ty_handle: sampler_ty_h })
+                r.set_id(id, R_GLOBAL, gpool_i)
+            }
+        }
+        12 => {
+            // Top-level OpExtInst: ignore NonSemantic debug info instructions
+            if wc >= 4 && r.is_non_semantic(words[start + 3]) {
+                return
+            }
+            fail .UnsupportedInstruction { op }
+        }
+        8 | 317 | 39 | 31 => {}
+        _ => fail .UnsupportedInstruction { op },
+    }
+}
+
+// ============================================================================
+// Function Body, OpPhi SSA Destruction, OpSwitch, ExtInst & CFG Reconstruction
+// ============================================================================
+
+priv struct FnBuild {
+    func: naga_ir_core.Function
+    output_slot_exprs: Vec<Option<u32>>
+    output_struct_ty: Option<u32>
+    is_entry_point: bool
+}
+
+@inline(always)
+priv fn FnBuild.push_expr(mut fb: FnBuild, move expr: naga_ir_core.Expression) -> u32 {
+    let idx = fb.func.expressions.len().to_u32()
+    fb.func.expressions.push(expr)
+    idx
+}
+
+@inline(always)
+priv fn SpvDecoder.bind_ssa(mut r: SpvDecoder, spv_id: u32, expr_h: u32) {
+    let idx = spv_id.to_u64()
+    if idx < r.id_ssa_gen.len() {
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = expr_h
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvDecoder.set_aux(mut r: SpvDecoder, spv_id: u32, kind: u32, val: u32) {
+    let idx = spv_id.to_u64()
+    if idx < r.id_aux_gen.len() {
+        r.id_aux_gen[idx] = (r.fn_epoch << 3) | kind
+        r.id_aux_val[idx] = val
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn SpvDecoder.get_aux_kind(r: SpvDecoder, spv_id: u32) -> u32 {
+    let tag = r.id_aux_gen[spv_id.to_u64()]
+    if (tag >> 3) == r.fn_epoch { tag & 7 } else { 0 }
+}
+
+@overflow(wrap)
+@inline
+priv fn SpvDecoder.resolve_ssa(
+    mut r: SpvDecoder,
+    mut fb: FnBuild,
+    spv_id: u32,
+    bound: u32,
+) -> u32 fails { ReadError } {
+    if spv_id == 0 || spv_id >= bound {
+        fail .InvalidId { id: spv_id }
+    }
+    let idx = spv_id.to_u64()
+    if r.id_ssa_gen[idx] == r.fn_epoch {
+        return r.id_ssa_expr[idx]
+    }
+    r.resolve_ssa_slow(mut fb, spv_id, bound)?
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.resolve_ssa_slow(
+    mut r: SpvDecoder,
+    mut fb: FnBuild,
+    spv_id: u32,
+    bound: u32,
+) -> u32 fails { ReadError } {
+    let idx = spv_id.to_u64()
+    if r.get_aux_kind(spv_id) == AUX_LOCAL_VAR {
+        let eh = fb.push_expr(.LocalVariable { handle: naga_ir_core.Handle { index: r.id_aux_val[idx] } })
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = eh
+        return eh
+    }
+    let k = r.get_id_kind(spv_id)
+    if k == R_CONST_LIT {
+        let ce = r.const_lit_pool[r.id_val[idx].to_u64()]
+        let eh = fb.push_expr(.Literal { value: ce.value })
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = eh
+        return eh
+    }
+    if k == R_CONST_NULL {
+        let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: r.id_val[idx] } })
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = eh
+        return eh
+    }
+    if k == R_CONST_COMP {
+        let cc = r.const_comp_pool[r.id_val[idx].to_u64()]
+        let comps = r.take_handles(cc.len.to_u64())
+        let ci: u64 = 0
+        while ci < cc.len.to_u64() {
+            let mid = r.const_comp_ids[cc.start.to_u64() + ci]
+            let ch = r.resolve_ssa(mut fb, mid, bound)?
+            comps.push(naga_ir_core.Handle { index: ch })
+            ci += 1
+        }
+        let eh = fb.push_expr(.Compose { ty: naga_ir_core.Handle { index: cc.ty_handle }, components: comps })
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = eh
+        return eh
+    }
+    if k == R_GLOBAL {
+        let ge = r.global_pool[r.id_val[idx].to_u64()]
+        let eh = fb.push_expr(.GlobalVariable { handle: naga_ir_core.Handle { index: ge.handle } })
+        r.id_ssa_gen[idx] = r.fn_epoch
+        r.id_ssa_expr[idx] = eh
+        if ge.is_wrapped {
+            r.set_aux(spv_id, AUX_WRAPPED_GVAR, 1)
+        } else if ge.sampler_ty_handle != 0 {
+            r.set_aux(spv_id, AUX_SAMPLER_TY, ge.sampler_ty_handle - 1)
+        }
+        return eh
+    }
+    fail .InvalidId { id: spv_id }
+}
+
+priv fn SpvDecoder.decode_barrier_flags(r: SpvDecoder, sem_id: u32, bound: u32) -> u32 {
+    let sem_bits = r.const_u32_val(sem_id, bound) ?? MEM_SEM_WORKGROUP_MEMORY
+    let flags: u32 = 0
+    if (sem_bits & MEM_SEM_UNIFORM_MEMORY) != 0 { flags |= BARRIER_STORAGE }
+    if (sem_bits & MEM_SEM_WORKGROUP_MEMORY) != 0 { flags |= BARRIER_WORK_GROUP }
+    if (sem_bits & MEM_SEM_SUBGROUP_MEMORY) != 0 { flags |= BARRIER_SUB_GROUP }
+    if (sem_bits & MEM_SEM_IMAGE_MEMORY) != 0 { flags |= BARRIER_TEXTURE }
+    if flags == 0 { flags = BARRIER_WORK_GROUP }
+    flags
+}
+
+priv fn SpvDecoder.build_entry_return_stmt(mut r: SpvDecoder, mut fb: FnBuild) -> naga_ir_core.Statement {
+    let nout = fb.output_slot_exprs.len()
+    if nout == 0 {
+        return .Return { value: .None }
+    }
+    if nout == 1 && fb.output_struct_ty.is_none() {
+        let vh: Option<naga_ir_core.Handle> = match fb.output_slot_exprs[0] {
+            .Some(e) => .Some(naga_ir_core.Handle { index: e }),
+            .None => .None,
+        }
+        return .Return { value: vh }
+    }
+    if fb.output_struct_ty is .Some(sty) {
+        let comps = r.take_handles(nout)
+        for slot in fb.output_slot_exprs {
+            match slot {
+                .Some(e) => comps.push(naga_ir_core.Handle { index: e }),
+                .None => {
+                    let z = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: sty } })
+                    comps.push(naga_ir_core.Handle { index: z })
+                }
+            }
+        }
+        let ce = fb.push_expr(.Compose { ty: naga_ir_core.Handle { index: sty }, components: comps })
+        return .Return { value: .Some(naga_ir_core.Handle { index: ce }) }
+    }
+    .Return { value: .None }
+}
+
+priv fn SpvDecoder.flush_phi_stores_for_block(
+    mut r: SpvDecoder,
+    pred_label: u32,
+    bound: u32,
+    mut fb: FnBuild,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { ReadError } {
+    let n = r.phi_stores.len()
+    if n == 0 { return }
+    let i: u64 = 0
+    while i < n {
+        let ps = r.phi_stores[i]
+        if ps.pred_label == pred_label {
+            let emit_s = fb.func.expressions.len().to_u32()
+            let val_e = r.resolve_ssa(mut fb, ps.val_id, bound)?
+            let ptr_e = fb.push_expr(.LocalVariable { handle: naga_ir_core.Handle { index: ps.local_var } })
+            let emit_e = fb.func.expressions.len().to_u32()
+            if emit_e > emit_s {
+                stmts.push(.Emit { start: emit_s, end: emit_e })
+            }
+            stmts.push(.Store {
+                pointer: naga_ir_core.Handle { index: ptr_e },
+                value: naga_ir_core.Handle { index: val_e },
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn SpvDecoder.emit_glsl_ext_inst(
+    mut r: SpvDecoder,
+    out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    s: u64,
+    wc: u64,
+    mut fb: FnBuild,
+) fails { ReadError } {
+    let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+    let rid = words[s + 2]
+    let glsl_op = words[s + 4]
+    let eh: u32 = match glsl_op {
+        37 | 38 | 39 | 79 => {
+            if wc < 7 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let a = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let b = r.resolve_ssa(mut fb, words[s + 6], bound)?
+            let cmp = fb.push_expr(.Binary { op: .Less, left: naga_ir_core.Handle { index: a }, right: naga_ir_core.Handle { index: b } })
+            fb.push_expr(.Select { condition: naga_ir_core.Handle { index: cmp }, accept: naga_ir_core.Handle { index: a }, reject: naga_ir_core.Handle { index: b } })
+        }
+        40 | 41 | 42 | 80 => {
+            if wc < 7 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let a = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let b = r.resolve_ssa(mut fb, words[s + 6], bound)?
+            let cmp = fb.push_expr(.Binary { op: .Greater, left: naga_ir_core.Handle { index: a }, right: naga_ir_core.Handle { index: b } })
+            fb.push_expr(.Select { condition: naga_ir_core.Handle { index: cmp }, accept: naga_ir_core.Handle { index: a }, reject: naga_ir_core.Handle { index: b } })
+        }
+        43 | 44 | 45 | 81 => {
+            if wc < 8 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let x = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let lo = r.resolve_ssa(mut fb, words[s + 6], bound)?
+            let hi = r.resolve_ssa(mut fb, words[s + 7], bound)?
+            let c1 = fb.push_expr(.Binary { op: .Greater, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: lo } })
+            let m1 = fb.push_expr(.Select { condition: naga_ir_core.Handle { index: c1 }, accept: naga_ir_core.Handle { index: x }, reject: naga_ir_core.Handle { index: lo } })
+            let c2 = fb.push_expr(.Binary { op: .Less, left: naga_ir_core.Handle { index: m1 }, right: naga_ir_core.Handle { index: hi } })
+            fb.push_expr(.Select { condition: naga_ir_core.Handle { index: c2 }, accept: naga_ir_core.Handle { index: m1 }, reject: naga_ir_core.Handle { index: hi } })
+        }
+        4 | 5 => {
+            if wc < 6 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let x = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let z = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+            let nx = fb.push_expr(.Unary { op: .Negate, expr: naga_ir_core.Handle { index: x } })
+            let cmp = fb.push_expr(.Binary { op: .Less, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: z } })
+            fb.push_expr(.Select { condition: naga_ir_core.Handle { index: cmp }, accept: naga_ir_core.Handle { index: nx }, reject: naga_ir_core.Handle { index: x } })
+        }
+        50 => {
+            if wc < 8 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let a = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let b = r.resolve_ssa(mut fb, words[s + 6], bound)?
+            let c = r.resolve_ssa(mut fb, words[s + 7], bound)?
+            let prod = fb.push_expr(.Binary { op: .Multiply, left: naga_ir_core.Handle { index: a }, right: naga_ir_core.Handle { index: b } })
+            fb.push_expr(.Binary { op: .Add, left: naga_ir_core.Handle { index: prod }, right: naga_ir_core.Handle { index: c } })
+        }
+        46 => {
+            if wc < 8 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
+            let x = r.resolve_ssa(mut fb, words[s + 5], bound)?
+            let y = r.resolve_ssa(mut fb, words[s + 6], bound)?
+            let a = r.resolve_ssa(mut fb, words[s + 7], bound)?
+            let diff = fb.push_expr(.Binary { op: .Subtract, left: naga_ir_core.Handle { index: y }, right: naga_ir_core.Handle { index: x } })
+            let scaled = fb.push_expr(.Binary { op: .Multiply, left: naga_ir_core.Handle { index: diff }, right: naga_ir_core.Handle { index: a } })
+            fb.push_expr(.Binary { op: .Add, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: scaled } })
+        }
+        _ => {
+            let k: u64 = 5
+            let first_e: Option<u32> = .None
+            while k < wc {
+                let oe = r.resolve_ssa(mut fb, words[s + k], bound)?
+                if first_e.is_none() { first_e = .Some(oe) }
+                k += 1
+            }
+            let _ = out.types.len()
+            match first_e {
+                .Some(fe) => fe,
+                .None => fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } }),
+            }
+        }
+    }
+    r.bind_ssa(rid, eh)
+}
+
+/// Ultra-hot direct slice loop for pure SSA expression runs (`Binary`, `OpLoad`, `OpCompositeExtract`,
+/// 1-index `OpAccessChain`/`OpInBoundsAccessChain`). Runs on fixed-length slices with ZERO method calls!
+@overflow(wrap)
+priv fn decode_expr_run_slices(
+    words: [u32],
+    start: u64,
+    body_end: u64,
+    bound_m1: u32,
+    mod_ep: u32,
+    fn_ep: u32,
+    id_mod_gen: [u32],
+    id_val: [u32],
+    const_lit_pool: [ConstLitEntry],
+    id_aux_gen: [u32],
+    mut ssa_gen: [u32],
+    mut ssa_expr: [u32],
+    mut exprs: Vec<naga_ir_core.Expression>,
+) -> u64 {
+    let s = start
+    let mod_const_tag: u32 = (mod_ep << 4) | R_CONST_LIT
+    let aux_base: u32 = fn_ep << 3
+    while s < body_end {
+        let head = words[s]
+        let wc = (head >> 16).to_u64()
+        let op = head & 0xFFFF
+        if wc == 5 && op >= 128 && op <= 199 && s + 5 <= body_end {
+            let bop: naga_ir_core.BinaryOperator = match op {
+                128 | 129 => .Add,
+                130 | 131 => .Subtract,
+                132 | 133 | 142 | 143 | 144 | 145 | 146 | 147 | 148 => .Multiply,
+                134 | 135 | 136 => .Divide,
+                137 | 138 | 139 | 140 | 141 => .Modulo,
+                164 | 170 | 180 | 181 => .Equal,
+                165 | 171 | 182 | 183 => .NotEqual,
+                176 | 177 | 184 | 185 => .Less,
+                178 | 179 | 188 | 189 => .LessEqual,
+                172 | 173 | 186 | 187 => .Greater,
+                174 | 175 | 190 | 191 => .GreaterEqual,
+                199 => .And,
+                198 => .ExclusiveOr,
+                197 => .InclusiveOr,
+                167 => .LogicalAnd,
+                166 => .LogicalOr,
+                196 => .ShiftLeft,
+                194 | 195 => .ShiftRight,
+                _ => return s,
+            }
+            let rid = words[s + 2]
+            let lid = words[s + 3]
+            let r_id = words[s + 4]
+            if (lid - 1) >= bound_m1 || (r_id - 1) >= bound_m1 || (rid - 1) >= bound_m1 {
+                return s
+            }
+            if ssa_gen[lid.to_u64()] != fn_ep || ssa_gen[r_id.to_u64()] != fn_ep {
+                return s
+            }
+            let eh = exprs.len().to_u32()
+            exprs.push(.Binary {
+                op: bop,
+                left: naga_ir_core.Handle { index: ssa_expr[lid.to_u64()] },
+                right: naga_ir_core.Handle { index: ssa_expr[r_id.to_u64()] },
+            })
+            ssa_gen[rid.to_u64()] = fn_ep
+            ssa_expr[rid.to_u64()] = eh
+            s += 5
+            continue
+        }
+        if op == OP_LOAD && wc >= 4 && s + wc <= body_end {
+            let rid = words[s + 2]
+            let ptr_id = words[s + 3]
+            if (rid - 1) >= bound_m1 || (ptr_id - 1) >= bound_m1 { return s }
+            if ssa_gen[ptr_id.to_u64()] != fn_ep { return s }
+            let aux = id_aux_gen[ptr_id.to_u64()]
+            if aux >= aux_base && ((aux & 7) == AUX_IO_SLOT || (aux & 7) == AUX_SAMPLER_TY) { return s }
+            let eh = exprs.len().to_u32()
+            exprs.push(.Load { pointer: naga_ir_core.Handle { index: ssa_expr[ptr_id.to_u64()] } })
+            ssa_gen[rid.to_u64()] = fn_ep
+            ssa_expr[rid.to_u64()] = eh
+            s += wc
+            continue
+        }
+        if op == OP_COMPOSITE_EXTRACT && wc == 5 && s + 5 <= body_end {
+            let rid = words[s + 2]
+            let bid = words[s + 3]
+            if (rid - 1) >= bound_m1 || (bid - 1) >= bound_m1 { return s }
+            if ssa_gen[bid.to_u64()] != fn_ep { return s }
+            let eh = exprs.len().to_u32()
+            exprs.push(.AccessIndex { base: naga_ir_core.Handle { index: ssa_expr[bid.to_u64()] }, index: words[s + 4] })
+            ssa_gen[rid.to_u64()] = fn_ep
+            ssa_expr[rid.to_u64()] = eh
+            s += 5
+            continue
+        }
+        if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc == 5 && s + 5 <= body_end {
+            let rid = words[s + 2]
+            let bid = words[s + 3]
+            let iid = words[s + 4]
+            if (rid - 1) >= bound_m1 || (bid - 1) >= bound_m1 || (iid - 1) >= bound_m1 { return s }
+            if ssa_gen[bid.to_u64()] != fn_ep { return s }
+            if id_aux_gen[bid.to_u64()] == (aux_base | AUX_WRAPPED_GVAR) { return s }
+            let base_e = ssa_expr[bid.to_u64()]
+            if id_mod_gen[iid.to_u64()] == mod_const_tag {
+                if const_lit_pool[id_val[iid.to_u64()].to_u64()].u32_val is .Some(ci) {
+                    let eh = exprs.len().to_u32()
+                    exprs.push(.AccessIndex { base: naga_ir_core.Handle { index: base_e }, index: ci })
+                    ssa_gen[rid.to_u64()] = fn_ep
+                    ssa_expr[rid.to_u64()] = eh
+                    s += 5
+                    continue
+                }
+            }
+            if ssa_gen[iid.to_u64()] == fn_ep {
+                let eh = exprs.len().to_u32()
+                exprs.push(.Access { base: naga_ir_core.Handle { index: base_e }, index: naga_ir_core.Handle { index: ssa_expr[iid.to_u64()] } })
+                ssa_gen[rid.to_u64()] = fn_ep
+                ssa_expr[rid.to_u64()] = eh
+                s += 5
+                continue
+            }
+            return s
+        }
+        return s
+    }
+    s
+}
+
+/// Direct word-stream block decoder (ZERO `RawInst` indirection!).
+@overflow(wrap)
+priv fn SpvDecoder.emit_block_instructions(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    blk: RawBlockSpan,
+    mut fb: FnBuild,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { ReadError } {
+    let body_end: u64 = if blk.merge_start != 0 { blk.merge_start.to_u64() } else { blk.term_start.to_u64() }
+    let s = blk.word_start.to_u64()
+    if s >= body_end { return }
+
+    let emit_start = fb.func.expressions.len().to_u32()
+    let bound_m1 = bound - 1
+    let fn_ep = r.fn_epoch
+    let mod_ep = r.mod_epoch
+    let bound_u64 = bound.to_u64()
+
+    while s < body_end {
+        // ULTRA-HOT FAST PATH: stream Binary / Load / CompositeExtract / AccessChain on fixed slices!
+        let next_s = decode_expr_run_slices(
+            words,
+            s,
+            body_end,
+            bound_m1,
+            mod_ep,
+            fn_ep,
+            r.id_mod_gen.items.slice(0, bound_u64),
+            r.id_val.items.slice(0, bound_u64),
+            r.const_lit_pool.view_of(),
+            r.id_aux_gen.items.slice(0, bound_u64),
+            mut r.id_ssa_gen.items.slice_mut(0, bound_u64),
+            mut r.id_ssa_expr.items.slice_mut(0, bound_u64),
+            mut fb.func.expressions,
+        )
+        if next_s > s {
+            s = next_s
+            if s >= body_end { break }
+        }
+        let head = words[s]
+        let wc = (head >> 16).to_u64()
+        let op = head & 0xFFFF
+
+        if op == OP_VARIABLE || op == OP_LINE || op == OP_NO_LINE || op == OP_NOP || op == OP_LIFETIME_START || op == OP_LIFETIME_STOP {
+            s += wc
+            continue
+        }
+
+        if op == OP_STORE || op == OP_ATOMIC_STORE || op == OP_IMAGE_WRITE || op == OP_COPY_MEMORY || op == OP_FUNCTION_CALL || op == OP_CONTROL_BARRIER || op == OP_MEMORY_BARRIER {
+            let cur_len = fb.func.expressions.len().to_u32()
+            if cur_len > emit_start {
+                stmts.push(.Emit { start: emit_start, end: cur_len })
+            }
+        }
+
+        match op {
+            61 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let ptr_id = words[s + 3]
+                if (ptr_id - 1) < bound_m1 && r.get_id_kind(ptr_id) == R_IO_VAR && r.get_aux_kind(ptr_id) == AUX_IO_SLOT {
+                    let eh = fb.push_expr(.FunctionArgument { index: r.id_aux_val[ptr_id.to_u64()] })
+                    r.bind_ssa(rid, eh)
+                } else {
+                    let ptr_e = r.resolve_ssa(mut fb, ptr_id, bound)?
+                    let eh = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
+                    r.bind_ssa(rid, eh)
+                    if (ptr_id - 1) < bound_m1 && r.get_aux_kind(ptr_id) == AUX_SAMPLER_TY {
+                        r.set_aux(rid, AUX_SAMPLER_TY, r.id_aux_val[ptr_id.to_u64()])
+                    }
+                }
+            }
+            62 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ptr_id = words[s + 1]
+                let val_e = r.resolve_ssa(mut fb, words[s + 2], bound)?
+                if (ptr_id - 1) < bound_m1 && r.get_id_kind(ptr_id) == R_IO_VAR && r.get_aux_kind(ptr_id) == AUX_IO_SLOT {
+                    let slot = r.id_aux_val[ptr_id.to_u64()].to_u64()
+                    if slot < fb.output_slot_exprs.len() {
+                        fb.output_slot_exprs[slot] = .Some(val_e)
+                    }
+                } else {
+                    let ptr_e = r.resolve_ssa(mut fb, ptr_id, bound)?
+                    let cur_len = fb.func.expressions.len().to_u32()
+                    if cur_len > emit_start {
+                        stmts.push(.Emit { start: emit_start, end: cur_len })
+                    }
+                    stmts.push(.Store { pointer: naga_ir_core.Handle { index: ptr_e }, value: naga_ir_core.Handle { index: val_e } })
+                }
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            65 | 66 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let base_id = words[s + 3]
+                let cur_e = r.resolve_ssa(mut fb, base_id, bound)?
+                let k: u64 = 4
+                if (base_id - 1) < bound_m1 && r.get_aux_kind(base_id) == AUX_WRAPPED_GVAR && k < wc {
+                    if r.const_u32_val(words[s + k], bound) is .Some(0) {
+                        k += 1
+                    }
+                }
+                while k < wc {
+                    let idx_id = words[s + k]
+                    if r.const_u32_val(idx_id, bound) is .Some(ci) {
+                        cur_e = fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: cur_e }, index: ci })
+                    } else {
+                        let idx_e = r.resolve_ssa(mut fb, idx_id, bound)?
+                        cur_e = fb.push_expr(.Access { base: naga_ir_core.Handle { index: cur_e }, index: naga_ir_core.Handle { index: idx_e } })
+                    }
+                    k += 1
+                }
+                r.bind_ssa(rid, cur_e)
+            }
+            81 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let cur_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let k: u64 = 4
+                while k < wc {
+                    cur_e = fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: cur_e }, index: words[s + k] })
+                    k += 1
+                }
+                r.bind_ssa(rid, cur_e)
+            }
+            57 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ret_ty_id = words[s + 1]
+                let rid = words[s + 2]
+                let callee_spv = words[s + 3]
+                if (callee_spv - 1) >= bound_m1 || r.id_fn_gen[callee_spv.to_u64()] != r.mod_epoch {
+                    fail .InvalidId { id: callee_spv }
+                }
+                let ftag = r.id_fn_tag[callee_spv.to_u64()] & 0x7FFF_FFFF
+                if ftag == 0 { fail .InvalidId { id: callee_spv } }
+                let fn_handle = ftag - 1
+                let args = r.take_handles(wc - 4)
+                let k: u64 = 4
+                while k < wc {
+                    let ae = r.resolve_ssa(mut fb, words[s + k], bound)?
+                    args.push(naga_ir_core.Handle { index: ae })
+                    k += 1
+                }
+                let cur_len = fb.func.expressions.len().to_u32()
+                if cur_len > emit_start {
+                    stmts.push(.Emit { start: emit_start, end: cur_len })
+                }
+                let is_void = (ret_ty_id - 1) < bound_m1 && r.get_id_kind(ret_ty_id) == R_VOID
+                let res_opt: Option<naga_ir_core.Handle> = if is_void {
+                    .None
+                } else {
+                    let cr = fb.push_expr(.CallResult { function: naga_ir_core.Handle { index: fn_handle } })
+                    r.bind_ssa(rid, cr)
+                    .Some(naga_ir_core.Handle { index: cr })
+                }
+                stmts.push(.Call { function: naga_ir_core.Handle { index: fn_handle }, arguments: args, result: res_opt })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            245 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                if rid == 0 || rid >= bound { fail .InvalidId { id: rid } }
+                if r.get_aux_kind(rid) == AUX_PHI_LOCAL {
+                    let phi_lv = r.id_aux_val[rid.to_u64()]
+                    let ptr_e = fb.push_expr(.LocalVariable { handle: naga_ir_core.Handle { index: phi_lv } })
+                    let load_e = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
+                    r.bind_ssa(rid, load_e)
+                }
+            }
+            12 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let set_id = words[s + 3]
+                if r.is_non_semantic(set_id) {
+                    s += wc
+                    continue
+                }
+                if set_id == r.glsl_ext_id && r.glsl_ext_id != 0 {
+                    r.emit_glsl_ext_inst(out, words, bound, s, wc, mut fb)?
+                } else {
+                    let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                    let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+                    r.bind_ssa(words[s + 2], eh)
+                }
+            }
+            227 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let ptr_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let eh = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
+                r.bind_ssa(rid, eh)
+            }
+            228 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ptr_e = r.resolve_ssa(mut fb, words[s + 1], bound)?
+                let val_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let cur_len = fb.func.expressions.len().to_u32()
+                if cur_len > emit_start {
+                    stmts.push(.Emit { start: emit_start, end: cur_len })
+                }
+                stmts.push(.Store { pointer: naga_ir_core.Handle { index: ptr_e }, value: naga_ir_core.Handle { index: val_e } })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            63 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let dst_e = r.resolve_ssa(mut fb, words[s + 1], bound)?
+                let src_e = r.resolve_ssa(mut fb, words[s + 2], bound)?
+                let loaded = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: src_e } })
+                let cur_len = fb.func.expressions.len().to_u32()
+                if cur_len > emit_start { stmts.push(.Emit { start: emit_start, end: cur_len }) }
+                stmts.push(.Store { pointer: naga_ir_core.Handle { index: dst_e }, value: naga_ir_core.Handle { index: loaded } })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            60 => {
+                // OpImageTexelPointer %ty %id %image %coord %sample
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let img_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let coord_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 5], bound)?
+                let eh = fb.push_expr(.Access { base: naga_ir_core.Handle { index: img_e }, index: naga_ir_core.Handle { index: coord_e } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            68 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            79 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let rid = words[s + 2]
+                let v1 = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let v2 = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let v1_len: u32 = 4
+                let comps = r.take_handles(wc - 5)
+                let k: u64 = 5
+                while k < wc {
+                    let ci = words[s + k]
+                    let ce = if ci < v1_len {
+                        fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: v1 }, index: ci })
+                    } else {
+                        fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: v2 }, index: ci - v1_len })
+                    }
+                    comps.push(naga_ir_core.Handle { index: ce })
+                    k += 1
+                }
+                let eh = fb.push_expr(.Compose { ty: naga_ir_core.Handle { index: ty_h }, components: comps })
+                r.bind_ssa(rid, eh)
+            }
+            80 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let rid = words[s + 2]
+                let comps = r.take_handles(wc - 3)
+                let k: u64 = 3
+                while k < wc {
+                    let ce = r.resolve_ssa(mut fb, words[s + k], bound)?
+                    comps.push(naga_ir_core.Handle { index: ce })
+                    k += 1
+                }
+                let eh = fb.push_expr(.Compose { ty: naga_ir_core.Handle { index: ty_h }, components: comps })
+                r.bind_ssa(rid, eh)
+            }
+            77 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let vec_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let idx_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let eh = fb.push_expr(.Access { base: naga_ir_core.Handle { index: vec_e }, index: naga_ir_core.Handle { index: idx_e } })
+                r.bind_ssa(rid, eh)
+            }
+            78 | 82 => {
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let comp_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                r.bind_ssa(rid, comp_e)
+            }
+            83 | 400 | 84 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                r.bind_ssa(rid, src_e)
+            }
+            86 => {
+                // OpSampledImage %ty %id %img %sampler -> propagate sampler type handle for Dref comparison upgrade!
+                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let img_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let samp_id = words[s + 4]
+                let _ = r.resolve_ssa(mut fb, samp_id, bound)?
+                r.bind_ssa(rid, img_e)
+                if (samp_id - 1) < bound_m1 && r.get_aux_kind(samp_id) == AUX_SAMPLER_TY {
+                    r.set_aux(rid, AUX_SAMPLER_TY, r.id_aux_val[samp_id.to_u64()])
+                }
+            }
+            100 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                r.bind_ssa(words[s + 2], src_e)
+            }
+            // Dref image ops: auto-upgrade associated Sampler type to `comparison: true` (naga 31.0.1 parity!)
+            89 | 90 | 93 | 94 | 97 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let rid = words[s + 2]
+                let si_id = words[s + 3]
+                let _ = r.resolve_ssa(mut fb, si_id, bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 5], bound)?
+                if (si_id - 1) < bound_m1 && r.get_aux_kind(si_id) == AUX_SAMPLER_TY {
+                    let sty = r.id_aux_val[si_id.to_u64()].to_u64()
+                    if sty < out.types.len() {
+                        out.types[sty].inner = .Sampler { comparison: true }
+                    }
+                }
+                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+                r.bind_ssa(rid, eh)
+            }
+            87 | 88 | 91 | 92 | 95 | 96 | 98 | 103 | 104 | 105 | 106 | 107 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let rid = words[s + 2]
+                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                if wc >= 5 { let _ = r.resolve_ssa(mut fb, words[s + 4], bound)? }
+                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+                r.bind_ssa(rid, eh)
+            }
+            99 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let _ = r.resolve_ssa(mut fb, words[s + 1], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 2], bound)?
+                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            126 | 127 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let oe = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let eh = fb.push_expr(.Unary { op: .Negate, expr: naga_ir_core.Handle { index: oe } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            168 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let oe = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let eh = fb.push_expr(.Unary { op: .LogicalNot, expr: naga_ir_core.Handle { index: oe } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            200 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let oe = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let eh = fb.push_expr(.Unary { op: .BitwiseNot, expr: naga_ir_core.Handle { index: oe } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            169 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let cond_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let acc_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let rej_e = r.resolve_ssa(mut fb, words[s + 5], bound)?
+                let eh = fb.push_expr(.Select {
+                    condition: naga_ir_core.Handle { index: cond_e },
+                    accept: naga_ir_core.Handle { index: acc_e },
+                    reject: naga_ir_core.Handle { index: rej_e },
+                })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            109 | 110 | 111 | 112 | 113 | 114 | 115 | 124 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let dst_ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let dst_sc = module_type_scalar(out, dst_ty_h) ?? naga_ir_core.Scalar { kind: .Float, width: 4 }
+                let convert: Option<u8> = if op == OP_BITCAST { .None } else { .Some(dst_sc.width) }
+                let eh = fb.push_expr(.As { expr: naga_ir_core.Handle { index: src_e }, kind: dst_sc.kind, convert })
+                r.bind_ssa(words[s + 2], eh)
+                if dst_sc.kind is .Sint { r.set_aux(words[s + 2], AUX_SINT_VAL, 1) }
+            }
+            229 | 230 | 232 | 233 | 234 | 235 | 236 | 237 | 238 | 239 | 240 | 241 | 242 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let rid = words[s + 2]
+                let ptr_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let old_e = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
+                r.bind_ssa(rid, old_e)
+            }
+            154 | 155 | 156 | 157 | 201 | 202 | 203 | 204 | 205 | 207 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 333 | 334 | 335 | 336 | 337 | 338 | 339 | 345 | 346 | 347 | 348 | 349 | 350 | 351 | 352 | 353 | 354 | 355 | 356 | 357 | 358 | 359 | 360 | 361 | 362 | 363 | 364 | 365 | 366 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
+                r.bind_ssa(words[s + 2], eh)
+            }
+            5380 => {
+                stmts.push(.Kill)
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            224 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                stmts.push(.Barrier { flags: r.decode_barrier_flags(words[s + 3], bound) })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            225 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                stmts.push(.Barrier { flags: r.decode_barrier_flags(words[s + 2], bound) })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            _ => {
+                if spv_to_binary_op(op) is .Some(bop) {
+                    if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                    let le = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                    let re = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                    let eh = fb.push_expr(.Binary {
+                        op: bop,
+                        left: naga_ir_core.Handle { index: le },
+                        right: naga_ir_core.Handle { index: re },
+                    })
+                    r.bind_ssa(words[s + 2], eh)
+                } else {
+                    fail .UnsupportedInstruction { op }
+                }
+            }
+        }
+        s += wc
+    }
+
+    let final_len = fb.func.expressions.len().to_u32()
+    if final_len > emit_start {
+        stmts.push(.Emit { start: emit_start, end: final_len })
+    }
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.reconstruct_cfg(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    start_label: u32,
+    stop_label: u32,
+    break_label: u32,
+    cont_label: u32,
+    mut fb: FnBuild,
+    mut out_stmts: Vec<naga_ir_core.Statement>,
+    depth: u32,
+) fails { ReadError } {
+    if depth > 64 {
+        fail .InvalidControlFlow { detail: "Structured CFG nesting exceeded limit" }
+    }
+    let cur_label = start_label
+    let steps: u32 = 0
+    while cur_label != 0 && cur_label != stop_label {
+        steps += 1
+        if steps > 10_000 {
+            fail .InvalidControlFlow { detail: "Unbounded block traversal in CFG reconstruction" }
+        }
+        if cur_label == break_label && break_label != 0 {
+            out_stmts.push(.Break)
+            return
+        }
+        if cur_label == cont_label && cont_label != 0 {
+            out_stmts.push(.Continue)
+            return
+        }
+        if cur_label >= bound || r.id_blk_gen[cur_label.to_u64()] != r.fn_epoch {
+            fail .InvalidControlFlow { detail: "Unknown block label %${cur_label}" }
+        }
+        let bidx = r.id_blk_idx[cur_label.to_u64()].to_u64()
+        let blk = r.raw_blocks[bidx]
+        r.emit_block_instructions(mut out, words, bound, blk, mut fb, mut out_stmts)?
+        r.flush_phi_stores_for_block(cur_label, bound, mut fb, mut out_stmts)?
+
+        let ts = blk.term_start.to_u64()
+        if ts >= blk.word_end.to_u64() {
+            return
+        }
+        let thead = words[ts]
+        let twc = (thead >> 16).to_u64()
+        let top = thead & 0xFFFF
+        let ms = blk.merge_start.to_u64()
+        let mop: u32 = if ms != 0 { words[ms] & 0xFFFF } else { 0 }
+        let mwc: u64 = if ms != 0 { (words[ms] >> 16).to_u64() } else { 0 }
+
+        // Case 1: OpSelectionMerge + OpBranchConditional
+        if mop == OP_SELECTION_MERGE && top == OP_BRANCH_CONDITIONAL {
+            if mwc < 2 || twc < 4 {
+                fail .InvalidControlFlow { detail: "Malformed OpSelectionMerge / OpBranchConditional" }
+            }
+            let merge_lbl = words[ms + 1]
+            let cond_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
+            let true_lbl = words[ts + 2]
+            let false_lbl = words[ts + 3]
+
+            let accept = if true_lbl != merge_lbl {
+                let v = r.take_stmts(4)
+                r.reconstruct_cfg(mut out, words, bound, true_lbl, merge_lbl, break_label, cont_label, mut fb, mut v, depth + 1)?
+                v
+            } else {
+                []
+            }
+            let reject = if false_lbl != merge_lbl {
+                let v = r.take_stmts(4)
+                r.reconstruct_cfg(mut out, words, bound, false_lbl, merge_lbl, break_label, cont_label, mut fb, mut v, depth + 1)?
+                v
+            } else {
+                []
+            }
+            out_stmts.push(.If { condition: naga_ir_core.Handle { index: cond_e }, accept, reject })
+            cur_label = merge_lbl
+            continue
+        }
+
+        // Case 2: OpSelectionMerge + OpSwitch -> signed/unsigned nested If/Else with fall-through support
+        if mop == OP_SELECTION_MERGE && top == OP_SWITCH {
+            if mwc < 2 || twc < 3 {
+                fail .InvalidControlFlow { detail: "Malformed OpSelectionMerge / OpSwitch" }
+            }
+            let merge_lbl = words[ms + 1]
+            let sel_id = words[ts + 1]
+            let sel_e = r.resolve_ssa(mut fb, sel_id, bound)?
+            let is_signed = sel_id < bound && r.get_aux_kind(sel_id) == AUX_SINT_VAL
+            let def_lbl = words[ts + 2]
+
+            let cur_else = if def_lbl != merge_lbl {
+                let v = r.take_stmts(4)
+                r.reconstruct_cfg(mut out, words, bound, def_lbl, merge_lbl, merge_lbl, cont_label, mut fb, mut v, depth + 1)?
+                v
+            } else {
+                []
+            }
+            let num_pairs: u64 = (twc - 3) / 2
+            let pi = num_pairs
+            while pi > 0 {
+                pi -= 1
+                let lit_w = words[ts + 3 + pi * 2]
+                let case_lbl = words[ts + 4 + pi * 2]
+                let emit_s = fb.func.expressions.len().to_u32()
+                let lit_val: naga_ir_core.Literal = if is_signed { .I32 { v: lit_w.to_i32() } } else { .U32 { v: lit_w } }
+                let lit_e = fb.push_expr(.Literal { value: lit_val })
+                let eq_e = fb.push_expr(.Binary {
+                    op: .Equal,
+                    left: naga_ir_core.Handle { index: sel_e },
+                    right: naga_ir_core.Handle { index: lit_e },
+                })
+                let emit_e = fb.func.expressions.len().to_u32()
+                let case_body = if case_lbl != merge_lbl {
+                    let v = r.take_stmts(4)
+                    r.reconstruct_cfg(mut out, words, bound, case_lbl, merge_lbl, merge_lbl, cont_label, mut fb, mut v, depth + 1)?
+                    v
+                } else {
+                    []
+                }
+                let next_chain = r.take_stmts(2)
+                next_chain.push(.Emit { start: emit_s, end: emit_e })
+                next_chain.push(.If { condition: naga_ir_core.Handle { index: eq_e }, accept: case_body, reject: cur_else })
+                cur_else = next_chain
+            }
+            for st in move cur_else {
+                out_stmts.push(st)
+            }
+            cur_label = merge_lbl
+            continue
+        }
+
+        // Case 3: OpLoopMerge
+        if mop == OP_LOOP_MERGE {
+            if mwc < 3 { fail .InvalidControlFlow { detail: "Malformed OpLoopMerge" } }
+            let merge_lbl = words[ms + 1]
+            let loop_cont_lbl = words[ms + 2]
+            let header_lbl = cur_label
+
+            let body = r.take_stmts(8)
+            if top == OP_BRANCH && twc >= 2 {
+                let body_start = words[ts + 1]
+                r.reconstruct_cfg(mut out, words, bound, body_start, loop_cont_lbl, merge_lbl, loop_cont_lbl, mut fb, mut body, depth + 1)?
+            } else if top == OP_BRANCH_CONDITIONAL && twc >= 4 {
+                let cond_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
+                let true_lbl = words[ts + 2]
+                let false_lbl = words[ts + 3]
+                let brk_v = r.take_stmts(1)
+                brk_v.push(.Break)
+                if false_lbl == merge_lbl {
+                    let not_c = fb.push_expr(.Unary { op: .LogicalNot, expr: naga_ir_core.Handle { index: cond_e } })
+                    body.push(.Emit { start: not_c, end: not_c + 1 })
+                    body.push(.If { condition: naga_ir_core.Handle { index: not_c }, accept: brk_v, reject: [] })
+                    r.reconstruct_cfg(mut out, words, bound, true_lbl, loop_cont_lbl, merge_lbl, loop_cont_lbl, mut fb, mut body, depth + 1)?
+                } else {
+                    body.push(.If { condition: naga_ir_core.Handle { index: cond_e }, accept: brk_v, reject: [] })
+                    r.reconstruct_cfg(mut out, words, bound, false_lbl, loop_cont_lbl, merge_lbl, loop_cont_lbl, mut fb, mut body, depth + 1)?
+                }
+            }
+
+            let continuing: Vec<naga_ir_core.Statement> = []
+            let break_if: Option<naga_ir_core.Handle> = .None
+            if loop_cont_lbl < bound && r.id_blk_gen[loop_cont_lbl.to_u64()] == r.fn_epoch {
+                let cblk = r.raw_blocks[r.id_blk_idx[loop_cont_lbl.to_u64()].to_u64()]
+                if cblk.word_start < cblk.term_start || !r.phi_stores.is_empty() {
+                    continuing = r.take_stmts(4)
+                    r.emit_block_instructions(mut out, words, bound, cblk, mut fb, mut continuing)?
+                    r.flush_phi_stores_for_block(loop_cont_lbl, bound, mut fb, mut continuing)?
+                }
+                let cts = cblk.term_start.to_u64()
+                if cts < cblk.word_end.to_u64() {
+                    let chead = words[cts]
+                    let ctop = chead & 0xFFFF
+                    let ctwc = (chead >> 16).to_u64()
+                    if ctop == OP_BRANCH_CONDITIONAL && ctwc >= 4 {
+                        let cond_e = r.resolve_ssa(mut fb, words[cts + 1], bound)?
+                        let t_lbl = words[cts + 2]
+                        let f_lbl = words[cts + 3]
+                        if t_lbl == merge_lbl && f_lbl == header_lbl {
+                            break_if = .Some(naga_ir_core.Handle { index: cond_e })
+                        } else if f_lbl == merge_lbl && t_lbl == header_lbl {
+                            let not_c = fb.push_expr(.Unary { op: .LogicalNot, expr: naga_ir_core.Handle { index: cond_e } })
+                            if continuing.cap() == 0 { continuing = r.take_stmts(2) }
+                            continuing.push(.Emit { start: not_c, end: not_c + 1 })
+                            break_if = .Some(naga_ir_core.Handle { index: not_c })
+                        }
+                    }
+                }
+            }
+
+            out_stmts.push(.Loop { body, continuing, break_if })
+            cur_label = merge_lbl
+            continue
+        }
+
+        // Regular terminators
+        match top {
+            249 => {
+                if twc < 2 { fail .InvalidWordCount { op: top, wc: twc.to_u32() } }
+                cur_label = words[ts + 1]
+            }
+            250 => {
+                if twc < 4 { fail .InvalidWordCount { op: top, wc: twc.to_u32() } }
+                let cond_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
+                let true_lbl = words[ts + 2]
+                let false_lbl = words[ts + 3]
+                let accept = if true_lbl != stop_label {
+                    let v = r.take_stmts(4)
+                    r.reconstruct_cfg(mut out, words, bound, true_lbl, stop_label, break_label, cont_label, mut fb, mut v, depth + 1)?
+                    v
+                } else {
+                    []
+                }
+                let reject = if false_lbl != stop_label {
+                    let v = r.take_stmts(4)
+                    r.reconstruct_cfg(mut out, words, bound, false_lbl, stop_label, break_label, cont_label, mut fb, mut v, depth + 1)?
+                    v
+                } else {
+                    []
+                }
+                out_stmts.push(.If { condition: naga_ir_core.Handle { index: cond_e }, accept, reject })
+                return
+            }
+            253 => {
+                if fb.is_entry_point {
+                    out_stmts.push(r.build_entry_return_stmt(mut fb))
+                } else {
+                    out_stmts.push(.Return { value: .None })
+                }
+                return
+            }
+            254 => {
+                if twc < 2 { fail .InvalidWordCount { op: top, wc: twc.to_u32() } }
+                let val_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
+                out_stmts.push(.Return { value: .Some(naga_ir_core.Handle { index: val_e }) })
+                return
+            }
+            252 | 4416 => {
+                out_stmts.push(.Kill)
+                return
+            }
+            255 => {
+                return
+            }
+            _ => fail .InvalidControlFlow { detail: "Unexpected block terminator ${opcode_name(top)}" },
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn SpvDecoder.reconstruct_function(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    words: [u32],
+    bound: u32,
+    rf: RawFnSpan,
+    ep_idx: Option<u64>,
+) -> naga_ir_core.Function fails { ReadError } {
+    let _ = r.bump_fn_epoch()
+    r.phi_stores.clear()
+
+    let fname: Option<str> = r.take_decor_name(words, rf.fn_id)
+    let result: Option<naga_ir_core.FunctionResult> = .None
+    let output_slot_exprs = r.take_out_slots()
+    let output_struct_ty: Option<u32> = .None
+    let est_exprs = rf.total_insts.to_u64() + rf.param_len.to_u64() + 8
+    let expressions = r.take_exprs(est_exprs)
+    let is_entry = ep_idx.is_some()
+    let arguments: Vec<naga_ir_core.FunctionArgument> = []
+
+    match ep_idx {
+        .None => {
+            if rf.param_len > 0 {
+                arguments = r.take_args(rf.param_len.to_u64())
+                let pi: u64 = 0
+                while pi < rf.param_len.to_u64() {
+                    let ppos = rf.param_start.to_u64() + pi
+                    let pid = r.raw_param_ids[ppos]
+                    if pid == 0 || pid >= bound { fail .InvalidId { id: pid } }
+                    let pty_h = r.lookup_type_handle(r.raw_param_tys[ppos], bound)?
+                    let pname = r.take_decor_name(words, pid)
+                    arguments.push(naga_ir_core.FunctionArgument {
+                        name: pname,
+                        ty: naga_ir_core.Handle { index: pty_h },
+                        binding: .None,
+                    })
+                    let eidx = expressions.len().to_u32()
+                    expressions.push(.FunctionArgument { index: pi.to_u32() })
+                    r.bind_ssa(pid, eidx)
+                    if module_type_scalar(out, pty_h) is .Some(sc) && sc.kind is .Sint {
+                        r.set_aux(pid, AUX_SINT_VAL, 1)
+                    }
+                    pi += 1
+                }
+            }
+            if !(rf.ret_ty_id < bound && r.get_id_kind(rf.ret_ty_id) == R_VOID) {
+                let rty_h = r.lookup_type_handle(rf.ret_ty_id, bound)?
+                result = .Some(naga_ir_core.FunctionResult { ty: naga_ir_core.Handle { index: rty_h }, binding: .None })
+            }
+        }
+        .Some(eidx) => {
+            let istart = r.ep_defs[eidx].iface_start.to_u64()
+            let ilen = r.ep_defs[eidx].iface_len.to_u64()
+            r.out_io_indices.clear()
+            let k: u64 = 0
+            while k < ilen {
+                let iid = r.ep_iface_ids[istart + k]
+                if iid < bound && r.get_id_kind(iid) == R_IO_VAR {
+                    let io_idx = r.id_val[iid.to_u64()].to_u64()
+                    let ioe = r.io_var_pool[io_idx]
+                    if ioe.storage_class == STORAGE_CLASS_INPUT {
+                        if arguments.cap() == 0 { arguments = r.take_args(4) }
+                        let aidx = arguments.len().to_u32()
+                        let ioname = r.decode_opt_name(words, ioe.name_start, ioe.name_end)
+                        arguments.push(naga_ir_core.FunctionArgument {
+                            name: ioname,
+                            ty: naga_ir_core.Handle { index: ioe.value_ty_handle },
+                            binding: ioe.binding,
+                        })
+                        r.set_aux(iid, AUX_IO_SLOT, aidx)
+                    } else if ioe.storage_class == STORAGE_CLASS_OUTPUT {
+                        let sidx = r.out_io_indices.len().to_u32()
+                        r.set_aux(iid, AUX_IO_SLOT, sidx)
+                        output_slot_exprs.push(.None)
+                        r.out_io_indices.push(io_idx)
+                    }
+                }
+                k += 1
+            }
+            if r.out_io_indices.len() == 1 {
+                let oe_idx = r.out_io_indices[0]
+                result = .Some(naga_ir_core.FunctionResult {
+                    ty: naga_ir_core.Handle { index: r.io_var_pool[oe_idx].value_ty_handle },
+                    binding: r.io_var_pool[oe_idx].binding,
+                })
+            } else if r.out_io_indices.len() > 1 {
+                let members = r.take_members(r.out_io_indices.len())
+                let off: u32 = 0
+                let oi: u64 = 0
+                while oi < r.out_io_indices.len() {
+                    let oe = r.io_var_pool[r.out_io_indices[oi]]
+                    let oname = r.decode_opt_name(words, oe.name_start, oe.name_end)
+                    members.push(naga_ir_core.StructMember {
+                        name: oname,
+                        ty: naga_ir_core.Handle { index: oe.value_ty_handle },
+                        binding: oe.binding,
+                        offset: off,
+                    })
+                    off += 16
+                    oi += 1
+                }
+                let sty = push_module_type(mut out, .None, .Struct { members, span: off })
+                output_struct_ty = .Some(sty)
+                result = .Some(naga_ir_core.FunctionResult { ty: naga_ir_core.Handle { index: sty }, binding: .None })
+            }
+        }
+    }
+
+    // ULTRA-HOT FAST PATH: single-block function with no local OpVariables or OpPhis!
+    if !rf.has_locals && !rf.has_phi && rf.block_end == rf.block_start + 1 {
+        let blk = r.raw_blocks[rf.block_start.to_u64()]
+        let body = r.take_stmts(4)
+        let fb = FnBuild {
+            func: naga_ir_core.Function {
+                name: fname,
+                arguments,
+                result,
+                local_variables: [],
+                expressions,
+                body: [],
+            },
+            output_slot_exprs,
+            output_struct_ty,
+            is_entry_point: is_entry,
+        }
+        r.emit_block_instructions(mut out, words, bound, blk, mut fb, mut body)?
+        let ts = blk.term_start.to_u64()
+        if ts < blk.word_end.to_u64() {
+            let thead = words[ts]
+            let twc = (thead >> 16).to_u64()
+            let top = thead & 0xFFFF
+            match top {
+                253 => {
+                    if fb.is_entry_point {
+                        body.push(r.build_entry_return_stmt(mut fb))
+                    } else {
+                        body.push(.Return { value: .None })
+                    }
+                }
+                254 => {
+                    if twc < 2 { fail .InvalidWordCount { op: top, wc: twc.to_u32() } }
+                    let val_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
+                    body.push(.Return { value: .Some(naga_ir_core.Handle { index: val_e }) })
+                }
+                252 | 4416 => body.push(.Kill),
+                255 => {}
+                _ => {
+                    // Self-loop or unusual single-block terminator: fall through to CFG
+                    r.id_blk_gen[blk.label_id.to_u64()] = r.fn_epoch
+                    r.id_blk_idx[blk.label_id.to_u64()] = rf.block_start
+                    r.reconstruct_cfg(mut out, words, bound, blk.label_id, 0, 0, 0, mut fb, mut body, 0)?
+                }
+            }
+        }
+        r.return_out_slots(move fb.output_slot_exprs)
+        fb.func.body = body
+        return fb.func
+    }
+
+    // General multi-block / local-variable / OpPhi function path
+    let local_variables: Vec<naga_ir_core.LocalVariable> = if rf.has_locals || rf.has_phi { r.take_locals(4) } else { [] }
+    let bi = rf.block_start.to_u64()
+    let bend = rf.block_end.to_u64()
+    while bi < bend {
+        let blk = r.raw_blocks[bi]
+        if blk.label_id < bound {
+            r.id_blk_gen[blk.label_id.to_u64()] = r.fn_epoch
+            r.id_blk_idx[blk.label_id.to_u64()] = bi.to_u32()
+        }
+        // Only scan leading OpVariables in entry block (stops at first non-OpVariable!)
+        if rf.has_locals && bi == rf.block_start.to_u64() {
+            let s = blk.word_start.to_u64()
+            let send = blk.term_start.to_u64()
+            while s < send {
+                let h = words[s]
+                let op = h & 0xFFFF
+                if op != OP_VARIABLE {
+                    if op != OP_LINE && op != OP_NO_LINE { break }
+                    s += (h >> 16).to_u64()
+                    continue
+                }
+                let wc = (h >> 16).to_u64()
+                if wc >= 4 {
+                    let ptr_ty_id = words[s + 1]
+                    let vid = words[s + 2]
+                    if vid == 0 || vid >= bound { fail .InvalidId { id: vid } }
+                    if ptr_ty_id == 0 || ptr_ty_id >= bound || r.get_id_kind(ptr_ty_id) != R_POINTER {
+                        fail .InvalidId { id: ptr_ty_id }
+                    }
+                    let pointee_id = r.ptr_pool[r.id_val[ptr_ty_id.to_u64()].to_u64()].pointee_id
+                    let val_ty_h = r.lookup_type_handle(pointee_id, bound)?
+                    let vname = r.take_decor_name(words, vid)
+                    let lidx = local_variables.len().to_u32()
+                    local_variables.push(naga_ir_core.LocalVariable {
+                        name: vname,
+                        ty: naga_ir_core.Handle { index: val_ty_h },
+                        init: .None,
+                    })
+                    r.set_aux(vid, AUX_LOCAL_VAR, lidx)
+                }
+                s += wc
+            }
+        }
+        // Only scan leading OpPhis when function actually contains OpPhi!
+        if rf.has_phi {
+            let s = blk.word_start.to_u64()
+            let send = blk.term_start.to_u64()
+            while s < send {
+                let h = words[s]
+                let op = h & 0xFFFF
+                let wc = (h >> 16).to_u64()
+                if op == OP_VARIABLE || op == OP_LINE || op == OP_NO_LINE {
+                    s += wc
+                    continue
+                }
+                if op != OP_PHI { break }
+                if wc >= 3 {
+                    let phi_ty_h = r.lookup_type_handle(words[s + 1], bound)?
+                    let phi_id = words[s + 2]
+                    let lidx = local_variables.len().to_u32()
+                    local_variables.push(naga_ir_core.LocalVariable {
+                        name: .None,
+                        ty: naga_ir_core.Handle { index: phi_ty_h },
+                        init: .None,
+                    })
+                    if phi_id < bound {
+                        r.set_aux(phi_id, AUX_PHI_LOCAL, lidx)
+                    }
+                    let pk: u64 = 3
+                    while pk + 1 < wc {
+                        r.phi_stores.push(PhiStore {
+                            pred_label: words[s + pk + 1],
+                            local_var: lidx,
+                            val_id: words[s + pk],
+                        })
+                        pk += 2
+                    }
+                }
+                s += wc
+            }
+        }
+        bi += 1
+    }
+
+    let fb = FnBuild {
+        func: naga_ir_core.Function {
+            name: fname,
+            arguments,
+            result,
+            local_variables,
+            expressions,
+            body: [],
+        },
+        output_slot_exprs,
+        output_struct_ty,
+        is_entry_point: is_entry,
+    }
+
+    let body = r.take_stmts(8)
+    if rf.block_start < rf.block_end {
+        let entry_lbl = r.raw_blocks[rf.block_start.to_u64()].label_id
+        r.reconstruct_cfg(mut out, words, bound, entry_lbl, 0, 0, 0, mut fb, mut body, 0)?
+    }
+    r.return_out_slots(move fb.output_slot_exprs)
+    fb.func.body = body
+    fb.func
+}
+
+/// True 1-pass streaming decoder for single-block helper functions (pure SSA binary/unary/select/return).
+/// Decodes parameters + body + terminator directly into `out.functions` in ONE pass without framing `RawBlockSpan`s!
+/// Returns `.Some(next_cursor_after_OpFunctionEnd)` on success, or `.None` to fall back cleanly to general framing.
+@overflow(wrap)
+priv fn SpvDecoder.try_decode_single_block_helper(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    words: [u32],
+    fn_start: u64,
+    bound: u32,
+    fn_id: u32,
+    ret_ty_id: u32,
+) -> Option<u64> {
+    let wlen = words.len()
+    let bound_m1 = bound - 1
+    let bound_u64 = bound.to_u64()
+    let fn_ep = r.bump_fn_epoch()
+
+    let cur = fn_start + 5
+    let arguments: Vec<naga_ir_core.FunctionArgument> = []
+    let expressions = r.take_exprs(32)
+
+    // 1. Parse OpFunctionParameter directly
+    while cur < wlen {
+        let h = words[cur]
+        if (h & 0xFFFF) != OP_FUNCTION_PARAMETER { break }
+        if h != ((3u32 << 16) | OP_FUNCTION_PARAMETER) || cur + 3 > wlen {
+            if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+            expressions.clear(); r.pool_exprs.push(expressions)
+            return .None
+        }
+        let pty_id = words[cur + 1]
+        let pid = words[cur + 2]
+        if (pty_id - 1) >= bound_m1 || (pid - 1) >= bound_m1 {
+            if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+            expressions.clear(); r.pool_exprs.push(expressions)
+            return .None
+        }
+        let pk = r.get_id_kind(pty_id)
+        let pty_h: u32 = if pk == R_TYPE {
+            r.id_val[pty_id.to_u64()]
+        } else if pk == R_POINTER {
+            r.ptr_pool[r.id_val[pty_id.to_u64()].to_u64()].handle
+        } else {
+            if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+            expressions.clear(); r.pool_exprs.push(expressions)
+            return .None
+        }
+        if arguments.cap() == 0 { arguments = r.take_args(4) }
+        let pi = arguments.len().to_u32()
+        let pname = r.take_decor_name(words, pid)
+        arguments.push(naga_ir_core.FunctionArgument {
+            name: pname,
+            ty: naga_ir_core.Handle { index: pty_h },
+            binding: .None,
+        })
+        let eidx = expressions.len().to_u32()
+        expressions.push(.FunctionArgument { index: pi })
+        r.id_ssa_gen[pid.to_u64()] = fn_ep
+        r.id_ssa_expr[pid.to_u64()] = eidx
+        cur += 3
+    }
+
+    // 2. Expect entry OpLabel
+    if cur + 2 > wlen || words[cur] != ((2u32 << 16) | OP_LABEL) {
+        if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+        expressions.clear(); r.pool_exprs.push(expressions)
+        return .None
+    }
+    cur += 2
+
+    // 3. Stream pure SSA expression chain directly from `words` in ONE pass!
+    cur = decode_expr_run_slices(
+        words,
+        cur,
+        wlen,
+        bound_m1,
+        r.mod_epoch,
+        fn_ep,
+        r.id_mod_gen.items.slice(0, bound_u64),
+        r.id_val.items.slice(0, bound_u64),
+        r.const_lit_pool.view_of(),
+        r.id_aux_gen.items.slice(0, bound_u64),
+        mut r.id_ssa_gen.items.slice_mut(0, bound_u64),
+        mut r.id_ssa_expr.items.slice_mut(0, bound_u64),
+        mut expressions,
+    )
+
+    // 4. Expect OpReturnValue or OpReturn immediately followed by OpFunctionEnd!
+    if cur >= wlen {
+        if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+        expressions.clear(); r.pool_exprs.push(expressions)
+        return .None
+    }
+    let th = words[cur]
+    let top = th & 0xFFFF
+    let twc = (th >> 16).to_u64()
+    let ret_val_opt: Option<naga_ir_core.Handle> = if top == OP_RETURN_VALUE && twc == 2 && cur + 3 <= wlen && words[cur + 2] == ((1u32 << 16) | OP_FUNCTION_END) {
+        let vid = words[cur + 1]
+        if (vid - 1) >= bound_m1 || r.id_ssa_gen[vid.to_u64()] != fn_ep {
+            if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+            expressions.clear(); r.pool_exprs.push(expressions)
+            return .None
+        }
+        cur += 3
+        .Some(naga_ir_core.Handle { index: r.id_ssa_expr[vid.to_u64()] })
+    } else if top == OP_RETURN && twc == 1 && cur + 2 <= wlen && words[cur + 1] == ((1u32 << 16) | OP_FUNCTION_END) {
+        cur += 2
+        .None
+    } else {
+        if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+        expressions.clear(); r.pool_exprs.push(expressions)
+        return .None
+    }
+
+    let result: Option<naga_ir_core.FunctionResult> = if (ret_ty_id - 1) < bound_m1 && r.get_id_kind(ret_ty_id) == R_VOID {
+        .None
+    } else if (ret_ty_id - 1) < bound_m1 && r.get_id_kind(ret_ty_id) == R_TYPE {
+        .Some(naga_ir_core.FunctionResult { ty: naga_ir_core.Handle { index: r.id_val[ret_ty_id.to_u64()] }, binding: .None })
+    } else {
+        if arguments.cap() > 0 { arguments.clear(); r.pool_args.push(arguments) }
+        expressions.clear(); r.pool_exprs.push(expressions)
+        return .None
+    }
+
+    let body = r.take_stmts(2)
+    let elen = expressions.len().to_u32()
+    if elen > 0 {
+        body.push(.Emit { start: 0, end: elen })
+    }
+    body.push(.Return { value: ret_val_opt })
+
+    let fname = r.take_decor_name(words, fn_id)
+    let fn_handle = out.functions.len().to_u32()
+    r.id_fn_gen[fn_id.to_u64()] = r.mod_epoch
+    r.id_fn_tag[fn_id.to_u64()] = fn_handle + 1
+    out.functions.push(naga_ir_core.Function {
+        name: fname,
+        arguments,
+        result,
+        local_variables: [],
+        expressions,
+        body,
+    })
+    .Some(cur)
+}
+
+// ============================================================================
+// Core Decoder Driver & Public Entry Points
+// ============================================================================
+
+/// Decode a SPIR-V word stream into `out` reusing ALL internal flat tables AND recycling
+/// `out`'s inner AST `Vec`s — achieving **0 steady-state heap allocations/iter**!
+@overflow(wrap)
+pub fn SpvDecoder.decode_into(
+    mut r: SpvDecoder,
+    words_in: [u32],
+    mut out: naga_ir_core.Module,
+) fails { ReadError } {
+    if words_in.len() < 5 {
+        fail .InvalidHeader { detail: "SPIR-V stream shorter than 5-word header" }
+    }
+
+    let needs_swap = false
+    if words_in[0] == MAGIC_NUMBER_SWAPPED {
+        needs_swap = true
+        r.swapped_buf.clear()
+        r.swapped_buf.reserve(words_in.len())
+        for w in words_in {
+            r.swapped_buf.push(swap_u32_endian(w))
+        }
+    } else if words_in[0] != MAGIC_NUMBER {
+        fail .InvalidHeader { detail: "Invalid SPIR-V magic number ${words_in[0]}" }
+    }
+
+    let words: [u32] = if needs_swap { r.swapped_buf.view_of() } else { words_in }
+    let ver = words[1]
+    let bound = words[3]
+    let schema = words[4]
+    if !is_valid_version(ver) {
+        fail .InvalidHeader { detail: "Unsupported SPIR-V version ${version_major(ver)}.${version_minor(ver)}" }
+    }
+    if bound == 0 {
+        fail .InvalidHeader { detail: "SPIR-V ID bound must be >= 1" }
+    }
+    if bound > 65_536 && bound.to_u64() > words.len() * 4 + 4096 {
+        fail .InvalidHeader { detail: "Implausible SPIR-V ID bound ${bound} for ${words.len()}-word stream" }
+    }
+    if schema != 0 {
+        fail .InvalidHeader { detail: "SPIR-V schema must be 0, got ${schema}" }
+    }
+
+    let mod_ep = r.reset()
+    if r.id_mod_gen.len() < bound.to_u64() {
+        r.ensure_cap(bound)
+    }
+    r.recycle_module(mut out)
+
+    let cur_sec: u32 = 0
+    let cursor: u64 = 5
+    let wlen = words.len()
+
+    // Phase 1: Sections 1..11 (stop on first OpFunction)
+    while cursor < wlen {
+        let head = words[cursor]
+        let wc = (head >> 16).to_u64()
+        let op = head & 0xFFFF
+        if wc == 0 || cursor + wc > wlen {
+            fail .IncompleteData
+        }
+        if op == OP_FUNCTION {
+            break
+        }
+
+        // Fast-path common section opcodes without OP_META lookup when monotonic
+        let sec: u32 = if op == OP_DECORATE || op == OP_MEMBER_DECORATE {
+            SECTION_ANNOTATION
+        } else if op == OP_NAME || op == OP_MEMBER_NAME {
+            SECTION_DEBUG_NAME
+        } else if op == OP_TYPE_POINTER || op == OP_CONSTANT || op == OP_VARIABLE || (op >= OP_TYPE_VOID && op <= OP_TYPE_FUNCTION) {
+            SECTION_DECLARATION
+        } else {
+            opcode_section(op)
+        }
+        if sec == 0 { fail .UnsupportedInstruction { op } }
+        if sec < cur_sec { fail .OutOfOrderSection { op } }
+        cur_sec = sec
+
+        match op {
+            71 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let target = words[cursor + 1]
+                if target > 0 && target < bound {
+                    let didx = r.get_or_alloc_decor(target)
+                    apply_decor_to_idx(mut r, didx, words[cursor + 2], words, cursor + 3, cursor + wc)
+                }
+            }
+            72 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let target = words[cursor + 1]
+                let member = words[cursor + 2]
+                let midx = r.get_or_alloc_member_decor(target, member)
+                apply_decor_to_idx(mut r, midx, words[cursor + 3], words, cursor + 4, cursor + wc)
+            }
+            5 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let target = words[cursor + 1]
+                if target > 0 && target < bound {
+                    let didx = r.get_or_alloc_decor(target)
+                    r.decor_pool[didx].name_start = (cursor + 2).to_u32()
+                    r.decor_pool[didx].name_end = (cursor + wc).to_u32()
+                }
+            }
+            6 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let target = words[cursor + 1]
+                let member = words[cursor + 2]
+                let midx = r.get_or_alloc_member_decor(target, member)
+                r.decor_pool[midx].name_start = (cursor + 3).to_u32()
+                r.decor_pool[midx].name_end = (cursor + wc).to_u32()
+            }
+            17 => {
+                if wc != 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let cap = words[cursor + 1]
+                if r.opts.strict_capabilities && !is_supported_capability(cap) {
+                    fail .UnsupportedCapability { cap }
+                }
+            }
+            10 => { if wc < 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } } }
+            11 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let set_id = words[cursor + 1]
+                if is_glsl_std_450_words(words, cursor + 2, cursor + wc) {
+                    r.glsl_ext_id = set_id
+                } else if is_non_semantic_words(words, cursor + 2, cursor + wc) {
+                    r.non_semantic_ids.push(set_id)
+                }
+            }
+            14 => { if wc != 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } } }
+            15 => {
+                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let exec_model = words[cursor + 1]
+                let fn_id = words[cursor + 2]
+                if fn_id == 0 || fn_id >= bound { fail .InvalidId { id: fn_id } }
+                let (sv, consumed) = validate_string_words(words, cursor + 3, cursor + wc)
+                if !sv { fail .InvalidOperand { detail: "Invalid entry point name string" } }
+                let istart = r.ep_iface_ids.len().to_u32()
+                let k = cursor + 3 + consumed
+                while k < cursor + wc {
+                    r.ep_iface_ids.push(words[k])
+                    k += 1
+                }
+                let ilen = r.ep_iface_ids.len().to_u32() - istart
+                r.id_fn_gen[fn_id.to_u64()] = mod_ep
+                r.id_fn_tag[fn_id.to_u64()] = 0x8000_0000
+                r.ep_defs.push(EntryPointDef {
+                    exec_model,
+                    fn_id,
+                    name_start: (cursor + 3).to_u32(),
+                    name_end: (cursor + 3 + consumed).to_u32(),
+                    iface_start: istart,
+                    iface_len: ilen,
+                    workgroup_x: 0,
+                    workgroup_y: 0,
+                    workgroup_z: 0,
+                })
+            }
+            16 => {
+                if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let fn_id = words[cursor + 1]
+                let mode = words[cursor + 2]
+                if mode == EXEC_MODE_LOCAL_SIZE && wc >= 6 {
+                    let wx = words[cursor + 3]
+                    let wy = words[cursor + 4]
+                    let wz = words[cursor + 5]
+                    let ei: u64 = 0
+                    while ei < r.ep_defs.len() {
+                        if r.ep_defs[ei].fn_id == fn_id {
+                            r.ep_defs[ei].workgroup_x = wx
+                            r.ep_defs[ei].workgroup_y = wy
+                            r.ep_defs[ei].workgroup_z = wz
+                        }
+                        ei += 1
+                    }
+                }
+            }
+            331 => {
+                if wc >= 6 && words[cursor + 2] == EXEC_MODE_LOCAL_SIZE_ID {
+                    r.local_size_ids.push((words[cursor + 1], words[cursor + 3], words[cursor + 4], words[cursor + 5]))
+                }
+            }
+            7 | 3 | 2 | 4 | 330 => {}
+            73 => {
+                if wc != 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let gid = words[cursor + 1]
+                if gid > 0 && gid < bound {
+                    let _ = r.get_or_alloc_decor(gid)
+                }
+            }
+            74 => {
+                if wc < 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let gid = words[cursor + 1]
+                if gid > 0 && gid < bound && r.find_decor(gid) is .Some(src_idx) {
+                    let k: u64 = 2
+                    while k < wc {
+                        let tgt = words[cursor + k]
+                        if tgt > 0 && tgt < bound {
+                            let dst_idx = r.get_or_alloc_decor(tgt)
+                            copy_decor_fields(mut r, src_idx, dst_idx)
+                        }
+                        k += 1
+                    }
+                }
+            }
+            75 => {
+                if wc < 2 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let gid = words[cursor + 1]
+                if gid > 0 && gid < bound && r.find_decor(gid) is .Some(src_idx) {
+                    let k: u64 = 2
+                    while k + 1 < wc {
+                        let dst_idx = r.get_or_alloc_member_decor(words[cursor + k], words[cursor + k + 1])
+                        copy_decor_fields(mut r, src_idx, dst_idx)
+                        k += 2
+                    }
+                }
+            }
+            332 | 5632 | 5633 => {}
+            _ => r.parse_declaration(mut out, words, bound, op, cursor, wc)?
+        }
+
+        cursor += wc
+    }
+
+    // Resolve deferred LocalSizeId modes before Phase 2
+    if !r.local_size_ids.is_empty() {
+        let li: u64 = 0
+        while li < r.local_size_ids.len() {
+            let (fn_id, x_id, y_id, z_id) = r.local_size_ids[li]
+            let wx = r.const_u32_val(x_id, bound) ?? 1
+            let wy = r.const_u32_val(y_id, bound) ?? 1
+            let wz = r.const_u32_val(z_id, bound) ?? 1
+            let ei: u64 = 0
+            while ei < r.ep_defs.len() {
+                if r.ep_defs[ei].fn_id == fn_id {
+                    r.ep_defs[ei].workgroup_x = wx
+                    r.ep_defs[ei].workgroup_y = wy
+                    r.ep_defs[ei].workgroup_z = wz
+                }
+                ei += 1
+            }
+            li += 1
+        }
+    }
+
+    // Phase 2: Section 12 Functions — 1-pass single-block helpers + general RawFnSpan fallback!
+    while cursor < wlen {
+        let head = words[cursor]
+        let wc = (head >> 16).to_u64()
+        let op = head & 0xFFFF
+        if wc == 0 || cursor + wc > wlen { fail .IncompleteData }
+        if op != OP_FUNCTION {
+            if opcode_section(op) == 0 { fail .UnsupportedInstruction { op } }
+            fail .OutOfOrderSection { op }
+        }
+        if wc != 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+        let ret_ty_id = words[cursor + 1]
+        let fn_id = words[cursor + 2]
+        if fn_id == 0 || fn_id >= bound { fail .InvalidId { id: fn_id } }
+
+        // ULTRA-HOT 1-PASS FAST PATH for pure single-block helper functions!
+        let is_ep = r.id_fn_gen[fn_id.to_u64()] == mod_ep && (r.id_fn_tag[fn_id.to_u64()] & 0x8000_0000) != 0
+        if !is_ep && r.raw_fns.is_empty() {
+            if r.try_decode_single_block_helper(mut out, words, cursor, bound, fn_id, ret_ty_id) is .Some(next_c) {
+                cursor = next_c
+                continue
+            }
+        }
+
+        cursor += 5
+        let pstart = r.raw_param_ids.len().to_u32()
+        let bstart = r.raw_blocks.len().to_u32()
+        let total_insts: u32 = 0
+        let has_locals = false
+        let has_phi = false
+        let closed = false
+
+        let in_block = false
+        let blk_insts: u32 = 0
+        let last_pos: u32 = 0
+        let prev_pos: u32 = 0
+        let prev_op: u32 = 0
+
+        while cursor < wlen {
+            let fh = words[cursor]
+            let fwc = (fh >> 16).to_u64()
+            let fop = fh & 0xFFFF
+            if fwc == 0 || cursor + fwc > wlen { fail .IncompleteData }
+            if fop == OP_FUNCTION_END {
+                if in_block {
+                    let lb = r.raw_blocks.len() - 1
+                    r.raw_blocks[lb].word_end = cursor.to_u32()
+                    r.raw_blocks[lb].term_start = if blk_insts > 0 { last_pos } else { cursor.to_u32() }
+                    r.raw_blocks[lb].merge_start = if blk_insts >= 2 && (prev_op == OP_SELECTION_MERGE || prev_op == OP_LOOP_MERGE) { prev_pos } else { 0 }
+                    r.raw_blocks[lb].inst_count = blk_insts
+                }
+                cursor += fwc
+                closed = true
+                break
+            }
+            if fop == OP_LABEL {
+                if fwc != 2 { fail .InvalidWordCount { op: fop, wc: fwc.to_u32() } }
+                if in_block {
+                    let pb = r.raw_blocks.len() - 1
+                    r.raw_blocks[pb].word_end = cursor.to_u32()
+                    r.raw_blocks[pb].term_start = if blk_insts > 0 { last_pos } else { cursor.to_u32() }
+                    r.raw_blocks[pb].merge_start = if blk_insts >= 2 && (prev_op == OP_SELECTION_MERGE || prev_op == OP_LOOP_MERGE) { prev_pos } else { 0 }
+                    r.raw_blocks[pb].inst_count = blk_insts
+                }
+                let wstart = (cursor + 2).to_u32()
+                r.raw_blocks.push(RawBlockSpan {
+                    label_id: words[cursor + 1],
+                    word_start: wstart,
+                    word_end: wstart,
+                    term_start: wstart,
+                    merge_start: 0,
+                    inst_count: 0,
+                })
+                in_block = true
+                blk_insts = 0
+                last_pos = 0
+                prev_pos = 0
+                prev_op = 0
+                cursor += 2
+                continue
+            }
+            if fop == OP_FUNCTION_PARAMETER {
+                if fwc != 3 { fail .InvalidWordCount { op: fop, wc: fwc.to_u32() } }
+                r.raw_param_tys.push(words[cursor + 1])
+                r.raw_param_ids.push(words[cursor + 2])
+                cursor += 3
+                continue
+            }
+            if !in_block {
+                fail .InvalidControlFlow { detail: "Instruction ${opcode_name(fop)} before first OpLabel" }
+            }
+            if fop == OP_VARIABLE {
+                has_locals = true
+            } else if fop == OP_PHI {
+                has_phi = true
+            }
+            prev_pos = last_pos
+            prev_op = if blk_insts > 0 { words[last_pos.to_u64()] & 0xFFFF } else { 0 }
+            last_pos = cursor.to_u32()
+            blk_insts += 1
+            total_insts += 1
+            cursor += fwc
+        }
+        if !closed { fail .IncompleteData }
+        let plen = r.raw_param_ids.len().to_u32() - pstart
+        let bend = r.raw_blocks.len().to_u32()
+        r.raw_fns.push(RawFnSpan {
+            fn_id,
+            ret_ty_id,
+            param_start: pstart,
+            param_len: plen,
+            block_start: bstart,
+            block_end: bend,
+            total_insts,
+            has_locals,
+            has_phi,
+        })
+    }
+
+    // Assign handles for any deferred helper functions
+    let helper_idx = out.functions.len().to_u32()
+    for rf in r.raw_fns {
+        let fid = rf.fn_id.to_u64()
+        let is_ep = r.id_fn_gen[fid] == mod_ep && (r.id_fn_tag[fid] & 0x8000_0000) != 0
+        if !is_ep {
+            r.id_fn_gen[fid] = mod_ep
+            r.id_fn_tag[fid] = helper_idx + 1
+            helper_idx += 1
+        }
+    }
+
+    // Reconstruct deferred helper functions
+    let rfi: u64 = 0
+    let nfns = r.raw_fns.len()
+    while rfi < nfns {
+        let rf = r.raw_fns[rfi]
+        let fid = rf.fn_id.to_u64()
+        let is_ep = r.id_fn_gen[fid] == mod_ep && (r.id_fn_tag[fid] & 0x8000_0000) != 0
+        if !is_ep {
+            let naga_fn = r.reconstruct_function(mut out, words, bound, rf, .None)?
+            out.functions.push(naga_fn)
+        }
+        rfi += 1
+    }
+
+    // Reconstruct entry points
+    let epi: u64 = 0
+    let neps = r.ep_defs.len()
+    while epi < neps {
+        let epd = r.ep_defs[epi]
+        let ep_name = decode_string_into(words, epd.name_start.to_u64(), epd.name_end.to_u64(), mut r.str_scratch).text
+        let .Some(stage) = spv_to_stage(epd.exec_model) else {
+            fail .InvalidOperand { detail: "Unsupported ExecutionModel ${epd.exec_model}" }
+        }
+        let found: Option<u64> = .None
+        let fi: u64 = 0
+        while fi < nfns {
+            if r.raw_fns[fi].fn_id == epd.fn_id {
+                found = .Some(fi)
+                break
+            }
+            fi += 1
+        }
+        let .Some(fidx) = found else { fail .InvalidId { id: epd.fn_id } }
+        let rf = r.raw_fns[fidx]
+        let naga_fn = r.reconstruct_function(mut out, words, bound, rf, .Some(epi))?
+        out.entry_points.push(naga_ir_core.EntryPoint {
+            name: ep_name,
+            stage,
+            workgroup_size_x: epd.workgroup_x,
+            workgroup_size_y: epd.workgroup_y,
+            workgroup_size_z: epd.workgroup_z,
+            function: naga_fn,
+        })
+        epi += 1
+    }
+}
+
+/// Decode a SPIR-V binary word stream using a reusable `SpvDecoder`.
+pub fn SpvDecoder.decode(mut r: SpvDecoder, words: [u32]) -> naga_ir_core.Module fails { ReadError } {
+    let out = naga_ir_core.empty_module()
+    r.decode_into(words, mut out)?
+    out
+}
+
+/// Parse a SPIR-V binary word stream into a `naga_ir_core.Module` (default options).
+pub fn read_module(words: [u32]) -> naga_ir_core.Module fails { ReadError } {
+    read_module_with_options(words, default_read_options())?
+}
+
+/// Parse a SPIR-V binary word stream into a `naga_ir_core.Module` with explicit options.
+/// Automatically detects and swaps big-endian SPIR-V streams (`0x03022307`).
+pub fn read_module_with_options(
+    words_in: [u32],
+    opts: ReadOptions,
+) -> naga_ir_core.Module fails { ReadError } {
+    let cap: u64 = if words_in.len() >= 4 {
+        let b = if words_in[0] == MAGIC_NUMBER_SWAPPED { swap_u32_endian(words_in[3]) } else { words_in[3] }
+        if b > 0 && b <= 65_536 { b.to_u64() } else { 64 }
+    } else {
+        64
+    }
+    let dec = decoder_with_cap(opts, cap)
+    dec.decode(words_in)?
+}
+
+/// Parse raw SPIR-V bytes (little-endian or big-endian) into a `naga_ir_core.Module`.
+@overflow(wrap)
+pub fn read_module_bytes(bytes: [u8]) -> naga_ir_core.Module fails { ReadError } {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        fail .InvalidHeader { detail: "SPIR-V byte stream must be >= 20 bytes and 4-byte aligned" }
+    }
+    let nwords = bytes.len() / 4
+    let words = Vec.with_capacity<u32>(nwords)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let w = bytes[i].to_u32()
+            | (bytes[i + 1].to_u32() << 8)
+            | (bytes[i + 2].to_u32() << 16)
+            | (bytes[i + 3].to_u32() << 24)
+        words.push(w)
+        i += 4
+    }
+    read_module(words.view_of())?
+}

@@ -1,0 +1,922 @@
+/// Command encoding data structures, canonical `HalOp` command tape, compact
+/// 24-byte `RenderCmd` stream, pre-validated pass state, transfer validation,
+/// occlusion queries, timestamp writes, and render bundles mirroring
+/// wgpu-core 31.0.1 `command/{encoder,transfer,render,compute,bundle,draw,bind,query}.rs`.
+namespace wgpu_core
+
+// ---------------------------------------------------------------------------
+// Canonical HalOp Command Tape (1:1 lockstep differential verification)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum HalOp {
+    BufferBarrier { buffer: BufferId, from: u32, to: u32 }
+    TextureBarrier { texture: TextureId, selector: TextureSelector, from: u32, to: u32 }
+    CopyBufferToBuffer { src: BufferId, src_offset: u64, dst: BufferId, dst_offset: u64, size: u64 }
+    CopyBufferToTexture {
+        src: BufferId
+        src_offset: u64
+        bytes_per_row: u32
+        rows_per_image: u32
+        dst: TextureId
+        mip_level: u32
+        origin: wgpu_types_core.Origin3d
+        aspect: wgpu_types_core.TextureAspect
+        size: wgpu_types_core.Extent3d
+    }
+    CopyTextureToBuffer {
+        src: TextureId
+        mip_level: u32
+        origin: wgpu_types_core.Origin3d
+        aspect: wgpu_types_core.TextureAspect
+        dst: BufferId
+        dst_offset: u64
+        bytes_per_row: u32
+        rows_per_image: u32
+        size: wgpu_types_core.Extent3d
+    }
+    CopyTextureToTexture {
+        src: TextureId
+        src_mip: u32
+        src_origin: wgpu_types_core.Origin3d
+        dst: TextureId
+        dst_mip: u32
+        dst_origin: wgpu_types_core.Origin3d
+        size: wgpu_types_core.Extent3d
+    }
+    ClearBuffer { buffer: BufferId, offset: u64, size: u64 }
+    ClearTexture { texture: TextureId, selector: TextureSelector }
+    WriteBuffer { buffer: BufferId, offset: u64, size: u64 }
+    WriteTexture { texture: TextureId, mip_level: u32, origin: wgpu_types_core.Origin3d, size: wgpu_types_core.Extent3d }
+    BeginRenderPass { width: u32, height: u32, color_count: u32, has_depth_stencil: bool, sample_count: u32 }
+    EndRenderPass
+    SetRenderPipeline { pipeline: RenderPipelineId }
+    SetBindGroup { index: u32, bind_group: BindGroupId, dynamic_offset_count: u32 }
+    SetVertexBuffer { slot: u32, buffer: BufferId, offset: u64, size: u64 }
+    SetIndexBuffer { buffer: BufferId, format: wgpu_types_core.IndexFormat, offset: u64, size: u64 }
+    SetViewport { x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32 }
+    SetScissorRect { x: u32, y: u32, width: u32, height: u32 }
+    SetBlendConstant { r: f64, g: f64, b: f64, a: f64 }
+    SetStencilReference { reference: u32 }
+    SetImmediates { offset: u32, size: u32 }
+    BeginOcclusionQuery { query_index: u32 }
+    EndOcclusionQuery
+    Draw { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 }
+    DrawIndexed { index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 }
+    DrawIndirect { buffer: BufferId, offset: u64 }
+    DrawIndexedIndirect { buffer: BufferId, offset: u64 }
+    MultiDrawIndirect { buffer: BufferId, offset: u64, count: u32 }
+    MultiDrawIndexedIndirect { buffer: BufferId, offset: u64, count: u32 }
+    ExecuteBundle { bundle: RenderBundleId }
+    BeginComputePass
+    EndComputePass
+    SetComputePipeline { pipeline: ComputePipelineId }
+    DispatchWorkgroups { x: u32, y: u32, z: u32 }
+    DispatchWorkgroupsIndirect { buffer: BufferId, offset: u64 }
+    WriteTimestamp { query_set: QuerySetId, query_index: u32 }
+    ResolveQuerySet { query_set: QuerySetId, first_query: u32, query_count: u32, destination: BufferId, destination_offset: u64 }
+    PushDebugGroup { label_hash: u64 }
+    PopDebugGroup
+    InsertDebugMarker { label_hash: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Compact 24-byte RenderCmd for ultra-fast pass encoding (zero-copy hot path)
+// ---------------------------------------------------------------------------
+
+pub const RCMD_AUX_OP: u32 = 0u32
+pub const RCMD_DRAW: u32 = 1u32
+pub const RCMD_DRAW_INDEXED: u32 = 2u32
+pub const RCMD_SET_PIPELINE: u32 = 3u32
+pub const RCMD_SET_BIND_GROUP: u32 = 4u32
+pub const RCMD_SET_SCISSOR: u32 = 5u32
+pub const RCMD_SET_STENCIL_REF: u32 = 6u32
+pub const RCMD_SET_IMMEDIATES: u32 = 7u32
+pub const RCMD_BEGIN_OCCLUSION: u32 = 8u32
+pub const RCMD_END_OCCLUSION: u32 = 9u32
+pub const RCMD_EXECUTE_BUNDLE: u32 = 10u32
+pub const RCMD_POP_DEBUG: u32 = 11u32
+
+/// 32-byte L1-hot validation cache per encoder index.
+/// Packs `epoch` (bits 0..31), `active` (bit 32), `draw_ready` (bit 33),
+/// and `draw_indexed_ready` (bit 34) so draw checks validate all three in one compare!
+@derive(Copy, Eq, Hash)
+pub struct RenderPassHotState {
+    pub epoch_and_flags: u64
+    pub cached_vertex_limit: u64
+    pub cached_instance_limit: u64
+    pub cached_index_limit: u64
+}
+
+pub const RP_HOT_ACTIVE_BIT: u64 = 1u64 << 32u64
+pub const RP_HOT_DRAW_READY_BIT: u64 = 1u64 << 33u64
+pub const RP_HOT_DRAW_INDEXED_READY_BIT: u64 = 1u64 << 34u64
+pub const RP_HOT_DRAW_MASK: u64 = 0x0000_0003_FFFF_FFFFu64
+pub const RP_HOT_DRAW_INDEXED_MASK: u64 = 0x0000_0005_FFFF_FFFFu64
+
+pub fn RenderPassHotState.empty() -> RenderPassHotState {
+    RenderPassHotState {
+        epoch_and_flags: 0u64,
+        cached_vertex_limit: 0u64,
+        cached_instance_limit: 0u64,
+        cached_index_limit: 0u64,
+    }
+}
+
+/// 24-byte compact command record stored densely inside `Global.rp_cmds[eidx]`.
+@derive(Copy, Eq, Hash)
+pub struct RenderCmd {
+    pub tag: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+    pub e: u32
+}
+
+/// Expand a compact `RenderCmd` stream + `aux_ops` side table into canonical `HalOp`s.
+pub fn expand_render_cmds(cmds: [RenderCmd], aux_ops: [HalOp], mut out: Vec<HalOp>) {
+    let i: u64 = 0u64
+    let n = cmds.len
+    while i < n {
+        let cmd = cmds[i]
+        match cmd.tag {
+            1u32 => out.push(.Draw { vertex_count: cmd.a, instance_count: cmd.b, first_vertex: cmd.c, first_instance: cmd.d })
+            2u32 => out.push(.DrawIndexed { index_count: cmd.a, instance_count: cmd.b, first_index: cmd.c, base_vertex: cmd.d.to_i32(), first_instance: cmd.e })
+            3u32 => out.push(.SetRenderPipeline { pipeline: RenderPipelineId.new(cmd.a, cmd.b) })
+            4u32 => out.push(.SetBindGroup { index: cmd.a, bind_group: BindGroupId.new(cmd.b, cmd.c), dynamic_offset_count: cmd.d })
+            5u32 => out.push(.SetScissorRect { x: cmd.a, y: cmd.b, width: cmd.c, height: cmd.d })
+            6u32 => out.push(.SetStencilReference { reference: cmd.a })
+            7u32 => out.push(.SetImmediates { offset: cmd.a, size: cmd.b })
+            8u32 => out.push(.BeginOcclusionQuery { query_index: cmd.a })
+            9u32 => out.push(.EndOcclusionQuery)
+            10u32 => out.push(.ExecuteBundle { bundle: RenderBundleId.new(cmd.a, cmd.b) })
+            11u32 => out.push(.PopDebugGroup)
+            _ => {
+                let aux_idx = cmd.a.to_u64()
+                if aux_idx < aux_ops.len {
+                    out.push(aux_ops[aux_idx])
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// FNV-1a 64-bit hash for debug group/marker labels in the compact `HalOp` tape.
+@overflow(wrap)
+pub fn hash_label(label: str) -> u64 {
+    let bytes: [u8] = label
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+/// Format a single `HalOp` into its canonical deterministic line representation.
+pub fn format_hal_op(op: HalOp) -> str {
+    match op {
+        .BufferBarrier { buffer: b, from: f, to: t } => "BufferBarrier(b=${b.index}:${b.epoch}, ${f}->${t})"
+        .TextureBarrier { texture: tx, selector: s, from: f, to: t } => "TextureBarrier(t=${tx.index}:${tx.epoch}, m=${s.mips_start}..${s.mips_end}, l=${s.layers_start}..${s.layers_end}, ${f}->${t})"
+        .CopyBufferToBuffer { src: s, src_offset: so, dst: d, dst_offset: doff, size: sz } => "CopyB2B(${s.index}@${so}->${d.index}@${doff}, sz=${sz})"
+        .CopyBufferToTexture { src: s, src_offset: so, dst: d, mip_level: m, size: sz, .. } => "CopyB2T(${s.index}@${so}->${d.index}:m${m}, ${sz.width}x${sz.height}x${sz.depth_or_array_layers})"
+        .CopyTextureToBuffer { src: s, mip_level: m, dst: d, dst_offset: doff, size: sz, .. } => "CopyT2B(${s.index}:m${m}->${d.index}@${doff}, ${sz.width}x${sz.height}x${sz.depth_or_array_layers})"
+        .CopyTextureToTexture { src: s, src_mip: sm, dst: d, dst_mip: dm, size: sz, .. } => "CopyT2T(${s.index}:m${sm}->${d.index}:m${dm}, ${sz.width}x${sz.height}x${sz.depth_or_array_layers})"
+        .ClearBuffer { buffer: b, offset: o, size: sz } => "ClearBuffer(${b.index}@${o}, sz=${sz})"
+        .ClearTexture { texture: t, selector: s } => "ClearTexture(t=${t.index}, m=${s.mips_start}..${s.mips_end}, l=${s.layers_start}..${s.layers_end})"
+        .WriteBuffer { buffer: b, offset: o, size: sz } => "WriteBuffer(${b.index}@${o}, sz=${sz})"
+        .WriteTexture { texture: t, mip_level: m, size: sz, .. } => "WriteTexture(${t.index}:m${m}, ${sz.width}x${sz.height}x${sz.depth_or_array_layers})"
+        .BeginRenderPass { width: w, height: h, color_count: cc, has_depth_stencil: ds, sample_count: sc } => "BeginRenderPass(${w}x${h}, c=${cc}, ds=${ds}, s=${sc})"
+        .EndRenderPass => "EndRenderPass"
+        .SetRenderPipeline { pipeline: p } => "SetRenderPipeline(${p.index}:${p.epoch})"
+        .SetBindGroup { index: i, bind_group: bg, dynamic_offset_count: dc } => "SetBindGroup(${i}, bg=${bg.index}:${bg.epoch}, dyn=${dc})"
+        .SetVertexBuffer { slot: s, buffer: b, offset: o, size: sz } => "SetVertexBuffer(${s}, b=${b.index}@${o}, sz=${sz})"
+        .SetIndexBuffer { buffer: b, offset: o, size: sz, .. } => "SetIndexBuffer(b=${b.index}@${o}, sz=${sz})"
+        .SetViewport { width: w, height: h, .. } => "SetViewport(${w}x${h})"
+        .SetScissorRect { x: x, y: y, width: w, height: h } => "SetScissorRect(${x},${y},${w}x${h})"
+        .SetBlendConstant { .. } => "SetBlendConstant"
+        .SetStencilReference { reference: r } => "SetStencilReference(${r})"
+        .SetImmediates { offset: o, size: sz } => "SetImmediates(@${o}, sz=${sz})"
+        .BeginOcclusionQuery { query_index: qi } => "BeginOcclusionQuery(${qi})"
+        .EndOcclusionQuery => "EndOcclusionQuery"
+        .Draw { vertex_count: vc, instance_count: ic, first_vertex: fv, first_instance: fi } => "Draw(${vc}, ${ic}, ${fv}, ${fi})"
+        .DrawIndexed { index_count: ic, instance_count: inst, first_index: fi, base_vertex: bv, first_instance: finst } => "DrawIndexed(${ic}, ${inst}, ${fi}, ${bv}, ${finst})"
+        .DrawIndirect { buffer: b, offset: o } => "DrawIndirect(${b.index}@${o})"
+        .DrawIndexedIndirect { buffer: b, offset: o } => "DrawIndexedIndirect(${b.index}@${o})"
+        .MultiDrawIndirect { buffer: b, offset: o, count: c } => "MultiDrawIndirect(${b.index}@${o}, n=${c})"
+        .MultiDrawIndexedIndirect { buffer: b, offset: o, count: c } => "MultiDrawIndexedIndirect(${b.index}@${o}, n=${c})"
+        .ExecuteBundle { bundle: b } => "ExecuteBundle(${b.index}:${b.epoch})"
+        .BeginComputePass => "BeginComputePass"
+        .EndComputePass => "EndComputePass"
+        .SetComputePipeline { pipeline: p } => "SetComputePipeline(${p.index}:${p.epoch})"
+        .DispatchWorkgroups { x: x, y: y, z: z } => "Dispatch(${x},${y},${z})"
+        .DispatchWorkgroupsIndirect { buffer: b, offset: o } => "DispatchIndirect(${b.index}@${o})"
+        .WriteTimestamp { query_set: q, query_index: qi } => "WriteTimestamp(${q.index}:${qi})"
+        .ResolveQuerySet { query_set: q, first_query: fq, query_count: qc, destination: d, destination_offset: doff } => "ResolveQuerySet(${q.index}[${fq}..+${qc}]->${d.index}@${doff})"
+        .PushDebugGroup { label_hash: h } => "PushDebugGroup(${h})"
+        .PopDebugGroup => "PopDebugGroup"
+        .InsertDebugMarker { label_hash: h } => "InsertDebugMarker(${h})"
+    }
+}
+
+/// Format an entire `HalOp` command tape into newline-delimited canonical lines.
+pub fn format_hal_tape(ops: [HalOp]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < ops.len {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(format_hal_op(ops[i]))
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Command Descriptors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyBufferLayout {
+    pub offset: u64
+    pub bytes_per_row: Option<u32>
+    pub rows_per_image: Option<u32>
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyBufferInfo {
+    pub buffer: BufferId
+    pub layout: TexelCopyBufferLayout
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyTextureInfo {
+    pub texture: TextureId
+    pub mip_level: u32
+    pub origin: wgpu_types_core.Origin3d
+    pub aspect: wgpu_types_core.TextureAspect
+}
+
+@derive(Copy, Eq, Hash)
+pub struct PassTimestampWrites {
+    pub query_set: QuerySetId
+    pub beginning_of_pass_write_index: Option<u32>
+    pub end_of_pass_write_index: Option<u32>
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferTransition {
+    pub buffer: BufferId
+    pub state: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureTransition {
+    pub texture: TextureId
+    pub selector: Option<TextureSelector>
+    pub state: u32
+}
+
+@derive(Copy, Eq)
+pub struct RenderPassColorAttachment {
+    pub view: TextureViewId
+    pub resolve_target: Option<TextureViewId>
+    pub load_op: wgpu_types_core.LoadOp
+    pub store_op: wgpu_types_core.StoreOp
+    pub clear_value: wgpu_types_core.Color
+}
+
+@derive(Copy, Eq)
+pub struct RenderPassDepthStencilAttachment {
+    pub view: TextureViewId
+    pub depth_load_op: Option<wgpu_types_core.LoadOp>
+    pub depth_store_op: Option<wgpu_types_core.StoreOp>
+    pub depth_clear_value: f32
+    pub depth_read_only: bool
+    pub stencil_load_op: Option<wgpu_types_core.LoadOp>
+    pub stencil_store_op: Option<wgpu_types_core.StoreOp>
+    pub stencil_clear_value: u32
+    pub stencil_read_only: bool
+}
+
+pub struct RenderPassDescriptor {
+    pub label: str
+    pub color_attachments: Vec<Option<RenderPassColorAttachment>>
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment>
+}
+
+pub struct ComputePassDescriptor {
+    pub label: str
+}
+
+pub struct RenderBundleEncoderDescriptor {
+    pub label: str
+    pub color_formats: Vec<Option<wgpu_types_core.TextureFormat>>
+    pub depth_stencil_format: Option<wgpu_types_core.TextureFormat>
+    pub sample_count: u32
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+}
+
+// ---------------------------------------------------------------------------
+// Command Validation Errors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub enum CommandError {
+    EncoderNotOpen
+    EncoderLocked
+    EncoderAlreadyEnded
+    PassNotOpen
+    PassAlreadyEnded
+    DebugGroupStackUnderflow
+    UnclosedDebugGroups { depth: u32 }
+    CommandBufferAlreadySubmitted
+    InvalidOrDestroyedResource
+    BufferMappedCannotUse
+    MissingBufferUsage { required: u32, actual: u32 }
+    MissingTextureUsage { required: u32, actual: u32 }
+
+    // Transfers & Queue Writes
+    SameSourceDestinationBuffer
+    UnalignedCopyOffset { offset: u64 }
+    UnalignedCopySize { size: u64 }
+    BufferCopyOverrun { offset: u64, size: u64, buffer_size: u64 }
+    TextureCopyMipOutOfBounds { mip: u32, total: u32 }
+    TextureCopyInvalidAspect
+    TextureCopyForbiddenFormat { format: wgpu_types_core.TextureFormat }
+    TextureCopyOutOfBounds
+    TextureCopyUnalignedOriginOrSize
+    TextureCopyMultisampledNotSupported
+    TextureCopyMultisampledPartialNotAllowed
+    TextureCopySampleCountMismatch { src: u32, dst: u32 }
+    TextureCopyFormatMismatch
+    TextureCopySameSubresourceOverlap
+    UnspecifiedBytesPerRow
+    UnalignedBytesPerRow { bytes_per_row: u32 }
+    InvalidBytesPerRow { bytes_per_row: u32, min_required: u32 }
+    UnspecifiedRowsPerImage
+    InvalidRowsPerImage { rows_per_image: u32, min_required: u32 }
+    CopySizeOverflow
+    ClearTextureInvalidSubresource
+    QueueWriteUnaligned { value: u64 }
+    QueueWriteOutOfBounds { offset: u64, size: u64, buffer_size: u64 }
+
+    // Render pass attachments
+    NoPassAttachments
+    TooManyColorAttachments { count: u32, max: u32 }
+    AttachmentViewNot2D
+    AttachmentViewMultipleMipsOrLayers
+    AttachmentFormatNotRenderable
+    AttachmentDimensionMismatch
+    AttachmentSampleCountMismatch
+    ResolveTargetRequiresMultisample
+    ResolveTargetMustBeSingleSample
+    ResolveTargetFormatMismatch
+    ResolveTargetNotResolvable
+    ResolveTargetDimensionMismatch
+    DepthStencilViewMissingAspect
+    DepthStencilOpsMissing
+    DepthStencilReadOnlyWithOps
+    AttachmentColorBytesPerSampleExceeded { bytes: u32, max: u32 }
+
+    // Draw / Dispatch / Binding / Immediates / Queries
+    MissingPipeline
+    IncompatiblePipelineTargets
+    IncompatibleDepthAccess
+    IncompatibleStencilAccess
+    MissingBlendConstant
+    BindGroupIndexOutOfRange { index: u32, max: u32 }
+    MissingBindGroup { index: u32 }
+    IncompatibleBindGroupLayout { index: u32 }
+    DynamicOffsetInvalid { err: BindingModelError }
+    VertexBufferSlotOutOfRange { slot: u32, max: u32 }
+    UnalignedVertexBufferOffset { offset: u64 }
+    VertexBufferRangeOutOfBounds { offset: u64, size: u64, buffer_size: u64 }
+    MissingVertexBuffer { slot: u32 }
+    VertexBeyondLimit { last_vertex: u64, limit: u64, slot: u32 }
+    InstanceBeyondLimit { last_instance: u64, limit: u64, slot: u32 }
+    MissingIndexBuffer
+    UnalignedIndexBufferOffset { offset: u64, alignment: u64 }
+    IndexBufferRangeOutOfBounds { offset: u64, size: u64, buffer_size: u64 }
+    IndexBeyondLimit { last_index: u64, limit: u64 }
+    UnmatchedStripIndexFormat
+    InvalidViewport
+    InvalidScissorRect
+    UnalignedIndirectOffset { offset: u64 }
+    IndirectBufferOverrun { offset: u64, required: u64, buffer_size: u64 }
+    DispatchWorkgroupsExceedsLimit { x: u32, y: u32, z: u32, max: u32 }
+    IncompatibleRenderBundle
+    QueryIndexOutOfBounds { index: u32, count: u32 }
+    QueryTypeMismatch
+    QueryResolveBufferUnaligned { offset: u64 }
+    QueryResolveBufferOverrun { offset: u64, required: u64, buffer_size: u64 }
+    MissingOcclusionQuerySet
+    OcclusionQueryAlreadyActive
+    OcclusionQueryNotActive
+    DuplicateOcclusionQueryIndex { index: u32 }
+    UnclosedOcclusionQuery
+    ImmediateOffsetUnaligned { offset: u32 }
+    ImmediateSizeUnaligned { size: u32 }
+    ImmediateRangeOutOfBounds { offset: u32, size: u32, max: u32 }
+    MissingImmediateData
+    UsageScopeConflict { err: TrackError }
+}
+
+// ---------------------------------------------------------------------------
+// Pass & Encoder Internal State (with pre-computed hot-path caches!)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct BoundVertexSlot {
+    pub is_set: bool
+    pub buffer: BufferId
+    pub offset: u64
+    pub size: u64
+}
+
+pub fn BoundVertexSlot.empty() -> BoundVertexSlot {
+    BoundVertexSlot { is_set: false, buffer: BufferId.invalid(), offset: 0u64, size: 0u64 }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BoundIndexBuffer {
+    pub is_set: bool
+    pub buffer: BufferId
+    pub format: wgpu_types_core.IndexFormat
+    pub offset: u64
+    pub size: u64
+}
+
+pub fn BoundIndexBuffer.empty() -> BoundIndexBuffer {
+    BoundIndexBuffer { is_set: false, buffer: BufferId.invalid(), format: .Uint16, offset: 0u64, size: 0u64 }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BoundGroupSlot {
+    pub is_set: bool
+    pub bind_group: BindGroupId
+    pub layout: BindGroupLayoutId
+}
+
+pub fn BoundGroupSlot.empty() -> BoundGroupSlot {
+    BoundGroupSlot { is_set: false, bind_group: BindGroupId.invalid(), layout: BindGroupLayoutId.invalid() }
+}
+
+/// Dense, directly-mutable render pass state stored in `Global.active_render_passes[enc.index]`.
+/// All draw invariants (pipeline, blend constant, immediates, bind groups, vertex/instance/index limits)
+/// are pre-computed on state-change commands so `draw` & `draw_indexed` run in ~3-5 ns!
+pub struct ActiveRenderPass {
+    pub active: bool
+    pub encoder_epoch: u32
+    pub width: u32
+    pub height: u32
+    pub color_count: u32
+    pub sample_count: u32
+    pub color_formats: Vec<Option<wgpu_types_core.TextureFormat>>
+    pub depth_stencil_format: Option<wgpu_types_core.TextureFormat>
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+    pub scope: UsageScope
+    pub pipeline: Option<RenderPipelineId>
+
+    // Pre-computed O(1) draw-time validation cache!
+    pub draw_ready: bool
+    pub draw_indexed_ready: bool
+    pub pipeline_uses_blend_const: bool
+    pub blend_constant_set: bool
+    pub pipeline_is_strip: bool
+    pub pipeline_strip_format: Option<wgpu_types_core.IndexFormat>
+    pub required_groups_mask: u32
+    pub valid_groups_mask: u32
+    pub required_vertex_mask: u32
+    pub bound_vertex_mask: u32
+    pub required_immediates_size: u32
+    pub required_immediates_mask: u32
+    pub immediates_set_mask: u32
+    pub cached_vertex_limit: u64
+    pub cached_instance_limit: u64
+    pub cached_index_limit: u64
+    pub pipeline_vertex_slots: Vec<PipelineVertexSlotInfo>
+    pub pipeline_bgl_ids: Vec<BindGroupLayoutId>
+
+    pub vertex_slots: Vec<BoundVertexSlot>
+    pub index_buffer: BoundIndexBuffer
+    pub bind_groups: Vec<BoundGroupSlot>
+
+    // Occlusion & timestamp queries
+    pub occlusion_query_set: Option<QuerySetId>
+    pub occlusion_query_count: u32
+    pub occlusion_query_active: bool
+    pub used_occlusion_queries: Vec<u32>
+    pub timestamp_writes: Option<PassTimestampWrites>
+
+    // Compact 24-byte command stream + side table for large ops
+    pub cmds: Vec<RenderCmd>
+    pub aux_ops: Vec<HalOp>
+    pub debug_depth: u32
+}
+
+pub fn ActiveRenderPass.empty() -> ActiveRenderPass {
+    ActiveRenderPass {
+        active: false,
+        encoder_epoch: 0u32,
+        width: 0u32,
+        height: 0u32,
+        color_count: 0u32,
+        sample_count: 1u32,
+        color_formats: [],
+        depth_stencil_format: .None,
+        depth_read_only: false,
+        stencil_read_only: false,
+        scope: UsageScope.new(),
+        pipeline: .None,
+        draw_ready: false,
+        draw_indexed_ready: false,
+        pipeline_uses_blend_const: false,
+        blend_constant_set: false,
+        pipeline_is_strip: false,
+        pipeline_strip_format: .None,
+        required_groups_mask: 0u32,
+        valid_groups_mask: 0u32,
+        required_vertex_mask: 0u32,
+        bound_vertex_mask: 0u32,
+        required_immediates_size: 0u32,
+        required_immediates_mask: 0u32,
+        immediates_set_mask: 0u32,
+        cached_vertex_limit: 0xFFFF_FFFF_FFFF_FFFFu64,
+        cached_instance_limit: 0xFFFF_FFFF_FFFF_FFFFu64,
+        cached_index_limit: 0u64,
+        pipeline_vertex_slots: [],
+        pipeline_bgl_ids: [],
+        vertex_slots: [],
+        index_buffer: BoundIndexBuffer.empty(),
+        bind_groups: [],
+        occlusion_query_set: .None,
+        occlusion_query_count: 0u32,
+        occlusion_query_active: false,
+        used_occlusion_queries: [],
+        timestamp_writes: .None,
+        cmds: [],
+        aux_ops: [],
+        debug_depth: 0u32,
+    }
+}
+
+/// Recompute cached `draw_ready` / `draw_indexed_ready` flags after a pass state change.
+@inline
+pub fn ActiveRenderPass.refresh_ready(mut rp: ActiveRenderPass) {
+    let has_pipe = rp.pipeline is .Some(_)
+    let blend_ok = !rp.pipeline_uses_blend_const || rp.blend_constant_set
+    let groups_ok = (rp.valid_groups_mask & rp.required_groups_mask) == rp.required_groups_mask
+    let verts_ok = (rp.bound_vertex_mask & rp.required_vertex_mask) == rp.required_vertex_mask
+    let imm_ok = (rp.immediates_set_mask & rp.required_immediates_mask) == rp.required_immediates_mask
+    rp.draw_ready = has_pipe && blend_ok && groups_ok && verts_ok && imm_ok
+    let strip_ok = !rp.pipeline_is_strip || (rp.pipeline_strip_format == .Some(rp.index_buffer.format))
+    rp.draw_indexed_ready = rp.draw_ready && rp.index_buffer.is_set && strip_ok
+}
+
+/// Recompute cached vertex & instance limits across all required pipeline vertex slots.
+pub fn ActiveRenderPass.recompute_vertex_limits(mut rp: ActiveRenderPass) {
+    let v_lim: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let i_lim: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let s: u64 = 0u64
+    let n = rp.pipeline_vertex_slots.len()
+    while s < n {
+        if s < rp.vertex_slots.len() && rp.vertex_slots[s].is_set {
+            let vs = rp.pipeline_vertex_slots[s]
+            let bound = rp.vertex_slots[s]
+            let lim = compute_vertex_limit(bound.size, vs.array_stride, vs.last_attribute_end)
+            match vs.step_mode {
+                .Vertex => {
+                    if lim < v_lim {
+                        v_lim = lim
+                    }
+                }
+                .Instance => {
+                    if lim < i_lim {
+                        i_lim = lim
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    rp.cached_vertex_limit = v_lim
+    rp.cached_instance_limit = i_lim
+}
+
+/// Dense, directly-mutable compute pass state stored in `Global.active_compute_passes[enc.index]`.
+pub struct ActiveComputePass {
+    pub active: bool
+    pub encoder_epoch: u32
+    pub pipeline: Option<ComputePipelineId>
+    pub pipeline_layout: PipelineLayoutId
+    pub required_groups_mask: u32
+    pub valid_groups_mask: u32
+    pub required_immediates_size: u32
+    pub required_immediates_mask: u32
+    pub immediates_set_mask: u32
+    pub dispatch_ready: bool
+    pub pipeline_bgl_ids: Vec<BindGroupLayoutId>
+    pub bind_groups: Vec<BoundGroupSlot>
+    pub dispatch_scope: UsageScope
+    pub pass_tracker: CommandTracker
+    pub timestamp_writes: Option<PassTimestampWrites>
+    pub ops: Vec<HalOp>
+    pub debug_depth: u32
+}
+
+pub fn ActiveComputePass.empty() -> ActiveComputePass {
+    ActiveComputePass {
+        active: false,
+        encoder_epoch: 0u32,
+        pipeline: .None,
+        pipeline_layout: PipelineLayoutId.invalid(),
+        required_groups_mask: 0u32,
+        valid_groups_mask: 0u32,
+        required_immediates_size: 0u32,
+        required_immediates_mask: 0u32,
+        immediates_set_mask: 0u32,
+        dispatch_ready: false,
+        pipeline_bgl_ids: [],
+        bind_groups: [],
+        dispatch_scope: UsageScope.new(),
+        pass_tracker: CommandTracker.new(),
+        timestamp_writes: .None,
+        ops: [],
+        debug_depth: 0u32,
+    }
+}
+
+@inline
+pub fn ActiveComputePass.refresh_ready(mut cp: ActiveComputePass) {
+    let has_pipe = cp.pipeline is .Some(_)
+    let groups_ok = (cp.valid_groups_mask & cp.required_groups_mask) == cp.required_groups_mask
+    let imm_ok = (cp.immediates_set_mask & cp.required_immediates_mask) == cp.required_immediates_mask
+    cp.dispatch_ready = has_pipe && groups_ok && imm_ok
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CommandEncoderState {
+    Open
+    InRenderPass
+    InComputePass
+    Ended
+}
+
+pub struct CommandEncoderResource {
+    pub label: str
+    pub state: CommandEncoderState
+    pub tracker: CommandTracker
+    pub ops: Vec<HalOp>
+    pub used_buffers: Vec<BufferId>
+    pub used_textures: Vec<TextureId>
+    pub debug_depth: u32
+    pub last_error: Option<CommandError>
+}
+
+pub struct CommandBufferResource {
+    pub label: str
+    pub tracker: CommandTracker
+    pub ops: Vec<HalOp>
+    pub used_buffers: Vec<BufferId>
+    pub used_textures: Vec<TextureId>
+    pub submitted: bool
+}
+
+pub struct RenderBundleEncoder {
+    pub label: str
+    pub color_formats: Vec<Option<wgpu_types_core.TextureFormat>>
+    pub depth_stencil_format: Option<wgpu_types_core.TextureFormat>
+    pub sample_count: u32
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+    pub scope: UsageScope
+    pub pipeline: Option<RenderPipelineId>
+    pub blend_constant_set: bool
+    pub vertex_slots: Vec<BoundVertexSlot>
+    pub index_buffer: BoundIndexBuffer
+    pub bind_groups: Vec<BoundGroupSlot>
+    pub ops: Vec<HalOp>
+    pub used_buffers: Vec<BufferId>
+    pub used_textures: Vec<TextureId>
+    pub ended: bool
+}
+
+pub struct RenderBundleResource {
+    pub label: str
+    pub color_formats: Vec<Option<wgpu_types_core.TextureFormat>>
+    pub depth_stencil_format: Option<wgpu_types_core.TextureFormat>
+    pub sample_count: u32
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+    pub scope: UsageScope
+    pub ops: Vec<HalOp>
+    pub used_buffers: Vec<BufferId>
+    pub used_textures: Vec<TextureId>
+}
+
+// ---------------------------------------------------------------------------
+// Shared Transfer & Draw Validation Helpers
+// ---------------------------------------------------------------------------
+
+/// Validate buffer-to-texture or texture-to-buffer copy geometry & layout,
+/// returning `(effective_bytes_per_row, effective_rows_per_image, required_buffer_bytes)`.
+pub fn validate_linear_texture_copy(
+    buf_size: u64,
+    layout: TexelCopyBufferLayout,
+    tex: TextureResource,
+    mip_level: u32,
+    origin: wgpu_types_core.Origin3d,
+    aspect: wgpu_types_core.TextureAspect,
+    copy_size: wgpu_types_core.Extent3d,
+    is_dst_texture: bool,
+) -> (u32, u32, u64) fails { CommandError } {
+    if tex.sample_count > 1u32 {
+        fail .TextureCopyMultisampledNotSupported
+    }
+    if mip_level >= tex.mip_level_count {
+        fail .TextureCopyMipOutOfBounds { mip: mip_level, total: tex.mip_level_count }
+    }
+    let block_size = texture_aspect_copy_size(tex.format, aspect, is_dst_texture)
+    if block_size == 0u32 {
+        fail .TextureCopyForbiddenFormat { format: tex.format }
+    }
+    let info = texture_format_info(tex.format)
+    let mip_ext = mip_level_size(tex.dimension, tex.size, mip_level)
+
+    if (origin.x % info.block_width) != 0u32 || (origin.y % info.block_height) != 0u32 || (copy_size.width % info.block_width) != 0u32 || (copy_size.height % info.block_height) != 0u32 {
+        fail .TextureCopyUnalignedOriginOrSize
+    }
+    if origin.x.to_u64() + copy_size.width.to_u64() > mip_ext.width.to_u64() || origin.y.to_u64() + copy_size.height.to_u64() > mip_ext.height.to_u64() || origin.z.to_u64() + copy_size.depth_or_array_layers.to_u64() > mip_ext.depth_or_array_layers.to_u64() {
+        fail .TextureCopyOutOfBounds
+    }
+
+    let req_offset_align: u64 = if info.has_depth || info.has_stencil {
+        COPY_BUFFER_ALIGNMENT
+    } else {
+        block_size.to_u64()
+    }
+    if req_offset_align > 0u64 && (layout.offset % req_offset_align) != 0u64 {
+        fail .UnalignedCopyOffset { offset: layout.offset }
+    }
+
+    if copy_size.width == 0u32 || copy_size.height == 0u32 || copy_size.depth_or_array_layers == 0u32 {
+        if layout.offset > buf_size {
+            fail .BufferCopyOverrun { offset: layout.offset, size: 0u64, buffer_size: buf_size }
+        }
+        return (layout.bytes_per_row ?? 0u32, layout.rows_per_image ?? 0u32, 0u64)
+    }
+
+    let width_blocks = copy_size.width / info.block_width
+    let height_blocks = copy_size.height / info.block_height
+    let row_bytes_u64 = width_blocks.to_u64() * block_size.to_u64()
+    if row_bytes_u64 > 0xFFFF_FFFFu64 {
+        fail .CopySizeOverflow
+    }
+    let min_row_bytes = row_bytes_u64.to_u32()
+
+    let eff_bpr = match layout.bytes_per_row {
+        .Some(bpr) => {
+            if (bpr % COPY_BYTES_PER_ROW_ALIGNMENT) != 0u32 {
+                fail .UnalignedBytesPerRow { bytes_per_row: bpr }
+            }
+            if bpr < min_row_bytes {
+                fail .InvalidBytesPerRow { bytes_per_row: bpr, min_required: min_row_bytes }
+            }
+            bpr
+        }
+        .None => {
+            if height_blocks > 1u32 || copy_size.depth_or_array_layers > 1u32 {
+                fail .UnspecifiedBytesPerRow
+            }
+            min_row_bytes
+        }
+    }
+
+    let eff_rpi = match layout.rows_per_image {
+        .Some(rpi) => {
+            if rpi < height_blocks {
+                fail .InvalidRowsPerImage { rows_per_image: rpi, min_required: height_blocks }
+            }
+            rpi
+        }
+        .None => {
+            if copy_size.depth_or_array_layers > 1u32 {
+                fail .UnspecifiedRowsPerImage
+            }
+            height_blocks
+        }
+    }
+
+    let layers_u64 = copy_size.depth_or_array_layers.to_u64()
+    let stride_image = eff_bpr.to_u64() * eff_rpi.to_u64()
+    let last_image_bytes = eff_bpr.to_u64() * (height_blocks - 1u32).to_u64() + min_row_bytes.to_u64()
+    let total_bytes = stride_image * (layers_u64 - 1u64) + last_image_bytes
+
+    if layout.offset > buf_size || total_bytes > buf_size - layout.offset {
+        fail .BufferCopyOverrun { offset: layout.offset, size: total_bytes, buffer_size: buf_size }
+    }
+    (eff_bpr, eff_rpi, total_bytes)
+}
+
+/// Validate `draw` / `draw_indexed` vertex & instance buffer bounds against the active pipeline.
+pub fn validate_vertex_bounds(
+    pipeline: RenderPipelineResource,
+    vertex_slots: [BoundVertexSlot],
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+    check_vertices: bool,
+) fails { CommandError } {
+    let slot_count = pipeline.vertex_slots.len()
+    let s: u64 = 0u64
+    while s < slot_count {
+        if s >= vertex_slots.len || !vertex_slots[s].is_set {
+            fail .MissingVertexBuffer { slot: s.to_u32() }
+        }
+        let vs = pipeline.vertex_slots[s]
+        let bound = vertex_slots[s]
+        match vs.step_mode {
+            .Vertex => {
+                if check_vertices && vertex_count > 0u32 && instance_count > 0u32 {
+                    let last_v = first_vertex.to_u64() + vertex_count.to_u64()
+                    let limit = compute_vertex_limit(bound.size, vs.array_stride, vs.last_attribute_end)
+                    if last_v > limit {
+                        fail .VertexBeyondLimit { last_vertex: last_v, limit: limit, slot: s.to_u32() }
+                    }
+                }
+            }
+            .Instance => {
+                if instance_count > 0u32 && vertex_count > 0u32 {
+                    let last_i = first_instance.to_u64() + instance_count.to_u64()
+                    let limit = compute_vertex_limit(bound.size, vs.array_stride, vs.last_attribute_end)
+                    if last_i > limit {
+                        fail .InstanceBeyondLimit { last_instance: last_i, limit: limit, slot: s.to_u32() }
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+}
+
+/// Compute how many vertices/instances fit inside a vertex buffer slice of `buf_size` bytes
+/// with `array_stride` and `last_attribute_end` (matching wgpu-core 31.0.1 exact formula).
+@inline
+pub fn compute_vertex_limit(buf_size: u64, array_stride: u64, last_attribute_end: u64) -> u64 {
+    if last_attribute_end == 0u64 {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    if buf_size < last_attribute_end {
+        return 0u64
+    }
+    if array_stride == 0u64 {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    (buf_size - last_attribute_end) / array_stride + 1u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DepthStencilAccess {
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+}
+
+/// Validate render pipeline target compatibility against render pass / bundle targets.
+pub fn validate_pipeline_pass_compatibility(
+    pipeline: RenderPipelineResource,
+    pass_color_formats: [Option<wgpu_types_core.TextureFormat>],
+    pass_ds_format: Option<wgpu_types_core.TextureFormat>,
+    pass_sample_count: u32,
+    access: DepthStencilAccess,
+) fails { CommandError } {
+    if pipeline.sample_count != pass_sample_count {
+        fail .IncompatiblePipelineTargets
+    }
+    if pipeline.color_formats.len() != pass_color_formats.len {
+        fail .IncompatiblePipelineTargets
+    }
+    let i: u64 = 0u64
+    while i < pass_color_formats.len {
+        if pipeline.color_formats[i] != pass_color_formats[i] {
+            fail .IncompatiblePipelineTargets
+        }
+        i += 1u64
+    }
+    if pipeline.depth_stencil_format != pass_ds_format {
+        fail .IncompatiblePipelineTargets
+    }
+    if pipeline.depth_write_enabled && access.depth_read_only {
+        fail .IncompatibleDepthAccess
+    }
+    if pipeline.stencil_writes && access.stencil_read_only {
+        fail .IncompatibleStencilAccess
+    }
+}

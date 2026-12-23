@@ -1,0 +1,236 @@
+/// Unit & property tests for Span, Arena, UniqueArena, HandleSet, HandleMap, and core converters.
+namespace naga_ir
+
+test "span_operations_and_location" {
+    let undef = Span.undefined()
+    assert !undef.is_defined()
+    let a = Span.new(6, 11)
+    let b = Span.new(15, 22)
+    assert a.is_defined()
+    assert a.until(b) == Span.new(6, 22)
+    assert undef.subsume(a) == a
+    assert a.subsume(undef) == a
+    assert a.subsume(b) == Span.new(6, 22)
+    assert b.subsume(a) == Span.new(6, 22)
+    let total = span_total([undef, b, a, Span.new(2, 4)])
+    assert total == Span.new(2, 22)
+
+    let src = "fn main() {\n    let x = 42;\n}\n"
+    let loc = Span.new(16, 26).location(src)
+    assert loc.line_number == 2
+    assert loc.line_position == 5
+    assert loc.offset == 16
+    assert loc.length == 10
+}
+
+test "arena_append_fetch_range_and_errors" {
+    let arena: Arena<u32> = Arena.new()
+    assert arena.is_empty()
+    let h0 = arena.append(10, Span.new(0, 2))
+    let h1 = arena.append(10, Span.new(3, 5))
+    assert h0 != h1
+    assert arena.len() == 2
+    assert arena.get_span(h0) == Span.new(0, 2)
+    assert arena.get_span(h1) == Span.new(3, 5)
+    assert arena.get_span(Handle.new(99)) == SPAN_UNDEFINED
+
+    let h2 = arena.fetch_or_append(10, Span.new(6, 8))
+    assert h2 == h0
+    let h3 = arena.fetch_or_append(99, Span.new(9, 11))
+    assert h3 == Handle.new(2)
+    assert arena.try_get(h3)? == 99
+
+    let oob_failed = try {
+        let _ = arena.try_get(Handle.new(10))?
+        false
+    } catch {
+        BadHandle { index } => index == 10
+    }
+    assert oob_failed
+
+    let r = arena.range_from(1)
+    assert r == HandleRange.new(1, 3)
+    assert r.len() == 2
+    assert r.contains(Handle.new(1)) && r.contains(Handle.new(2)) && !r.contains(Handle.new(3))
+    arena.check_contains_range(r)?
+    arena.check_contains_range(HandleRange.empty())?
+
+    let bad_rev = try {
+        arena.check_contains_range(HandleRange.new(2, 1))?
+        false
+    } catch {
+        BadRangeError { .. } => true
+    }
+    assert bad_rev
+
+    let bad_oob = try {
+        arena.check_contains_range(HandleRange.new(0, 4))?
+        false
+    } catch {
+        BadRangeError { .. } => true
+    }
+    assert bad_oob
+}
+
+test "unique_arena_dedup_spans_and_replace" {
+    let ua: UniqueArena<Type> = UniqueArena.new()
+    let f32_ty = Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }
+    let i32_ty = Type { name: .None, inner: .Scalar { scalar: SCALAR_I32 } }
+    let u32_ty = Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }
+
+    let h0 = ua.insert(f32_ty.clone(), Span.new(1, 4))
+    let h1 = ua.insert(i32_ty.clone(), Span.new(5, 8))
+    let h0_dup = ua.insert(f32_ty.clone(), Span.new(20, 23))
+    assert h0 == h0_dup
+    assert h0 != h1
+    assert ua.len() == 2
+    // Original span preserved on duplicate insert
+    assert ua.get_span(h0) == Span.new(1, 4)
+    assert ua.get(f32_ty) == .Some(h0)
+    assert ua.get(u32_ty.clone()) == .None
+
+    ua.replace(h1, u32_ty.clone())?
+    assert ua.get(u32_ty.clone()) == .Some(h1)
+    assert ua.get(i32_ty) == .None
+    assert ua.get_handle(h1)? == u32_ty
+}
+
+test "unique_arena_dedup_property_500_types" {
+    let ua: UniqueArena<Type> = UniqueArena.new()
+    let handles: Vec<Handle> = []
+    for i in 0u32..100 {
+        let ty = Type {
+            name: .Some("T$i"),
+            inner: .Scalar { scalar: SCALAR_F32 },
+        }
+        handles.push(ua.insert(move ty, Span.new(i, i + 1)))
+    }
+    assert ua.len() == 100
+    // Re-insert in reverse and scrambled order 4 times -> length must stay 100 and handles identical
+    for round in 0u32..4 {
+        for i in 0u32..100 {
+            let k = (i * 37 + round * 13) % 100
+            let ty = Type {
+                name: .Some("T$k"),
+                inner: .Scalar { scalar: SCALAR_F32 },
+            }
+            let h = ua.insert(move ty, Span.new(999, 1000))
+            assert h == handles[k.to_u64()]
+        }
+    }
+    assert ua.len() == 100
+}
+
+test "handle_set_multiword_and_pop_order" {
+    let set = HandleSet.for_len(200)
+    assert set.count() == 0
+    assert set.insert(Handle.new(0))
+    assert !set.insert(Handle.new(0))
+    assert set.insert(Handle.new(63))
+    assert set.insert(Handle.new(64))
+    assert set.insert(Handle.new(127))
+    assert set.insert(Handle.new(199))
+    assert set.count() == 5
+    assert set.contains(Handle.new(64))
+    assert !set.contains(Handle.new(65))
+
+    // Pop returns largest handle first
+    assert set.pop() == .Some(Handle.new(199))
+    assert set.pop() == .Some(Handle.new(127))
+    assert set.pop() == .Some(Handle.new(64))
+    assert set.pop() == .Some(Handle.new(63))
+    assert set.pop() == .Some(Handle.new(0))
+    assert set.pop() == .None
+
+    set.add_all()
+    assert set.count() == 200
+    assert set.remove(Handle.new(100))
+    assert !set.contains(Handle.new(100))
+    assert set.count() == 199
+}
+
+test "handle_map_dense_remapping_and_adjust_range" {
+    let set = HandleSet.for_len(8)
+    let _ = set.insert(Handle.new(1))
+    let _ = set.insert(Handle.new(3))
+    let _ = set.insert(Handle.new(4))
+    let _ = set.insert(Handle.new(7))
+    let map = HandleMap.from_set(set)
+    assert map.kept_count == 4
+    assert map.try_adjust(Handle.new(0)) == .None
+    assert map.try_adjust(Handle.new(1)) == .Some(Handle.new(0))
+    assert map.try_adjust(Handle.new(3)) == .Some(Handle.new(1))
+    assert map.try_adjust(Handle.new(4)) == .Some(Handle.new(2))
+    assert map.try_adjust(Handle.new(7)) == .Some(Handle.new(3))
+
+    // Range [0, 5) had live elements 1, 3, 4 -> remapped to [0, 3)
+    assert map.adjust_range(HandleRange.new(0, 5)) == HandleRange.new(0, 3)
+    // Range [2, 4) had single live element 3 -> remapped to [1, 2)
+    assert map.adjust_range(HandleRange.new(2, 4)) == HandleRange.new(1, 2)
+    // Range [5, 7) had no live elements -> empty [0, 0)
+    assert map.adjust_range(HandleRange.new(5, 7)) == HandleRange.empty()
+}
+
+test "core_module_roundtrip_conversion" {
+    let m = Module.new()
+    let f32_ty = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let vec4_ty = m.types.insert(
+        Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } },
+        SPAN_UNDEFINED,
+    )
+    let st_ty = m.types.insert(
+        Type {
+            name: .Some("Uniforms"),
+            inner: .Struct {
+                members: [
+                    StructMember { name: .Some("scale"), ty: f32_ty, offset: 0 },
+                    StructMember { name: .Some("color"), ty: vec4_ty, offset: 16 },
+                ],
+                span: 32,
+            },
+        },
+        SPAN_UNDEFINED,
+    )
+    let gv = m.global_variables.append(
+        GlobalVariable {
+            name: .Some("u"),
+            space: .Uniform,
+            binding: .Some(ResourceBinding { group: 0, binding: 0 }),
+            ty: st_ty,
+            init: .None,
+        },
+        SPAN_UNDEFINED,
+    )
+
+    let ep_fn = Function.new(.Some("vs_main"))
+    ep_fn.result = .Some(FunctionResult {
+        ty: vec4_ty,
+        binding: .Some(.BuiltIn { builtin: .Position { invariant: false } }),
+    })
+    let e_gv = ep_fn.expressions.append(.GlobalVariable { handle: gv }, SPAN_UNDEFINED)
+    let e_ptr = ep_fn.expressions.append(.AccessIndex { base: e_gv, index: 1 }, SPAN_UNDEFINED)
+    let e_val = ep_fn.expressions.append(.Load { pointer: e_ptr }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Emit { range: HandleRange.new(1, 3) }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Return { value: .Some(e_val) }, SPAN_UNDEFINED)
+
+    m.entry_points.push(EntryPoint {
+        name: "vs_main",
+        stage: .Vertex,
+        workgroup_size: [1, 1, 1],
+        function: move ep_fn,
+    })
+
+    let core = to_core_module(m)
+    assert core.types.len() == 3
+    assert core.global_variables.len() == 1
+    assert core.entry_points.len() == 1
+    assert core.entry_points[0].name == "vs_main"
+
+    let back = from_core_module(core)
+    assert back.types.len() == 3
+    assert back.global_variables.len() == 1
+    assert back.entry_points.len() == 1
+    assert back.entry_points[0].stage == .Vertex
+    assert back.entry_points[0].function.expressions.len() == 3
+    assert back.entry_points[0].function.body.len() == 2
+}

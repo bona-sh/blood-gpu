@@ -1,0 +1,496 @@
+/// WebGPU alignment constants, zero-division alignment math, Origin/Extent/Rect geometry,
+/// and TexelCopyBufferLayout buffer-texture copy size calculations (wgpu-types 31.0.1).
+namespace wgpu_types
+
+// ============================================================================
+// WebGPU Alignment & Limit Constants (wgpu-types 31.0.1 lib.rs)
+// ============================================================================
+
+pub const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256
+pub const QUERY_RESOLVE_BUFFER_ALIGNMENT: u64 = 256
+pub const COPY_BUFFER_ALIGNMENT: u64 = 4
+pub const MAP_ALIGNMENT: u64 = 8
+pub const VERTEX_ALIGNMENT: u64 = 4
+pub const IMMEDIATE_DATA_ALIGNMENT: u32 = 4
+pub const STORAGE_BINDING_SIZE_ALIGNMENT: u32 = 4
+pub const QUERY_SET_MAX_QUERIES: u32 = 4096
+pub const QUERY_SIZE: u32 = 8
+pub const MINIMUM_SUBGROUP_MIN_SIZE: u32 = 4
+pub const MAXIMUM_SUBGROUP_MAX_SIZE: u32 = 128
+
+// ============================================================================
+// Zero-allocation Integer & Alignment Math (Inlined Hot Paths)
+// ============================================================================
+
+@inline(always)
+pub fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+pub fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Ceiling division `ceil(n / d)` for `u32` without overflow (power-of-2 fast path).
+@inline(always)
+pub fn div_ceil_u32(n: u32, d: u32) -> u32 requires d > 0 {
+    if d == 1 { return n }
+    if d == 4 { return if n == 0 { 0 } else { ((n - 1) >> 2) + 1 } }
+    let q = n / d
+    let r = n % d
+    if r > 0 { q + 1 } else { q }
+}
+
+/// Ceiling division `ceil(n / d)` for `u64` without overflow (power-of-2 fast path).
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 requires d > 0 {
+    if d == 1 { return n }
+    if d == 4 { return if n == 0 { 0 } else { ((n - 1) >> 2) + 1 } }
+    let q = n / d
+    let r = n % d
+    if r > 0 { q + 1 } else { q }
+}
+
+/// Checked next multiple of `alignment` for `u32`. Returns `.None` on `alignment == 0` or overflow.
+@inline(always)
+pub fn checked_align_to_u32(value: u32, alignment: u32) -> Option<u32> {
+    if alignment == 0 {
+        return .None
+    }
+    let rem = value % alignment
+    if rem == 0 {
+        return .Some(value)
+    }
+    let add = alignment - rem
+    try { .Some(value.checked_add(add)?) } catch { std.Overflow { .. } => .None }
+}
+
+/// Checked next multiple of `alignment` for `u64`. Returns `.None` on `alignment == 0` or overflow.
+@inline(always)
+pub fn checked_align_to_u64(value: u64, alignment: u64) -> Option<u64> {
+    if alignment == 0 {
+        return .None
+    }
+    let rem = value % alignment
+    if rem == 0 {
+        return .Some(value)
+    }
+    let add = alignment - rem
+    try { .Some(value.checked_add(add)?) } catch { std.Overflow { .. } => .None }
+}
+
+/// Aligns `value` up to the next multiple of `alignment` (power-of-2 bitmask fast path).
+@inline(always)
+pub fn align_to_u32(value: u32, alignment: u32) -> u32 requires alignment > 0 {
+    if (alignment & (alignment - 1)) == 0 {
+        let mask = alignment - 1
+        return (value + mask) & (mask ^ std.u32.MAX)
+    }
+    let rem = value % alignment
+    if rem == 0 { value } else { value + (alignment - rem) }
+}
+
+/// Aligns `value` up to the next multiple of `alignment` (power-of-2 bitmask fast path).
+@inline(always)
+pub fn align_to_u64(value: u64, alignment: u64) -> u64 requires alignment > 0 {
+    if (alignment & (alignment - 1)) == 0 {
+        let mask = alignment - 1
+        return (value + mask) & (mask ^ std.u64.MAX)
+    }
+    let rem = value % alignment
+    if rem == 0 { value } else { value + (alignment - rem) }
+}
+
+@inline(always)
+pub fn is_aligned_u32(value: u32, alignment: u32) -> bool {
+    if alignment == 0 { return false }
+    if (alignment & (alignment - 1)) == 0 {
+        return (value & (alignment - 1)) == 0
+    }
+    (value % alignment) == 0
+}
+
+@inline(always)
+pub fn is_aligned_u64(value: u64, alignment: u64) -> bool {
+    if alignment == 0 { return false }
+    if (alignment & (alignment - 1)) == 0 {
+        return (value & (alignment - 1)) == 0
+    }
+    (value % alignment) == 0
+}
+
+/// Pads an unpadded row byte length up to `COPY_BYTES_PER_ROW_ALIGNMENT` (256) in 2 ALU ops.
+@inline(always)
+pub fn padded_bytes_per_row(unpadded_bytes_per_row: u32) -> u32 {
+    (unpadded_bytes_per_row + 255) & 0xFFFF_FF00
+}
+
+@inline(always)
+priv fn unbounded_shr_u32(val: u32, shift: u32) -> u32 {
+    if shift >= 32 { 0 } else { val >> shift }
+}
+
+// ============================================================================
+// Origin2d, Origin3d, RectU32, Extent3d
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Eq, Hash)
+pub struct Origin2d {
+    pub x: u32
+    pub y: u32
+}
+
+@inline(always)
+pub fn Origin2d.zero() -> Origin2d { Origin2d { x: 0, y: 0 } }
+
+@inline(always)
+pub fn Origin2d.to_3d(o: Origin2d, z: u32) -> Origin3d {
+    Origin3d { x: o.x, y: o.y, z }
+}
+
+@repr(C)
+@derive(Copy, Eq, Hash)
+pub struct Origin3d {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+@inline(always)
+pub fn Origin3d.zero() -> Origin3d { Origin3d { x: 0, y: 0, z: 0 } }
+
+@inline(always)
+pub fn Origin3d.default() -> Origin3d { Origin3d.zero() }
+
+@inline(always)
+pub fn Origin3d.to_2d(o: Origin3d) -> Origin2d { Origin2d { x: o.x, y: o.y } }
+
+/// A rectangle with a top-left origin (`Rect<u32>`).
+@repr(C)
+@derive(Copy, Eq, Hash)
+pub struct RectU32 {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Returns the overlap of `a` and `b`, or `.None` if empty (overflow-safe).
+@inline(always)
+pub fn RectU32.intersect(a: RectU32, b: RectU32) -> Option<RectU32> {
+    let left = max_u32(a.x, b.x)
+    let top = max_u32(a.y, b.y)
+    let right = min_u32(a.x.saturating_add(a.w), b.x.saturating_add(b.w))
+    let bottom = min_u32(a.y.saturating_add(a.h), b.y.saturating_add(b.h))
+    if right <= left || bottom <= top {
+        return .None
+    }
+    .Some(RectU32 {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    })
+}
+
+/// Extent of a texture or copy operation (`GPUExtent3D`).
+@repr(C)
+@derive(Copy, Eq, Hash)
+pub struct Extent3d {
+    pub width: u32
+    pub height: u32
+    pub depth_or_array_layers: u32
+}
+
+@inline(always)
+pub fn Extent3d.default() -> Extent3d {
+    Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+}
+
+/// Calculates the physical backing extent padded to the format's texel block dimensions.
+@inline(always)
+pub fn Extent3d.physical_size(e: Extent3d, format: TextureFormat) -> Extent3d {
+    let a = TEX_FMT_PACKED_A[(format.to_index() & 127).to_u64()]
+    let bw = (a & 0xF).to_u32()
+    let bh = ((a >> 4) & 0xF).to_u32()
+    Extent3d {
+        width: div_ceil_u32(e.width, bw) * bw,
+        height: div_ceil_u32(e.height, bh) * bh,
+        depth_or_array_layers: e.depth_or_array_layers,
+    }
+}
+
+/// Calculates the maximum possible mipmap level count for this extent and dimension.
+@inline(always)
+pub fn Extent3d.max_mips(e: Extent3d, dim: TextureDimension) -> u32 {
+    match dim {
+        .D1 => 1,
+        .D2 => {
+            let max_dim = max_u32(e.width, e.height)
+            32 - max_dim.leading_zeros()
+        }
+        .D3 => {
+            let max_dim = max_u32(e.width, max_u32(e.height, e.depth_or_array_layers))
+            32 - max_dim.leading_zeros()
+        }
+    }
+}
+
+/// Calculates the logical extent at mip `level` for texture dimension `dim`.
+@inline(always)
+pub fn Extent3d.mip_level_size(e: Extent3d, level: u32, dim: TextureDimension) -> Extent3d {
+    let w = max_u32(1, unbounded_shr_u32(e.width, level))
+    let h = match dim {
+        .D1 => 1,
+        _ => max_u32(1, unbounded_shr_u32(e.height, level)),
+    }
+    let d = match dim {
+        .D1 => 1,
+        .D2 => e.depth_or_array_layers,
+        .D3 => max_u32(1, unbounded_shr_u32(e.depth_or_array_layers, level)),
+    }
+    Extent3d { width: w, height: h, depth_or_array_layers: d }
+}
+
+// ============================================================================
+// TexelCopyBufferLayout, BufferTextureCopyInfo, ImageSubresourceRange
+// ============================================================================
+
+/// Layout of texture data inside a linear buffer (`GPUTexelCopyBufferLayout`).
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyBufferLayout {
+    pub offset: u64 = 0
+    pub bytes_per_row: Option<u32> = .None
+    pub rows_per_image: Option<u32> = .None
+}
+
+@inline(always)
+pub fn TexelCopyBufferLayout.default() -> TexelCopyBufferLayout {
+    TexelCopyBufferLayout { offset: 0, bytes_per_row: .None, rows_per_image: .None }
+}
+
+/// Errors produced by `TexelCopyBufferLayout.get_buffer_texture_copy_info`.
+@derive(Copy, Eq, Hash)
+pub enum BufferTextureCopyInfoError {
+    InvalidBytesPerRow
+    InvalidRowsPerImage
+    InvalidFormatOrAspect
+    ImageStrideOverflow
+    ImageBytesOverflow { addition: bool }
+    ArraySizeOverflow { addition: bool }
+}
+
+/// Computed linear buffer-texture copy metrics (100% parity with `wgpu_types::BufferTextureCopyInfo`).
+@derive(Eq, Hash)
+pub struct BufferTextureCopyInfo {
+    pub copy_width: u64
+    pub copy_height: u64
+    pub depth_or_array_layers: u64
+    pub offset: u64
+    pub block_size_bytes: u64
+    pub block_width_texels: u64
+    pub block_height_texels: u64
+    pub width_blocks: u64
+    pub height_blocks: u64
+    pub row_bytes_dense: u64
+    pub row_stride_bytes: u64
+    pub image_stride_rows: u64
+    pub image_stride_bytes: u64
+    pub image_rows_dense: u64
+    pub image_bytes_dense: u64
+    pub bytes_in_copy: u64
+}
+
+/// Computes exact buffer-texture copy strides and total bytes, with checked overflow detection.
+@inline(always)
+pub fn TexelCopyBufferLayout.get_buffer_texture_copy_info(
+    layout: TexelCopyBufferLayout,
+    format: TextureFormat,
+    aspect: TextureAspect,
+    copy_size: Extent3d,
+) -> Result<BufferTextureCopyInfo, BufferTextureCopyInfoError> {
+    let copy_width = copy_size.width.to_u64()
+    let copy_height = copy_size.height.to_u64()
+    let depth_or_array_layers = copy_size.depth_or_array_layers.to_u64()
+
+    let a = TEX_FMT_PACKED_A[format.to_index().to_u64()]
+    let bcs_fast = ((a >> 8) & 0x1F).to_u32()
+    let block_size_bytes: u64 = if bcs_fast != 0 {
+        bcs_fast.to_u64()
+    } else {
+        let .Some(bsz) = format.block_copy_size(.Some(aspect)) else {
+            return .Err(.InvalidFormatOrAspect)
+        }
+        bsz.to_u64()
+    }
+    let block_width_texels = (a & 0xF)
+    let block_height_texels = (a >> 4) & 0xF
+
+    let width_blocks = div_ceil_u64(copy_width, block_width_texels)
+    let height_blocks = div_ceil_u64(copy_height, block_height_texels)
+
+    let row_bytes_dense = width_blocks * block_size_bytes
+    let row_stride_bytes: u64 = match layout.bytes_per_row {
+        .Some(bpr) => {
+            let bpr64 = bpr.to_u64()
+            if bpr64 < row_bytes_dense {
+                return .Err(.InvalidBytesPerRow)
+            }
+            bpr64
+        }
+        .None => row_bytes_dense,
+    }
+
+    let image_rows_dense = height_blocks
+    let image_stride_rows: u64 = match layout.rows_per_image {
+        .Some(rpi) => {
+            let rpi64 = rpi.to_u64()
+            if rpi64 < image_rows_dense {
+                return .Err(.InvalidRowsPerImage)
+            }
+            rpi64
+        }
+        .None => image_rows_dense,
+    }
+
+    let image_bytes_dense: u64 = if image_rows_dense == 0 {
+        0
+    } else {
+        let rows_minus_one = image_rows_dense - 1
+        let prod_opt: Option<u64> = try { .Some(rows_minus_one.checked_mul(row_stride_bytes)?) } catch { std.Overflow { .. } => .None }
+        let .Some(prod) = prod_opt else {
+            return .Err(.ImageBytesOverflow { addition: false })
+        }
+        let sum_opt: Option<u64> = try { .Some(prod.checked_add(row_bytes_dense)?) } catch { std.Overflow { .. } => .None }
+        let .Some(sum) = sum_opt else {
+            return .Err(.ImageBytesOverflow { addition: true })
+        }
+        sum
+    }
+
+    let stride_opt: Option<u64> = try { .Some(row_stride_bytes.checked_mul(image_stride_rows)?) } catch { std.Overflow { .. } => .None }
+    let .Some(image_stride_bytes) = stride_opt else {
+        return .Err(.ImageStrideOverflow)
+    }
+
+    let bytes_in_copy: u64 = if depth_or_array_layers <= 1 {
+        depth_or_array_layers * image_bytes_dense
+    } else {
+        let layers_minus_one = depth_or_array_layers - 1
+        let arr_prod_opt: Option<u64> = try { .Some(layers_minus_one.checked_mul(image_stride_bytes)?) } catch { std.Overflow { .. } => .None }
+        let .Some(arr_prod) = arr_prod_opt else {
+            return .Err(.ArraySizeOverflow { addition: false })
+        }
+        let arr_sum_opt: Option<u64> = try { .Some(arr_prod.checked_add(image_bytes_dense)?) } catch { std.Overflow { .. } => .None }
+        let .Some(arr_sum) = arr_sum_opt else {
+            return .Err(.ArraySizeOverflow { addition: true })
+        }
+        arr_sum
+    }
+
+    .Ok(BufferTextureCopyInfo {
+        copy_width,
+        copy_height,
+        depth_or_array_layers,
+        offset: layout.offset,
+        block_size_bytes,
+        block_width_texels,
+        block_height_texels,
+        width_blocks,
+        height_blocks,
+        row_bytes_dense,
+        row_stride_bytes,
+        image_stride_rows,
+        image_stride_bytes,
+        image_rows_dense,
+        image_bytes_dense,
+        bytes_in_copy,
+    })
+}
+
+/// View of a buffer handle and layout for buffer-texture copies.
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyBufferInfo {
+    pub buffer_id: u64
+    pub layout: TexelCopyBufferLayout
+}
+
+/// View of a texture handle and subresource origin for copies.
+@derive(Copy, Eq, Hash)
+pub struct TexelCopyTextureInfo {
+    pub texture_id: u64
+    pub mip_level: u32 = 0
+    pub origin: Origin3d = Origin3d { x: 0, y: 0, z: 0 }
+    pub aspect: TextureAspect = .All
+}
+
+/// Subresource range within a texture image.
+@derive(Copy, Eq, Hash)
+pub struct ImageSubresourceRange {
+    pub aspect: TextureAspect = .All
+    pub base_mip_level: u32 = 0
+    pub mip_level_count: Option<u32> = .None
+    pub base_array_layer: u32 = 0
+    pub array_layer_count: Option<u32> = .None
+}
+
+@inline(always)
+pub fn ImageSubresourceRange.default() -> ImageSubresourceRange {
+    ImageSubresourceRange {
+        aspect: .All,
+        base_mip_level: 0,
+        mip_level_count: .None,
+        base_array_layer: 0,
+        array_layer_count: .None,
+    }
+}
+
+/// Returns `true` if `r` covers the entire texture resource.
+@inline(always)
+pub fn ImageSubresourceRange.is_full_resource(
+    r: ImageSubresourceRange,
+    format: TextureFormat,
+    mip_levels: u32,
+    array_layers: u32,
+) -> bool {
+    let mlc = r.mip_level_count ?? mip_levels
+    let alc = r.array_layer_count ?? array_layers
+    let aspect_eq = format.aspect_specific_format(r.aspect) == .Some(format)
+    aspect_eq
+        && r.base_mip_level == 0
+        && mlc == mip_levels
+        && r.base_array_layer == 0
+        && alc == array_layers
+}
+
+/// Returns `(start_mip, end_mip)` for a texture with `mip_level_count` mips.
+@inline(always)
+pub fn ImageSubresourceRange.mip_range(r: ImageSubresourceRange, mip_level_count: u32) -> (u32, u32) {
+    let end = match r.mip_level_count {
+        .Some(c) => r.base_mip_level.saturating_add(c),
+        .None => mip_level_count,
+    }
+    (r.base_mip_level, end)
+}
+
+/// Returns `(start_layer, end_layer)` for a texture with `array_layer_count` layers.
+@inline(always)
+pub fn ImageSubresourceRange.layer_range(r: ImageSubresourceRange, array_layer_count: u32) -> (u32, u32) {
+    let end = match r.array_layer_count {
+        .Some(c) => r.base_array_layer.saturating_add(c),
+        .None => array_layer_count,
+    }
+    (r.base_array_layer, end)
+}

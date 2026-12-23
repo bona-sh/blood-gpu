@@ -1,0 +1,656 @@
+/// Bind group layouts, pipeline layouts, bind groups, dynamic offset validation,
+/// and layout compatibility checking mirroring wgpu-core 31.0.1 `binding_model.rs`.
+namespace wgpu_core
+
+// ---------------------------------------------------------------------------
+// Binding Model Types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub enum BufferBindingType {
+    Uniform
+    Storage { read_only: bool }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TextureSampleType {
+    Float { filterable: bool }
+    Depth
+    Sint
+    Uint
+}
+
+@derive(Copy, Eq, Hash)
+pub enum StorageTextureAccess {
+    WriteOnly
+    ReadOnly
+    ReadWrite
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SamplerBindingType {
+    Filtering
+    NonFiltering
+    Comparison
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BindingType {
+    Buffer {
+        ty: BufferBindingType
+        has_dynamic_offset: bool
+        min_binding_size: u64
+    }
+    Sampler {
+        ty: SamplerBindingType
+    }
+    Texture {
+        sample_type: TextureSampleType
+        view_dimension: wgpu_types_core.TextureViewDimension
+        multisampled: bool
+    }
+    StorageTexture {
+        access: StorageTextureAccess
+        format: wgpu_types_core.TextureFormat
+        view_dimension: wgpu_types_core.TextureViewDimension
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupLayoutEntry {
+    pub binding: u32
+    pub visibility: wgpu_types_core.ShaderStages
+    pub ty: BindingType
+}
+
+pub struct BindGroupLayoutDescriptor {
+    pub label: str
+    pub entries: Vec<BindGroupLayoutEntry>
+}
+
+pub struct BindGroupLayout {
+    pub label: str
+    pub entries: Vec<BindGroupLayoutEntry>
+    pub dynamic_uniform_count: u32
+    pub dynamic_storage_count: u32
+    pub dynamic_count: u32
+    /// Non-zero when auto-derived for a single exclusive pipeline (wgpu-core ExclusivePipeline).
+    pub exclusive_pipeline_tag: u64
+}
+
+pub struct PipelineLayoutDescriptor {
+    pub label: str
+    pub bind_group_layouts: Vec<BindGroupLayoutId>
+}
+
+pub struct PipelineLayout {
+    pub label: str
+    pub bind_group_layouts: Vec<BindGroupLayoutId>
+    pub dynamic_uniform_count: u32
+    pub dynamic_storage_count: u32
+    pub immediate_size: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BufferBinding {
+    pub buffer: BufferId
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BindingResource {
+    Buffer { binding: BufferBinding }
+    TextureView { view: TextureViewId }
+    Sampler { sampler: SamplerId }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupEntry {
+    pub binding: u32
+    pub resource: BindingResource
+}
+
+pub struct BindGroupDescriptor {
+    pub label: str
+    pub layout: BindGroupLayoutId
+    pub entries: Vec<BindGroupEntry>
+}
+
+/// Flattened buffer usage recorded inside a validated `BindGroup` for O(N) tracker merges.
+@derive(Copy, Eq, Hash)
+pub struct BindGroupBufferUse {
+    pub buffer: BufferId
+    pub usage: u32
+    pub offset: u64
+    pub size: u64
+    pub has_dynamic_offset: bool
+    pub is_uniform: bool
+}
+
+/// Flattened texture view usage recorded inside a validated `BindGroup`.
+@derive(Copy, Eq, Hash)
+pub struct BindGroupTextureUse {
+    pub texture: TextureId
+    pub view: TextureViewId
+    pub selector: TextureSelector
+    pub mip_count: u32
+    pub layer_count: u32
+    pub usage: u32
+}
+
+pub struct BindGroup {
+    pub label: str
+    pub layout: BindGroupLayoutId
+    pub entries: Vec<BindGroupEntry>
+    pub buffer_uses: Vec<BindGroupBufferUse>
+    pub texture_uses: Vec<BindGroupTextureUse>
+    pub sampler_ids: Vec<SamplerId>
+    pub dynamic_binding_indices: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Binding Model Errors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub enum BindingModelError {
+    DuplicateBinding { binding: u32 }
+    BindingIndexOutOfRange { binding: u32, max: u32 }
+    InvalidVisibility { bits: u32 }
+    TooManyBindings { count: u32, max: u32 }
+    TooManyUniformBuffersPerStage { stage: u32, count: u32, max: u32 }
+    TooManyStorageBuffersPerStage { stage: u32, count: u32, max: u32 }
+    TooManySampledTexturesPerStage { stage: u32, count: u32, max: u32 }
+    TooManySamplersPerStage { stage: u32, count: u32, max: u32 }
+    TooManyStorageTexturesPerStage { stage: u32, count: u32, max: u32 }
+    TooManyDynamicUniformBuffers { count: u32, max: u32 }
+    TooManyDynamicStorageBuffers { count: u32, max: u32 }
+    TooManyBindGroups { count: u32, max: u32 }
+    WritableStorageBufferInVertexStage { binding: u32 }
+    WritableStorageTextureInVertexStage { binding: u32 }
+    StorageTextureCubeUnsupported { binding: u32 }
+    StorageTextureUnsupportedFormat { binding: u32, format: wgpu_types_core.TextureFormat }
+    MultisampledTextureNon2D { binding: u32, dim: wgpu_types_core.TextureViewDimension }
+    MultisampledTextureFilterableFloat { binding: u32 }
+    EntryCountMismatch { expected: u64, actual: u64 }
+    MissingEntryForBinding { binding: u32 }
+    UnexpectedBinding { binding: u32 }
+    WrongResourceKind { binding: u32 }
+    ResourceInvalidOrDestroyed { binding: u32 }
+    MissingBufferUsage { binding: u32, required: u32, actual: u32 }
+    MissingTextureUsage { binding: u32, required: u32, actual: u32 }
+    UnalignedBufferOffset { binding: u32, offset: u64, alignment: u32 }
+    BufferOffsetOutOfRange { binding: u32, offset: u64, buffer_size: u64 }
+    BufferBindingSizeZero { binding: u32 }
+    BufferBindingRangeOverflow { binding: u32, offset: u64, size: u64, buffer_size: u64 }
+    BufferBindingSizeExceedsLimit { binding: u32, size: u64, limit: u32 }
+    BufferBindingSizeBelowMin { binding: u32, size: u64, min_size: u64 }
+    StorageBufferSizeUnaligned { binding: u32, size: u64 }
+    TextureViewDimensionMismatch { binding: u32 }
+    TextureViewSampleCountMismatch { binding: u32, expected_multisampled: bool, actual_samples: u32 }
+    TextureViewSampleTypeMismatch { binding: u32 }
+    StorageTextureFormatMismatch { binding: u32 }
+    StorageTextureMultipleMipLevels { binding: u32, mip_count: u32 }
+    SamplerTypeMismatch { binding: u32 }
+    DynamicOffsetCountMismatch { expected: u32, actual: u64 }
+    DynamicOffsetUnaligned { index: u64, offset: u32, alignment: u32 }
+    DynamicOffsetOutOfBounds { index: u64, end: u64, buffer_size: u64 }
+    BindGroupLayoutMismatch { group: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Per-stage binding count accumulator
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct StageBindingCounts {
+    pub uniform_buffers: u32
+    pub storage_buffers: u32
+    pub sampled_textures: u32
+    pub samplers: u32
+    pub storage_textures: u32
+}
+
+pub fn StageBindingCounts.zero() -> StageBindingCounts {
+    StageBindingCounts {
+        uniform_buffers: 0u32,
+        storage_buffers: 0u32,
+        sampled_textures: 0u32,
+        samplers: 0u32,
+        storage_textures: 0u32,
+    }
+}
+
+priv fn add_stage_count(mut c: StageBindingCounts, ty: BindingType) {
+    match ty {
+        .Buffer { ty: bt, .. } => {
+            match bt {
+                .Uniform => { c.uniform_buffers += 1u32 }
+                .Storage { .. } => { c.storage_buffers += 1u32 }
+            }
+        }
+        .Sampler { .. } => { c.samplers += 1u32 }
+        .Texture { .. } => { c.sampled_textures += 1u32 }
+        .StorageTexture { .. } => { c.storage_textures += 1u32 }
+    }
+}
+
+priv fn check_stage_counts(stage: u32, c: StageBindingCounts, limits: wgpu_types_core.Limits) fails { BindingModelError } {
+    if c.uniform_buffers > limits.max_uniform_buffers_per_shader_stage {
+        fail .TooManyUniformBuffersPerStage { stage: stage, count: c.uniform_buffers, max: limits.max_uniform_buffers_per_shader_stage }
+    }
+    if c.storage_buffers > limits.max_storage_buffers_per_shader_stage {
+        fail .TooManyStorageBuffersPerStage { stage: stage, count: c.storage_buffers, max: limits.max_storage_buffers_per_shader_stage }
+    }
+    if c.sampled_textures > limits.max_sampled_textures_per_shader_stage {
+        fail .TooManySampledTexturesPerStage { stage: stage, count: c.sampled_textures, max: limits.max_sampled_textures_per_shader_stage }
+    }
+    if c.samplers > limits.max_samplers_per_shader_stage {
+        fail .TooManySamplersPerStage { stage: stage, count: c.samplers, max: limits.max_samplers_per_shader_stage }
+    }
+    if c.storage_textures > limits.max_storage_textures_per_shader_stage {
+        fail .TooManyStorageTexturesPerStage { stage: stage, count: c.storage_textures, max: limits.max_storage_textures_per_shader_stage }
+    }
+}
+
+/// Validate a `BindGroupLayoutDescriptor` against WebGPU spec & device `Limits`.
+/// Returns `(dynamic_uniform_count, dynamic_storage_count)`.
+pub fn validate_bind_group_layout(
+    desc: BindGroupLayoutDescriptor,
+    limits: wgpu_types_core.Limits,
+) -> (u32, u32) fails { BindingModelError } {
+    let n = desc.entries.len()
+    if n > limits.max_bindings_per_bind_group.to_u64() {
+        fail .TooManyBindings { count: n.to_u32(), max: limits.max_bindings_per_bind_group }
+    }
+    let vert = StageBindingCounts.zero()
+    let frag = StageBindingCounts.zero()
+    let comp = StageBindingCounts.zero()
+    let dyn_uniform: u32 = 0u32
+    let dyn_storage: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n {
+        let e = desc.entries[i]
+        if e.binding >= limits.max_bindings_per_bind_group {
+            fail .BindingIndexOutOfRange { binding: e.binding, max: limits.max_bindings_per_bind_group }
+        }
+        if (e.visibility.bits & (0xFFFF_FFFFu32 ^ SHADER_STAGE_ALL)) != 0u32 {
+            fail .InvalidVisibility { bits: e.visibility.bits }
+        }
+        // Check duplicate binding number.
+        let j: u64 = 0u64
+        while j < i {
+            if desc.entries[j].binding == e.binding {
+                fail .DuplicateBinding { binding: e.binding }
+            }
+            j += 1u64
+        }
+        let in_vertex = (e.visibility.bits & wgpu_types_core.SHADER_STAGE_VERTEX) != 0u32
+        let in_fragment = (e.visibility.bits & wgpu_types_core.SHADER_STAGE_FRAGMENT) != 0u32
+        let in_compute = (e.visibility.bits & wgpu_types_core.SHADER_STAGE_COMPUTE) != 0u32
+
+        match e.ty {
+            .Buffer { ty: bt, has_dynamic_offset: dyn_off, .. } => {
+                match bt {
+                    .Uniform => {
+                        if dyn_off {
+                            dyn_uniform += 1u32
+                        }
+                    }
+                    .Storage { read_only: ro } => {
+                        if !ro && in_vertex {
+                            fail .WritableStorageBufferInVertexStage { binding: e.binding }
+                        }
+                        if dyn_off {
+                            dyn_storage += 1u32
+                        }
+                    }
+                }
+            }
+            .Texture { sample_type: st, view_dimension: vd, multisampled: ms } => {
+                if ms {
+                    if vd != .D2 {
+                        fail .MultisampledTextureNon2D { binding: e.binding, dim: vd }
+                    }
+                    if st is .Float { filterable: true } {
+                        fail .MultisampledTextureFilterableFloat { binding: e.binding }
+                    }
+                }
+            }
+            .StorageTexture { access: acc, format: fmt, view_dimension: vd } => {
+                if vd == .Cube || vd == .CubeArray {
+                    fail .StorageTextureCubeUnsupported { binding: e.binding }
+                }
+                if acc != .ReadOnly && in_vertex {
+                    fail .WritableStorageTextureInVertexStage { binding: e.binding }
+                }
+                let info = texture_format_info(fmt)
+                if !info.storage_compatible {
+                    fail .StorageTextureUnsupportedFormat { binding: e.binding, format: fmt }
+                }
+            }
+            .Sampler { .. } => {}
+        }
+
+        if in_vertex {
+            add_stage_count(mut vert, e.ty)
+        }
+        if in_fragment {
+            add_stage_count(mut frag, e.ty)
+        }
+        if in_compute {
+            add_stage_count(mut comp, e.ty)
+        }
+        i += 1u64
+    }
+
+    if dyn_uniform > limits.max_dynamic_uniform_buffers_per_pipeline_layout {
+        fail .TooManyDynamicUniformBuffers { count: dyn_uniform, max: limits.max_dynamic_uniform_buffers_per_pipeline_layout }
+    }
+    if dyn_storage > limits.max_dynamic_storage_buffers_per_pipeline_layout {
+        fail .TooManyDynamicStorageBuffers { count: dyn_storage, max: limits.max_dynamic_storage_buffers_per_pipeline_layout }
+    }
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_VERTEX, vert, limits)?
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_FRAGMENT, frag, limits)?
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_COMPUTE, comp, limits)?
+    (dyn_uniform, dyn_storage)
+}
+
+/// Validate a `PipelineLayout` across all its `BindGroupLayout`s against `Limits`.
+pub fn validate_pipeline_layout_bgls(
+    bgls: [BindGroupLayout],
+    limits: wgpu_types_core.Limits,
+) -> (u32, u32) fails { BindingModelError } {
+    if bgls.len > limits.max_bind_groups.to_u64() {
+        fail .TooManyBindGroups { count: bgls.len.to_u32(), max: limits.max_bind_groups }
+    }
+    let vert = StageBindingCounts.zero()
+    let frag = StageBindingCounts.zero()
+    let comp = StageBindingCounts.zero()
+    let dyn_uniform: u32 = 0u32
+    let dyn_storage: u32 = 0u32
+
+    let g: u64 = 0u64
+    while g < bgls.len {
+        let bgl = bgls[g]
+        dyn_uniform += bgl.dynamic_uniform_count
+        dyn_storage += bgl.dynamic_storage_count
+        let i: u64 = 0u64
+        let en = bgl.entries.len()
+        while i < en {
+            let e = bgl.entries[i]
+            if (e.visibility.bits & wgpu_types_core.SHADER_STAGE_VERTEX) != 0u32 {
+                add_stage_count(mut vert, e.ty)
+            }
+            if (e.visibility.bits & wgpu_types_core.SHADER_STAGE_FRAGMENT) != 0u32 {
+                add_stage_count(mut frag, e.ty)
+            }
+            if (e.visibility.bits & wgpu_types_core.SHADER_STAGE_COMPUTE) != 0u32 {
+                add_stage_count(mut comp, e.ty)
+            }
+            i += 1u64
+        }
+        g += 1u64
+    }
+
+    if dyn_uniform > limits.max_dynamic_uniform_buffers_per_pipeline_layout {
+        fail .TooManyDynamicUniformBuffers { count: dyn_uniform, max: limits.max_dynamic_uniform_buffers_per_pipeline_layout }
+    }
+    if dyn_storage > limits.max_dynamic_storage_buffers_per_pipeline_layout {
+        fail .TooManyDynamicStorageBuffers { count: dyn_storage, max: limits.max_dynamic_storage_buffers_per_pipeline_layout }
+    }
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_VERTEX, vert, limits)?
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_FRAGMENT, frag, limits)?
+    check_stage_counts(wgpu_types_core.SHADER_STAGE_COMPUTE, comp, limits)?
+    (dyn_uniform, dyn_storage)
+}
+
+/// Find a binding entry inside a `BindGroupLayout` by binding number.
+pub fn BindGroupLayout.find_entry(bgl: BindGroupLayout, binding: u32) -> Option<BindGroupLayoutEntry> {
+    let i: u64 = 0u64
+    let n = bgl.entries.len()
+    while i < n {
+        if bgl.entries[i].binding == binding {
+            return .Some(bgl.entries[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Structural equivalence check between two `BindGroupLayout`s (order-independent on entries),
+/// including `ExclusivePipeline` tag matching, mirroring `wgpu-core 31.0.1/src/command/bind.rs`.
+pub fn bgl_is_compatible(expected: BindGroupLayout, assigned: BindGroupLayout) -> bool {
+    if expected.exclusive_pipeline_tag != assigned.exclusive_pipeline_tag {
+        return false
+    }
+    if expected.entries.len() != assigned.entries.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = expected.entries.len()
+    while i < n {
+        let e = expected.entries[i]
+        let .Some(a) = assigned.find_entry(e.binding) else {
+            return false
+        }
+        if e.visibility != a.visibility || e.ty != a.ty {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate a buffer binding entry against a `BindGroupLayoutEntry` and device limits.
+/// Returns `(effective_size, buffer_use_flag, is_uniform)`.
+pub fn validate_buffer_binding_entry(
+    binding_num: u32,
+    buf_binding: BufferBinding,
+    buf: BufferResource,
+    buf_destroyed: bool,
+    bgl_ty: BufferBindingType,
+    min_binding_size: u64,
+    limits: wgpu_types_core.Limits,
+) -> (u64, u32, bool) fails { BindingModelError } {
+    if buf_destroyed {
+        fail .ResourceInvalidOrDestroyed { binding: binding_num }
+    }
+    let is_uniform = bgl_ty is .Uniform
+    let req_usage = if is_uniform {
+        wgpu_types_core.BUFFER_USAGE_UNIFORM
+    } else {
+        wgpu_types_core.BUFFER_USAGE_STORAGE
+    }
+    if (buf.usage.bits & req_usage) == 0u32 {
+        fail .MissingBufferUsage { binding: binding_num, required: req_usage, actual: buf.usage.bits }
+    }
+    let align = if is_uniform {
+        limits.min_uniform_buffer_offset_alignment
+    } else {
+        limits.min_storage_buffer_offset_alignment
+    }
+    if align > 0u32 && (buf_binding.offset % align.to_u64()) != 0u64 {
+        fail .UnalignedBufferOffset { binding: binding_num, offset: buf_binding.offset, alignment: align }
+    }
+    if buf_binding.offset >= buf.size {
+        fail .BufferOffsetOutOfRange { binding: binding_num, offset: buf_binding.offset, buffer_size: buf.size }
+    }
+    let eff_size = if buf_binding.size == 0u64 {
+        buf.size - buf_binding.offset
+    } else {
+        buf_binding.size
+    }
+    if eff_size == 0u64 {
+        fail .BufferBindingSizeZero { binding: binding_num }
+    }
+    if eff_size > buf.size - buf_binding.offset {
+        fail .BufferBindingRangeOverflow { binding: binding_num, offset: buf_binding.offset, size: eff_size, buffer_size: buf.size }
+    }
+    let max_size = if is_uniform {
+        limits.max_uniform_buffer_binding_size
+    } else {
+        limits.max_storage_buffer_binding_size
+    }
+    if eff_size > max_size.to_u64() {
+        fail .BufferBindingSizeExceedsLimit { binding: binding_num, size: eff_size, limit: max_size }
+    }
+    if !is_uniform && (eff_size % 4u64) != 0u64 {
+        fail .StorageBufferSizeUnaligned { binding: binding_num, size: eff_size }
+    }
+    if min_binding_size > 0u64 && eff_size < min_binding_size {
+        fail .BufferBindingSizeBelowMin { binding: binding_num, size: eff_size, min_size: min_binding_size }
+    }
+    let track_use = match bgl_ty {
+        .Uniform => BUFFER_USE_UNIFORM
+        .Storage { read_only: true } => BUFFER_USE_STORAGE_READ_ONLY
+        .Storage { read_only: false } => BUFFER_USE_STORAGE_READ_WRITE
+    }
+    (eff_size, track_use, is_uniform)
+}
+
+/// Validate a texture view binding entry against a sampled texture BGL entry.
+pub fn validate_sampled_texture_binding_entry(
+    binding_num: u32,
+    view: TextureViewResource,
+    tex: TextureResource,
+    destroyed: bool,
+    sample_type: TextureSampleType,
+    view_dim: wgpu_types_core.TextureViewDimension,
+    multisampled: bool,
+) -> u32 fails { BindingModelError } {
+    if destroyed {
+        fail .ResourceInvalidOrDestroyed { binding: binding_num }
+    }
+    if (tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING) == 0u32 {
+        fail .MissingTextureUsage { binding: binding_num, required: wgpu_types_core.TEXTURE_USAGE_TEXTURE_BINDING, actual: tex.usage.bits }
+    }
+    if view.dimension != view_dim {
+        fail .TextureViewDimensionMismatch { binding: binding_num }
+    }
+    let tex_ms = tex.sample_count > 1u32
+    if tex_ms != multisampled {
+        fail .TextureViewSampleCountMismatch { binding: binding_num, expected_multisampled: multisampled, actual_samples: tex.sample_count }
+    }
+    let fmt_info = texture_format_info(view.format)
+    let compatible = match sample_type {
+        .Float { filterable: true } => fmt_info.sample_kind == .FilterableFloat
+        .Float { filterable: false } => fmt_info.sample_kind == .FilterableFloat || fmt_info.sample_kind == .UnfilterableFloat || (fmt_info.has_depth && view.aspect == .DepthOnly)
+        .Depth => fmt_info.has_depth && (view.aspect == .DepthOnly || (view.aspect == .All && !fmt_info.has_stencil))
+        .Sint => fmt_info.sample_kind == .Sint
+        .Uint => fmt_info.sample_kind == .Uint || (fmt_info.has_stencil && view.aspect == .StencilOnly)
+    }
+    if !compatible {
+        fail .TextureViewSampleTypeMismatch { binding: binding_num }
+    }
+    if fmt_info.has_depth && view.aspect == .DepthOnly {
+        TEXTURE_USE_RESOURCE | TEXTURE_USE_DEPTH_SAMPLED
+    } else if fmt_info.has_stencil && view.aspect == .StencilOnly {
+        TEXTURE_USE_RESOURCE | TEXTURE_USE_STENCIL_SAMPLED
+    } else {
+        TEXTURE_USE_RESOURCE
+    }
+}
+
+/// Validate a texture view binding entry against a storage texture BGL entry.
+pub fn validate_storage_texture_binding_entry(
+    binding_num: u32,
+    view: TextureViewResource,
+    tex: TextureResource,
+    destroyed: bool,
+    access: StorageTextureAccess,
+    format: wgpu_types_core.TextureFormat,
+    view_dim: wgpu_types_core.TextureViewDimension,
+) -> u32 fails { BindingModelError } {
+    if destroyed {
+        fail .ResourceInvalidOrDestroyed { binding: binding_num }
+    }
+    if (tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_STORAGE_BINDING) == 0u32 {
+        fail .MissingTextureUsage { binding: binding_num, required: wgpu_types_core.TEXTURE_USAGE_STORAGE_BINDING, actual: tex.usage.bits }
+    }
+    if view.dimension != view_dim {
+        fail .TextureViewDimensionMismatch { binding: binding_num }
+    }
+    if view.format != format {
+        fail .StorageTextureFormatMismatch { binding: binding_num }
+    }
+    if view.mip_level_count != 1u32 {
+        fail .StorageTextureMultipleMipLevels { binding: binding_num, mip_count: view.mip_level_count }
+    }
+    match access {
+        .ReadOnly => TEXTURE_USE_STORAGE_READ_ONLY
+        .WriteOnly => TEXTURE_USE_STORAGE_WRITE_ONLY
+        .ReadWrite => TEXTURE_USE_STORAGE_READ_WRITE
+    }
+}
+
+/// Validate a sampler binding entry against a sampler BGL entry.
+pub fn validate_sampler_binding_entry(
+    binding_num: u32,
+    sampler: SamplerResource,
+    destroyed: bool,
+    bgl_sampler_ty: SamplerBindingType,
+) fails { BindingModelError } {
+    if destroyed {
+        fail .ResourceInvalidOrDestroyed { binding: binding_num }
+    }
+    let is_cmp = sampler.compare is .Some(_)
+    let is_filtering = sampler.mag_filter == .Linear || sampler.min_filter == .Linear || sampler.mipmap_filter == .Linear
+    match bgl_sampler_ty {
+        .Comparison => {
+            if !is_cmp {
+                fail .SamplerTypeMismatch { binding: binding_num }
+            }
+        }
+        .Filtering => {
+            if is_cmp {
+                fail .SamplerTypeMismatch { binding: binding_num }
+            }
+        }
+        .NonFiltering => {
+            if is_cmp || is_filtering {
+                fail .SamplerTypeMismatch { binding: binding_num }
+            }
+        }
+    }
+}
+
+/// Validate dynamic offsets supplied to `set_bind_group` against a `BindGroup`,
+/// device limits, and live buffer sizes.
+pub fn validate_dynamic_offsets(
+    bg: BindGroup,
+    dynamic_offsets: [u32],
+    limits: wgpu_types_core.Limits,
+    buf_storage: HubStorage<BufferResource>,
+) fails { BindingModelError } {
+    let expected = bg.dynamic_binding_indices.len()
+    if dynamic_offsets.len != expected {
+        fail .DynamicOffsetCountMismatch { expected: expected.to_u32(), actual: dynamic_offsets.len }
+    }
+    let i: u64 = 0u64
+    while i < expected {
+        let bu = bg.buffer_uses[bg.dynamic_binding_indices[i]]
+        let dyn_off = dynamic_offsets[i]
+        let align = if bu.is_uniform {
+            limits.min_uniform_buffer_offset_alignment
+        } else {
+            limits.min_storage_buffer_offset_alignment
+        }
+        if align > 0u32 && (dyn_off % align) != 0u32 {
+            fail .DynamicOffsetUnaligned { index: i, offset: dyn_off, alignment: align }
+        }
+        let slot_idx = buf_storage.validate_alive(bu.buffer.to_raw_id()) catch {
+            _ => fail .ResourceInvalidOrDestroyed { binding: i.to_u32() }
+        }
+        let .Some(buf_res) = buf_storage.slots[slot_idx].value else {
+            fail .ResourceInvalidOrDestroyed { binding: i.to_u32() }
+        }
+        let dyn_u64 = dyn_off.to_u64()
+        if dyn_u64 > buf_res.size || bu.offset > buf_res.size - dyn_u64 || bu.size > buf_res.size - dyn_u64 - bu.offset {
+            fail .DynamicOffsetOutOfBounds { index: i, end: bu.offset + dyn_u64 + bu.size, buffer_size: buf_res.size }
+        }
+        i += 1u64
+    }
+}

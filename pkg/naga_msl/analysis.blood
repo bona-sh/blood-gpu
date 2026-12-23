@@ -1,0 +1,1289 @@
+/// Zero-map dense module and function analysis for the MSL backend:
+/// - Type layout (sizes, vec3 packing detection, constructibility, runtime-sized array detection)
+/// - Expression type resolution (`ResolvedType`)
+/// - Transitive global variable usage tracking (READ / WRITE)
+/// - Bit-packed `expr_flags: Vec<u8>` (bake / guarded-index / named / hoisted) and OOB local tracking
+namespace naga_msl
+
+pub const GLOBAL_USE_READ: u32 = 1
+pub const GLOBAL_USE_WRITE: u32 = 2
+
+pub const EXPR_FLAG_NEED_BAKE: u8 = 1
+pub const EXPR_FLAG_GUARDED_INDEX: u8 = 2
+pub const EXPR_FLAG_NAMED: u8 = 4
+pub const EXPR_FLAG_HOISTED: u8 = 8
+
+@derive(Copy, Eq, Hash)
+pub enum ResolvedType {
+    Handle { ty: u32 }
+    Scalar { scalar: naga_ir_core.Scalar }
+    Vector { size: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar }
+    Matrix { columns: naga_ir_core.VectorSize, rows: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar }
+    Pointer { base: u32, space: naga_ir_core.AddressSpace }
+    ValuePointer { size: Option<naga_ir_core.VectorSize>, scalar: naga_ir_core.Scalar, space: naga_ir_core.AddressSpace }
+    Void
+}
+
+@inline
+pub fn vector_size_count(sz: naga_ir_core.VectorSize) -> u32 {
+    match sz {
+        naga_ir_core.VectorSize.Bi => 2
+        naga_ir_core.VectorSize.Tri => 3
+        naga_ir_core.VectorSize.Quad => 4
+    }
+}
+
+@inline
+pub fn vector_size_str(sz: naga_ir_core.VectorSize) -> str {
+    match sz {
+        naga_ir_core.VectorSize.Bi => "2"
+        naga_ir_core.VectorSize.Tri => "3"
+        naga_ir_core.VectorSize.Quad => "4"
+    }
+}
+
+@inline
+pub fn component_str(index: u32) -> str {
+    match index {
+        0 => "x"
+        1 => "y"
+        2 => "z"
+        _ => "w"
+    }
+}
+
+@inline
+pub fn scalar_to_msl_name(s: naga_ir_core.Scalar) -> str fails { MslError } {
+    match s.kind {
+        naga_ir_core.ScalarKind.Float => {
+            if s.width == 4 {
+                "float"
+            } else if s.width == 2 {
+                "half"
+            } else if s.width == 8 {
+                fail MslError.Float64NotSupported
+            } else {
+                fail MslError.GenericValidation { detail: "unsupported float width" }
+            }
+        }
+        naga_ir_core.ScalarKind.Sint => {
+            if s.width == 4 {
+                "int"
+            } else if s.width == 2 {
+                "short"
+            } else if s.width == 8 {
+                "long"
+            } else {
+                fail MslError.GenericValidation { detail: "unsupported sint width" }
+            }
+        }
+        naga_ir_core.ScalarKind.Uint => {
+            if s.width == 4 {
+                "uint"
+            } else if s.width == 2 {
+                "ushort"
+            } else if s.width == 8 {
+                "ulong"
+            } else {
+                fail MslError.GenericValidation { detail: "unsupported uint width" }
+            }
+        }
+        naga_ir_core.ScalarKind.Bool => "bool"
+        naga_ir_core.ScalarKind.AbstractInt => fail MslError.GenericValidation { detail: "abstract int scalar" }
+        naga_ir_core.ScalarKind.AbstractFloat => fail MslError.GenericValidation { detail: "abstract float scalar" }
+    }
+}
+
+pub fn storage_format_to_scalar(format: u32) -> naga_ir_core.Scalar {
+    // Matches `naga-31.0.1/src/ir/mod.rs` `StorageFormat` enum order & `From<StorageFormat> for Scalar`.
+    match format {
+        2 | 4 | 9 | 11 | 14 | 19 | 22 | 26 | 29 | 32 => {
+            naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: 4 }
+        }
+        25 => {
+            naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: 8 }
+        }
+        3 | 5 | 10 | 12 | 15 | 20 | 27 | 30 | 33 => {
+            naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Sint, width: 4 }
+        }
+        _ => {
+            naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Float, width: 4 }
+        }
+    }
+}
+
+@inline
+pub fn address_space_to_msl(space: naga_ir_core.AddressSpace) -> Option<str> {
+    match space {
+        naga_ir_core.AddressSpace.Handle => .None
+        naga_ir_core.AddressSpace.Uniform => .Some("constant")
+        naga_ir_core.AddressSpace.PushConstant => .Some("constant")
+        naga_ir_core.AddressSpace.Storage { .. } => .Some("device")
+        naga_ir_core.AddressSpace.Private => .Some("thread")
+        naga_ir_core.AddressSpace.Function => .Some("thread")
+        naga_ir_core.AddressSpace.WorkGroup => .Some("threadgroup")
+    }
+}
+
+@inline
+pub fn address_space_needs_pass_through(space: naga_ir_core.AddressSpace) -> bool {
+    match space {
+        naga_ir_core.AddressSpace.Function => false
+        _ => true
+    }
+}
+
+@inline
+pub fn address_space_needs_access_qualifier(space: naga_ir_core.AddressSpace) -> bool {
+    match space {
+        naga_ir_core.AddressSpace.Storage { .. } => true
+        _ => false
+    }
+}
+
+@inline
+pub fn type_needs_alias(ty: naga_ir_core.Type) -> bool {
+    match ty.inner {
+        naga_ir_core.TypeInner.Struct { .. } => true
+        naga_ir_core.TypeInner.Array { .. } => true
+        naga_ir_core.TypeInner.Image { .. } => false
+        naga_ir_core.TypeInner.Sampler { .. } => false
+        _ => ty.name.is_some()
+    }
+}
+
+/// Byte size of a Naga IR type matching `TypeInner::size()` in naga 31.0.1.
+pub fn type_byte_size(module: naga_ir_core.Module, ty_idx: u32) -> u32 {
+    let idx = ty_idx.to_u64()
+    if idx >= module.types.len() {
+        return 0
+    }
+    match module.types[idx].inner {
+        naga_ir_core.TypeInner.Scalar { scalar } => scalar.width.to_u32()
+        naga_ir_core.TypeInner.Atomic { scalar } => scalar.width.to_u32()
+        naga_ir_core.TypeInner.Vector { size, scalar } => vector_size_count(size) * scalar.width.to_u32()
+        naga_ir_core.TypeInner.Matrix { columns, rows, scalar } => {
+            let row_stride: u32 = match rows {
+                naga_ir_core.VectorSize.Bi => 2 * scalar.width.to_u32()
+                naga_ir_core.VectorSize.Tri => 4 * scalar.width.to_u32()
+                naga_ir_core.VectorSize.Quad => 4 * scalar.width.to_u32()
+            }
+            vector_size_count(columns) * row_stride
+        }
+        naga_ir_core.TypeInner.Array { size, stride, .. } => {
+            match size {
+                .Some(n) => n * stride
+                .None => stride
+            }
+        }
+        naga_ir_core.TypeInner.Struct { span, .. } => span
+        naga_ir_core.TypeInner.Pointer { .. } => 4
+        naga_ir_core.TypeInner.ValuePointer { .. } => 4
+        naga_ir_core.TypeInner.Image { .. } => 0
+        naga_ir_core.TypeInner.Sampler { .. } => 0
+    }
+}
+
+/// Exact match for `should_pack_struct_member` in `naga-31.0.1/src/back/msl/writer.rs`.
+pub fn should_pack_struct_member(
+    members: [naga_ir_core.StructMember],
+    span: u32,
+    index: u64,
+    module: naga_ir_core.Module,
+) -> Option<naga_ir_core.Scalar> {
+    let member = members[index]
+    let m_ty_idx = member.ty.index.to_u64()
+    if m_ty_idx >= module.types.len() {
+        return .None
+    }
+    match module.types[m_ty_idx].inner {
+        naga_ir_core.TypeInner.Vector { size, scalar } => {
+            if size != naga_ir_core.VectorSize.Tri || (scalar.width != 4 && scalar.width != 2) {
+                return .None
+            }
+            let last_offset = member.offset + 3u32 * scalar.width.to_u32()
+            let next_offset = if index + 1 < members.len() {
+                members[index + 1].offset
+            } else {
+                span
+            }
+            if next_offset == last_offset { .Some(scalar) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether a type is constructible (can be zero-initialized with `= {};`).
+pub fn type_is_constructible(module: naga_ir_core.Module, ty_idx: u32) -> bool {
+    let idx = ty_idx.to_u64()
+    if idx >= module.types.len() {
+        return false
+    }
+    match module.types[idx].inner {
+        naga_ir_core.TypeInner.Scalar { .. } => true
+        naga_ir_core.TypeInner.Vector { .. } => true
+        naga_ir_core.TypeInner.Matrix { .. } => true
+        naga_ir_core.TypeInner.Atomic { .. } => false
+        naga_ir_core.TypeInner.Pointer { .. } => false
+        naga_ir_core.TypeInner.ValuePointer { .. } => false
+        naga_ir_core.TypeInner.Image { .. } => false
+        naga_ir_core.TypeInner.Sampler { .. } => false
+        naga_ir_core.TypeInner.Array { base, size, .. } => {
+            size.is_some() && type_is_constructible(module, base.index)
+        }
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            for m in members {
+                if !type_is_constructible(module, m.ty.index) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Returns true if a global variable type contains a runtime-sized array directly or as last struct member.
+pub fn type_needs_buffer_size(module: naga_ir_core.Module, ty_idx: u32) -> bool {
+    let idx = ty_idx.to_u64()
+    if idx >= module.types.len() {
+        return false
+    }
+    match module.types[idx].inner {
+        naga_ir_core.TypeInner.Array { size, .. } => size.is_none()
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            if members.len() == 0 {
+                return false
+            }
+            let last = members[members.len() - 1]
+            let last_idx = last.ty.index.to_u64()
+            if last_idx < module.types.len() {
+                if module.types[last_idx].inner is naga_ir_core.TypeInner.Array { size, .. } {
+                    return size.is_none()
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ResolvedType Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn resolved_pointer_space(module: naga_ir_core.Module, rt: ResolvedType) -> Option<naga_ir_core.AddressSpace> {
+    match rt {
+        ResolvedType.Pointer { space, .. } => .Some(space)
+        ResolvedType.ValuePointer { space, .. } => .Some(space)
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                match module.types[idx].inner {
+                    naga_ir_core.TypeInner.Pointer { space, .. } => .Some(space)
+                    naga_ir_core.TypeInner.ValuePointer { space, .. } => .Some(space)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+pub fn resolved_deref(module: naga_ir_core.Module, rt: ResolvedType) -> ResolvedType {
+    match rt {
+        ResolvedType.Pointer { base, .. } => ResolvedType.Handle { ty: base }
+        ResolvedType.ValuePointer { size, scalar, .. } => {
+            match size {
+                .Some(sz) => ResolvedType.Vector { size: sz, scalar: scalar }
+                .None => ResolvedType.Scalar { scalar: scalar }
+            }
+        }
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                match module.types[idx].inner {
+                    naga_ir_core.TypeInner.Pointer { base, .. } => ResolvedType.Handle { ty: base.index }
+                    naga_ir_core.TypeInner.ValuePointer { size, scalar, .. } => {
+                        match size {
+                            .Some(sz) => ResolvedType.Vector { size: sz, scalar: scalar }
+                            .None => ResolvedType.Scalar { scalar: scalar }
+                        }
+                    }
+                    _ => rt
+                }
+            } else {
+                rt
+            }
+        }
+        _ => rt
+    }
+}
+
+pub fn resolved_is_atomic_pointer(module: naga_ir_core.Module, rt: ResolvedType) -> bool {
+    if resolved_pointer_space(module, rt).is_none() {
+        return false
+    }
+    let inner = resolved_deref(module, rt)
+    if inner is ResolvedType.Handle { ty } {
+        let idx = ty.to_u64()
+        if idx < module.types.len() {
+            return module.types[idx].inner is naga_ir_core.TypeInner.Atomic { .. }
+        }
+    }
+    false
+}
+
+@inline
+pub fn resolved_scalar(module: naga_ir_core.Module, rt: ResolvedType) -> Option<naga_ir_core.Scalar> {
+    match rt {
+        ResolvedType.Scalar { scalar } => .Some(scalar)
+        ResolvedType.Vector { scalar, .. } => .Some(scalar)
+        ResolvedType.Matrix { scalar, .. } => .Some(scalar)
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                match module.types[idx].inner {
+                    naga_ir_core.TypeInner.Scalar { scalar } => .Some(scalar)
+                    naga_ir_core.TypeInner.Vector { scalar, .. } => .Some(scalar)
+                    naga_ir_core.TypeInner.Matrix { scalar, .. } => .Some(scalar)
+                    naga_ir_core.TypeInner.Atomic { scalar } => .Some(scalar)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+pub fn resolved_vector_size(module: naga_ir_core.Module, rt: ResolvedType) -> Option<naga_ir_core.VectorSize> {
+    match rt {
+        ResolvedType.Vector { size, .. } => .Some(size)
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                if module.types[idx].inner is naga_ir_core.TypeInner.Vector { size, .. } {
+                    return .Some(size)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@inline
+pub fn resolved_is_matrix(module: naga_ir_core.Module, rt: ResolvedType) -> bool {
+    match rt {
+        ResolvedType.Matrix { .. } => true
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                return module.types[idx].inner is naga_ir_core.TypeInner.Matrix { .. }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@inline
+pub fn resolved_is_bool_vector(module: naga_ir_core.Module, rt: ResolvedType) -> bool {
+    match rt {
+        ResolvedType.Vector { scalar, .. } => scalar.kind == naga_ir_core.ScalarKind.Bool
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx < module.types.len() {
+                if module.types[idx].inner is naga_ir_core.TypeInner.Vector { scalar, .. } {
+                    return scalar.kind == naga_ir_core.ScalarKind.Bool
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum IndexableLength {
+    Known { count: u32 }
+    Dynamic
+}
+
+pub fn resolved_indexable_length(module: naga_ir_core.Module, rt: ResolvedType) -> Option<IndexableLength> {
+    let derefed = resolved_deref(module, rt)
+    match derefed {
+        ResolvedType.Vector { size, .. } => .Some(IndexableLength.Known { count: vector_size_count(size) })
+        ResolvedType.Matrix { columns, .. } => .Some(IndexableLength.Known { count: vector_size_count(columns) })
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx >= module.types.len() {
+                return .None
+            }
+            match module.types[idx].inner {
+                naga_ir_core.TypeInner.Vector { size, .. } => {
+                    .Some(IndexableLength.Known { count: vector_size_count(size) })
+                }
+                naga_ir_core.TypeInner.Matrix { columns, .. } => {
+                    .Some(IndexableLength.Known { count: vector_size_count(columns) })
+                }
+                naga_ir_core.TypeInner.Array { size, .. } => {
+                    match size {
+                        .Some(n) => .Some(IndexableLength.Known { count: n })
+                        .None => .Some(IndexableLength.Dynamic)
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+pub fn choose_bounds_check_policy(
+    policies: BoundsCheckPolicies,
+    module: naga_ir_core.Module,
+    base_ty: ResolvedType,
+) -> BoundsCheckPolicy {
+    match resolved_pointer_space(module, base_ty) {
+        .Some(naga_ir_core.AddressSpace.Storage { .. }) => policies.buffer
+        .Some(naga_ir_core.AddressSpace.Uniform) => policies.buffer
+        _ => policies.index
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function & Module Analysis (Dense Flat Arrays, Zero Hash Maps/Sets)
+// ---------------------------------------------------------------------------
+
+pub struct FunctionAnalysis {
+    pub expr_types: Vec<ResolvedType>
+    pub expr_flags: Vec<u8>
+    pub global_uses: Vec<u32>
+    pub oob_local_types: Vec<u32>
+    pub needs_buffer_sizes: bool
+}
+
+pub struct ModuleAnalysis {
+    pub functions: Vec<FunctionAnalysis>
+    pub entry_points: Vec<FunctionAnalysis>
+}
+
+pub fn new_module_analysis() -> ModuleAnalysis {
+    ModuleAnalysis {
+        functions: [],
+        entry_points: [],
+    }
+}
+
+pub fn new_function_analysis() -> FunctionAnalysis {
+    FunctionAnalysis {
+        expr_types: [],
+        expr_flags: [],
+        global_uses: [],
+        oob_local_types: [],
+        needs_buffer_sizes: false,
+    }
+}
+
+pub fn originating_global(fun: naga_ir_core.Function, expr_idx: u32) -> Option<u32> {
+    let cur = expr_idx
+    let guard: u32 = 0
+    let n = fun.expressions.len()
+    while guard < 128 && cur.to_u64() < n {
+        match fun.expressions[cur.to_u64()] {
+            naga_ir_core.Expression.GlobalVariable { handle } => return .Some(handle.index)
+            naga_ir_core.Expression.Access { base, .. } => cur = base.index
+            naga_ir_core.Expression.AccessIndex { base, .. } => cur = base.index
+            naga_ir_core.Expression.Load { pointer } => cur = pointer.index
+            _ => return .None
+        }
+        guard += 1
+    }
+    .None
+}
+
+priv fn resolve_access_type(
+    module: naga_ir_core.Module,
+    base_ty: ResolvedType,
+    known_index: Option<u32>,
+) -> ResolvedType {
+    let ptr_space = resolved_pointer_space(module, base_ty)
+    let inner = resolved_deref(module, base_ty)
+    match inner {
+        ResolvedType.Vector { scalar, .. } => {
+            match ptr_space {
+                .Some(sp) => ResolvedType.ValuePointer { size: .None, scalar: scalar, space: sp }
+                .None => ResolvedType.Scalar { scalar: scalar }
+            }
+        }
+        ResolvedType.Matrix { rows, scalar, .. } => {
+            match ptr_space {
+                .Some(sp) => ResolvedType.ValuePointer { size: .Some(rows), scalar: scalar, space: sp }
+                .None => ResolvedType.Vector { size: rows, scalar: scalar }
+            }
+        }
+        ResolvedType.Handle { ty } => {
+            let idx = ty.to_u64()
+            if idx >= module.types.len() {
+                return ResolvedType.Void
+            }
+            match module.types[idx].inner {
+                naga_ir_core.TypeInner.Vector { scalar, .. } => {
+                    match ptr_space {
+                        .Some(sp) => ResolvedType.ValuePointer { size: .None, scalar: scalar, space: sp }
+                        .None => ResolvedType.Scalar { scalar: scalar }
+                    }
+                }
+                naga_ir_core.TypeInner.Matrix { rows, scalar, .. } => {
+                    match ptr_space {
+                        .Some(sp) => ResolvedType.ValuePointer { size: .Some(rows), scalar: scalar, space: sp }
+                        .None => ResolvedType.Vector { size: rows, scalar: scalar }
+                    }
+                }
+                naga_ir_core.TypeInner.Array { base, .. } => {
+                    match ptr_space {
+                        .Some(sp) => ResolvedType.Pointer { base: base.index, space: sp }
+                        .None => ResolvedType.Handle { ty: base.index }
+                    }
+                }
+                naga_ir_core.TypeInner.Struct { members, .. } => {
+                    if known_index is .Some(m_idx) {
+                        if m_idx.to_u64() < members.len() {
+                            let m_ty = members[m_idx.to_u64()].ty.index
+                            return match ptr_space {
+                                .Some(sp) => ResolvedType.Pointer { base: m_ty, space: sp }
+                                .None => ResolvedType.Handle { ty: m_ty }
+                            }
+                        }
+                    }
+                    ResolvedType.Void
+                }
+                _ => ResolvedType.Void
+            }
+        }
+        _ => ResolvedType.Void
+    }
+}
+
+priv fn resolve_binary_type(
+    module: naga_ir_core.Module,
+    op: naga_ir_core.BinaryOperator,
+    left_ty: ResolvedType,
+    right_ty: ResolvedType,
+) -> ResolvedType {
+    match op {
+        naga_ir_core.BinaryOperator.Equal
+        | naga_ir_core.BinaryOperator.NotEqual
+        | naga_ir_core.BinaryOperator.Less
+        | naga_ir_core.BinaryOperator.LessEqual
+        | naga_ir_core.BinaryOperator.Greater
+        | naga_ir_core.BinaryOperator.GreaterEqual => {
+            let b = naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Bool, width: 1 }
+            match resolved_vector_size(module, left_ty) {
+                .Some(sz) => ResolvedType.Vector { size: sz, scalar: b }
+                .None => ResolvedType.Scalar { scalar: b }
+            }
+        }
+        naga_ir_core.BinaryOperator.LogicalAnd
+        | naga_ir_core.BinaryOperator.LogicalOr => {
+            let b = naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Bool, width: 1 }
+            ResolvedType.Scalar { scalar: b }
+        }
+        naga_ir_core.BinaryOperator.Multiply => {
+            let left_mat: Option<(naga_ir_core.VectorSize, naga_ir_core.VectorSize, naga_ir_core.Scalar)> = match left_ty {
+                ResolvedType.Matrix { columns, rows, scalar } => .Some((columns, rows, scalar))
+                ResolvedType.Handle { ty } => {
+                    if ty.to_u64() < module.types.len() {
+                        if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Matrix { columns, rows, scalar } {
+                            .Some((columns, rows, scalar))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            let right_mat: Option<(naga_ir_core.VectorSize, naga_ir_core.VectorSize, naga_ir_core.Scalar)> = match right_ty {
+                ResolvedType.Matrix { columns, rows, scalar } => .Some((columns, rows, scalar))
+                ResolvedType.Handle { ty } => {
+                    if ty.to_u64() < module.types.len() {
+                        if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Matrix { columns, rows, scalar } {
+                            .Some((columns, rows, scalar))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            match (left_mat, right_mat) {
+                (.Some((_, lrows, sc)), .Some((rcols, _, _))) => {
+                    ResolvedType.Matrix { columns: rcols, rows: lrows, scalar: sc }
+                }
+                (.Some((_, lrows, sc)), .None) => {
+                    if resolved_vector_size(module, right_ty).is_some() {
+                        ResolvedType.Vector { size: lrows, scalar: sc }
+                    } else {
+                        left_ty
+                    }
+                }
+                (.None, .Some((rcols, _, sc))) => {
+                    if resolved_vector_size(module, left_ty).is_some() {
+                        ResolvedType.Vector { size: rcols, scalar: sc }
+                    } else {
+                        right_ty
+                    }
+                }
+                (.None, .None) => {
+                    if resolved_vector_size(module, left_ty).is_some() {
+                        left_ty
+                    } else {
+                        right_ty
+                    }
+                }
+            }
+        }
+        _ => {
+            if resolved_vector_size(module, left_ty).is_some() {
+                left_ty
+            } else {
+                right_ty
+            }
+        }
+    }
+}
+
+priv fn resolve_as_type(
+    module: naga_ir_core.Module,
+    src_ty: ResolvedType,
+    kind: naga_ir_core.ScalarKind,
+    convert: Option<u8>,
+) -> ResolvedType {
+    let src_width: u8 = match resolved_scalar(module, src_ty) {
+        .Some(sc) => sc.width
+        .None => 4
+    }
+    let dst_width: u8 = match convert {
+        .Some(w) => w
+        .None => src_width
+    }
+    let dst_scalar = naga_ir_core.Scalar { kind: kind, width: dst_width }
+    match src_ty {
+        ResolvedType.Scalar { .. } => ResolvedType.Scalar { scalar: dst_scalar }
+        ResolvedType.Vector { size, .. } => ResolvedType.Vector { size: size, scalar: dst_scalar }
+        ResolvedType.Matrix { columns, rows, .. } => {
+            ResolvedType.Matrix { columns: columns, rows: rows, scalar: dst_scalar }
+        }
+        ResolvedType.Handle { ty } => {
+            if ty.to_u64() < module.types.len() {
+                match module.types[ty.to_u64()].inner {
+                    naga_ir_core.TypeInner.Vector { size, .. } => {
+                        ResolvedType.Vector { size: size, scalar: dst_scalar }
+                    }
+                    naga_ir_core.TypeInner.Matrix { columns, rows, .. } => {
+                        ResolvedType.Matrix { columns: columns, rows: rows, scalar: dst_scalar }
+                    }
+                    _ => ResolvedType.Scalar { scalar: dst_scalar }
+                }
+            } else {
+                ResolvedType.Scalar { scalar: dst_scalar }
+            }
+        }
+        _ => ResolvedType.Scalar { scalar: dst_scalar }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bump_ref(mut counts: Vec<u16>, h: naga_ir_core.Handle) {
+    let idx = h.index.to_u64()
+    if idx < counts.len() {
+        let cur = counts[idx]
+        if cur < 65535u16 {
+            counts[idx] = cur + 1u16
+        }
+    }
+}
+
+@inline
+priv fn mark_global_use(mut uses: Vec<u32>, g_idx: u32, flag: u32) {
+    let i = g_idx.to_u64()
+    if i < uses.len() {
+        uses[i] = uses[i] | flag
+    }
+}
+
+@overflow(wrap)
+priv fn walk_stmt_refs_and_uses(
+    stmts: [naga_ir_core.Statement],
+    fun: naga_ir_core.Function,
+    mut ref_counts: Vec<u16>,
+    mut global_uses: Vec<u32>,
+    mut called_fns: Vec<u32>,
+) {
+    for stmt in stmts {
+        match stmt {
+            naga_ir_core.Statement.Emit { .. } => {}
+            naga_ir_core.Statement.Block { body } => {
+                walk_stmt_refs_and_uses(body, fun, mut ref_counts, mut global_uses, mut called_fns)
+            }
+            naga_ir_core.Statement.If { condition, accept, reject } => {
+                bump_ref(mut ref_counts, condition)
+                walk_stmt_refs_and_uses(accept, fun, mut ref_counts, mut global_uses, mut called_fns)
+                walk_stmt_refs_and_uses(reject, fun, mut ref_counts, mut global_uses, mut called_fns)
+            }
+            naga_ir_core.Statement.Loop { body, continuing, break_if } => {
+                walk_stmt_refs_and_uses(body, fun, mut ref_counts, mut global_uses, mut called_fns)
+                walk_stmt_refs_and_uses(continuing, fun, mut ref_counts, mut global_uses, mut called_fns)
+                if break_if is .Some(cond) {
+                    bump_ref(mut ref_counts, cond)
+                }
+            }
+            naga_ir_core.Statement.Break => {}
+            naga_ir_core.Statement.Continue => {}
+            naga_ir_core.Statement.Return { value } => {
+                if value is .Some(v) {
+                    bump_ref(mut ref_counts, v)
+                }
+            }
+            naga_ir_core.Statement.Kill => {}
+            naga_ir_core.Statement.Barrier { .. } => {}
+            naga_ir_core.Statement.Store { pointer, value } => {
+                bump_ref(mut ref_counts, pointer)
+                bump_ref(mut ref_counts, value)
+                if originating_global(fun, pointer.index) is .Some(g) {
+                    mark_global_use(mut global_uses, g, GLOBAL_USE_WRITE)
+                }
+            }
+            naga_ir_core.Statement.Call { function, arguments, .. } => {
+                called_fns.push(function.index)
+                for a in arguments {
+                    bump_ref(mut ref_counts, a)
+                    if originating_global(fun, a.index) is .Some(g) {
+                        mark_global_use(mut global_uses, g, GLOBAL_USE_READ | GLOBAL_USE_WRITE)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+pub fn expr_bake_ref_count(expr: naga_ir_core.Expression) -> u16 {
+    match expr {
+        naga_ir_core.Expression.Access { .. } => 2u16
+        naga_ir_core.Expression.AccessIndex { .. } => 2u16
+        naga_ir_core.Expression.Load { .. } => 1u16
+        naga_ir_core.Expression.CallResult { .. } => 1u16
+        naga_ir_core.Expression.Literal { .. } => 65535u16
+        naga_ir_core.Expression.Constant { .. } => 65535u16
+        naga_ir_core.Expression.ZeroValue { .. } => 65535u16
+        naga_ir_core.Expression.FunctionArgument { .. } => 65535u16
+        naga_ir_core.Expression.GlobalVariable { .. } => 65535u16
+        naga_ir_core.Expression.LocalVariable { .. } => 65535u16
+        _ => 2u16
+    }
+}
+
+pub fn access_needs_check_static(
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    base_idx: u32,
+    known_index: Option<u32>,
+    index_expr: Option<u32>,
+) -> Option<IndexableLength> {
+    if base_idx.to_u64() >= expr_types.len() {
+        return .None
+    }
+    let length = match resolved_indexable_length(module, expr_types[base_idx.to_u64()]) {
+        .Some(l) => l
+        .None => return .None
+    }
+    let resolved_idx: Option<u32> = match known_index {
+        .Some(k) => .Some(k)
+        .None => {
+            if index_expr is .Some(ie) {
+                if ie.to_u64() < fun.expressions.len() {
+                    match fun.expressions[ie.to_u64()] {
+                        naga_ir_core.Expression.Literal { value } => {
+                            match value {
+                                naga_ir_core.Literal.U32 { v } => .Some(v)
+                                naga_ir_core.Literal.I32 { v } => {
+                                    if v >= 0 { .Some(v.to_u32()) } else { .None }
+                                }
+                                _ => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if resolved_idx is .Some(k) {
+        if length is IndexableLength.Known { count } {
+            if k < count {
+                return .None
+            }
+        }
+    }
+    .Some(length)
+}
+
+@overflow(wrap)
+priv fn analyze_single_function_into(
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    policies: BoundsCheckPolicies,
+    mut ref_counts: Vec<u16>,
+    mut called_fns: Vec<u32>,
+    mut out: FunctionAnalysis,
+) {
+    let n_exprs = fun.expressions.len()
+    let n_globals = module.global_variables.len()
+    out.expr_types.clear()
+    out.expr_types.reserve(n_exprs)
+    out.expr_flags.clear()
+    out.expr_flags.reserve(n_exprs)
+    out.global_uses.clear()
+    out.global_uses.reserve(n_globals)
+    out.oob_local_types.clear()
+    out.needs_buffer_sizes = false
+
+    ref_counts.clear()
+    ref_counts.reserve(n_exprs)
+    called_fns.clear()
+
+    let g_i: u64 = 0
+    while g_i < n_globals {
+        out.global_uses.push(0)
+        g_i += 1
+    }
+
+    let e_i: u64 = 0
+    while e_i < n_exprs {
+        ref_counts.push(0u16)
+        out.expr_flags.push(0u8)
+        e_i += 1
+    }
+
+    // 1. Resolve expression types in topological arena order
+    let i: u64 = 0
+    while i < n_exprs {
+        let expr = fun.expressions[i]
+        let rt: ResolvedType = match expr {
+            naga_ir_core.Expression.Literal { value } => {
+                let sc = match value {
+                    naga_ir_core.Literal.F64 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Float, width: 8 }
+                    naga_ir_core.Literal.F32 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Float, width: 4 }
+                    naga_ir_core.Literal.U32 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: 4 }
+                    naga_ir_core.Literal.I32 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Sint, width: 4 }
+                    naga_ir_core.Literal.U64 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: 8 }
+                    naga_ir_core.Literal.I64 { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Sint, width: 8 }
+                    naga_ir_core.Literal.Bool { .. } => naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Bool, width: 1 }
+                }
+                ResolvedType.Scalar { scalar: sc }
+            }
+            naga_ir_core.Expression.Constant { .. } => ResolvedType.Void
+            naga_ir_core.Expression.ZeroValue { ty } => ResolvedType.Handle { ty: ty.index }
+            naga_ir_core.Expression.Compose { ty, components } => {
+                for c in components {
+                    bump_ref(mut ref_counts, c)
+                }
+                ResolvedType.Handle { ty: ty.index }
+            }
+            naga_ir_core.Expression.Access { base, index } => {
+                bump_ref(mut ref_counts, base)
+                bump_ref(mut ref_counts, index)
+                let bty = if base.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[base.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                resolve_access_type(module, bty, .None)
+            }
+            naga_ir_core.Expression.AccessIndex { base, index } => {
+                bump_ref(mut ref_counts, base)
+                let bty = if base.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[base.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                resolve_access_type(module, bty, .Some(index))
+            }
+            naga_ir_core.Expression.FunctionArgument { index } => {
+                if index.to_u64() < fun.arguments.len() {
+                    ResolvedType.Handle { ty: fun.arguments[index.to_u64()].ty.index }
+                } else {
+                    ResolvedType.Void
+                }
+            }
+            naga_ir_core.Expression.GlobalVariable { handle } => {
+                mark_global_use(mut out.global_uses, handle.index, GLOBAL_USE_READ)
+                if handle.index.to_u64() < n_globals {
+                    let gv = module.global_variables[handle.index.to_u64()]
+                    if gv.space == naga_ir_core.AddressSpace.Handle {
+                        ResolvedType.Handle { ty: gv.ty.index }
+                    } else {
+                        ResolvedType.Pointer { base: gv.ty.index, space: gv.space }
+                    }
+                } else {
+                    ResolvedType.Void
+                }
+            }
+            naga_ir_core.Expression.LocalVariable { handle } => {
+                if handle.index.to_u64() < fun.local_variables.len() {
+                    let lv = fun.local_variables[handle.index.to_u64()]
+                    ResolvedType.Pointer { base: lv.ty.index, space: naga_ir_core.AddressSpace.Function }
+                } else {
+                    ResolvedType.Void
+                }
+            }
+            naga_ir_core.Expression.Load { pointer } => {
+                bump_ref(mut ref_counts, pointer)
+                if originating_global(fun, pointer.index) is .Some(g) {
+                    mark_global_use(mut out.global_uses, g, GLOBAL_USE_READ)
+                }
+                let pty = if pointer.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[pointer.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                let derefed = resolved_deref(module, pty)
+                // Loading from an atomic pointer yields the underlying scalar value,
+                // matching `naga::proc::typifier` (`TypeInner::Atomic(s)` -> `TypeInner::Scalar(s)`).
+                if derefed is ResolvedType.Handle { ty } {
+                    if ty.to_u64() < module.types.len() {
+                        if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Atomic { scalar } {
+                            ResolvedType.Scalar { scalar }
+                        } else {
+                            derefed
+                        }
+                    } else {
+                        derefed
+                    }
+                } else {
+                    derefed
+                }
+            }
+            naga_ir_core.Expression.Unary { expr: inner, .. } => {
+                bump_ref(mut ref_counts, inner)
+                if inner.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[inner.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+            }
+            naga_ir_core.Expression.Binary { op, left, right } => {
+                bump_ref(mut ref_counts, left)
+                bump_ref(mut ref_counts, right)
+                let lty = if left.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[left.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                let rty = if right.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[right.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                resolve_binary_type(module, op, lty, rty)
+            }
+            naga_ir_core.Expression.Select { condition, accept, reject } => {
+                bump_ref(mut ref_counts, condition)
+                bump_ref(mut ref_counts, accept)
+                bump_ref(mut ref_counts, reject)
+                if accept.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[accept.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+            }
+            naga_ir_core.Expression.As { expr: inner, kind, convert } => {
+                bump_ref(mut ref_counts, inner)
+                let sty = if inner.index.to_u64() < out.expr_types.len() {
+                    out.expr_types[inner.index.to_u64()]
+                } else {
+                    ResolvedType.Void
+                }
+                resolve_as_type(module, sty, kind, convert)
+            }
+            naga_ir_core.Expression.CallResult { function } => {
+                if function.index.to_u64() < module.functions.len() {
+                    match module.functions[function.index.to_u64()].result {
+                        .Some(r) => ResolvedType.Handle { ty: r.ty.index }
+                        .None => ResolvedType.Void
+                    }
+                } else {
+                    ResolvedType.Void
+                }
+            }
+        }
+        out.expr_types.push(rt)
+        i += 1
+    }
+
+    for lv in fun.local_variables {
+        if lv.init is .Some(init_h) {
+            bump_ref(mut ref_counts, init_h)
+        }
+    }
+
+    walk_stmt_refs_and_uses(fun.body, fun, mut ref_counts, mut out.global_uses, mut called_fns)
+
+    let has_rzsw = policies_contains(policies, BoundsCheckPolicy.ReadZeroSkipWrite)
+    let j: u64 = 0
+    for expr in fun.expressions {
+        let min_refs = expr_bake_ref_count(expr)
+        if ref_counts[j] >= min_refs && resolved_pointer_space(module, out.expr_types[j]).is_none() {
+            out.expr_flags[j] = out.expr_flags[j] | EXPR_FLAG_NEED_BAKE
+        }
+        if has_rzsw {
+            if expr is naga_ir_core.Expression.Access { base, index } {
+                if base.index.to_u64() < n_exprs {
+                    let bty = out.expr_types[base.index.to_u64()]
+                    if choose_bounds_check_policy(policies, module, bty) == BoundsCheckPolicy.ReadZeroSkipWrite {
+                        if access_needs_check_static(module, fun, out.expr_types, base.index, .None, .Some(index.index)).is_some() {
+                            let idx_u = index.index.to_u64()
+                            if idx_u < n_exprs {
+                                let idx_bake_ok: bool = resolved_pointer_space(module, out.expr_types[idx_u]).is_none()
+                                    && match fun.expressions[idx_u] {
+                                        naga_ir_core.Expression.GlobalVariable { .. }
+                                        | naga_ir_core.Expression.LocalVariable { .. }
+                                        | naga_ir_core.Expression.FunctionArgument { .. }
+                                        | naga_ir_core.Expression.Literal { .. } => false
+                                        _ => true
+                                    }
+                                let flag_add = if idx_bake_ok {
+                                    EXPR_FLAG_GUARDED_INDEX | EXPR_FLAG_NEED_BAKE
+                                } else {
+                                    EXPR_FLAG_GUARDED_INDEX
+                                }
+                                out.expr_flags[idx_u] = out.expr_flags[idx_u] | flag_add
+                            }
+                            if out.expr_types[j] is ResolvedType.Pointer { base: pointee, space } {
+                                if space == naga_ir_core.AddressSpace.Function || space == naga_ir_core.AddressSpace.Private {
+                                    if !out.oob_local_types.contains(pointee) {
+                                        out.oob_local_types.push(pointee)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+/// Reusable scratch state for `analyze_module_into` so repeated shader emissions allocate zero buffers.
+pub struct AnalysisScratch {
+    pub global_needs_bs: Vec<bool>
+    pub ref_counts: Vec<u16>
+    pub fn_callees_offsets: Vec<u32>
+    pub fn_callees_flat: Vec<u32>
+    pub ep_callees: Vec<u32>
+}
+
+pub fn new_analysis_scratch() -> AnalysisScratch {
+    AnalysisScratch {
+        global_needs_bs: [],
+        ref_counts: [],
+        fn_callees_offsets: [],
+        fn_callees_flat: [],
+        ep_callees: [],
+    }
+}
+
+@overflow(wrap)
+pub fn analyze_module_into(
+    module: naga_ir_core.Module,
+    policies: BoundsCheckPolicies,
+    mut scratch: AnalysisScratch,
+    mut out: ModuleAnalysis,
+) {
+    let n_fns = module.functions.len()
+    let n_eps = module.entry_points.len()
+    let n_globals = module.global_variables.len()
+
+    let global_bs_mask: u64 = 0u64
+    let use_mask = n_globals <= 64
+    if use_mask {
+        let gi0: u64 = 0
+        for gv in module.global_variables {
+            if type_needs_buffer_size(module, gv.ty.index) {
+                global_bs_mask = global_bs_mask | (1u64 << gi0)
+            }
+            gi0 += 1
+        }
+    } else {
+        scratch.global_needs_bs.clear()
+        scratch.global_needs_bs.reserve(n_globals)
+        for gv in module.global_variables {
+            scratch.global_needs_bs.push(type_needs_buffer_size(module, gv.ty.index))
+        }
+    }
+
+    // Grow function/entry_point analysis pools without shrinking allocated inner Vec capacities
+    while out.functions.len() < n_fns {
+        out.functions.push(new_function_analysis())
+    }
+    while out.entry_points.len() < n_eps {
+        out.entry_points.push(new_function_analysis())
+    }
+
+    if n_fns > 0 {
+        scratch.fn_callees_offsets.clear()
+        scratch.fn_callees_flat.clear()
+        let f0: u64 = 0
+        while f0 < n_fns {
+            scratch.fn_callees_offsets.push(scratch.fn_callees_flat.len().to_u32())
+            analyze_single_function_into(
+                module,
+                module.functions[f0],
+                policies,
+                mut scratch.ref_counts,
+                mut scratch.ep_callees,
+                mut out.functions[f0],
+            )
+            for c in scratch.ep_callees {
+                scratch.fn_callees_flat.push(c)
+            }
+            f0 += 1
+        }
+        scratch.fn_callees_offsets.push(scratch.fn_callees_flat.len().to_u32())
+
+        // Propagate global uses transitively across helper function call graph
+        if n_fns > 1 && scratch.fn_callees_flat.len() > 0 {
+            let changed: bool = true
+            let iter_guard: u32 = 0
+            while changed && iter_guard < 64 {
+                changed = false
+                let f_i: u64 = 0
+                while f_i < n_fns {
+                    let c_start = scratch.fn_callees_offsets[f_i].to_u64()
+                    let c_end = scratch.fn_callees_offsets[f_i + 1].to_u64()
+                    let ci = c_start
+                    while ci < c_end {
+                        let c_u64 = scratch.fn_callees_flat[ci].to_u64()
+                        if c_u64 < n_fns {
+                            let g_i: u64 = 0
+                            while g_i < n_globals {
+                                let cu = out.functions[c_u64].global_uses[g_i]
+                                let before = out.functions[f_i].global_uses[g_i]
+                                let after = before | cu
+                                if after != before {
+                                    out.functions[f_i].global_uses[g_i] = after
+                                    changed = true
+                                }
+                                g_i += 1
+                            }
+                        }
+                        ci += 1
+                    }
+                    f_i += 1
+                }
+                iter_guard += 1
+            }
+        }
+
+        let f_i: u64 = 0
+        while f_i < n_fns {
+            let needs_bs: bool = false
+            if use_mask {
+                if global_bs_mask != 0u64 {
+                    let g_i: u64 = 0
+                    while g_i < n_globals {
+                        if ((global_bs_mask >> g_i) & 1u64) != 0u64 && out.functions[f_i].global_uses[g_i] != 0 {
+                            needs_bs = true
+                            break
+                        }
+                        g_i += 1
+                    }
+                }
+            } else {
+                let g_i: u64 = 0
+                while g_i < n_globals {
+                    if out.functions[f_i].global_uses[g_i] != 0 && scratch.global_needs_bs[g_i] {
+                        needs_bs = true
+                        break
+                    }
+                    g_i += 1
+                }
+            }
+            out.functions[f_i].needs_buffer_sizes = needs_bs
+            f_i += 1
+        }
+    }
+
+    let e0: u64 = 0
+    while e0 < n_eps {
+        analyze_single_function_into(
+            module,
+            module.entry_points[e0].function,
+            policies,
+            mut scratch.ref_counts,
+            mut scratch.ep_callees,
+            mut out.entry_points[e0],
+        )
+        for callee_idx in scratch.ep_callees {
+            let c_u64 = callee_idx.to_u64()
+            if c_u64 < n_fns {
+                let g_i: u64 = 0
+                while g_i < n_globals {
+                    out.entry_points[e0].global_uses[g_i] = out.entry_points[e0].global_uses[g_i] | out.functions[c_u64].global_uses[g_i]
+                    g_i += 1
+                }
+            }
+        }
+        let needs_bs: bool = false
+        if use_mask {
+            if global_bs_mask != 0u64 {
+                let g_i: u64 = 0
+                while g_i < n_globals {
+                    if ((global_bs_mask >> g_i) & 1u64) != 0u64 && out.entry_points[e0].global_uses[g_i] != 0 {
+                        needs_bs = true
+                        break
+                    }
+                    g_i += 1
+                }
+            }
+        } else {
+            let g_i: u64 = 0
+            while g_i < n_globals {
+                if out.entry_points[e0].global_uses[g_i] != 0 && scratch.global_needs_bs[g_i] {
+                    needs_bs = true
+                    break
+                }
+                g_i += 1
+            }
+        }
+        out.entry_points[e0].needs_buffer_sizes = needs_bs
+        e0 += 1
+    }
+}
+
+pub fn analyze_module(module: naga_ir_core.Module, policies: BoundsCheckPolicies) -> ModuleAnalysis {
+    let scratch = new_analysis_scratch()
+    let out = new_module_analysis()
+    analyze_module_into(module, policies, mut scratch, mut out)
+    out
+}

@@ -1,0 +1,319 @@
+/// Zero-allocation function analyzer, call-graph cycle detector, bitmask
+/// global-use tracker, and control-flow uniformity combinators matching
+/// naga 31.0.1 (`src/valid/analyzer.rs`).
+namespace naga_valid
+
+@derive(Copy, Eq)
+pub struct Uniformity {
+    pub non_uniform_result: Option<naga_ir_core.Handle>
+    pub requirements: UniformityRequirements
+}
+
+@inline
+pub fn Uniformity.new() -> Uniformity {
+    Uniformity {
+        non_uniform_result: .None,
+        requirements: UniformityRequirements.empty(),
+    }
+}
+
+/// Power-of-2 16-byte `Copy` expression analysis record (`lsl #4` indexing!).
+/// `non_uniform_plus1 == 0` means uniform; `h + 1` means non-uniform from handle `h`.
+/// `ag_and_req`: low 24 bits = `assignable_global_plus1` (0 = none, `g + 1` = global `g`),
+///               high 8 bits = `uniformity_req` (`UR_*` bitmask).
+@derive(Copy, Eq)
+pub struct ExpressionInfo {
+    pub ty: u64
+    pub non_uniform_plus1: u32
+    pub ag_and_req: u32
+}
+
+@inline
+pub fn ExpressionInfo.assignable_global_plus1(ei: ExpressionInfo) -> u32 {
+    ei.ag_and_req & 0x00FF_FFFF
+}
+
+@inline
+pub fn ExpressionInfo.uniformity_req(ei: ExpressionInfo) -> u8 {
+    (ei.ag_and_req >> 24).to_u8()
+}
+
+@inline
+pub fn ExpressionInfo.uniformity(ei: ExpressionInfo) -> Uniformity {
+    let nur: Option<naga_ir_core.Handle> = if ei.non_uniform_plus1 == 0 {
+        .None
+    } else {
+        .Some(naga_ir_core.Handle { index: ei.non_uniform_plus1 - 1 })
+    }
+    Uniformity {
+        non_uniform_result: nur,
+        requirements: UniformityRequirements { bits: (ei.ag_and_req >> 24).to_u8() },
+    }
+}
+
+@inline
+priv fn pack_ag_req(ag_p1: u32, req: u8) -> u32 {
+    (ag_p1 & 0x00FF_FFFF) | (req.to_u32() << 24)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc Call Graph cycle detection & topological sort (cold fallback)
+// ---------------------------------------------------------------------------
+
+priv const EDGE_NONE: u32 = 0xFFFF_FFFF
+
+@cold
+priv fn add_call_edge(mut v: Validator, u: u64, target: u32) {
+    let edge_idx = v.call_to.len().to_u32()
+    v.call_to.push(target)
+    v.call_next.push(v.call_head[u])
+    v.call_head[u] = edge_idx
+}
+
+@cold
+priv fn collect_block_call_edges(mut v: Validator, u: u64, stmts: Vec<naga_ir_core.Statement>) {
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .Block { body } => collect_block_call_edges(mut v, u, body)
+            .If { condition: _, accept, reject } => {
+                collect_block_call_edges(mut v, u, accept)
+                collect_block_call_edges(mut v, u, reject)
+            }
+            .Loop { body, continuing, break_if: _ } => {
+                collect_block_call_edges(mut v, u, body)
+                collect_block_call_edges(mut v, u, continuing)
+            }
+            .Call { function, arguments: _, result: _ } => add_call_edge(mut v, u, function.index)
+            .Emit { .. } | .Break | .Continue | .Return { .. } | .Kill | .Barrier { .. } | .Store { .. } => ()
+        }
+    }
+}
+
+@cold
+priv fn dfs_call_graph_flat(mut v: Validator, u: u32, module: naga_ir_core.Module) -> bool {
+    let u_idx = u.to_u64()
+    v.call_color[u_idx] = 1
+    let e = v.call_head[u_idx]
+    while e != EDGE_NONE {
+        let target = v.call_to[e.to_u64()]
+        let t_idx = target.to_u64()
+        let c = v.call_color[t_idx]
+        if c == 1 {
+            let name = match module.functions[u_idx].name {
+                .Some(n) => n.clone()
+                .None => ""
+            }
+            return validator_fail(mut v, .Function {
+                handle: naga_ir_core.Handle { index: u },
+                name,
+                source: .CallCycle { callee: naga_ir_core.Handle { index: target } },
+            })
+        }
+        if c == 0 {
+            if !dfs_call_graph_flat(mut v, target, module) {
+                return false
+            }
+        }
+        e = v.call_next[e.to_u64()]
+    }
+    v.call_color[u_idx] = 2
+    v.topo_order.push(u)
+    true
+}
+
+@cold
+priv fn build_call_graph_order(mut v: Validator, module: naga_ir_core.Module) -> bool {
+    v.dirty_flags |= DIRTY_CALLGRAPH
+    let n = module.functions.len()
+    v.call_head.clear()
+    v.call_to.clear()
+    v.call_next.clear()
+    v.call_color.clear()
+    v.topo_order.clear()
+    v.call_head.reserve(n)
+    v.call_color.reserve(n)
+    v.topo_order.reserve(n)
+    for _ in 0u64..n {
+        v.call_head.push(EDGE_NONE)
+        v.call_color.push(0)
+    }
+    for i in 0u64..n {
+        let fun = module.functions[i]
+        collect_block_call_edges(mut v, i, fun.body)
+        for e in 0u64..fun.expressions.len() {
+            if fun.expressions[e] is .CallResult { function } {
+                add_call_edge(mut v, i, function.index)
+            }
+        }
+    }
+    for i in 0u64..n {
+        if v.call_color[i] == 0 {
+            if !dfs_call_graph_flat(mut v, i.to_u32(), module) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Literal scalar helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn literal_scalar(lit: naga_ir_core.Literal) -> naga_ir_core.Scalar {
+    match lit {
+        .F64 { .. } => naga_ir_core.Scalar { kind: .Float, width: 8 }
+        .F32 { .. } => naga_ir_core.Scalar { kind: .Float, width: 4 }
+        .U32 { .. } => naga_ir_core.Scalar { kind: .Uint, width: 4 }
+        .I32 { .. } => naga_ir_core.Scalar { kind: .Sint, width: 4 }
+        .U64 { .. } => naga_ir_core.Scalar { kind: .Uint, width: 8 }
+        .I64 { .. } => naga_ir_core.Scalar { kind: .Sint, width: 8 }
+        .Bool { .. } => naga_ir_core.Scalar { kind: .Bool, width: BOOL_WIDTH }
+    }
+}
+
+@inline
+priv fn literal_packed_type(lit: naga_ir_core.Literal) -> u64 {
+    match lit {
+        .F32 { .. } => pack_scalar(SK_FLOAT, 4)
+        .U32 { .. } => pack_scalar(SK_UINT, 4)
+        .I32 { .. } => pack_scalar(SK_SINT, 4)
+        .Bool { .. } => pack_scalar(SK_BOOL, BOOL_WIDTH)
+        .F64 { .. } => pack_scalar(SK_FLOAT, 8)
+        .U64 { .. } => pack_scalar(SK_UINT, 8)
+        .I64 { .. } => pack_scalar(SK_SINT, 8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared mutable BlockState (passed by single mut pointer -> 0 stack spills!)
+// ---------------------------------------------------------------------------
+
+priv const EXIT_NONE: u8 = 0
+priv const EXIT_MAY_RETURN: u8 = 1
+priv const EXIT_MAY_KILL: u8 = 2
+priv const EXIT_MAY_BREAK: u8 = 4
+priv const EXIT_MAY_CONTINUE: u8 = 8
+
+priv const DIS_NONE: u8 = 0
+priv const DIS_EXPR: u8 = 1
+priv const DIS_RETURN: u8 = 2
+priv const DIS_DISCARD: u8 = 3
+priv const DIS_BREAK: u8 = 4
+priv const DIS_CONTINUE: u8 = 5
+
+priv struct BlockState {
+    read_mask: u64
+    write_mask: u64
+    query_mask: u64
+    atomic_mask: u64
+    valid_mask: u64
+    needs_visit_mask: u64
+    call_result_mask: u64
+    req_expr_mask: u64
+    gen: u32
+    overflow_offset: u32
+    overflow_len: u32
+    non_uniform_plus1: u32
+    disruptor_expr: u32
+    disruptor_tag: u8
+    abilities: u8
+    req_bits: u8
+    exit_bits: u8
+    stages: u16
+    nested: bool
+    saw_forward: bool
+}
+
+@derive(Copy, Eq)
+priv struct FnCtx {
+    fn_idx: u32
+    flags_bits: u8
+    entry_point: bool
+    optimistic_order: bool
+    fast_scope: bool
+}
+
+/// Compact mutable state passed by single pointer between `validate_exprs_fast64`
+/// and `validate_stmts_fast64` (keeps both functions <= 7 register args!).
+priv struct FastFnState {
+    read_mask: u64
+    write_mask: u64
+    query_mask: u64
+    atomic_mask: u64
+    valid_mask: u64
+    needs_visit_mask: u64
+    call_result_mask: u64
+    req_expr_mask: u64
+    const_mask: u64
+    fn_idx: u32
+    non_uniform_plus1: u32
+    stages: u16
+    req_bits: u8
+    exit_bits: u8
+    entry_point: bool
+    optimistic_order: bool
+    saw_forward: bool
+}
+
+@inline
+priv fn decode_disruptor(tag: u8, expr: u32) -> UniformityDisruptor {
+    match tag {
+        1 => .Expression { handle: naga_ir_core.Handle { index: expr } }
+        2 => .Return
+        3 => .Discard
+        4 => .Break
+        _ => .Continue
+    }
+}
+
+@inline
+priv fn exit_to_disruptor_tag(exit_bits: u8) -> u8 {
+    if (exit_bits & EXIT_MAY_RETURN) != 0 {
+        DIS_RETURN
+    } else if (exit_bits & EXIT_MAY_KILL) != 0 {
+        DIS_DISCARD
+    } else if (exit_bits & EXIT_MAY_BREAK) != 0 {
+        DIS_BREAK
+    } else if (exit_bits & EXIT_MAY_CONTINUE) != 0 {
+        DIS_CONTINUE
+    } else {
+        DIS_NONE
+    }
+}
+
+@inline
+priv fn or_u32(a: u32, b: u32) -> u32 {
+    if a != 0 { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn bs_record_global(mut bs: BlockState, mut overflow_uses: Vec<GlobalUse>, g_idx: u32, use_bits: u8) {
+    if g_idx < 64 {
+        let bit: u64 = 1u64 << g_idx
+        if (use_bits & GU_READ) != 0 { bs.read_mask |= bit }
+        if (use_bits & GU_WRITE) != 0 { bs.write_mask |= bit }
+        if (use_bits & GU_QUERY) != 0 { bs.query_mask |= bit }
+        if (use_bits & GU_ATOMIC) != 0 { bs.atomic_mask |= bit }
+    } else {
+        let o_idx = (bs.overflow_offset + (g_idx - 64)).to_u64()
+        overflow_uses[o_idx] = GlobalUse { bits: overflow_uses[o_idx].bits | use_bits }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn record_expr_ref(
+    ei: ExpressionInfo,
+    mut bs: BlockState,
+    mut overflow_uses: Vec<GlobalUse>,
+    use_bits: u8,
+) -> u32 {
+    let ag = ei.ag_and_req & 0x00FF_FFFF
+    if ag != 0 {
+        bs_record_global(mut bs, mut overflow_uses, ag - 1, use_bits)
+    }
+    ei.non_uniform_plus1
+}

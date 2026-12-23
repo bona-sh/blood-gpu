@@ -1,0 +1,254 @@
+/// O(1) dense generational resource storage (`HubStorage<T>`) with ABA epoch
+/// protection, free-list recycling, reference counting, and deferred destruction.
+namespace wgpu_core
+
+@derive(Copy, Eq, Hash)
+pub enum HubError {
+    InvalidId { index: u32, epoch: u32 }
+    StaleEpoch { index: u32, expected: u32, actual: u32 }
+    SlotEmpty { index: u32 }
+    ResourceDestroyed { index: u32, epoch: u32 }
+    ZeroRefCount { index: u32, epoch: u32 }
+    AlreadyQueuedForFree { index: u32, epoch: u32 }
+}
+
+/// One dense slot inside `HubStorage<T>`.
+pub struct HubSlot<T> {
+    pub epoch: u32
+    pub ref_count: u32
+    pub destroyed: bool
+    pub occupied: bool
+    pub queued_free: bool
+    pub value: Option<T>
+}
+
+/// Generational slab storage for one resource kind.
+///
+/// Lookup is O(1) via direct `slots[id.index]` indexing + epoch comparison.
+/// Releasing the last reference queues the slot in `pending_free` so in-flight
+/// work can drain before `flush_deferred` recycles the index with an incremented epoch.
+pub struct HubStorage<T> {
+    pub slots: Vec<HubSlot<T>>
+    pub free_list: Vec<u32>
+    pub pending_free: Vec<u32>
+    pub live_count: u32
+}
+
+pub fn HubStorage.new<T>() -> HubStorage<T> {
+    HubStorage {
+        slots: [],
+        free_list: [],
+        pending_free: [],
+        live_count: 0u32,
+    }
+}
+
+pub fn HubStorage.with_capacity<T>(cap: u64) -> HubStorage<T> {
+    HubStorage {
+        slots: Vec.with_capacity<HubSlot<T>>(cap),
+        free_list: Vec.with_capacity<u32>(cap),
+        pending_free: [],
+        live_count: 0u32,
+    }
+}
+
+/// Insert a resource into the storage and return its generational `RawId`.
+/// Reuses a recycled slot from `free_list` if available (preserving its bumped epoch).
+pub fn HubStorage.insert<T>(mut s: HubStorage<T>, move value: T) -> RawId {
+    if !s.free_list.is_empty() {
+        let idx: u32 = s.free_list.pop() catch { NotFound => 0u32 }
+        let idx_u64 = idx.to_u64()
+        let ep = s.slots[idx_u64].epoch
+        s.slots[idx_u64].ref_count = 1u32
+        s.slots[idx_u64].destroyed = false
+        s.slots[idx_u64].occupied = true
+        s.slots[idx_u64].queued_free = false
+        s.slots[idx_u64].value = .Some(move value)
+        s.live_count += 1u32
+        RawId.new(idx, ep)
+    } else {
+        let idx = s.slots.len().to_u32()
+        let ep: u32 = 1u32
+        s.slots.push(HubSlot {
+            epoch: ep,
+            ref_count: 1u32,
+            destroyed: false,
+            occupied: true,
+            queued_free: false,
+            value: .Some(move value),
+        })
+        s.live_count += 1u32
+        RawId.new(idx, ep)
+    }
+}
+
+/// Validate a generational ID in O(1) and return its dense slot index.
+/// Succeeds even if the resource has been marked destroyed (as long as the slot is still live).
+@inline
+pub fn HubStorage.validate_id<T>(s: HubStorage<T>, id: RawId) -> u64 fails { HubError } {
+    if id.epoch == 0u32 {
+        fail .InvalidId { index: id.index, epoch: id.epoch }
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.slots.len() {
+        fail .InvalidId { index: id.index, epoch: id.epoch }
+    }
+    let slot = s.slots[idx]
+    if slot.epoch != id.epoch {
+        fail .StaleEpoch { index: id.index, expected: slot.epoch, actual: id.epoch }
+    }
+    if !slot.occupied {
+        fail .SlotEmpty { index: id.index }
+    }
+    idx
+}
+
+/// Validate a generational ID and ensure the resource has not been destroyed.
+@inline
+pub fn HubStorage.validate_alive<T>(s: HubStorage<T>, id: RawId) -> u64 fails { HubError } {
+    let idx = s.validate_id(id)?
+    if s.slots[idx].destroyed {
+        fail .ResourceDestroyed { index: id.index, epoch: id.epoch }
+    }
+    idx
+}
+
+/// O(1) check whether `id` currently resolves to an occupied slot with matching epoch.
+@inline
+pub fn HubStorage.is_valid<T>(s: HubStorage<T>, id: RawId) -> bool {
+    if id.epoch == 0u32 {
+        return false
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.slots.len() {
+        return false
+    }
+    s.slots[idx].occupied && s.slots[idx].epoch == id.epoch
+}
+
+/// O(1) check whether `id` resolves to an occupied, non-destroyed resource.
+@inline
+pub fn HubStorage.is_alive<T>(s: HubStorage<T>, id: RawId) -> bool {
+    if id.epoch == 0u32 {
+        return false
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.slots.len() {
+        return false
+    }
+    s.slots[idx].occupied && s.slots[idx].epoch == id.epoch && !s.slots[idx].destroyed
+}
+
+/// O(1) check whether `id` points to a resource marked destroyed.
+@inline
+pub fn HubStorage.is_destroyed<T>(s: HubStorage<T>, id: RawId) -> bool {
+    if id.epoch == 0u32 {
+        return true
+    }
+    let idx = id.index.to_u64()
+    if idx >= s.slots.len() {
+        return true
+    }
+    if !s.slots[idx].occupied || s.slots[idx].epoch != id.epoch {
+        return true
+    }
+    s.slots[idx].destroyed
+}
+
+/// Return current reference count for a live resource.
+pub fn HubStorage.ref_count<T>(s: HubStorage<T>, id: RawId) -> u32 fails { HubError } {
+    let idx = s.validate_id(id)?
+    s.slots[idx].ref_count
+}
+
+/// Increment the reference count of a live resource.
+pub fn HubStorage.add_ref<T>(mut s: HubStorage<T>, id: RawId) -> u32 fails { HubError } {
+    let idx = s.validate_id(id)?
+    s.slots[idx].ref_count += 1u32
+    s.slots[idx].ref_count
+}
+
+/// Decrement the reference count of a live resource.
+/// When the count reaches 0, the slot is queued for deferred destruction (`pending_free`).
+pub fn HubStorage.release_ref<T>(mut s: HubStorage<T>, id: RawId) -> u32 fails { HubError } {
+    let idx = s.validate_id(id)?
+    if s.slots[idx].ref_count == 0u32 {
+        fail .ZeroRefCount { index: id.index, epoch: id.epoch }
+    }
+    s.slots[idx].ref_count -= 1u32
+    let remaining = s.slots[idx].ref_count
+    if remaining == 0u32 && !s.slots[idx].queued_free {
+        s.slots[idx].queued_free = true
+        s.pending_free.push(id.index)
+    }
+    remaining
+}
+
+/// Mark a resource as destroyed (e.g. `Buffer::destroy` or `Texture::destroy`).
+/// The slot remains accessible for validation/tracking until its refcount hits 0
+/// and `flush_deferred` reclaims it.
+pub fn HubStorage.mark_destroyed<T>(mut s: HubStorage<T>, id: RawId) fails { HubError } {
+    let idx = s.validate_id(id)?
+    s.slots[idx].destroyed = true
+}
+
+/// Immediately remove a resource, reclaim its slot into `free_list`, and bump its epoch
+/// to prevent ABA reuse bugs.
+pub fn HubStorage.remove<T: std.Storable>(mut s: HubStorage<T>, id: RawId) -> T fails { HubError } {
+    let idx = s.validate_id(id)?
+    let old_val = std.mem.replace(mut s.slots[idx].value, .None)
+    s.slots[idx].occupied = false
+    s.slots[idx].destroyed = true
+    s.slots[idx].ref_count = 0u32
+    s.slots[idx].queued_free = false
+    s.slots[idx].epoch = next_epoch(s.slots[idx].epoch)
+    s.live_count -= 1u32
+    s.free_list.push(id.index)
+    let .Some(v) = old_val else {
+        fail .SlotEmpty { index: id.index }
+    }
+    v
+}
+
+/// Reclaim all slots queued in `pending_free` whose ref_count is still 0.
+/// Bumps each freed slot's epoch and pushes its index onto `free_list`.
+/// Returns the number of slots reclaimed.
+pub fn HubStorage.flush_deferred<T>(mut s: HubStorage<T>) -> u32 {
+    let freed: u32 = 0u32
+    let i: u64 = 0u64
+    let n = s.pending_free.len()
+    while i < n {
+        let idx_u32 = s.pending_free[i]
+        let idx = idx_u32.to_u64()
+        if idx < s.slots.len() && s.slots[idx].occupied && s.slots[idx].ref_count == 0u32 {
+            s.slots[idx].value = .None
+            s.slots[idx].occupied = false
+            s.slots[idx].destroyed = true
+            s.slots[idx].queued_free = false
+            s.slots[idx].epoch = next_epoch(s.slots[idx].epoch)
+            s.live_count -= 1u32
+            s.free_list.push(idx_u32)
+            freed += 1u32
+        } else if idx < s.slots.len() {
+            s.slots[idx].queued_free = false
+        }
+        i += 1u64
+    }
+    s.pending_free.clear()
+    freed
+}
+
+/// Number of currently occupied slots.
+pub fn HubStorage.live_count<T>(s: HubStorage<T>) -> u32 {
+    s.live_count
+}
+
+/// Total allocated dense slot capacity (high-water mark).
+pub fn HubStorage.slot_count<T>(s: HubStorage<T>) -> u64 {
+    s.slots.len()
+}
+
+/// Number of slots awaiting deferred reclamation.
+pub fn HubStorage.pending_free_count<T>(s: HubStorage<T>) -> u64 {
+    s.pending_free.len()
+}

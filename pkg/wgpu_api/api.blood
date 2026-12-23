@@ -1,0 +1,1846 @@
+/// High-level ergonomic Blood wgpu API mirroring wgpu 31.0.1 with compact 16-byte command
+/// stream encoding, QuerySet, RenderBundle, ErrorScope, and exact wgpu-core 31.0.1 validation.
+namespace wgpu_api
+
+// Compact command stream opcodes (packed into 16-byte / 2x u64 records for zero-copy L2 encoding)
+pub const CMD_OP_NOP: u64 = 0
+pub const CMD_OP_DRAW: u64 = 1
+pub const CMD_OP_DRAW_INDEXED: u64 = 2
+pub const CMD_OP_DRAW_INDIRECT: u64 = 3
+pub const CMD_OP_DRAW_INDEXED_INDIRECT: u64 = 4
+pub const CMD_OP_SET_RENDER_PIPELINE: u64 = 5
+pub const CMD_OP_SET_COMPUTE_PIPELINE: u64 = 6
+pub const CMD_OP_SET_BIND_GROUP: u64 = 7
+pub const CMD_OP_SET_VERTEX_BUFFER: u64 = 8
+pub const CMD_OP_SET_INDEX_BUFFER: u64 = 9
+pub const CMD_OP_SET_VIEWPORT: u64 = 10
+pub const CMD_OP_SET_SCISSOR_RECT: u64 = 11
+pub const CMD_OP_SET_BLEND_CONSTANT: u64 = 12
+pub const CMD_OP_SET_STENCIL_REF: u64 = 13
+pub const CMD_OP_DISPATCH: u64 = 14
+pub const CMD_OP_DISPATCH_INDIRECT: u64 = 15
+pub const CMD_OP_COPY_BUF_TO_BUF: u64 = 16
+pub const CMD_OP_COPY_BUF_TO_TEX: u64 = 17
+pub const CMD_OP_COPY_TEX_TO_BUF: u64 = 18
+pub const CMD_OP_COPY_TEX_TO_TEX: u64 = 19
+pub const CMD_OP_CLEAR_BUFFER: u64 = 20
+pub const CMD_OP_BEGIN_RENDER_PASS: u64 = 21
+pub const CMD_OP_END_RENDER_PASS: u64 = 22
+pub const CMD_OP_BEGIN_COMPUTE_PASS: u64 = 23
+pub const CMD_OP_END_COMPUTE_PASS: u64 = 24
+pub const CMD_OP_EXECUTE_BUNDLES: u64 = 25
+pub const CMD_OP_WRITE_TIMESTAMP: u64 = 26
+pub const CMD_OP_RESOLVE_QUERY_SET: u64 = 27
+pub const CMD_OP_DEBUG_MARKER: u64 = 28
+pub const CMD_OP_PUSH_DEBUG_GROUP: u64 = 29
+pub const CMD_OP_POP_DEBUG_GROUP: u64 = 30
+
+// Valid WebGPU BufferUsage bitmask (bits 0..=9)
+const VALID_BUFFER_USAGE_MASK: u32 = 1023
+// Valid WebGPU TextureUsage bitmask (bits 0..=4)
+const VALID_TEXTURE_USAGE_MASK: u32 = 31
+
+// --- Exact wgpu-core 31.0.1 Validation Rules ---
+
+fn max_mip_levels(width: u32, height: u32, depth: u32, dim: wgpu_types_core.TextureDimension) -> u32 {
+    match dim {
+        // WebGPU / wgpu-core: 1D textures only allow mip_level_count == 1
+        .D1 => 1
+        .D2 => {
+            let max_dim = if width > height { width } else { height }
+            if max_dim == 0 { return 0 }
+            loop (v: u32 = max_dim, levels: u32 = 1) {
+                if v <= 1 { break levels }
+                continue(v / 2, levels + 1)
+            }
+        }
+        .D3 => {
+            let m = if width > height { width } else { height }
+            let max_dim = if m > depth { m } else { depth }
+            if max_dim == 0 { return 0 }
+            loop (v: u32 = max_dim, levels: u32 = 1) {
+                if v <= 1 { break levels }
+                continue(v / 2, levels + 1)
+            }
+        }
+    }
+}
+
+pub fn validate_buffer_descriptor(
+    desc: BufferDescriptor,
+    limits: wgpu_types_core.Limits,
+) fails { WgpuError } {
+    let u = desc.usage.bits
+    if u == 0 || (u & ~VALID_BUFFER_USAGE_MASK) != 0 {
+        fail validation_error("Buffer usages empty or contain unknown bits")
+    }
+    if desc.size > limits.max_buffer_size {
+        fail validation_error("Buffer size exceeds max_buffer_size")
+    }
+    let has_map_read = (u & wgpu_types_core.BUFFER_USAGE_MAP_READ) != 0
+    let has_map_write = (u & wgpu_types_core.BUFFER_USAGE_MAP_WRITE) != 0
+    if has_map_read && has_map_write {
+        fail validation_error("Buffer cannot have both MAP_READ and MAP_WRITE")
+    }
+    if has_map_read && (u & ~wgpu_types_core.BUFFER_USAGE_MAP_READ & ~wgpu_types_core.BUFFER_USAGE_COPY_DST) != 0 {
+        fail validation_error("MAP_READ buffer may only also have COPY_DST usage")
+    }
+    if has_map_write && (u & ~wgpu_types_core.BUFFER_USAGE_MAP_WRITE & ~wgpu_types_core.BUFFER_USAGE_COPY_SRC) != 0 {
+        fail validation_error("MAP_WRITE buffer may only also have COPY_SRC usage")
+    }
+    if desc.mapped_at_creation && (desc.size % COPY_BUFFER_ALIGNMENT) != 0 {
+        fail validation_error("Buffer mapped_at_creation size must be a multiple of COPY_BUFFER_ALIGNMENT (4)")
+    }
+}
+
+pub fn format_requires_optional_feature(fmt: wgpu_types_core.TextureFormat) -> bool {
+    match fmt {
+        .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm |
+        .Rgba16Unorm | .Rgba16Snorm | .Depth32FloatStencil8 => true
+        _ => false
+    }
+}
+
+pub fn validate_texture_descriptor(
+    desc: TextureDescriptor,
+    limits: wgpu_types_core.Limits,
+) fails { WgpuError } {
+    let u = desc.usage.bits
+    if u == 0 || (u & ~VALID_TEXTURE_USAGE_MASK) != 0 {
+        fail validation_error("Texture usages empty or contain unknown bits")
+    }
+    if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+        fail validation_error("Texture extent dimensions must be non-zero")
+    }
+    match desc.dimension {
+        .D1 => {
+            if desc.size.width > limits.max_texture_dimension_1d {
+                fail validation_error("1D texture width exceeds max_texture_dimension_1d")
+            }
+            if desc.size.height != 1 || desc.size.depth_or_array_layers != 1 {
+                fail validation_error("1D texture height and depth_or_array_layers must be 1")
+            }
+            if (u & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) != 0 {
+                fail validation_error("1D texture cannot have RENDER_ATTACHMENT usage")
+            }
+        }
+        .D2 => {
+            if desc.size.width > limits.max_texture_dimension_2d || desc.size.height > limits.max_texture_dimension_2d {
+                fail validation_error("2D texture dimensions exceed max_texture_dimension_2d")
+            }
+            if desc.size.depth_or_array_layers > limits.max_texture_array_layers {
+                fail validation_error("2D texture array layers exceed max_texture_array_layers")
+            }
+        }
+        .D3 => {
+            if desc.size.width > limits.max_texture_dimension_3d ||
+                desc.size.height > limits.max_texture_dimension_3d ||
+                desc.size.depth_or_array_layers > limits.max_texture_dimension_3d {
+                fail validation_error("3D texture dimensions exceed max_texture_dimension_3d")
+            }
+        }
+    }
+    let info = format_info(desc.format)
+    if (info.has_depth || info.has_stencil) && desc.dimension != .D2 {
+        fail validation_error("Depth/stencil textures must have 2D dimension")
+    }
+    let max_mips = max_mip_levels(desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.dimension)
+    if desc.mip_level_count == 0 || desc.mip_level_count > max_mips {
+        fail validation_error("Texture mip_level_count is out of range")
+    }
+    if desc.sample_count != 1 && desc.sample_count != 4 {
+        fail validation_error("Texture sample_count must be 1 or 4")
+    }
+    if desc.sample_count > 1 {
+        if desc.dimension != .D2 {
+            fail validation_error("Multisampled texture must have 2D dimension")
+        }
+        if desc.mip_level_count != 1 {
+            fail validation_error("Multisampled texture must have mip_level_count == 1")
+        }
+        if desc.size.depth_or_array_layers != 1 {
+            fail validation_error("Multisampled texture must have depth_or_array_layers == 1")
+        }
+        if (u & wgpu_types_core.TEXTURE_USAGE_STORAGE_BINDING) != 0 {
+            fail validation_error("Multisampled texture cannot have STORAGE_BINDING usage")
+        }
+        if (u & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) == 0 {
+            fail validation_error("Multisampled texture must have RENDER_ATTACHMENT usage")
+        }
+        if !info.multisample_supported {
+            fail validation_error("Texture format does not support multisampling")
+        }
+    }
+    if format_requires_optional_feature(desc.format) {
+        fail validation_error("Texture format requires optional device feature")
+    }
+    if (u & wgpu_types_core.TEXTURE_USAGE_STORAGE_BINDING) != 0 && !info.storage_bindable {
+        fail validation_error("Texture format does not support STORAGE_BINDING")
+    }
+    if (u & wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT) != 0 && !info.renderable {
+        fail validation_error("Texture format does not support RENDER_ATTACHMENT")
+    }
+}
+
+pub fn validate_sampler_descriptor(desc: SamplerDescriptor) fails { WgpuError } {
+    if desc.lod_min_clamp < 0.0 || desc.lod_max_clamp < desc.lod_min_clamp {
+        fail validation_error("Sampler lod clamps invalid")
+    }
+    if desc.anisotropy_clamp == 0 {
+        fail validation_error("Sampler anisotropy_clamp must be >= 1")
+    }
+    if desc.anisotropy_clamp > 1 {
+        if desc.mag_filter != .Linear || desc.min_filter != .Linear || desc.mipmap_filter != .Linear {
+            fail validation_error("Anisotropic filtering requires Linear mag/min/mipmap filters")
+        }
+    }
+}
+
+pub fn validate_bind_group_layout_descriptor(
+    desc: BindGroupLayoutDescriptor,
+    limits: wgpu_types_core.Limits,
+) fails { WgpuError } {
+    if desc.entries.len() > limits.max_bindings_per_bind_group.to_u64() {
+        fail validation_error("BindGroupLayout entry count exceeds max_bindings_per_bind_group")
+    }
+    let seen: Set<u32> = Set.new()
+    for entry in desc.entries {
+        if seen.contains(entry.binding) {
+            fail validation_error("Duplicate binding index in BindGroupLayout")
+        }
+        seen.insert(entry.binding)
+        if entry.ty is .Buffer { ty: .Storage { read_only: false }, .. } {
+            if (entry.visibility.bits & wgpu_types_core.SHADER_STAGE_VERTEX) != 0 {
+                fail validation_error("Writable storage buffer is not allowed in vertex shader stage")
+            }
+        }
+        if entry.ty is .StorageTexture { .. } {
+            if (entry.visibility.bits & wgpu_types_core.SHADER_STAGE_VERTEX) != 0 {
+                fail validation_error("Storage texture is not allowed in vertex shader stage")
+            }
+        }
+    }
+}
+
+pub fn validate_copy_buffer_to_buffer(
+    src_size: u64,
+    src_usage: u32,
+    src_offset: u64,
+    dst_size: u64,
+    dst_usage: u32,
+    dst_offset: u64,
+    copy_size: u64,
+    same_buffer: bool,
+) fails { WgpuError } {
+    if same_buffer {
+        fail validation_error("Cannot copy buffer to itself")
+    }
+    if (src_usage & wgpu_types_core.BUFFER_USAGE_COPY_SRC) == 0 {
+        fail validation_error("Source buffer missing COPY_SRC usage")
+    }
+    if (dst_usage & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0 {
+        fail validation_error("Destination buffer missing COPY_DST usage")
+    }
+    if (copy_size % COPY_BUFFER_ALIGNMENT) != 0 ||
+        (src_offset % COPY_BUFFER_ALIGNMENT) != 0 ||
+        (dst_offset % COPY_BUFFER_ALIGNMENT) != 0 {
+        fail validation_error("Buffer copy offset and size must be 4-byte aligned")
+    }
+    if src_offset > src_size || copy_size > src_size - src_offset {
+        fail validation_error("Source buffer copy range out of bounds")
+    }
+    if dst_offset > dst_size || copy_size > dst_size - dst_offset {
+        fail validation_error("Destination buffer copy range out of bounds")
+    }
+}
+
+pub fn validate_clear_buffer(
+    buf_size: u64,
+    buf_usage: u32,
+    offset: u64,
+    clear_size: u64,
+) fails { WgpuError } {
+    if (buf_usage & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0 {
+        fail validation_error("clear_buffer requires COPY_DST buffer usage")
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0 || (clear_size % COPY_BUFFER_ALIGNMENT) != 0 {
+        fail validation_error("clear_buffer offset and size must be 4-byte aligned")
+    }
+    if offset > buf_size || clear_size > buf_size - offset {
+        fail validation_error("clear_buffer range out of bounds")
+    }
+}
+
+pub fn validate_compute_dispatch(
+    x: u32,
+    y: u32,
+    z: u32,
+    has_pipeline: bool,
+    limits: wgpu_types_core.Limits,
+) fails { WgpuError } {
+    if !has_pipeline {
+        fail validation_error("ComputePass dispatch requires a bound ComputePipeline")
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension
+    if x > max_wg || y > max_wg || z > max_wg {
+        fail validation_error("Compute dispatch workgroup count exceeds max_compute_workgroups_per_dimension")
+    }
+}
+
+pub fn validate_query_set_descriptor(desc: QuerySetDescriptor) fails { WgpuError } {
+    if desc.count == 0 || desc.count > QUERY_SET_MAX_QUERIES {
+        fail validation_error("QuerySet count must be in 1..=4096")
+    }
+}
+
+// --- Core wgpu 31.0.1 Objects ---
+
+@derive(Copy, Eq, Hash)
+pub struct Instance {
+    pub id: u64
+    pub backends: u32
+    pub flags: u32
+    priv next_surface_id: u64
+}
+
+pub fn Instance.new(desc: InstanceDescriptor) -> Instance {
+    Instance {
+        id: std.sync.next_unique_id(),
+        backends: desc.backends,
+        flags: desc.flags,
+        next_surface_id: 1,
+    }
+}
+
+pub fn Instance.default() -> Instance {
+    Instance.new(InstanceDescriptor {})
+}
+
+pub fn Instance.enumerate_adapters(inst: Instance, backends: u32) -> Vec<Adapter> {
+    let out: Vec<Adapter> = []
+    let mask = inst.backends & backends
+    if (mask & BACKEND_BIT_METAL) != 0 {
+        out.push(Adapter {
+            id: std.sync.next_unique_id(),
+            info: AdapterInfo {
+                name: "Apple Silicon Metal (wgpu-blood)",
+                vendor: 4203,
+                device: 0,
+                device_type: .IntegratedGpu,
+                driver: "Metal",
+                driver_info: "wgpu-blood 31.0.1",
+                backend: .Metal,
+            },
+            features: 0,
+            limits: wgpu_types_core.default_limits(),
+        })
+    }
+    if (mask & BACKEND_BIT_VULKAN) != 0 {
+        out.push(Adapter {
+            id: std.sync.next_unique_id(),
+            info: AdapterInfo {
+                name: "Vulkan Adapter (wgpu-blood)",
+                vendor: 0,
+                device: 0,
+                device_type: .DiscreteGpu,
+                driver: "Vulkan",
+                driver_info: "wgpu-blood 31.0.1",
+                backend: .Vulkan,
+            },
+            features: 0,
+            limits: wgpu_types_core.default_limits(),
+        })
+    }
+    if (mask & BACKEND_BIT_NOOP) != 0 || out.is_empty() {
+        out.push(Adapter {
+            id: std.sync.next_unique_id(),
+            info: AdapterInfo {
+                name: "Noop Reference Adapter (wgpu-blood)",
+                vendor: 0,
+                device: 0,
+                device_type: .Cpu,
+                driver: "Noop",
+                driver_info: "wgpu-blood 31.0.1",
+                backend: .Noop,
+            },
+            features: 0,
+            limits: wgpu_types_core.default_limits(),
+        })
+    }
+    out
+}
+
+pub fn Instance.request_adapter(inst: Instance, opts: RequestAdapterOptions) -> Adapter fails { WgpuError } {
+    if inst.backends == 0 {
+        fail validation_error("No backends enabled on Instance")
+    }
+    let adapters = inst.enumerate_adapters(inst.backends)
+    if opts.force_fallback_adapter {
+        for a in adapters {
+            if a.info.device_type == .Cpu {
+                return a.clone()
+            }
+        }
+    }
+    if adapters.is_empty() {
+        fail validation_error("No suitable GPU adapter found")
+    }
+    adapters[0].clone()
+}
+
+pub fn Instance.create_surface(mut inst: Instance, label: Option<str>) -> Surface {
+    let sid = inst.next_surface_id
+    inst.next_surface_id += 1
+    Surface {
+        id: sid,
+        label: label.clone(),
+        configured: false,
+        config: .None,
+        frame_index: 0,
+    }
+}
+
+// --- Adapter ---
+
+pub struct Adapter {
+    pub id: u64
+    pub info: AdapterInfo
+    pub features: u64
+    pub limits: wgpu_types_core.Limits
+}
+
+pub fn Adapter.get_info(a: Adapter) -> AdapterInfo { a.info.clone() }
+pub fn Adapter.features(a: Adapter) -> u64 { a.features }
+pub fn Adapter.limits(a: Adapter) -> wgpu_types_core.Limits { a.limits }
+pub fn Adapter.is_surface_supported(a: Adapter, _surface: Surface) -> bool { a.info.backend != .Noop }
+
+pub fn Adapter.request_device(a: Adapter, desc: DeviceDescriptor) -> (Device, Queue) fails { WgpuError } {
+    if desc.required_limits.max_buffer_size > a.limits.max_buffer_size {
+        fail validation_error("Requested max_buffer_size exceeds adapter limit")
+    }
+    if desc.required_limits.max_texture_dimension_2d > a.limits.max_texture_dimension_2d {
+        fail validation_error("Requested max_texture_dimension_2d exceeds adapter limit")
+    }
+    let dev_id = std.sync.next_unique_id()
+    let q_id = std.sync.next_unique_id()
+    let dev = Device {
+        id: dev_id,
+        label: desc.label.clone(),
+        adapter_info: a.info.clone(),
+        features: desc.required_features,
+        limits: desc.required_limits,
+        queue_id: q_id,
+        destroyed: false,
+        error_scopes: [],
+        last_error_code: ERR_OK,
+    }
+    let queue = Queue {
+        id: q_id,
+        device_id: dev_id,
+        submitted_batches: 0,
+        submitted_commands: 0,
+        bytes_written: 0,
+    }
+    (dev, queue)
+}
+
+// --- ErrorScope & Device ---
+
+@derive(Copy, Eq)
+pub struct ErrorScopeFrame {
+    pub filter: ErrorFilter
+    pub captured_code: u32
+}
+
+pub struct Device {
+    pub id: u64
+    pub label: Option<str>
+    pub adapter_info: AdapterInfo
+    pub features: u64
+    pub limits: wgpu_types_core.Limits
+    pub queue_id: u64
+    pub destroyed: bool
+    pub error_scopes: Vec<ErrorScopeFrame>
+    pub last_error_code: u32
+}
+
+pub fn Device.features(d: Device) -> u64 { d.features }
+pub fn Device.limits(d: Device) -> wgpu_types_core.Limits { d.limits }
+pub fn Device.adapter_info(d: Device) -> AdapterInfo { d.adapter_info.clone() }
+
+pub fn Device.push_error_scope(mut d: Device, filter: ErrorFilter) {
+    d.error_scopes.push(ErrorScopeFrame { filter: filter, captured_code: ERR_OK })
+}
+
+pub fn Device.record_error(mut d: Device, code: u32) {
+    d.last_error_code = code
+    let n = d.error_scopes.len()
+    if n > 0 && d.error_scopes[n - 1].captured_code == ERR_OK {
+        d.error_scopes[n - 1].captured_code = code
+    }
+}
+
+pub fn Device.pop_error_scope(mut d: Device) -> u32 {
+    try {
+        let frame = d.error_scopes.pop()?
+        frame.captured_code
+    } catch {
+        NotFound => ERR_VALIDATION
+    }
+}
+
+pub fn Device.poll(d: Device, _wait: bool) -> PollStatus fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Device has been destroyed") }
+    .QueueEmpty
+}
+
+pub fn Device.destroy(mut d: Device) {
+    d.destroyed = true
+}
+
+pub fn Device.create_buffer(d: Device, desc: BufferDescriptor) -> Buffer fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create buffer on destroyed device") }
+    validate_buffer_descriptor(desc, d.limits)?
+    let backing_cap = if desc.size <= 16777216 { desc.size } else { 0 }
+    let data: Vec<u8> = Vec.with_capacity(backing_cap)
+    for _i in 0..backing_cap {
+        data.push(0)
+    }
+    let map_state: BufferMapState = if desc.mapped_at_creation { .Mapped } else { .Unmapped }
+    Buffer {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        size: desc.size,
+        usage: desc.usage,
+        map_state: map_state,
+        mapped_mode: if desc.mapped_at_creation { MAP_MODE_WRITE } else { 0 },
+        destroyed: false,
+        data: data,
+    }
+}
+
+pub fn Device.create_texture(d: Device, desc: TextureDescriptor) -> Texture fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create texture on destroyed device") }
+    validate_texture_descriptor(desc, d.limits)?
+    Texture {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        size: desc.size,
+        mip_level_count: desc.mip_level_count,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage: desc.usage,
+        destroyed: false,
+    }
+}
+
+pub fn Device.create_sampler(d: Device, desc: SamplerDescriptor) -> Sampler fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create sampler on destroyed device") }
+    validate_sampler_descriptor(desc)?
+    Sampler {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        address_mode_u: desc.address_mode_u,
+        address_mode_v: desc.address_mode_v,
+        address_mode_w: desc.address_mode_w,
+        mag_filter: desc.mag_filter,
+        min_filter: desc.min_filter,
+        mipmap_filter: desc.mipmap_filter,
+        lod_min_clamp: desc.lod_min_clamp,
+        lod_max_clamp: desc.lod_max_clamp,
+        compare: desc.compare,
+        anisotropy_clamp: desc.anisotropy_clamp,
+    }
+}
+
+pub fn Device.create_query_set(d: Device, desc: QuerySetDescriptor) -> QuerySet fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create query set on destroyed device") }
+    validate_query_set_descriptor(desc)?
+    QuerySet {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        ty: desc.ty,
+        count: desc.count,
+        destroyed: false,
+    }
+}
+
+pub fn Device.create_render_bundle_encoder(
+    d: Device,
+    desc: RenderBundleEncoderDescriptor,
+) -> RenderBundleEncoder fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create render bundle encoder on destroyed device") }
+    if desc.color_formats.len() > d.limits.max_color_attachments.to_u64() {
+        fail validation_error("RenderBundleEncoder color formats exceed max_color_attachments")
+    }
+    if desc.sample_count != 1 && desc.sample_count != 4 {
+        fail validation_error("RenderBundleEncoder sample_count must be 1 or 4")
+    }
+    RenderBundleEncoder {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        limits: d.limits,
+        pipeline_set: false,
+        index_buffer_set: false,
+        words: Vec.with_capacity(64),
+        draw_count: 0,
+        finished: false,
+    }
+}
+
+fn extract_wgsl_entry_points(src: str) -> Vec<str> {
+    let entries: Vec<str> = []
+    let lines = src.lines()
+    let pending_entry = false
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.contains("@compute") || line.contains("@vertex") || line.contains("@fragment") {
+            pending_entry = true
+        }
+        if pending_entry && line.contains("fn ") {
+            let fn_pos = try { line.find("fn ")? } catch { NotFound => 999999 }
+            if fn_pos < line.len() {
+                let rest = line[fn_pos + 3..line.len()]
+                let paren = try { rest.find("(")? } catch { NotFound => rest.len() }
+                let name = rest[0..paren].trim()
+                if !name.is_empty() {
+                    entries.push(name)
+                }
+            }
+            pending_entry = false
+        }
+    }
+    entries
+}
+
+pub fn Device.create_shader_module(d: Device, desc: ShaderModuleDescriptor) -> ShaderModule fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create shader module on destroyed device") }
+    match desc.source {
+        .Wgsl { source } => {
+            if source.trim().is_empty() { fail shader_error("WGSL shader source is empty") }
+            let eps = extract_wgsl_entry_points(source)
+            ShaderModule {
+                id: std.sync.next_unique_id(),
+                device_id: d.id,
+                label: desc.label.clone(),
+                source_wgsl: .Some(source.clone()),
+                entry_points: eps,
+                valid: true,
+            }
+        }
+        .SpirV { words } => {
+            if words.len() < 5 || words[0] != 119734787 {
+                fail shader_error("Invalid SPIR-V magic header")
+            }
+            ShaderModule {
+                id: std.sync.next_unique_id(),
+                device_id: d.id,
+                label: desc.label.clone(),
+                source_wgsl: .None,
+                entry_points: ["main"],
+                valid: true,
+            }
+        }
+        .Naga { module } => {
+            let eps: Vec<str> = []
+            for ep in module.entry_points {
+                eps.push(ep.name.clone())
+            }
+            ShaderModule {
+                id: std.sync.next_unique_id(),
+                device_id: d.id,
+                label: desc.label.clone(),
+                source_wgsl: .None,
+                entry_points: eps,
+                valid: true,
+            }
+        }
+    }
+}
+
+pub fn Device.create_bind_group_layout(
+    d: Device,
+    desc: BindGroupLayoutDescriptor,
+) -> BindGroupLayout fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create bind group layout on destroyed device") }
+    validate_bind_group_layout_descriptor(desc, d.limits)?
+    BindGroupLayout {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        entries: desc.entries.clone(),
+    }
+}
+
+pub fn Device.create_bind_group(
+    d: Device,
+    layout: BindGroupLayout,
+    desc: BindGroupDescriptor,
+) -> BindGroup fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create bind group on destroyed device") }
+    if desc.layout_id != layout.id {
+        fail validation_error("BindGroup layout_id does not match provided BindGroupLayout")
+    }
+    if desc.entries.len() != layout.entries.len() {
+        fail validation_error("BindGroup entry count does not match BindGroupLayout")
+    }
+    for lentry in layout.entries {
+        let found = false
+        for bentry in desc.entries {
+            if bentry.binding == lentry.binding {
+                found = true
+                match lentry.ty {
+                    .Buffer { ty, min_binding_size, .. } => {
+                        match bentry.resource {
+                            .Buffer { offset, size, .. } => {
+                                let align: u64 = match ty {
+                                    .Uniform => d.limits.min_uniform_buffer_offset_alignment.to_u64()
+                                    .Storage { .. } => d.limits.min_storage_buffer_offset_alignment.to_u64()
+                                }
+                                if (offset % align) != 0 {
+                                    fail validation_error("BindGroup buffer offset is not aligned to device limit")
+                                }
+                                if min_binding_size > 0 && size < min_binding_size {
+                                    fail validation_error("BindGroup buffer binding size smaller than min_binding_size")
+                                }
+                            }
+                            _ => fail validation_error("BindGroup resource kind mismatch: expected Buffer")
+                        }
+                    }
+                    .Sampler { .. } => {
+                        if !(bentry.resource is .Sampler { .. }) {
+                            fail validation_error("BindGroup resource kind mismatch: expected Sampler")
+                        }
+                    }
+                    .Texture { .. } | .StorageTexture { .. } => {
+                        if !(bentry.resource is .TextureView { .. }) {
+                            fail validation_error("BindGroup resource kind mismatch: expected TextureView")
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            fail validation_error("BindGroup missing required binding from BindGroupLayout")
+        }
+    }
+    BindGroup {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        layout_id: layout.id,
+        entries: desc.entries.clone(),
+    }
+}
+
+pub fn Device.create_pipeline_layout(
+    d: Device,
+    desc: PipelineLayoutDescriptor,
+) -> PipelineLayout fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create pipeline layout on destroyed device") }
+    if desc.bind_group_layout_ids.len() > d.limits.max_bind_groups.to_u64() {
+        fail validation_error("PipelineLayout bind_group_layouts count exceeds max_bind_groups")
+    }
+    PipelineLayout {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        bind_group_layout_ids: desc.bind_group_layout_ids.clone(),
+    }
+}
+
+pub fn Device.create_compute_pipeline(
+    d: Device,
+    desc: ComputePipelineDescriptor,
+) -> ComputePipeline fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create compute pipeline on destroyed device") }
+    if desc.module_id == 0 {
+        fail validation_error("ComputePipeline requires a valid ShaderModule")
+    }
+    let ep = desc.entry_point.clone() ?? "main"
+    ComputePipeline {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        layout_id: desc.layout_id ?? 0,
+        module_id: desc.module_id,
+        entry_point: ep,
+    }
+}
+
+pub fn Device.create_render_pipeline(
+    d: Device,
+    desc: RenderPipelineDescriptor,
+) -> RenderPipeline fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create render pipeline on destroyed device") }
+    if desc.vertex.module_id == 0 {
+        fail validation_error("RenderPipeline vertex state requires a valid ShaderModule")
+    }
+    if desc.vertex.buffers.len() > d.limits.max_vertex_buffers.to_u64() {
+        fail validation_error("RenderPipeline vertex buffer count exceeds max_vertex_buffers")
+    }
+    let total_attrs: u64 = 0
+    for vb in desc.vertex.buffers {
+        if vb.array_stride > d.limits.max_vertex_buffer_array_stride.to_u64() {
+            fail validation_error("VertexBufferLayout array_stride exceeds max_vertex_buffer_array_stride")
+        }
+        if (vb.array_stride % VERTEX_ALIGNMENT) != 0 {
+            fail validation_error("VertexBufferLayout array_stride must be 4-byte aligned")
+        }
+        total_attrs += vb.attributes.len()
+    }
+    if total_attrs > d.limits.max_vertex_attributes.to_u64() {
+        fail validation_error("RenderPipeline total vertex attributes exceed max_vertex_attributes")
+    }
+    if desc.multisample.count != 1 && desc.multisample.count != 4 {
+        fail validation_error("RenderPipeline multisample count must be 1 or 4")
+    }
+    let target_count: u32 = 0
+    if desc.fragment is .Some(frag) {
+        if frag.module_id == 0 {
+            fail validation_error("RenderPipeline fragment state requires a valid ShaderModule")
+        }
+        if frag.targets.len() > d.limits.max_color_attachments.to_u64() {
+            fail validation_error("RenderPipeline color targets exceed max_color_attachments")
+        }
+        for t in frag.targets {
+            let finfo = format_info(t.format)
+            if !finfo.renderable || !finfo.has_color {
+                fail validation_error("RenderPipeline color target format is not a renderable color format")
+            }
+        }
+        target_count = frag.targets.len().to_u32()
+    }
+    if desc.depth_stencil is .Some(ds) {
+        let dinfo = format_info(ds.format)
+        if !dinfo.has_depth && !dinfo.has_stencil {
+            fail validation_error("RenderPipeline depth_stencil format must have depth or stencil aspect")
+        }
+    }
+    RenderPipeline {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        layout_id: desc.layout_id ?? 0,
+        vertex_module_id: desc.vertex.module_id,
+        topology: desc.primitive.topology,
+        color_target_count: target_count,
+        sample_count: desc.multisample.count,
+    }
+}
+
+pub fn Device.create_command_encoder(
+    d: Device,
+    desc: CommandEncoderDescriptor,
+) -> CommandEncoder fails { WgpuError } {
+    if d.destroyed { fail device_lost_error("Cannot create command encoder on destroyed device") }
+    CommandEncoder {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        limits: d.limits,
+        words: Vec.with_capacity(64),
+        command_count: 0,
+        draw_count: 0,
+        dispatch_count: 0,
+        finished: false,
+    }
+}
+
+// --- Queue ---
+
+@derive(Copy, Eq, Hash)
+pub struct Queue {
+    pub id: u64
+    pub device_id: u64
+    pub submitted_batches: u64
+    pub submitted_commands: u64
+    pub bytes_written: u64
+}
+
+pub fn Queue.write_buffer(
+    mut q: Queue,
+    mut buf: Buffer,
+    offset: u64,
+    data: [u8],
+) fails { WgpuError } {
+    if buf.destroyed { fail validation_error("Cannot write to destroyed buffer") }
+    if (buf.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0 {
+        fail validation_error("Queue.write_buffer requires COPY_DST buffer usage")
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0 || (data.len() % COPY_BUFFER_ALIGNMENT) != 0 {
+        fail validation_error("Queue.write_buffer offset and data length must be 4-byte aligned")
+    }
+    if offset > buf.size || data.len() > buf.size - offset {
+        fail validation_error("Queue.write_buffer write exceeds buffer size")
+    }
+    if offset + data.len() <= buf.data.len() {
+        for i in 0..data.len() {
+            buf.data[offset + i] = data[i]
+        }
+    }
+    q.bytes_written += data.len()
+}
+
+pub fn Queue.write_texture(
+    mut q: Queue,
+    tex: Texture,
+    data_len: u64,
+    width: u32,
+    height: u32,
+) fails { WgpuError } {
+    if tex.destroyed { fail validation_error("Cannot write to destroyed texture") }
+    if (tex.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0 {
+        fail validation_error("Queue.write_texture requires COPY_DST texture usage")
+    }
+    if width > tex.size.width || height > tex.size.height {
+        fail validation_error("Queue.write_texture extent exceeds texture dimensions")
+    }
+    q.bytes_written += data_len
+}
+
+pub fn Queue.submit(mut q: Queue, buffers: Vec<CommandBuffer>) -> u64 {
+    let total_cmds: u64 = 0
+    for cb in buffers {
+        total_cmds += cb.command_count
+    }
+    q.submitted_batches += 1
+    q.submitted_commands += total_cmds
+    q.submitted_batches
+}
+
+pub fn Queue.on_submitted_work_done(q: Queue) -> u64 {
+    q.submitted_batches
+}
+
+// --- Buffer ---
+
+pub struct Buffer {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub size: u64
+    pub usage: wgpu_types_core.BufferUsages
+    pub map_state: BufferMapState
+    pub mapped_mode: u32
+    pub destroyed: bool
+    priv data: Vec<u8>
+}
+
+pub fn Buffer.size(b: Buffer) -> u64 { b.size }
+pub fn Buffer.usage(b: Buffer) -> wgpu_types_core.BufferUsages { b.usage }
+pub fn Buffer.map_state(b: Buffer) -> BufferMapState { b.map_state }
+
+pub fn Buffer.map_async(mut b: Buffer, mode: u32) fails { WgpuError } {
+    if b.destroyed { fail buffer_map_error("Cannot map destroyed buffer") }
+    if b.map_state != .Unmapped { fail buffer_map_error("Buffer is already mapped") }
+    if mode == MAP_MODE_READ {
+        if (b.usage.bits & wgpu_types_core.BUFFER_USAGE_MAP_READ) == 0 {
+            fail buffer_map_error("Buffer does not have MAP_READ usage")
+        }
+    } else if mode == MAP_MODE_WRITE {
+        if (b.usage.bits & wgpu_types_core.BUFFER_USAGE_MAP_WRITE) == 0 {
+            fail buffer_map_error("Buffer does not have MAP_WRITE usage")
+        }
+    } else {
+        fail buffer_map_error("Invalid MapMode")
+    }
+    b.map_state = .Mapped
+    b.mapped_mode = mode
+}
+
+pub fn Buffer.get_mapped_range(b: Buffer, offset: u64, size: u64) -> Vec<u8> fails { WgpuError } {
+    if b.map_state != .Mapped { fail buffer_map_error("Buffer is not mapped") }
+    if (offset % MAP_ALIGNMENT) != 0 || (size % COPY_BUFFER_ALIGNMENT) != 0 {
+        fail buffer_map_error("Mapped range offset must be 8-byte aligned and size 4-byte aligned")
+    }
+    if offset > b.data.len() || size > b.data.len() - offset {
+        fail buffer_map_error("Mapped range out of bounds")
+    }
+    b.data.slice(offset, offset + size)
+}
+
+pub fn Buffer.write_mapped_range(mut b: Buffer, offset: u64, bytes: [u8]) fails { WgpuError } {
+    if b.map_state != .Mapped || b.mapped_mode != MAP_MODE_WRITE {
+        fail buffer_map_error("Buffer is not mapped for writing")
+    }
+    if offset > b.data.len() || bytes.len() > b.data.len() - offset {
+        fail buffer_map_error("Mapped write range out of bounds")
+    }
+    for i in 0..bytes.len() {
+        b.data[offset + i] = bytes[i]
+    }
+}
+
+pub fn Buffer.unmap(mut b: Buffer) fails { WgpuError } {
+    if b.map_state == .Unmapped { fail buffer_map_error("Buffer is already unmapped") }
+    b.map_state = .Unmapped
+    b.mapped_mode = 0
+}
+
+pub fn Buffer.destroy(mut b: Buffer) {
+    b.destroyed = true
+    b.map_state = .Unmapped
+    b.mapped_mode = 0
+    b.data.clear()
+}
+
+pub fn Buffer.copy_from(
+    mut dst: Buffer,
+    src: Buffer,
+    src_offset: u64,
+    dst_offset: u64,
+    copy_size: u64,
+) fails { WgpuError } {
+    validate_copy_buffer_to_buffer(
+        src.size,
+        src.usage.bits,
+        src_offset,
+        dst.size,
+        dst.usage.bits,
+        dst_offset,
+        copy_size,
+        src.id == dst.id,
+    )?
+    if src_offset + copy_size <= src.data.len() && dst_offset + copy_size <= dst.data.len() {
+        for i in 0..copy_size {
+            dst.data[dst_offset + i] = src.data[src_offset + i]
+        }
+    }
+}
+
+// --- Texture & TextureView ---
+
+pub struct Texture {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub size: wgpu_types_core.Extent3d
+    pub mip_level_count: u32
+    pub sample_count: u32
+    pub dimension: wgpu_types_core.TextureDimension
+    pub format: wgpu_types_core.TextureFormat
+    pub usage: wgpu_types_core.TextureUsages
+    pub destroyed: bool
+}
+
+pub fn Texture.width(t: Texture) -> u32 { t.size.width }
+pub fn Texture.height(t: Texture) -> u32 { t.size.height }
+pub fn Texture.depth_or_array_layers(t: Texture) -> u32 { t.size.depth_or_array_layers }
+
+pub fn Texture.create_view(t: Texture, desc: TextureViewDescriptor) -> TextureView fails { WgpuError } {
+    if t.destroyed { fail validation_error("Cannot create view on destroyed texture") }
+    if desc.base_mip_level >= t.mip_level_count {
+        fail validation_error("TextureView base_mip_level out of range")
+    }
+    let mips = desc.mip_level_count ?? (t.mip_level_count - desc.base_mip_level)
+    if mips == 0 || desc.base_mip_level + mips > t.mip_level_count {
+        fail validation_error("TextureView mip_level_count out of range")
+    }
+    let total_layers: u32 = match t.dimension {
+        .D2 => t.size.depth_or_array_layers
+        .D1 | .D3 => 1
+    }
+    if desc.base_array_layer >= total_layers {
+        fail validation_error("TextureView base_array_layer out of range")
+    }
+    let layers = desc.array_layer_count ?? (total_layers - desc.base_array_layer)
+    if layers == 0 || desc.base_array_layer + layers > total_layers {
+        fail validation_error("TextureView array_layer_count out of range")
+    }
+    let vdim: wgpu_types_core.TextureViewDimension = desc.dimension ?? match t.dimension {
+        .D1 => .D1
+        .D2 => if layers > 1 { .D2Array } else { .D2 }
+        .D3 => .D3
+    }
+    TextureView {
+        id: std.sync.next_unique_id(),
+        texture_id: t.id,
+        label: desc.label.clone(),
+        format: desc.format ?? t.format,
+        dimension: vdim,
+        aspect: desc.aspect,
+        base_mip_level: desc.base_mip_level,
+        mip_level_count: mips,
+        base_array_layer: desc.base_array_layer,
+        array_layer_count: layers,
+    }
+}
+
+pub fn Texture.destroy(mut t: Texture) {
+    t.destroyed = true
+}
+
+pub struct TextureView {
+    pub id: u64
+    pub texture_id: u64
+    pub label: Option<str>
+    pub format: wgpu_types_core.TextureFormat
+    pub dimension: wgpu_types_core.TextureViewDimension
+    pub aspect: wgpu_types_core.TextureAspect
+    pub base_mip_level: u32
+    pub mip_level_count: u32
+    pub base_array_layer: u32
+    pub array_layer_count: u32
+}
+
+// --- Sampler, QuerySet, ShaderModule, BindGroupLayout, BindGroup, PipelineLayout, Pipelines ---
+
+pub struct Sampler {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub address_mode_u: wgpu_types_core.AddressMode
+    pub address_mode_v: wgpu_types_core.AddressMode
+    pub address_mode_w: wgpu_types_core.AddressMode
+    pub mag_filter: wgpu_types_core.FilterMode
+    pub min_filter: wgpu_types_core.FilterMode
+    pub mipmap_filter: wgpu_types_core.FilterMode
+    pub lod_min_clamp: f32
+    pub lod_max_clamp: f32
+    pub compare: Option<wgpu_types_core.CompareFunction>
+    pub anisotropy_clamp: u16
+}
+
+pub struct QuerySet {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub ty: QueryType
+    pub count: u32
+    pub destroyed: bool
+}
+
+pub fn QuerySet.destroy(mut qs: QuerySet) {
+    qs.destroyed = true
+}
+
+pub struct ShaderModule {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub source_wgsl: Option<str>
+    pub entry_points: Vec<str>
+    pub valid: bool
+}
+
+pub struct BindGroupLayout {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub entries: Vec<BindGroupLayoutEntry>
+}
+
+pub fn BindGroupLayout.binding_count(bgl: BindGroupLayout) -> u64 { bgl.entries.len() }
+
+pub struct BindGroup {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub layout_id: u64
+    pub entries: Vec<BindGroupEntry>
+}
+
+pub fn BindGroup.entry_count(bg: BindGroup) -> u64 { bg.entries.len() }
+
+pub struct PipelineLayout {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub bind_group_layout_ids: Vec<u64>
+}
+
+pub struct RenderPipeline {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub layout_id: u64
+    pub vertex_module_id: u64
+    pub topology: wgpu_types_core.PrimitiveTopology
+    pub color_target_count: u32
+    pub sample_count: u32
+}
+
+pub struct ComputePipeline {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub layout_id: u64
+    pub module_id: u64
+    pub entry_point: str
+}
+
+// --- RenderBundle & RenderBundleEncoder ---
+
+pub struct RenderBundle {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub words: Vec<u64>
+    pub draw_count: u64
+}
+
+pub struct RenderBundleEncoder {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub limits: wgpu_types_core.Limits
+    pub pipeline_set: bool
+    pub index_buffer_set: bool
+    pub words: Vec<u64>
+    pub draw_count: u64
+    pub finished: bool
+}
+
+pub fn RenderBundleEncoder.set_pipeline(mut rbe: RenderBundleEncoder, pipeline_id: u64) fails { WgpuError } {
+    if rbe.finished { fail validation_error("RenderBundleEncoder already finished") }
+    if pipeline_id == 0 { fail validation_error("Invalid RenderPipeline handle") }
+    rbe.pipeline_set = true
+    rbe.words.push(CMD_OP_SET_RENDER_PIPELINE)
+    rbe.words.push(pipeline_id)
+}
+
+pub fn RenderBundleEncoder.draw(
+    mut rbe: RenderBundleEncoder,
+    vertices: u32,
+    instances: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) fails { WgpuError } {
+    if rbe.finished || !rbe.pipeline_set {
+        fail validation_error("RenderBundleEncoder.draw requires active encoder and bound pipeline")
+    }
+    rbe.draw_count += 1
+    rbe.words.push(CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32))
+    rbe.words.push(first_vertex.to_u64() | (first_instance.to_u64() << 32))
+}
+
+pub fn RenderBundleEncoder.finish(mut rbe: RenderBundleEncoder) -> RenderBundle fails { WgpuError } {
+    if rbe.finished { fail validation_error("RenderBundleEncoder already finished") }
+    rbe.finished = true
+    let w = std.mem.take(mut rbe.words)
+    RenderBundle {
+        id: std.sync.next_unique_id(),
+        device_id: rbe.device_id,
+        label: rbe.label.clone(),
+        words: w,
+        draw_count: rbe.draw_count,
+    }
+}
+
+// --- High-Speed Compact CommandEncoder, RenderPass, ComputePass, CommandBuffer ---
+
+pub struct CommandEncoder {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub limits: wgpu_types_core.Limits
+    pub words: Vec<u64>
+    pub command_count: u64
+    pub draw_count: u64
+    pub dispatch_count: u64
+    pub finished: bool
+}
+
+pub fn CommandEncoder.copy_buffer_to_buffer(
+    mut enc: CommandEncoder,
+    src: Buffer,
+    src_offset: u64,
+    dst: Buffer,
+    dst_offset: u64,
+    copy_size: u64,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    validate_copy_buffer_to_buffer(
+        src.size,
+        src.usage.bits,
+        src_offset,
+        dst.size,
+        dst.usage.bits,
+        dst_offset,
+        copy_size,
+        src.id == dst.id,
+    )?
+    enc.words.push(CMD_OP_COPY_BUF_TO_BUF | (copy_size << 8))
+    enc.words.push(src.id ^ dst.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.clear_buffer(
+    mut enc: CommandEncoder,
+    buf: Buffer,
+    offset: u64,
+    size: Option<u64>,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    let clear_size = size ?? (buf.size - offset)
+    validate_clear_buffer(buf.size, buf.usage.bits, offset, clear_size)?
+    enc.words.push(CMD_OP_CLEAR_BUFFER | (clear_size << 8))
+    enc.words.push(buf.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.copy_buffer_to_texture(
+    mut enc: CommandEncoder,
+    src: Buffer,
+    dst: Texture,
+    width: u32,
+    height: u32,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if (src.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_SRC) == 0 {
+        fail validation_error("copy_buffer_to_texture source missing COPY_SRC")
+    }
+    if (dst.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0 {
+        fail validation_error("copy_buffer_to_texture dest missing COPY_DST")
+    }
+    if width > dst.size.width || height > dst.size.height {
+        fail validation_error("copy_buffer_to_texture extent exceeds texture dimensions")
+    }
+    enc.words.push(CMD_OP_COPY_BUF_TO_TEX | (width.to_u64() << 8) | (height.to_u64() << 32))
+    enc.words.push(src.id ^ dst.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.copy_texture_to_buffer(
+    mut enc: CommandEncoder,
+    src: Texture,
+    dst: Buffer,
+    width: u32,
+    height: u32,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if (src.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_SRC) == 0 {
+        fail validation_error("copy_texture_to_buffer source missing COPY_SRC")
+    }
+    if (dst.usage.bits & wgpu_types_core.BUFFER_USAGE_COPY_DST) == 0 {
+        fail validation_error("copy_texture_to_buffer dest missing COPY_DST")
+    }
+    if width > src.size.width || height > src.size.height {
+        fail validation_error("copy_texture_to_buffer extent exceeds texture dimensions")
+    }
+    enc.words.push(CMD_OP_COPY_TEX_TO_BUF | (width.to_u64() << 8) | (height.to_u64() << 32))
+    enc.words.push(src.id ^ dst.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.copy_texture_to_texture(
+    mut enc: CommandEncoder,
+    src: Texture,
+    dst: Texture,
+    width: u32,
+    height: u32,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if (src.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_SRC) == 0 ||
+        (dst.usage.bits & wgpu_types_core.TEXTURE_USAGE_COPY_DST) == 0 {
+        fail validation_error("copy_texture_to_texture missing COPY_SRC or COPY_DST")
+    }
+    if src.format != dst.format {
+        fail validation_error("copy_texture_to_texture format mismatch")
+    }
+    if width > src.size.width || height > src.size.height || width > dst.size.width || height > dst.size.height {
+        fail validation_error("copy_texture_to_texture extent exceeds texture dimensions")
+    }
+    enc.words.push(CMD_OP_COPY_TEX_TO_TEX | (width.to_u64() << 8) | (height.to_u64() << 32))
+    enc.words.push(src.id ^ dst.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.write_timestamp(mut enc: CommandEncoder, qs: QuerySet, query_index: u32) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if qs.destroyed || qs.ty != .Timestamp || query_index >= qs.count {
+        fail validation_error("Invalid timestamp query set or index")
+    }
+    enc.words.push(CMD_OP_WRITE_TIMESTAMP | (query_index.to_u64() << 8))
+    enc.words.push(qs.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.resolve_query_set(
+    mut enc: CommandEncoder,
+    qs: QuerySet,
+    first_query: u32,
+    query_count: u32,
+    dst: Buffer,
+    dst_offset: u64,
+) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if (dst.usage.bits & wgpu_types_core.BUFFER_USAGE_QUERY_RESOLVE) == 0 {
+        fail validation_error("resolve_query_set destination missing QUERY_RESOLVE usage")
+    }
+    if (dst_offset % QUERY_RESOLVE_BUFFER_ALIGNMENT) != 0 {
+        fail validation_error("resolve_query_set offset must be 256-byte aligned")
+    }
+    if first_query + query_count > qs.count {
+        fail validation_error("resolve_query_set range exceeds query set count")
+    }
+    enc.words.push(CMD_OP_RESOLVE_QUERY_SET | (first_query.to_u64() << 8) | (query_count.to_u64() << 32))
+    enc.words.push(dst.id)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.insert_debug_marker(mut enc: CommandEncoder) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    enc.words.push(CMD_OP_DEBUG_MARKER)
+    enc.words.push(0)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.push_debug_group(mut enc: CommandEncoder) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    enc.words.push(CMD_OP_PUSH_DEBUG_GROUP)
+    enc.words.push(0)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.pop_debug_group(mut enc: CommandEncoder) fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    enc.words.push(CMD_OP_POP_DEBUG_GROUP)
+    enc.words.push(0)
+    enc.command_count += 1
+}
+
+pub fn CommandEncoder.begin_render_pass(
+    mut enc: CommandEncoder,
+    desc: RenderPassDescriptor,
+) -> RenderPass fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    if desc.color_attachments.len() > enc.limits.max_color_attachments.to_u64() {
+        fail validation_error("RenderPass color attachments exceed max_color_attachments")
+    }
+    if desc.color_attachments.is_empty() && desc.depth_stencil_attachment.is_none() {
+        fail validation_error("RenderPass requires at least one color or depth-stencil attachment")
+    }
+    enc.words.push(CMD_OP_BEGIN_RENDER_PASS | (desc.color_attachments.len() << 8))
+    enc.words.push(0)
+    enc.command_count += 1
+    // Transfer encoder word buffer into pass for zero-copy direct encoding
+    let buf = std.mem.take(mut enc.words)
+    RenderPass {
+        label: desc.label.clone(),
+        limits: enc.limits,
+        pipeline_set: false,
+        index_buffer_set: false,
+        words: buf,
+        command_count: 0,
+        draw_count: 0,
+        ended: false,
+    }
+}
+
+pub fn CommandEncoder.begin_compute_pass(
+    mut enc: CommandEncoder,
+    desc: ComputePassDescriptor,
+) -> ComputePass fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder is already finished") }
+    enc.words.push(CMD_OP_BEGIN_COMPUTE_PASS)
+    enc.words.push(0)
+    enc.command_count += 1
+    let buf = std.mem.take(mut enc.words)
+    ComputePass {
+        label: desc.label.clone(),
+        limits: enc.limits,
+        pipeline_set: false,
+        words: buf,
+        command_count: 0,
+        dispatch_count: 0,
+        ended: false,
+    }
+}
+
+pub fn CommandEncoder.finish(mut enc: CommandEncoder) -> CommandBuffer fails { WgpuError } {
+    if enc.finished { fail validation_error("CommandEncoder already finished") }
+    enc.finished = true
+    let w = std.mem.take(mut enc.words)
+    CommandBuffer {
+        id: std.sync.next_unique_id(),
+        device_id: enc.device_id,
+        label: enc.label.clone(),
+        command_count: enc.command_count,
+        draw_count: enc.draw_count,
+        dispatch_count: enc.dispatch_count,
+        words: w,
+    }
+}
+
+// --- RenderPass (Direct Zero-Copy 16-Byte Packed Stream) ---
+
+pub struct RenderPass {
+    pub label: Option<str>
+    pub limits: wgpu_types_core.Limits
+    pub pipeline_set: bool
+    pub index_buffer_set: bool
+    pub words: Vec<u64>
+    pub command_count: u64
+    pub draw_count: u64
+    pub ended: bool
+}
+
+pub fn RenderPass.reserve_draws(mut rp: RenderPass, expected_draws: u64) {
+    let needed = rp.words.len() + expected_draws * 2 + 8
+    let grown: Vec<u64> = Vec.with_capacity(needed)
+    for w in rp.words {
+        grown.push(w)
+    }
+    rp.words = grown
+}
+
+pub fn RenderPass.set_pipeline(mut rp: RenderPass, pipeline_id: u64) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    if pipeline_id == 0 { fail validation_error("Invalid RenderPipeline handle") }
+    rp.pipeline_set = true
+    rp.words.push(CMD_OP_SET_RENDER_PIPELINE)
+    rp.words.push(pipeline_id)
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_bind_group(mut rp: RenderPass, index: u32, bind_group_id: u64) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    if index >= rp.limits.max_bind_groups {
+        fail validation_error("Bind group index exceeds max_bind_groups")
+    }
+    rp.words.push(CMD_OP_SET_BIND_GROUP | (index.to_u64() << 8))
+    rp.words.push(bind_group_id)
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_vertex_buffer(mut rp: RenderPass, slot: u32, buffer_id: u64, offset: u64) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    if slot >= rp.limits.max_vertex_buffers {
+        fail validation_error("Vertex buffer slot exceeds max_vertex_buffers")
+    }
+    if (offset % VERTEX_ALIGNMENT) != 0 {
+        fail validation_error("Vertex buffer offset must be 4-byte aligned")
+    }
+    rp.words.push(CMD_OP_SET_VERTEX_BUFFER | (slot.to_u64() << 8) | (offset << 16))
+    rp.words.push(buffer_id)
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_index_buffer(
+    mut rp: RenderPass,
+    buffer_id: u64,
+    format: wgpu_types_core.IndexFormat,
+    offset: u64,
+) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    let align: u64 = match format {
+        .Uint16 => 2
+        .Uint32 => 4
+    }
+    if (offset % align) != 0 {
+        fail validation_error("Index buffer offset is not aligned to index format")
+    }
+    rp.index_buffer_set = true
+    rp.words.push(CMD_OP_SET_INDEX_BUFFER | (align << 8) | (offset << 16))
+    rp.words.push(buffer_id)
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_viewport(
+    mut rp: RenderPass,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    if x < 0.0 || y < 0.0 || width < 0.0 || height < 0.0 ||
+        min_depth < 0.0 || max_depth > 1.0 || min_depth > max_depth {
+        fail validation_error("Invalid viewport parameters")
+    }
+    rp.words.push(CMD_OP_SET_VIEWPORT | (width.to_u64() << 8) | (height.to_u64() << 32))
+    rp.words.push((x.to_u64()) | (y.to_u64() << 32))
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_scissor_rect(mut rp: RenderPass, x: u32, y: u32, width: u32, height: u32) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    rp.words.push(CMD_OP_SET_SCISSOR_RECT | (width.to_u64() << 8) | (height.to_u64() << 32))
+    rp.words.push(x.to_u64() | (y.to_u64() << 32))
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_blend_constant(mut rp: RenderPass, color: wgpu_types_core.Color) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    rp.words.push(CMD_OP_SET_BLEND_CONSTANT | ((color.r * 255.0).to_u64() << 8))
+    rp.words.push((color.a * 255.0).to_u64())
+    rp.command_count += 1
+}
+
+pub fn RenderPass.set_stencil_reference(mut rp: RenderPass, reference: u32) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    rp.words.push(CMD_OP_SET_STENCIL_REF | (reference.to_u64() << 8))
+    rp.words.push(0)
+    rp.command_count += 1
+}
+
+pub fn RenderPass.draw(
+    mut rp: RenderPass,
+    vertices: u32,
+    instances: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) fails { WgpuError } {
+    if rp.ended || !rp.pipeline_set {
+        fail validation_error("RenderPass.draw requires an active pass and bound RenderPipeline")
+    }
+    rp.draw_count += 1
+    rp.command_count += 1
+    rp.words.push(CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32))
+    rp.words.push(first_vertex.to_u64() | (first_instance.to_u64() << 32))
+}
+
+pub fn RenderPass.draw_batch(
+    mut rp: RenderPass,
+    count: u64,
+    vertices: u32,
+    instances: u32,
+) fails { WgpuError } {
+    if rp.ended || !rp.pipeline_set {
+        fail validation_error("RenderPass.draw_batch requires an active pass and bound RenderPipeline")
+    }
+    let w0 = CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32)
+    for i in 0..count {
+        rp.words.push(w0)
+        rp.words.push((i & 65535) << 32)
+    }
+    rp.draw_count += count
+    rp.command_count += count
+}
+
+pub fn RenderPass.draw_indexed(
+    mut rp: RenderPass,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    if !rp.pipeline_set { fail validation_error("RenderPass.draw_indexed requires a bound RenderPipeline") }
+    if !rp.index_buffer_set { fail validation_error("RenderPass.draw_indexed requires a bound index buffer") }
+    rp.draw_count += 1
+    rp.command_count += 1
+    rp.words.push(CMD_OP_DRAW_INDEXED | (indices.to_u64() << 8) | (instances.to_u64() << 32))
+    rp.words.push(first_index.to_u64() | (first_instance.to_u64() << 32) ^ base_vertex.to_u64())
+}
+
+pub fn RenderPass.draw_indirect(mut rp: RenderPass, indirect_buf: Buffer, offset: u64) fails { WgpuError } {
+    if rp.ended || !rp.pipeline_set { fail validation_error("RenderPass.draw_indirect requires bound pipeline") }
+    if (indirect_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0 {
+        fail validation_error("Indirect buffer missing INDIRECT usage")
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0 || offset + 16 > indirect_buf.size {
+        fail validation_error("Indirect draw offset unaligned or out of bounds")
+    }
+    rp.draw_count += 1
+    rp.command_count += 1
+    rp.words.push(CMD_OP_DRAW_INDIRECT | (offset << 8))
+    rp.words.push(indirect_buf.id)
+}
+
+pub fn RenderPass.draw_indexed_indirect(mut rp: RenderPass, indirect_buf: Buffer, offset: u64) fails { WgpuError } {
+    if rp.ended || !rp.pipeline_set || !rp.index_buffer_set {
+        fail validation_error("RenderPass.draw_indexed_indirect requires bound pipeline and index buffer")
+    }
+    if (indirect_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0 {
+        fail validation_error("Indirect buffer missing INDIRECT usage")
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0 || offset + 20 > indirect_buf.size {
+        fail validation_error("Indexed indirect draw offset unaligned or out of bounds")
+    }
+    rp.draw_count += 1
+    rp.command_count += 1
+    rp.words.push(CMD_OP_DRAW_INDEXED_INDIRECT | (offset << 8))
+    rp.words.push(indirect_buf.id)
+}
+
+pub fn RenderPass.execute_bundles(mut rp: RenderPass, bundles: Vec<RenderBundle>) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    for b in bundles {
+        rp.draw_count += b.draw_count
+        rp.words.push(CMD_OP_EXECUTE_BUNDLES | (b.draw_count << 8))
+        rp.words.push(b.id)
+        rp.command_count += 1
+    }
+}
+
+pub fn RenderPass.end(mut rp: RenderPass, mut enc: CommandEncoder) fails { WgpuError } {
+    if rp.ended { fail validation_error("RenderPass already ended") }
+    rp.ended = true
+    rp.words.push(CMD_OP_END_RENDER_PASS)
+    rp.words.push(0)
+    // Zero-copy swap back into encoder!
+    enc.words = std.mem.take(mut rp.words)
+    enc.command_count += rp.command_count + 1
+    enc.draw_count += rp.draw_count
+}
+
+// --- ComputePass ---
+
+pub struct ComputePass {
+    pub label: Option<str>
+    pub limits: wgpu_types_core.Limits
+    pub pipeline_set: bool
+    pub words: Vec<u64>
+    pub command_count: u64
+    pub dispatch_count: u64
+    pub ended: bool
+}
+
+pub fn ComputePass.set_pipeline(mut cp: ComputePass, pipeline_id: u64) fails { WgpuError } {
+    if cp.ended { fail validation_error("ComputePass already ended") }
+    if pipeline_id == 0 { fail validation_error("Invalid ComputePipeline handle") }
+    cp.pipeline_set = true
+    cp.words.push(CMD_OP_SET_COMPUTE_PIPELINE)
+    cp.words.push(pipeline_id)
+    cp.command_count += 1
+}
+
+pub fn ComputePass.set_bind_group(mut cp: ComputePass, index: u32, bind_group_id: u64) fails { WgpuError } {
+    if cp.ended { fail validation_error("ComputePass already ended") }
+    if index >= cp.limits.max_bind_groups {
+        fail validation_error("Bind group index exceeds max_bind_groups")
+    }
+    cp.words.push(CMD_OP_SET_BIND_GROUP | (index.to_u64() << 8))
+    cp.words.push(bind_group_id)
+    cp.command_count += 1
+}
+
+pub fn ComputePass.dispatch_workgroups(mut cp: ComputePass, x: u32, y: u32, z: u32) fails { WgpuError } {
+    if cp.ended { fail validation_error("ComputePass already ended") }
+    validate_compute_dispatch(x, y, z, cp.pipeline_set, cp.limits)?
+    cp.dispatch_count += 1
+    cp.command_count += 1
+    cp.words.push(CMD_OP_DISPATCH | (x.to_u64() << 8) | (y.to_u64() << 32))
+    cp.words.push(z.to_u64())
+}
+
+pub fn ComputePass.dispatch_workgroups_indirect(
+    mut cp: ComputePass,
+    indirect_buf: Buffer,
+    offset: u64,
+) fails { WgpuError } {
+    if cp.ended || !cp.pipeline_set {
+        fail validation_error("ComputePass.dispatch_workgroups_indirect requires bound pipeline")
+    }
+    if (indirect_buf.usage.bits & wgpu_types_core.BUFFER_USAGE_INDIRECT) == 0 {
+        fail validation_error("Indirect buffer missing INDIRECT usage")
+    }
+    if (offset % COPY_BUFFER_ALIGNMENT) != 0 || offset + 12 > indirect_buf.size {
+        fail validation_error("Indirect dispatch offset unaligned or out of bounds")
+    }
+    cp.dispatch_count += 1
+    cp.command_count += 1
+    cp.words.push(CMD_OP_DISPATCH_INDIRECT | (offset << 8))
+    cp.words.push(indirect_buf.id)
+}
+
+pub fn ComputePass.end(mut cp: ComputePass, mut enc: CommandEncoder) fails { WgpuError } {
+    if cp.ended { fail validation_error("ComputePass already ended") }
+    cp.ended = true
+    cp.words.push(CMD_OP_END_COMPUTE_PASS)
+    cp.words.push(0)
+    enc.words = std.mem.take(mut cp.words)
+    enc.command_count += cp.command_count + 1
+    enc.dispatch_count += cp.dispatch_count
+}
+
+// --- CommandBuffer ---
+
+pub struct CommandBuffer {
+    pub id: u64
+    pub device_id: u64
+    pub label: Option<str>
+    pub command_count: u64
+    pub draw_count: u64
+    pub dispatch_count: u64
+    pub words: Vec<u64>
+}
+
+// --- Surface & SurfaceTexture ---
+
+pub struct Surface {
+    pub id: u64
+    pub label: Option<str>
+    pub configured: bool
+    pub config: Option<SurfaceConfiguration>
+    pub frame_index: u64
+}
+
+pub struct SurfaceTexture {
+    pub surface_id: u64
+    pub texture: Texture
+    pub suboptimal: bool
+    pub presented: bool
+}
+
+pub fn Surface.get_capabilities(_s: Surface, _adapter: Adapter) -> SurfaceCapabilities {
+    SurfaceCapabilities {
+        formats: [.Bgra8UnormSrgb, .Bgra8Unorm, .Rgba8UnormSrgb, .Rgba8Unorm, .Rgba16Float],
+        present_modes: [.Fifo, .Immediate, .Mailbox],
+        alpha_modes: [.Opaque, .PostMultiplied],
+        usages: wgpu_types_core.TextureUsages { bits: wgpu_types_core.TEXTURE_USAGE_RENDER_ATTACHMENT },
+    }
+}
+
+pub fn Surface.configure(mut s: Surface, device: Device, config: SurfaceConfiguration) fails { WgpuError } {
+    if device.destroyed { fail device_lost_error("Cannot configure surface on destroyed device") }
+    if config.width == 0 || config.height == 0 {
+        fail surface_error("Surface configuration width and height must be non-zero")
+    }
+    if config.width > device.limits.max_texture_dimension_2d || config.height > device.limits.max_texture_dimension_2d {
+        fail surface_error("Surface configuration dimensions exceed max_texture_dimension_2d")
+    }
+    s.configured = true
+    s.config = .Some(config)
+}
+
+pub fn Surface.get_current_texture(mut s: Surface) -> SurfaceTexture fails { WgpuError } {
+    let .Some(cfg) = s.config else {
+        fail surface_error("Surface has not been configured")
+    }
+    s.frame_index += 1
+    let tex = Texture {
+        id: std.sync.next_unique_id(),
+        device_id: 0,
+        label: .Some("SurfaceTexture"),
+        size: wgpu_types_core.Extent3d {
+            width: cfg.width,
+            height: cfg.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: .D2,
+        format: cfg.format,
+        usage: cfg.usage,
+        destroyed: false,
+    }
+    SurfaceTexture {
+        surface_id: s.id,
+        texture: tex,
+        suboptimal: false,
+        presented: false,
+    }
+}
+
+pub fn SurfaceTexture.present(mut st: SurfaceTexture) fails { WgpuError } {
+    if st.presented { fail surface_error("SurfaceTexture already presented") }
+    st.presented = true
+}
+
+pub fn Surface.unconfigure(mut s: Surface) {
+    s.configured = false
+    s.config = .None
+}

@@ -1,0 +1,469 @@
+/// Unit tests for the WGSL parser (`parser.blood`), directives, attributes,
+/// statements, expression precedence, and negative syntax diagnostics.
+namespace naga_wgsl
+
+priv fn expect_parse_ast_err(source: str, expected: ErrorKind) {
+    let res: Result<TranslationUnit, WgslError> = try parse_ast(source)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == expected
+    }
+}
+
+test "parse_directives_enable_requires_diagnostic" {
+    let src = """
+        enable f16, clip_distances;
+        requires readonly_and_readwrite_storage_textures;
+        diagnostic(off, derivative_uniformity);
+
+        const PI: f32 = 3.14159;
+    """
+    let tu = parse_ast(src)?
+    assert (tu.enable_extensions & EXT_F16) != 0
+    assert (tu.enable_extensions & EXT_CLIP_DISTANCES) != 0
+    assert tu.language_ext_count == 1
+    assert tu.diagnostic_filters.len() == 1
+    assert tu.diagnostic_filters[0].severity == .Off
+    assert tu.decls.len() == 1
+}
+
+test "parse_all_global_declarations_and_attributes" {
+    let src = """
+        alias Float3 = vec3<f32>;
+        const COUNT = 8u;
+        const_assert COUNT == 8u;
+        @id(0) override SCALE: f32 = 1.5;
+
+        struct VertexIn {
+            @location(0) pos: Float3,
+            @location(1) @interpolate(flat) mat_id: u32,
+            @align(16) @size(32) extra: vec2<f32>,
+        };
+
+        @group(0) @binding(0) var<uniform> u_data: VertexIn;
+        @group(0) @binding(1) var<storage, read_write> s_buf: array<u32>;
+        @group(1) @binding(0) var t_albedo: texture_2d<f32>;
+        @group(1) @binding(1) var s_linear: sampler;
+
+        @must_use
+        fn helper(x: f32) -> f32 {
+            return x * SCALE;
+        }
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+            return vec4<f32>(helper(f32(vid)), 0.0, 0.0, 1.0);
+        }
+
+        @compute @workgroup_size(8, 8, 1)
+        fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            s_buf[gid.x] = gid.y;
+        }
+    """
+    let tu = parse_ast(src)?
+    assert tu.decls.len() == 12
+}
+
+test "parse_all_statement_forms" {
+    let src = """
+        fn control_flow(n: i32) -> i32 {
+            var acc: i32 = 0;
+            let step = 1;
+            const LIMIT: i32 = 10;
+            const_assert(LIMIT == 10);
+
+            if n < 0 {
+                acc = -1;
+            } else if n == 0 {
+                acc = 0;
+            } else {
+                acc = n;
+            }
+
+            switch (n) {
+                case 0, 1: { acc += 10; }
+                case 2 { acc -= 5; }
+                case 3, default { acc *= 2; }
+            }
+
+            for (var i: i32 = 0; i < LIMIT; i++) {
+                if i == 5 { continue; }
+                acc += step;
+            }
+
+            var j: i32 = 4;
+            while j > 0 {
+                j--;
+                acc += j;
+            }
+
+            var k: i32 = 0;
+            loop {
+                acc += k;
+                continuing {
+                    k += 1;
+                    break if k >= 3;
+                }
+            }
+
+            acc |= 1;
+            acc &= 255;
+            acc ^= 3;
+            acc <<= 1u;
+            acc >>= 1u;
+            acc /= 2;
+            acc %= 7;
+            _ = acc + 1;
+            ;
+            {}
+            return acc;
+        }
+    """
+    let tu = parse_ast(src)?
+    assert tu.decls.len() == 1
+}
+
+test "parse_expression_precedence" {
+    // 1 + 2 * 3 == 7 && 4 << 1 == 8
+    let src = "const OK = (1 + 2 * 3 == 7) && ((4 << 1) == 8); const_assert OK;"
+    let m = parse_str(src)?
+    assert m.entry_points.len() == 0
+}
+
+test "parse_negative_syntax_errors" {
+    // Directive after global decl
+    expect_parse_ast_err("const X = 1;\nenable f16;", .DirectiveAfterGlobalDecl)
+    expect_parse_ast_err("const X = 1;\nrequires readonly_and_readwrite_storage_textures;", .DirectiveAfterGlobalDecl)
+    expect_parse_ast_err("const X = 1;\ndiagnostic(off, derivative_uniformity);", .DirectiveAfterGlobalDecl)
+
+    // Reserved keyword as identifier
+    expect_parse_ast_err("fn class() {}", .ReservedKeyword)
+    expect_parse_ast_err("var<private> static: i32 = 0;", .ReservedKeyword)
+
+    // Invalid identifier '_' and '__' prefix
+    expect_parse_ast_err("const _ = 1;", .InvalidIdentifierUnderscore)
+    expect_parse_ast_err("const __secret = 1;", .ReservedIdentifierPrefix)
+
+    // break if outside continuing
+    expect_parse_ast_err("fn f() { loop { break if true; } }", .InvalidBreakIf)
+
+    // @compute without @workgroup_size
+    expect_parse_ast_err("@compute fn cs() {}", .MissingWorkgroupSize)
+
+    // @must_use on void function or non-function
+    expect_parse_ast_err("@must_use fn f() {}", .MustUseOnVoidFunction)
+    expect_parse_ast_err("@must_use const X = 1;", .MustUseOnNonFunction)
+
+    // Missing @group or @binding
+    expect_parse_ast_err("@group(0) var<uniform> u: f32;", .MissingAttribute)
+    expect_parse_ast_err("@binding(0) var<uniform> u: f32;", .MissingAttribute)
+
+    // Duplicate struct member & duplicate local
+    expect_parse_ast_err("struct S { a: f32, a: i32 }", .Redefinition)
+    expect_parse_ast_err("fn f() { let x = 1; let x = 2; }", .Redefinition)
+
+    // Local var invalid address space
+    expect_parse_ast_err("fn f() { var<private> x: i32 = 0; }", .InvalidLocalAddressSpace)
+
+    // Unterminated block comment
+    expect_parse_ast_err("fn f() {} /* unclosed", .UnterminatedBlockComment)
+
+    // Unknown enable extension
+    expect_parse_ast_err("enable bogus_ext;", .UnknownEnableExtension)
+}
+
+test "parse_repeated_attributes_all_variants" {
+    expect_parse_ast_err("struct S { @location(0) @location(1) x: f32 }", .RepeatedAttribute)
+    expect_parse_ast_err("struct S { @builtin(position) @builtin(position) x: vec4<f32> }", .RepeatedAttribute)
+    expect_parse_ast_err("struct S { @location(0) @interpolate(flat) @interpolate(linear) x: f32 }", .RepeatedAttribute)
+    expect_parse_ast_err("struct S { @builtin(position) @invariant @invariant x: vec4<f32> }", .RepeatedAttribute)
+    expect_parse_ast_err("struct S { @align(16) @align(16) x: f32 }", .RepeatedAttribute)
+    expect_parse_ast_err("struct S { @size(16) @size(16) x: f32 }", .RepeatedAttribute)
+    expect_parse_ast_err("enable dual_source_blending; struct S { @location(0) @blend_src(0) @blend_src(1) x: vec4<f32> }", .RepeatedAttribute)
+    expect_parse_ast_err("@group(0) @group(1) @binding(0) var<uniform> u: f32;", .RepeatedAttribute)
+    expect_parse_ast_err("@group(0) @binding(0) @binding(1) var<uniform> u: f32;", .RepeatedAttribute)
+    expect_parse_ast_err("@id(0) @id(1) override X: f32 = 1.0;", .RepeatedAttribute)
+    expect_parse_ast_err("@compute @workgroup_size(1) @workgroup_size(2) fn cs() {}", .RepeatedAttribute)
+    expect_parse_ast_err("@must_use @must_use fn f() -> f32 { return 1.0; }", .RepeatedAttribute)
+    expect_parse_ast_err("@vertex @fragment fn f() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }", .RepeatedAttribute)
+}
+
+test "parse_diagnostic_directive_and_attribute_rules" {
+    // Identical diagnostic rule twice is allowed in WGSL / Naga 31.0.1
+    let ok1 = parse_ast("diagnostic(off, derivative_uniformity); diagnostic(off, derivative_uniformity);")?
+    assert ok1.diagnostic_filters.len() == 1
+
+    // Different rules are allowed
+    let ok2 = parse_ast("diagnostic(off, derivative_uniformity); diagnostic(warning, custom.rule);")?
+    assert ok2.diagnostic_filters.len() == 2
+
+    // Conflicting severity for the same rule is rejected
+    expect_parse_ast_err("diagnostic(off, my.lint); diagnostic(warning, my.lint);", .DuplicateDiagnosticRule)
+    expect_parse_ast_err("diagnostic(error, derivative_uniformity); diagnostic(info, derivative_uniformity);", .DuplicateDiagnosticRule)
+
+    // @diagnostic on valid sites: fn, compound block, if/else, switch, loop, for, while
+    let ok3 = parse_ast("""
+        @diagnostic(off, derivative_uniformity)
+        fn diag_sites(n: i32) {
+            @diagnostic(warning, derivative_uniformity) {
+                let x = 1;
+            }
+            @diagnostic(info, derivative_uniformity)
+            if n > 0 {
+                let y = 2;
+            }
+            @diagnostic(off, derivative_uniformity)
+            for (var i = 0; i < n; i++) {}
+            @diagnostic(off, derivative_uniformity)
+            while false {}
+            @diagnostic(off, derivative_uniformity)
+            loop { break; }
+            @diagnostic(off, derivative_uniformity)
+            switch n { default {} }
+        }
+    """)?
+    assert ok3.decls.len() == 1
+
+    // @diagnostic on unsupported sites
+    expect_parse_ast_err("@diagnostic(off, derivative_uniformity) struct S { x: f32 }", .DiagnosticOnUnsupportedSite)
+    expect_parse_ast_err("@diagnostic(off, derivative_uniformity) const X = 1;", .DiagnosticOnUnsupportedSite)
+    expect_parse_ast_err("fn f() { @diagnostic(off, derivative_uniformity) ; }", .DiagnosticOnUnsupportedSite)
+    expect_parse_ast_err("fn f() { @diagnostic(off, derivative_uniformity) let x = 1; }", .DiagnosticOnUnsupportedSite)
+}
+
+test "parse_parenthesized_lhs_and_invalid_inc_dec" {
+    // Valid parenthesized LHS expressions (matching Naga 31.0.1 tests.rs)
+    let src = """
+        struct S { x: i32, arr: array<f32, 4> };
+        fn lhs_forms(p: ptr<function, S>) {
+            var v = vec4<f32>(0.0);
+            var s: S;
+            (v)[0] += 1.0;
+            (s.x) -= 1;
+            (s).x -= 1;
+            ((s).x) = 5;
+            (*p).x += 1;
+            (*(p)).arr[0] = 2.0;
+            (s.x)++;
+            (s.x)--;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 1
+
+    // Invalid LHS / phony / inc-dec forms (Naga 31.0.1 parity)
+    expect_parse_ast_err("fn f() { var x = 0; x|x++; }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { var x = 0; (x + 1)++; }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { 1++; }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { _ += 1; }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { _++; }", .UnexpectedToken)
+}
+
+test "parse_for_loop_all_clause_combinations" {
+    let src = """
+        fn helper() {}
+        fn all_fors() {
+            var k = 0;
+            for (;;) { break; }
+            for (var i = 0; ; ) { if i > 2 { break; } i++; }
+            for (; k < 2; ) { k++; }
+            for (; ; k++) { if k > 4 { break; } }
+            for (k = 0; k < 3; k += 1) {}
+            for (helper(); false; helper()) {}
+            for (let x = 1; x < 0; ) {}
+            for (_ = k; false; _ = k) {}
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() >= 2
+}
+
+test "parse_switch_all_valid_and_invalid_forms" {
+    let src = """
+        fn sw(x: i32) -> i32 {
+            var r = 0;
+            switch x {
+                case 0: { r = 1; }
+                case 1, 2,: { r = 2; }
+                case 3, 4 { r = 3; }
+                case default, 5: { r = 4; }
+            }
+            switch (x) {
+                default { r += 10; }
+            }
+            switch x {
+                default: { r += 20; }
+            }
+            return r;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 1
+    expect_parse_ast_err("fn f(x: i32) { switch x { case 0: ; } }", .UnexpectedToken)
+    expect_parse_ast_err("fn f(x: i32) { switch x { 0: {} } }", .UnexpectedToken)
+}
+
+test "parse_unclosed_delimiters_and_templates" {
+    expect_parse_ast_err("var<storage", .UnexpectedToken)
+    expect_parse_ast_err("const x: vec3<f32 = 1;", .UnexpectedToken)
+    expect_parse_ast_err("fn f(", .UnexpectedEof)
+    expect_parse_ast_err("fn f() {", .UnexpectedEof)
+    expect_parse_ast_err("struct S { a: f32", .UnexpectedEof)
+    expect_parse_ast_err("fn f() { let x = a[0; }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { let x = (1 + 2; }", .UnexpectedToken)
+}
+
+test "parse_brace_nesting_and_recursion_limits" {
+    // 100 nested blocks succeeds
+    let b_ok = std.bytes.Bytes.new()
+    b_ok.push_str("fn deep_ok() ")
+    let i: u64 = 0
+    while i < 100 { b_ok.push_byte('{'); i += 1 }
+    i = 0
+    while i < 100 { b_ok.push_byte('}'); i += 1 }
+    let ok_src = b_ok.to_str()?
+    let tu = parse_ast(ok_src)?
+    assert tu.decls.len() == 1
+
+    // 130 nested blocks hits WGSL/Naga 127 brace nesting limit
+    let b_bad = std.bytes.Bytes.new()
+    b_bad.push_str("fn deep_bad() ")
+    i = 0
+    while i < 130 { b_bad.push_byte('{'); i += 1 }
+    i = 0
+    while i < 130 { b_bad.push_byte('}'); i += 1 }
+    expect_parse_ast_err(b_bad.to_str()?, .ExceededBraceNestingLimit)
+
+    // 220 nested parens hits recursion limit
+    let p_bad = std.bytes.Bytes.new()
+    p_bad.push_str("const X = ")
+    i = 0
+    while i < 220 { p_bad.push_byte('('); i += 1 }
+    p_bad.push_byte('1')
+    i = 0
+    while i < 220 { p_bad.push_byte(')'); i += 1 }
+    p_bad.push_byte(';')
+    expect_parse_ast_err(p_bad.to_str()?, .ExceededRecursionLimit)
+}
+
+test "parse_empty_shaders_and_trailing_commas" {
+    let t0 = parse_ast("")?
+    assert t0.decls.len() == 0
+    let t1 = parse_ast("   // only comment")?
+    assert t1.decls.len() == 0
+    let t2 = parse_ast("/* block */ ; ; ;")?
+    assert t2.decls.len() == 0
+
+    let trailing = """
+        enable f16,;
+        requires readonly_and_readwrite_storage_textures,;
+        struct S { a: f32, b: u32, };
+        fn f(x: f32, y: f32,) -> vec2<f32> {
+            return vec2<f32,>(x, y,);
+        }
+    """
+    let m = parse_str(trailing)?
+    assert m.functions.len() == 1
+}
+
+test "parse_all_extensions_builtins_interpolations_and_formats" {
+    let src = """
+        enable f16, clip_distances, dual_source_blending, subgroups, primitive_index, wgpu_f64, wgpu_int16;
+        requires readonly_and_readwrite_storage_textures, packed_4x8_integer_dot_product, unrestricted_pointer_parameters, pointer_composite_access;
+
+        @group(0) @binding(0) var t0: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(1) var t1: texture_storage_2d<rgba8snorm, write>;
+        @group(0) @binding(2) var t2: texture_storage_2d<rgba8uint, write>;
+        @group(0) @binding(3) var t3: texture_storage_2d<rgba8sint, write>;
+        @group(0) @binding(4) var t4: texture_storage_2d<rgba16uint, write>;
+        @group(0) @binding(5) var t5: texture_storage_2d<rgba16sint, write>;
+        @group(0) @binding(6) var t6: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(7) var t7: texture_storage_2d<r32uint, read_write>;
+        @group(0) @binding(8) var t8: texture_storage_2d<r32sint, read_write>;
+        @group(0) @binding(9) var t9: texture_storage_2d<r32float, read_write>;
+        @group(0) @binding(10) var t10: texture_storage_2d<rg32uint, read>;
+        @group(0) @binding(11) var t11: texture_storage_2d<rg32sint, read>;
+        @group(0) @binding(12) var t12: texture_storage_2d<rg32float, read>;
+        @group(0) @binding(13) var t13: texture_storage_2d<rgba32uint, read>;
+        @group(0) @binding(14) var t14: texture_storage_2d<rgba32sint, read>;
+        @group(0) @binding(15) var t15: texture_storage_2d<rgba32float, read>;
+        @group(0) @binding(16) var t16: texture_storage_2d<bgra8unorm, write>;
+
+        struct InterpIn {
+            @builtin(position) @invariant pos: vec4<f32>,
+            @builtin(front_facing) ff: bool,
+            @builtin(sample_index) si: u32,
+            @builtin(sample_mask) sm: u32,
+            @location(0) @interpolate(perspective, center) a: vec2<f32>,
+            @location(1) @interpolate(perspective, centroid) b: vec2<f32>,
+            @location(2) @interpolate(linear, sample) c: vec2<f32>,
+            @location(3) @interpolate(flat, first) d: u32,
+            @location(4) @interpolate(flat, either) e: i32,
+        };
+
+        @vertex
+        fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
+            return vec4<f32>(f32(vi + ii), 0.0, 0.0, 1.0);
+        }
+
+        @fragment
+        fn fs(in: InterpIn) -> @builtin(frag_depth) f32 {
+            return select(0.0, 1.0, in.ff);
+        }
+
+        @compute @workgroup_size(4, 2, 1)
+        fn cs(
+            @builtin(global_invocation_id) gid: vec3<u32>,
+            @builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(local_invocation_index) lidx: u32,
+            @builtin(workgroup_id) wgid: vec3<u32>,
+            @builtin(num_workgroups) nwg: vec3<u32>,
+            @builtin(subgroup_size) sgs: u32,
+            @builtin(subgroup_invocation_id) sgid: u32,
+        ) {
+            _ = gid.x + lid.x + lidx + wgid.x + nwg.x + sgs + sgid;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.global_variables.len() == 17
+    assert m.entry_points.len() == 3
+}
+
+test "parse_nested_block_shadowing_and_operator_precedence" {
+    let src = """
+        const P1 = 2 + 3 * 4 == 14;
+        const P2 = (1 | 2 & 3 ^ 4) == (1 | ((2 & 3) ^ 4));
+        const P3 = (1 + 2 << 2) == 12;
+        const P4 = 10 - 3 - 2 == 5;
+        const P5 = 24 / 6 / 2 == 2;
+        const P6 = false && true || true;
+        const P7 = true || false && false;
+        const_assert P1 && P2 && P3 && P4 && P5 && P6 && P7;
+
+        fn shadow_blocks(x: i32) -> i32 {
+            let y = x + 1;
+            var acc = y;
+            {
+                let y = 100;
+                {
+                    let y = 200;
+                    acc += y;
+                }
+                acc += y;
+            }
+            return acc + y;
+        }
+    """
+    let m = parse_str(src)?
+    assert m.functions.len() == 1
+}
+
+test "parse_negative_malformed_attributes_and_continuing" {
+    expect_parse_ast_err("@bogus fn f() {}", .UnknownAttribute)
+    expect_parse_ast_err("@compute @workgroup_size(1, 2, 3, 4) fn cs() {}", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { loop { continuing { break if true; let x = 1; } } }", .UnexpectedToken)
+    expect_parse_ast_err("fn f() { loop { continuing {} let x = 1; } }", .UnexpectedToken)
+    expect_parse_ast_err("requires unknown_lang_ext;", .UnknownLanguageExtension)
+    expect_parse_ast_err("struct S { @location(0) @interpolate(bogus) x: f32 }", .UnknownInterpolation)
+    expect_parse_ast_err("struct S { @builtin(not_a_builtin) x: f32 }", .UnknownBuiltin)
+}

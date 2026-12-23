@@ -1,0 +1,1120 @@
+/// Zero-clone, zero-allocation expression type resolver mirroring `naga::proc::typifier` (31.0.1).
+/// Uses `@derive(Copy)` `ResolvedType` internally so resolving an entire function DAG performs
+/// zero heap allocations on reuse and zero `TypeInner`/`Expression`/`Function` clones.
+namespace naga_ir
+
+/// Compact `@derive(Copy)` type resolution covering every valid `naga::proc::TypeResolution` shape.
+/// Because `Struct` types only exist inside `module.types` (referenced via `.Handle`), every
+/// synthetic value type is flat and bitwise-copyable.
+@derive(Copy, Eq, Hash)
+pub enum ResolvedType {
+    Handle { handle: Handle }
+    Scalar { scalar: Scalar }
+    Vector { size: VectorSize, scalar: Scalar }
+    Matrix { columns: VectorSize, rows: VectorSize, scalar: Scalar }
+    CooperativeMatrix {
+        columns: CooperativeSize
+        rows: CooperativeSize
+        scalar: Scalar
+        role: CooperativeRole
+    }
+    Pointer { base: Handle, space: AddressSpace }
+    ValuePointer { size: Option<VectorSize>, scalar: Scalar, space: AddressSpace }
+    Array { base: Handle, size: ArraySize, stride: u32 }
+}
+
+/// Public Naga-compatible `TypeResolution` enum mirroring `naga::proc::TypeResolution`.
+@derive(Eq)
+pub enum TypeResolution {
+    Handle { handle: Handle }
+    Value { inner: TypeInner }
+}
+
+@inline
+pub fn ResolvedType.to_type_resolution(r: ResolvedType) -> TypeResolution {
+    match r {
+        .Handle { handle } => .Handle { handle }
+        .Scalar { scalar } => .Value { inner: .Scalar { scalar } }
+        .Vector { size, scalar } => .Value { inner: .Vector { size, scalar } }
+        .Matrix { columns, rows, scalar } => .Value { inner: .Matrix { columns, rows, scalar } }
+        .CooperativeMatrix { columns, rows, scalar, role } => {
+            .Value { inner: .CooperativeMatrix { columns, rows, scalar, role } }
+        }
+        .Pointer { base, space } => .Value { inner: .Pointer { base, space } }
+        .ValuePointer { size, scalar, space } => {
+            .Value { inner: .ValuePointer { size, scalar, space } }
+        }
+        .Array { base, size, stride } => .Value { inner: .Array { base, size, stride } }
+    }
+}
+
+@inline
+pub fn ResolvedType.handle(r: ResolvedType) -> Option<Handle> {
+    match r {
+        .Handle { handle } => .Some(handle)
+        _ => .None
+    }
+}
+
+@inline
+pub fn TypeResolution.handle(r: TypeResolution) -> Option<Handle> {
+    match r {
+        .Handle { handle } => .Some(handle)
+        .Value { .. } => .None
+    }
+}
+
+pub fn TypeResolution.inner_with(r: TypeResolution, types: UniqueArena<Type>) -> TypeInner {
+    match r {
+        .Handle { handle } => types.data[handle.index.to_u64()].inner.clone()
+        .Value { inner } => inner.clone()
+    }
+}
+
+/// Errors produced during expression type resolution, mirroring `naga::proc::ResolveError`.
+@derive(Eq)
+pub enum ResolveError {
+    OutOfBoundsIndex { expr: Handle, index: u32 }
+    InvalidAccess { expr: Handle, indexed: bool }
+    InvalidSubAccess { ty: Handle, indexed: bool }
+    InvalidScalar { expr: Handle }
+    InvalidVector { expr: Handle }
+    InvalidPointer { expr: Handle }
+    InvalidImage { expr: Handle }
+    FunctionNotDefined { name: str }
+    FunctionReturnsVoid
+    IncompatibleOperands { detail: str }
+    FunctionArgumentNotFound { index: u32 }
+    MissingSpecialType
+    BuiltinArgumentsInvalid { detail: str }
+    InvalidHandle { handle: Handle }
+}
+
+/// Canonicalize `Pointer` to `Scalar`/`Vector` into `ValuePointer` with zero clones.
+@inline
+priv fn canonical_resolved(r: ResolvedType, types: UniqueArena<Type>) -> ResolvedType {
+    match r {
+        .Handle { handle } => {
+            let idx = handle.index.to_u64()
+            if idx >= types.data.len() {
+                return r
+            }
+            match types.data[idx].inner {
+                .Scalar { scalar } => .Scalar { scalar }
+                .Vector { size, scalar } => .Vector { size, scalar }
+                .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar }
+                .CooperativeMatrix { columns, rows, scalar, role } => {
+                    .CooperativeMatrix { columns, rows, scalar, role }
+                }
+                .Pointer { base, space } => canonical_resolved(.Pointer { base, space }, types)
+                .ValuePointer { size, scalar, space } => .ValuePointer { size, scalar, space }
+                .Array { base, size, stride } => .Array { base, size, stride }
+                _ => r
+            }
+        }
+        .Pointer { base, space } => {
+            let idx = base.index.to_u64()
+            if idx < types.data.len() {
+                match types.data[idx].inner {
+                    .Scalar { scalar } => .ValuePointer { size: .None, scalar, space }
+                    .Vector { size, scalar } => .ValuePointer { size: .Some(size), scalar, space }
+                    _ => r
+                }
+            } else {
+                r
+            }
+        }
+        _ => r
+    }
+}
+
+/// Zero-clone comparison of two `ResolvedType` values matching `naga::proc::compare_types`.
+pub fn compare_resolved_types(lhs: ResolvedType, rhs: ResolvedType, types: UniqueArena<Type>) -> bool {
+    if lhs is .Handle { handle: lh } {
+        if lh.index.to_u64() < types.data.len() {
+            if types.data[lh.index.to_u64()].inner is .Struct { .. } {
+                return match rhs {
+                    .Handle { handle: rh } => lh == rh
+                    _ => false
+                }
+            }
+        }
+    }
+    let cl = canonical_resolved(lhs, types)
+    let cr = canonical_resolved(rhs, types)
+    if cl == cr {
+        return true
+    }
+    // Fallback for non-struct arena-only types (Image, Sampler, Atomic, RayQuery, etc.)
+    if cl is .Handle { handle: lh } && cr is .Handle { handle: rh } {
+        if lh.index.to_u64() < types.data.len() && rh.index.to_u64() < types.data.len() {
+            return types.data[lh.index.to_u64()].inner == types.data[rh.index.to_u64()].inner
+        }
+    }
+    false
+}
+
+/// Compare two `TypeResolution` values, distinguishing structs by handle identity
+/// and treating `Pointer` and `ValuePointer` equivalently.
+pub fn compare_types(lhs: TypeResolution, rhs: TypeResolution, types: UniqueArena<Type>) -> bool {
+    if lhs is .Handle { handle: lh } {
+        if lh.index.to_u64() < types.data.len() {
+            if types.data[lh.index.to_u64()].inner is .Struct { .. } {
+                return match rhs.handle() {
+                    .Some(rh) => lh == rh
+                    .None => false
+                }
+            }
+        }
+    }
+    let li = lhs.inner_with(types)
+    let ri = rhs.inner_with(types)
+    li.non_struct_equivalent(ri, types)
+}
+
+/// Cached expression type resolver mirroring `naga::front::Typifier` + `naga::proc::ResolveContext`.
+pub struct Typifier {
+    pub fast: Vec<ResolvedType>
+}
+
+pub fn Typifier.new() -> Typifier {
+    Typifier { fast: [] }
+}
+
+pub fn Typifier.with_capacity(cap: u64) -> Typifier {
+    Typifier { fast: Vec.with_capacity(cap) }
+}
+
+@inline
+pub fn Typifier.clear(mut t: Typifier) {
+    t.fast.clear()
+}
+
+@inline
+pub fn Typifier.len(t: Typifier) -> u32 {
+    t.fast.len().to_u32()
+}
+
+/// Fast zero-clone getter returning `@derive(Copy)` `ResolvedType`.
+@inline
+pub fn Typifier.get_fast(t: Typifier, h: Handle) -> ResolvedType {
+    t.fast[h.index.to_u64()]
+}
+
+@inline
+pub fn Typifier.get(t: Typifier, h: Handle) -> TypeResolution {
+    t.fast[h.index.to_u64()].to_type_resolution()
+}
+
+pub fn Typifier.try_get(t: Typifier, h: Handle) -> Option<TypeResolution> {
+    let idx = h.index.to_u64()
+    if idx < t.fast.len() {
+        .Some(t.fast[idx].to_type_resolution())
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Clone Fast Inspection Helpers on ResolvedType
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn resolved_is_abstract(r: ResolvedType, types: UniqueArena<Type>) -> bool {
+    match r {
+        .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => scalar.is_abstract()
+        .Handle { handle } => {
+            let idx = handle.index.to_u64()
+            if idx < types.data.len() {
+                types.data[idx].inner.is_abstract(types)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+@inline
+priv fn resolved_scalar(r: ResolvedType, types: UniqueArena<Type>) -> Option<Scalar> {
+    match r {
+        .Scalar { scalar }
+        | .Vector { scalar, .. }
+        | .Matrix { scalar, .. }
+        | .CooperativeMatrix { scalar, .. } => .Some(scalar)
+        .Handle { handle } => {
+            let idx = handle.index.to_u64()
+            if idx < types.data.len() {
+                types.data[idx].inner.scalar()
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+priv fn resolved_vec_size_and_scalar(
+    r: ResolvedType,
+    types: UniqueArena<Type>,
+) -> Option<(Option<VectorSize>, Scalar)> {
+    match r {
+        .Scalar { scalar } => .Some((.None, scalar))
+        .Vector { size, scalar } => .Some((.Some(size), scalar))
+        .Handle { handle } => {
+            let idx = handle.index.to_u64()
+            if idx < types.data.len() {
+                match types.data[idx].inner {
+                    .Scalar { scalar } => .Some((.None, scalar))
+                    .Vector { size, scalar } => .Some((.Some(size), scalar))
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+priv fn resolved_matrix_dims(
+    r: ResolvedType,
+    types: UniqueArena<Type>,
+) -> Option<(VectorSize, VectorSize, Scalar)> {
+    match r {
+        .Matrix { columns, rows, scalar } => .Some((columns, rows, scalar))
+        .Handle { handle } => {
+            let idx = handle.index.to_u64()
+            if idx < types.data.len() {
+                match types.data[idx].inner {
+                    .Matrix { columns, rows, scalar } => .Some((columns, rows, scalar))
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@inline
+priv fn lookup_fast(fast: Vec<ResolvedType>, h: Handle) -> ResolvedType fails { ResolveError } {
+    let idx = h.index.to_u64()
+    if idx >= fast.len() {
+        fail ResolveError.InvalidHandle { handle: h }
+    }
+    fast[idx]
+}
+
+@inline
+priv fn prefer_concrete_fast(
+    a: ResolvedType,
+    b: ResolvedType,
+    types: UniqueArena<Type>,
+) -> ResolvedType {
+    if resolved_is_abstract(a, types) && !resolved_is_abstract(b, types) {
+        b
+    } else {
+        a
+    }
+}
+
+priv fn resolve_math_fast(
+    fun: MathFunction,
+    arg: Handle,
+    arg1: Option<Handle>,
+    fast: Vec<ResolvedType>,
+    module: Module,
+) -> ResolvedType fails { ResolveError } {
+    let r0 = lookup_fast(fast, arg)?
+    match fun {
+        // Packing -> U32
+        .Pack4x8snorm
+        | .Pack4x8unorm
+        | .Pack2x16snorm
+        | .Pack2x16unorm
+        | .Pack2x16float
+        | .Pack4xI8
+        | .Pack4xU8
+        | .Pack4xI8Clamp
+        | .Pack4xU8Clamp => .Scalar { scalar: SCALAR_U32 }
+
+        // Unpacking
+        .Unpack4x8snorm | .Unpack4x8unorm => .Vector { size: .Quad, scalar: SCALAR_F32 }
+        .Unpack2x16snorm | .Unpack2x16unorm | .Unpack2x16float => {
+            .Vector { size: .Bi, scalar: SCALAR_F32 }
+        }
+        .Unpack4xI8 => .Vector { size: .Quad, scalar: SCALAR_I32 }
+        .Unpack4xU8 => .Vector { size: .Quad, scalar: SCALAR_U32 }
+
+        // Packed dot
+        .Dot4I8Packed => .Scalar { scalar: SCALAR_I32 }
+        .Dot4U8Packed => .Scalar { scalar: SCALAR_U32 }
+
+        // Scalar reductions
+        .Dot => {
+            let .Some((.Some(_), s0)) = resolved_vec_size_and_scalar(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Dot requires vector" }
+            }
+            let s = match arg1 {
+                .Some(h1) => {
+                    let r1 = lookup_fast(fast, h1)?
+                    if s0.is_abstract() {
+                        resolved_scalar(r1, module.types) ?? s0
+                    } else {
+                        s0
+                    }
+                }
+                .None => s0
+            }
+            .Scalar { scalar: s }
+        }
+        .Length | .Distance => {
+            let .Some(s0) = resolved_scalar(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Length/Distance requires float" }
+            }
+            let s = if fun == .Distance {
+                match arg1 {
+                    .Some(h1) => {
+                        let r1 = lookup_fast(fast, h1)?
+                        if s0.is_abstract() {
+                            resolved_scalar(r1, module.types) ?? s0
+                        } else {
+                            s0
+                        }
+                    }
+                    .None => s0
+                }
+            } else {
+                s0
+            }
+            .Scalar { scalar: s }
+        }
+        .Determinant => {
+            let .Some((cols, rows, scalar)) = resolved_matrix_dims(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Determinant requires matrix" }
+            }
+            if cols != rows {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Determinant requires square matrix" }
+            }
+            .Scalar { scalar }
+        }
+        .Inverse => {
+            let .Some((cols, rows, _)) = resolved_matrix_dims(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Inverse requires matrix" }
+            }
+            if cols != rows {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Inverse requires square matrix" }
+            }
+            r0
+        }
+        .Transpose => {
+            let .Some((cols, rows, scalar)) = resolved_matrix_dims(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Transpose requires matrix" }
+            }
+            .Matrix { columns: rows, rows: cols, scalar }
+        }
+        .Outer => {
+            let .Some(h1) = arg1 else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Outer requires 2 arguments" }
+            }
+            let .Some((.Some(cols), s0)) = resolved_vec_size_and_scalar(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Outer arg0 must be vector" }
+            }
+            let r1 = lookup_fast(fast, h1)?
+            let .Some((.Some(rows), s1)) = resolved_vec_size_and_scalar(r1, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Outer arg1 must be vector" }
+            }
+            let sc = if s0.is_abstract() { s1 } else { s0 }
+            .Matrix { columns: cols, rows, scalar: sc }
+        }
+        .Modf => {
+            let .Some((sz_opt, scalar)) = resolved_vec_size_and_scalar(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Modf requires float scalar/vector" }
+            }
+            let key = PredeclaredType.ModfResult { size: sz_opt, scalar }
+            let .Some(handle) = module.special_types.predeclared_types.lookup(key) else {
+                fail ResolveError.MissingSpecialType
+            }
+            .Handle { handle }
+        }
+        .Frexp => {
+            let .Some((sz_opt, scalar)) = resolved_vec_size_and_scalar(r0, module.types) else {
+                fail ResolveError.BuiltinArgumentsInvalid { detail: "Frexp requires float scalar/vector" }
+            }
+            let key = PredeclaredType.FrexpResult { size: sz_opt, scalar }
+            let .Some(handle) = module.special_types.predeclared_types.lookup(key) else {
+                fail ResolveError.MissingSpecialType
+            }
+            .Handle { handle }
+        }
+        .Min | .Max | .Atan2 | .Pow | .Step | .Reflect | .Cross => match arg1 {
+            .Some(h1) => {
+                let r1 = lookup_fast(fast, h1)?
+                prefer_concrete_fast(r0, r1, module.types)
+            }
+            .None => r0
+        }
+        _ => r0
+    }
+}
+
+/// Resolve an expression by read-borrow (ZERO clones of `Expression`, `TypeInner`, or `Function`).
+/// When `has_func` is false, `func` is not accessed.
+priv fn resolve_expr_fast(
+    expr: Expression,
+    fast: Vec<ResolvedType>,
+    module: Module,
+    has_func: bool,
+    func_args: [FunctionArgument],
+    func_locals: Arena<LocalVariable>,
+) -> ResolvedType fails { ResolveError } {
+    let types = module.types
+    match expr {
+        .Literal { value } => .Scalar { scalar: value.scalar() }
+        .Constant { handle } => {
+            let idx = handle.index.to_u64()
+            if idx >= module.constants.data.len() {
+                fail ResolveError.InvalidHandle { handle }
+            }
+            .Handle { handle: module.constants.data[idx].ty }
+        }
+        .Override { handle } => {
+            let idx = handle.index.to_u64()
+            if idx >= module.overrides.data.len() {
+                fail ResolveError.InvalidHandle { handle }
+            }
+            .Handle { handle: module.overrides.data[idx].ty }
+        }
+        .ZeroValue { ty } | .Compose { ty, .. } | .Bitcast { ty, .. } => .Handle { handle: ty }
+        .AtomicResult { ty, .. }
+        | .SubgroupOperationResult { ty }
+        | .WorkGroupUniformLoadResult { ty } => .Handle { handle: ty }
+        .FunctionArgument { index } => {
+            if !has_func || index.to_u64() >= func_args.len() {
+                fail ResolveError.FunctionArgumentNotFound { index }
+            }
+            .Handle { handle: func_args[index.to_u64()].ty }
+        }
+        .GlobalVariable { handle } => {
+            let idx = handle.index.to_u64()
+            if idx >= module.global_variables.data.len() {
+                fail ResolveError.InvalidHandle { handle }
+            }
+            let gv = module.global_variables.data[idx]
+            if gv.space == .Handle {
+                .Handle { handle: gv.ty }
+            } else {
+                .Pointer { base: gv.ty, space: gv.space }
+            }
+        }
+        .LocalVariable { handle } => {
+            if !has_func || handle.index.to_u64() >= func_locals.data.len() {
+                fail ResolveError.InvalidHandle { handle }
+            }
+            .Pointer { base: func_locals.data[handle.index.to_u64()].ty, space: .Function }
+        }
+        .Splat { size, value } => {
+            let vr = lookup_fast(fast, value)?
+            match resolved_vec_size_and_scalar(vr, types) {
+                .Some((.None, scalar)) => .Vector { size, scalar }
+                _ => fail ResolveError.InvalidScalar { expr: value }
+            }
+        }
+        .Swizzle { size, vector, .. } => {
+            let vr = lookup_fast(fast, vector)?
+            match resolved_vec_size_and_scalar(vr, types) {
+                .Some((.Some(_), scalar)) => .Vector { size, scalar }
+                _ => fail ResolveError.InvalidVector { expr: vector }
+            }
+        }
+        .Unary { expr: inner_e, .. } | .Derivative { expr: inner_e, .. } => {
+            lookup_fast(fast, inner_e)?
+        }
+        .Select { accept, reject, .. } => {
+            let ra = lookup_fast(fast, accept)?
+            let rr = lookup_fast(fast, reject)?
+            prefer_concrete_fast(ra, rr, types)
+        }
+        .Binary { op, left, right } => match op {
+            .Add | .Subtract | .Divide | .Modulo => {
+                let rl = lookup_fast(fast, left)?
+                let rr = lookup_fast(fast, right)?
+                prefer_concrete_fast(rl, rr, types)
+            }
+            .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight => {
+                lookup_fast(fast, left)?
+            }
+            .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => {
+                let rl = lookup_fast(fast, left)?
+                match resolved_vec_size_and_scalar(rl, types) {
+                    .Some((.None, _)) => .Scalar { scalar: SCALAR_BOOL }
+                    .Some((.Some(size), _)) => .Vector { size, scalar: SCALAR_BOOL }
+                    .None => fail ResolveError.IncompatibleOperands { detail: "comparison" }
+                }
+            }
+            .LogicalAnd | .LogicalOr => {
+                let rl = lookup_fast(fast, left)?
+                match resolved_vec_size_and_scalar(rl, types) {
+                    .Some((.None, scalar)) if scalar == SCALAR_BOOL => .Scalar { scalar: SCALAR_BOOL }
+                    _ => fail ResolveError.IncompatibleOperands { detail: "logical op requires bool" }
+                }
+            }
+            .Multiply => {
+                let rl = lookup_fast(fast, left)?
+                let rr = lookup_fast(fast, right)?
+                let cl = canonical_resolved(rl, types)
+                let cr = canonical_resolved(rr, types)
+                match cl {
+                    .Matrix { rows, scalar, .. } => match cr {
+                        .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
+                        .Vector { .. } => .Vector { size: rows, scalar }
+                        .Scalar { .. } => rl
+                        _ => fail ResolveError.IncompatibleOperands { detail: "matrix multiply" }
+                    }
+                    .Vector { .. } => match cr {
+                        .Matrix { columns, scalar, .. } => .Vector { size: columns, scalar }
+                        .Scalar { .. } => rl
+                        .Vector { .. } => prefer_concrete_fast(rl, rr, types)
+                        _ => fail ResolveError.IncompatibleOperands { detail: "vector multiply" }
+                    }
+                    .Scalar { .. } => rr
+                    .CooperativeMatrix { rows, scalar, role, .. } => match cr {
+                        .CooperativeMatrix { columns, .. } => {
+                            .CooperativeMatrix { columns, rows, scalar, role }
+                        }
+                        _ => fail ResolveError.IncompatibleOperands { detail: "coop matrix multiply" }
+                    }
+                    _ => fail ResolveError.IncompatibleOperands { detail: "multiply" }
+                }
+            }
+        }
+        .Math { fun, arg, arg1, .. } => resolve_math_fast(fun, arg, arg1, fast, module)?
+        .Relational { fun, argument } => match fun {
+            .All | .Any => .Scalar { scalar: SCALAR_BOOL }
+            .IsNan | .IsInf => {
+                let ra = lookup_fast(fast, argument)?
+                match resolved_vec_size_and_scalar(ra, types) {
+                    .Some((.None, _)) => .Scalar { scalar: SCALAR_BOOL }
+                    .Some((.Some(size), _)) => .Vector { size, scalar: SCALAR_BOOL }
+                    .None => fail ResolveError.IncompatibleOperands { detail: "IsNan/IsInf" }
+                }
+            }
+        }
+        .As { expr: inner_e, target } => {
+            let ri = canonical_resolved(lookup_fast(fast, inner_e)?, types)
+            match ri {
+                .Scalar { .. } => .Scalar { scalar: target }
+                .Vector { size, .. } => .Vector { size, scalar: target }
+                .Matrix { columns, rows, .. } => .Matrix { columns, rows, scalar: target }
+                _ => fail ResolveError.IncompatibleOperands { detail: "As cast" }
+            }
+        }
+        .Load { pointer } => {
+            let pr = lookup_fast(fast, pointer)?
+            match pr {
+                .Pointer { base, .. } => {
+                    if base.index.to_u64() < types.data.len() {
+                        if types.data[base.index.to_u64()].inner is .Atomic { scalar } {
+                            return .Scalar { scalar }
+                        }
+                    }
+                    .Handle { handle: base }
+                }
+                .ValuePointer { size, scalar, .. } => match size {
+                    .Some(sz) => .Vector { size: sz, scalar }
+                    .None => .Scalar { scalar }
+                }
+                .Handle { handle: ph } => {
+                    let tidx = ph.index.to_u64()
+                    if tidx >= types.data.len() {
+                        fail ResolveError.InvalidPointer { expr: pointer }
+                    }
+                    match types.data[tidx].inner {
+                        .Pointer { base, .. } => {
+                            if base.index.to_u64() < types.data.len() {
+                                if types.data[base.index.to_u64()].inner is .Atomic { scalar } {
+                                    return .Scalar { scalar }
+                                }
+                            }
+                            .Handle { handle: base }
+                        }
+                        .ValuePointer { size, scalar, .. } => match size {
+                            .Some(sz) => .Vector { size: sz, scalar }
+                            .None => .Scalar { scalar }
+                        }
+                        _ => fail ResolveError.InvalidPointer { expr: pointer }
+                    }
+                }
+                _ => fail ResolveError.InvalidPointer { expr: pointer }
+            }
+        }
+        .Access { base, .. } => {
+            let br = canonical_resolved(lookup_fast(fast, base)?, types)
+            match br {
+                .Array { base: elem_ty, .. } => .Handle { handle: elem_ty }
+                .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar }
+                .Vector { scalar, .. } => .Scalar { scalar }
+                .ValuePointer { size: .Some(_), scalar, space } => {
+                    .ValuePointer { size: .None, scalar, space }
+                }
+                .Pointer { base: ty_base, space } => {
+                    let tidx = ty_base.index.to_u64()
+                    if tidx >= types.data.len() {
+                        fail ResolveError.InvalidSubAccess { ty: ty_base, indexed: false }
+                    }
+                    match types.data[tidx].inner {
+                        .Array { base: elem_ty, .. } | .BindingArray { base: elem_ty, .. } => {
+                            .Pointer { base: elem_ty, space }
+                        }
+                        .Vector { scalar, .. } => .ValuePointer { size: .None, scalar, space }
+                        .Matrix { rows, scalar, .. } => {
+                            .ValuePointer { size: .Some(rows), scalar, space }
+                        }
+                        _ => fail ResolveError.InvalidSubAccess { ty: ty_base, indexed: false }
+                    }
+                }
+                .Handle { handle: th } => {
+                    let tidx = th.index.to_u64()
+                    if tidx < types.data.len() {
+                        if types.data[tidx].inner is .BindingArray { base: elem_ty, .. } {
+                            return .Handle { handle: elem_ty }
+                        }
+                    }
+                    fail ResolveError.InvalidAccess { expr: base, indexed: false }
+                }
+                _ => fail ResolveError.InvalidAccess { expr: base, indexed: false }
+            }
+        }
+        .AccessIndex { base, index } => {
+            let br = canonical_resolved(lookup_fast(fast, base)?, types)
+            match br {
+                .Vector { size, scalar } => {
+                    if index >= size.count() {
+                        fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                    }
+                    .Scalar { scalar }
+                }
+                .Matrix { columns, rows, scalar } => {
+                    if index >= columns.count() {
+                        fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                    }
+                    .Vector { size: rows, scalar }
+                }
+                .Array { base: elem_ty, .. } => .Handle { handle: elem_ty }
+                .ValuePointer { size: .Some(sz), scalar, space } => {
+                    if index >= sz.count() {
+                        fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                    }
+                    .ValuePointer { size: .None, scalar, space }
+                }
+                .Pointer { base: ty_base, space } => {
+                    let tidx = ty_base.index.to_u64()
+                    if tidx >= types.data.len() {
+                        fail ResolveError.InvalidSubAccess { ty: ty_base, indexed: true }
+                    }
+                    match types.data[tidx].inner {
+                        .Array { base: elem_ty, .. } | .BindingArray { base: elem_ty, .. } => {
+                            .Pointer { base: elem_ty, space }
+                        }
+                        .Vector { size, scalar } => {
+                            if index >= size.count() {
+                                fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                            }
+                            .ValuePointer { size: .None, scalar, space }
+                        }
+                        .Matrix { columns, rows, scalar } => {
+                            if index >= columns.count() {
+                                fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                            }
+                            .ValuePointer { size: .Some(rows), scalar, space }
+                        }
+                        .Struct { members, .. } => {
+                            if index.to_u64() >= members.len() {
+                                fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                            }
+                            .Pointer { base: members[index.to_u64()].ty, space }
+                        }
+                        _ => fail ResolveError.InvalidSubAccess { ty: ty_base, indexed: true }
+                    }
+                }
+                .Handle { handle: th } => {
+                    let tidx = th.index.to_u64()
+                    if tidx >= types.data.len() {
+                        fail ResolveError.InvalidAccess { expr: base, indexed: true }
+                    }
+                    match types.data[tidx].inner {
+                        .Struct { members, .. } => {
+                            if index.to_u64() >= members.len() {
+                                fail ResolveError.OutOfBoundsIndex { expr: base, index }
+                            }
+                            .Handle { handle: members[index.to_u64()].ty }
+                        }
+                        .BindingArray { base: elem_ty, .. } => .Handle { handle: elem_ty }
+                        _ => fail ResolveError.InvalidAccess { expr: base, indexed: true }
+                    }
+                }
+                _ => fail ResolveError.InvalidAccess { expr: base, indexed: true }
+            }
+        }
+        .ImageSample { image, gather, .. } => {
+            let .Handle { handle: ih } = lookup_fast(fast, image)? else {
+                fail ResolveError.InvalidImage { expr: image }
+            }
+            let tidx = ih.index.to_u64()
+            if tidx >= types.data.len() {
+                fail ResolveError.InvalidImage { expr: image }
+            }
+            match types.data[tidx].inner {
+                .Image { class, .. } => {
+                    if gather.is_some() {
+                        let kind: ScalarKind = match class {
+                            .Sampled { kind, .. } => kind
+                            _ => .Float
+                        }
+                        .Vector { size: .Quad, scalar: Scalar { kind, width: 4 } }
+                    } else {
+                        match class {
+                            .Depth { .. } => .Scalar { scalar: SCALAR_F32 }
+                            .Sampled { kind, .. } => {
+                                .Vector { size: .Quad, scalar: Scalar { kind, width: 4 } }
+                            }
+                            .Storage { format, .. } => {
+                                .Vector { size: .Quad, scalar: format.scalar() }
+                            }
+                            .External => .Vector { size: .Quad, scalar: SCALAR_F32 }
+                        }
+                    }
+                }
+                _ => fail ResolveError.InvalidImage { expr: image }
+            }
+        }
+        .ImageLoad { image, .. } => {
+            let .Handle { handle: ih } = lookup_fast(fast, image)? else {
+                fail ResolveError.InvalidImage { expr: image }
+            }
+            let tidx = ih.index.to_u64()
+            if tidx >= types.data.len() {
+                fail ResolveError.InvalidImage { expr: image }
+            }
+            match types.data[tidx].inner {
+                .Image { class, .. } => match class {
+                    .Depth { .. } => .Scalar { scalar: SCALAR_F32 }
+                    .Sampled { kind, .. } => {
+                        .Vector { size: .Quad, scalar: Scalar { kind, width: 4 } }
+                    }
+                    .Storage { format, .. } => .Vector { size: .Quad, scalar: format.scalar() }
+                    .External => .Vector { size: .Quad, scalar: SCALAR_F32 }
+                }
+                _ => fail ResolveError.InvalidImage { expr: image }
+            }
+        }
+        .ImageQuery { image, query } => match query {
+            .Size { .. } => {
+                let .Handle { handle: ih } = lookup_fast(fast, image)? else {
+                    fail ResolveError.InvalidImage { expr: image }
+                }
+                let tidx = ih.index.to_u64()
+                if tidx >= types.data.len() {
+                    fail ResolveError.InvalidImage { expr: image }
+                }
+                match types.data[tidx].inner {
+                    .Image { dim, .. } => match dim {
+                        .D1 => .Scalar { scalar: SCALAR_U32 }
+                        .D2 | .Cube => .Vector { size: .Bi, scalar: SCALAR_U32 }
+                        .D3 => .Vector { size: .Tri, scalar: SCALAR_U32 }
+                    }
+                    _ => fail ResolveError.InvalidImage { expr: image }
+                }
+            }
+            .NumLevels | .NumLayers | .NumSamples => .Scalar { scalar: SCALAR_U32 }
+        }
+        .CallResult { function } => {
+            let idx = function.index.to_u64()
+            if idx >= module.functions.data.len() {
+                fail ResolveError.InvalidHandle { handle: function }
+            }
+            let .Some(res) = module.functions.data[idx].result else {
+                fail ResolveError.FunctionReturnsVoid
+            }
+            .Handle { handle: res.ty }
+        }
+        .ArrayLength { .. } => .Scalar { scalar: SCALAR_U32 }
+        .RayQueryProceedResult => .Scalar { scalar: SCALAR_BOOL }
+        .RayQueryGetIntersection { .. } => {
+            let .Some(h) = module.special_types.ray_intersection else {
+                fail ResolveError.MissingSpecialType
+            }
+            .Handle { handle: h }
+        }
+        .RayQueryVertexPositions { .. } => {
+            let .Some(h) = module.special_types.ray_vertex_return else {
+                fail ResolveError.MissingSpecialType
+            }
+            .Handle { handle: h }
+        }
+        .HitObjectQuery { query, .. } => match query {
+            .IsEmpty | .IsHit | .IsMiss => .Scalar { scalar: SCALAR_BOOL }
+            .Intersection => {
+                let .Some(h) = module.special_types.ray_intersection else {
+                    fail ResolveError.MissingSpecialType
+                }
+                .Handle { handle: h }
+            }
+        }
+        .SubgroupBallotResult => .Vector { size: .Quad, scalar: SCALAR_U32 }
+        .CooperativeLoad { columns, rows, role, data } => {
+            let pr = canonical_resolved(lookup_fast(fast, data.pointer)?, types)
+            let base_scalar: Option<Scalar> = match pr {
+                .Pointer { base, .. } => {
+                    if base.index.to_u64() < types.data.len() {
+                        types.data[base.index.to_u64()].inner.scalar()
+                    } else {
+                        .None
+                    }
+                }
+                .ValuePointer { scalar, .. } => .Some(scalar)
+                _ => .None
+            }
+            let .Some(scalar) = base_scalar else {
+                fail ResolveError.InvalidPointer { expr: data.pointer }
+            }
+            .CooperativeMatrix { columns, rows, scalar, role }
+        }
+        .CooperativeMultiplyAdd { c, .. } => lookup_fast(fast, c)?
+    }
+}
+
+/// Resolve all expressions in `module.global_expressions` with zero clones and zero allocations on reuse.
+pub fn Typifier.resolve_all_global(mut t: Typifier, module: Module) fails { ResolveError } {
+    t.fast.clear()
+    let n = module.global_expressions.data.len()
+    if n == 0 {
+        return
+    }
+    t.fast.reserve(n)
+    let empty_args: Vec<FunctionArgument> = []
+    let empty_locals: Arena<LocalVariable> = Arena.new()
+    for i in 0..n {
+        let r = resolve_expr_fast(
+            module.global_expressions.data[i],
+            t.fast,
+            module,
+            false,
+            empty_args,
+            empty_locals,
+        )?
+        t.fast.push(r)
+    }
+}
+
+/// Resolve all expressions in `func.expressions` with an L1-tight inline hot path
+/// for common SSA expressions and a `@cold` fallback for rare/error cases.
+pub fn Typifier.resolve_all_function(
+    mut t: Typifier,
+    module: Module,
+    func: Function,
+) fails { ResolveError } {
+    t.fast.clear()
+    let exprs: [Expression] = func.expressions.data
+    let n = exprs.len()
+    if n == 0 {
+        return
+    }
+    t.fast.reserve(n)
+    let fargs: [FunctionArgument] = func.arguments
+    let types_slice: [Type] = module.types.data
+    for i in 0..n {
+        let cur_len = i
+        let r: ResolvedType = match exprs[i] {
+            .Literal { value } => .Scalar { scalar: value.scalar() }
+            .FunctionArgument { index } => {
+                let idx = index.to_u64()
+                if idx < fargs.len() {
+                    .Handle { handle: fargs[idx].ty }
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .Unary { expr: e, .. } | .Derivative { expr: e, .. } => {
+                let idx = e.index.to_u64()
+                if idx < cur_len {
+                    t.fast[idx]
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .Splat { size, value } => {
+                let idx = value.index.to_u64()
+                if idx < cur_len {
+                    match t.fast[idx] {
+                        .Scalar { scalar } => .Vector { size, scalar }
+                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                    }
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .Swizzle { size, vector, .. } => {
+                let idx = vector.index.to_u64()
+                if idx < cur_len {
+                    match t.fast[idx] {
+                        .Vector { scalar, .. } => .Vector { size, scalar }
+                        .Handle { handle: vh } if vh.index.to_u64() < types_slice.len() => {
+                            match types_slice[vh.index.to_u64()].inner {
+                                .Vector { scalar, .. } => .Vector { size, scalar }
+                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                            }
+                        }
+                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                    }
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .Binary { op, left, right } => {
+                let li = left.index.to_u64()
+                let ri = right.index.to_u64()
+                if li < cur_len && ri < cur_len {
+                    let rl = t.fast[li]
+                    let rr = t.fast[ri]
+                    match op {
+                        .Add | .Subtract | .Divide | .Modulo => match rl {
+                            .Scalar { scalar } if !scalar.is_abstract() => rl
+                            .Vector { scalar, .. } if !scalar.is_abstract() => rl
+                            .Matrix { scalar, .. } if !scalar.is_abstract() => rl
+                            .Handle { handle: lh } if lh.index.to_u64() < types_slice.len() => {
+                                match types_slice[lh.index.to_u64()].inner {
+                                    .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. }
+                                        if !scalar.is_abstract() => rl
+                                    _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                                }
+                            }
+                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                        }
+                        .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight => rl
+                        .Multiply => match rl {
+                            .Vector { scalar, .. } if !scalar.is_abstract() => match rr {
+                                .Vector { .. } | .Scalar { .. } => rl
+                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                            }
+                            .Scalar { scalar } if !scalar.is_abstract() => rr
+                            .Matrix { rows, scalar, .. } => match rr {
+                                .Vector { .. } => .Vector { size: rows, scalar }
+                                .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
+                                .Scalar { .. } => rl
+                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                            }
+                            .Handle { handle: lh } if lh.index.to_u64() < types_slice.len() => {
+                                match types_slice[lh.index.to_u64()].inner {
+                                    .Matrix { rows, scalar, .. } => match rr {
+                                        .Vector { .. } => .Vector { size: rows, scalar }
+                                        .Handle { handle: rh } if rh.index.to_u64() < types_slice.len() => {
+                                            match types_slice[rh.index.to_u64()].inner {
+                                                .Vector { .. } => .Vector { size: rows, scalar }
+                                                .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
+                                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                                            }
+                                        }
+                                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                                    }
+                                    _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                                }
+                            }
+                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                        }
+                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                    }
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .Math { fun, arg, arg1, .. } => {
+                let ai = arg.index.to_u64()
+                if ai < cur_len {
+                    let ra = t.fast[ai]
+                    match fun {
+                        .Normalize | .Abs | .Sign | .Saturate | .Floor | .Ceil | .Round | .Trunc
+                        | .Fract | .Sqrt | .InverseSqrt | .Sin | .Cos | .Tan | .Exp | .Exp2
+                        | .Log | .Log2 | .Clamp | .Fma | .Mix | .SmoothStep => ra
+                        .Dot | .Length | .Distance => match ra {
+                            .Vector { scalar, .. } if !scalar.is_abstract() => {
+                                let _ = arg1
+                                .Scalar { scalar }
+                            }
+                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                        }
+                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                    }
+                } else {
+                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+                }
+            }
+            .ZeroValue { ty } | .Compose { ty, .. } | .Bitcast { ty, .. } => .Handle { handle: ty }
+            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
+        }
+        t.fast.push(r)
+    }
+}
+
+/// Incrementally grow `t` up through `target` inside `func.expressions`.
+pub fn Typifier.grow_function(
+    mut t: Typifier,
+    target: Handle,
+    module: Module,
+    func: Function,
+) fails { ResolveError } {
+    let target_idx = target.index.to_u64()
+    if target_idx >= func.expressions.data.len() {
+        fail ResolveError.InvalidHandle { handle: target }
+    }
+    let start = t.fast.len()
+    if start > target_idx {
+        return
+    }
+    t.fast.reserve(target_idx + 1 - start)
+    for i in start..=target_idx {
+        let r = resolve_expr_fast(
+            func.expressions.data[i],
+            t.fast,
+            module,
+            true,
+            func.arguments,
+            func.local_variables,
+        )?
+        t.fast.push(r)
+    }
+}
+
+/// Incrementally grow `t` up through `target` inside `module.global_expressions`.
+pub fn Typifier.grow_global(
+    mut t: Typifier,
+    target: Handle,
+    module: Module,
+) fails { ResolveError } {
+    let target_idx = target.index.to_u64()
+    if target_idx >= module.global_expressions.data.len() {
+        fail ResolveError.InvalidHandle { handle: target }
+    }
+    let start = t.fast.len()
+    if start > target_idx {
+        return
+    }
+    t.fast.reserve(target_idx + 1 - start)
+    let empty_args: Vec<FunctionArgument> = []
+    let empty_locals: Arena<LocalVariable> = Arena.new()
+    for i in start..=target_idx {
+        let r = resolve_expr_fast(
+            module.global_expressions.data[i],
+            t.fast,
+            module,
+            false,
+            empty_args,
+            empty_locals,
+        )?
+        t.fast.push(r)
+    }
+}

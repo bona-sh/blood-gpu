@@ -1,0 +1,3579 @@
+/// Ultra-fast direct-streaming Metal Shading Language (MSL) code generator mirroring
+/// `naga-31.0.1/src/back/msl/writer.rs`.
+///
+/// Performance architecture:
+/// - Streams directly into a single `std.bytes.Bytes` output buffer (zero temp `Bytes` / `str` clones).
+/// - Uses flat CSR `NameTable` indexing (zero `Map<NameKey, str>` hashing).
+/// - Uses dense `expr_flags: Vec<u8>` bitfields (zero `Map<u32, str>` / `Set<u32>` / `_eN` heap strings).
+/// - Tracks wrapped helper deduplication in two `u64` bitmasks (zero `Set<str>` allocations).
+/// - Reuses scratch `Namer`s and `Vec`s across functions, entry points, and `Writer` calls.
+namespace naga_msl
+
+pub const MSL_NAMESPACE: str = "metal"
+pub const WRAPPED_ARRAY_FIELD: str = "inner"
+pub const INDENT: str = "    "
+
+@derive(Copy, Eq, Hash)
+priv enum LocationMode {
+    VertexInput
+    VertexOutput
+    FragmentInput
+    FragmentOutput
+    Uniform
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FunctionOrigin {
+    Helper { handle: u32 }
+    EntryPoint { index: u32 }
+}
+
+@derive(Copy)
+priv enum ResolvedBinding {
+    BuiltIn { builtin: naga_ir_core.BuiltIn }
+    Attribute { index: u32 }
+    Color { location: u32 }
+    User { spirv_cross: bool, index: u32, flat: bool, has_interp: bool }
+    Fake
+    Resource { target: BindTarget }
+}
+
+@derive(Copy)
+priv struct FlattenedArg {
+    pub is_struct_member: bool
+    pub struct_ty: u32
+    pub member_or_arg_index: u32
+    pub ty: u32
+    pub binding: Option<naga_ir_core.Binding>
+    pub name_idx: u32
+}
+
+@derive(Copy)
+priv struct BoundsCheckItem {
+    pub base: u32
+    pub known_index: Option<u32>
+    pub expr_index: Option<u32>
+    pub length: IndexableLength
+}
+
+@derive(Copy)
+priv struct EmitCtx {
+    pub origin: FunctionOrigin
+    pub policies: BoundsCheckPolicies
+    pub force_loop_bounding: bool
+    pub allow_and_force_point_size: bool
+}
+
+@derive(Copy)
+priv enum WgAccessStep {
+    Global { idx: u32 }
+    Member { ty: u32, idx: u32 }
+    Array { depth: u32 }
+}
+
+pub struct Writer {
+    pub out: std.bytes.Bytes
+    pub names: NameTable
+    pub namer: Namer
+    pub local_namer: Namer
+    pub varyings_namer: Namer
+    /// Flat padding flags aligned 1-to-1 with `names.struct_member_names`.
+    pub struct_member_pads: Vec<bool>
+    /// Flat per-function OOB local names: parallel `oob_tys` + `oob_names`.
+    pub oob_tys: Vec<u32>
+    pub oob_names: Vec<str>
+    /// Reusable analysis + per-pass scratch buffers (zero heap churn when Writer is reused).
+    pub analysis: ModuleAnalysis
+    pub analysis_scratch: AnalysisScratch
+    pub ep_fallbacks: Vec<u8>
+    pub expr_flags: Vec<u8>
+    pub bounds_scratch: Vec<BoundsCheckItem>
+    pub hoist_marks: Vec<u8>
+    pub wg_stack: Vec<WgAccessStep>
+    pub ep_indices: Vec<u64>
+    pub flat_args: Vec<FlattenedArg>
+    pub flat_names: Vec<str>
+    pub inline_sampler_globals: Vec<(u32, u8)>
+    /// Bitmasks deduplicating wrapped helper functions (neg/div/mod in lo, f2i/f2u in hi).
+    pub wrapped_lo: u64
+    pub wrapped_hi: u64
+    pub emit_int_div_checks: bool
+    pub has_packed_vec3: bool
+}
+
+pub fn new_writer() -> Writer {
+    Writer {
+        out: std.bytes.Bytes.with_capacity(4096),
+        names: new_name_table(),
+        namer: new_msl_namer_with_capacity(32),
+        local_namer: new_msl_namer(),
+        varyings_namer: new_msl_namer(),
+        struct_member_pads: [],
+        oob_tys: [],
+        oob_names: [],
+        analysis: new_module_analysis(),
+        analysis_scratch: new_analysis_scratch(),
+        ep_fallbacks: [],
+        expr_flags: [],
+        bounds_scratch: [],
+        hoist_marks: [],
+        wg_stack: [],
+        ep_indices: [],
+        flat_args: [],
+        flat_names: [],
+        inline_sampler_globals: [],
+        wrapped_lo: 0u64,
+        wrapped_hi: 0u64,
+        emit_int_div_checks: true,
+        has_packed_vec3: false,
+    }
+}
+
+@overflow(wrap)
+priv fn new_writer_for_module(module: naga_ir_core.Module) -> Writer {
+    let n_types = module.types.len()
+    let n_globals = module.global_variables.len()
+    let n_fns = module.functions.len()
+    let n_eps = module.entry_points.len()
+    let total_exprs: u64 = 0
+    let total_stmts: u64 = 0
+    for f in module.functions {
+        total_exprs += f.expressions.len()
+        total_stmts += f.body.len()
+    }
+    for ep in module.entry_points {
+        total_exprs += ep.function.expressions.len()
+        total_stmts += ep.function.body.len()
+    }
+    let est_out = 768 + n_types * 96 + n_globals * 64 + total_exprs * 48 + total_stmts * 64
+    let out_cap = if est_out < 1024 { 1024u64 } else { est_out }
+    let est_names = n_types + n_globals + n_fns + n_eps + 8
+    let namer_cap = if est_names < 16 { 16u64 } else { est_names }
+    Writer {
+        out: std.bytes.Bytes.with_capacity(out_cap),
+        names: new_name_table(),
+        namer: new_msl_namer_with_capacity(namer_cap),
+        local_namer: new_msl_namer(),
+        varyings_namer: new_msl_namer(),
+        struct_member_pads: [],
+        oob_tys: [],
+        oob_names: [],
+        analysis: new_module_analysis(),
+        analysis_scratch: new_analysis_scratch(),
+        ep_fallbacks: [],
+        expr_flags: [],
+        bounds_scratch: [],
+        hoist_marks: [],
+        wg_stack: [],
+        ep_indices: [],
+        flat_args: [],
+        flat_names: [],
+        inline_sampler_globals: [],
+        wrapped_lo: 0u64,
+        wrapped_hi: 0u64,
+        emit_int_div_checks: true,
+        has_packed_vec3: false,
+    }
+}
+
+pub fn writer_finish(move w: Writer) -> str {
+    w.out.into_str_lossy()
+}
+
+/// View the emitted UTF-8 bytes without consuming the `Writer` (zero-copy buffer reuse).
+pub fn writer_bytes(w: Writer) -> [u8] {
+    w.out.view_of()
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Direct-Streaming Output Helpers (Zero-Bloat, Zero-Memmove Punct)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn emit(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+@inline
+priv fn push_comma_sp(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x202cu16)
+}
+
+@inline
+priv fn push_semi_nl(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x0a3bu16)
+}
+
+@inline
+priv fn push_eq_sp(mut out: std.bytes.Bytes) {
+    out.push_u24_le(0x203d20u32)
+}
+
+@inline
+priv fn push_close_block(mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x0a7du16)
+}
+
+@inline
+priv fn push_indent(mut out: std.bytes.Bytes, level: u32) {
+    match level {
+        0 => {}
+        1 => out.push_u32_le(0x20202020u32)
+        2 => out.push_u64_le(0x2020202020202020u64)
+        3 => {
+            out.push_u64_le(0x2020202020202020u64)
+            out.push_u32_le(0x20202020u32)
+        }
+        4 => {
+            out.push_u64_le(0x2020202020202020u64)
+            out.push_u64_le(0x2020202020202020u64)
+        }
+        _ => push_indent_slow(mut out, level)
+    }
+}
+
+@cold
+priv fn push_indent_slow(mut out: std.bytes.Bytes, level: u32) {
+    let i: u32 = 0
+    while i < level {
+        out.push_u32_le(0x20202020u32)
+        i += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_temp_name(mut out: std.bytes.Bytes, expr_idx: u32) {
+    if expr_idx < 10 {
+        // "_e" (0x655f) + digit byte in 1 unaligned 24-bit store
+        out.push_u24_le(0x0000655fu32 | ((48u32 + expr_idx) << 16u32))
+    } else if expr_idx < 100 {
+        let tens = expr_idx / 10u32
+        let ones = expr_idx - tens * 10u32
+        // "_e" + tens + ones in 1 unaligned 32-bit store
+        out.push_u32_le(0x0000655fu32 | ((48u32 + tens) << 16u32) | ((48u32 + ones) << 24u32))
+    } else {
+        out.push_u16_le(0x655fu16)
+        out.push_u64(expr_idx.to_u64())
+    }
+}
+
+@inline
+priv fn push_type_ident(mut out: std.bytes.Bytes, names: NameTable, ty_idx: u32) {
+    out.push_str(name_table_type(names, ty_idx))
+}
+
+@inline
+priv fn push_member_ident(mut out: std.bytes.Bytes, names: NameTable, ty_idx: u32, member_idx: u32) {
+    out.push_str(name_table_member(names, ty_idx, member_idx))
+}
+
+@inline
+priv fn struct_member_is_padded(w: Writer, ty_idx: u32, member_idx: u32) -> bool {
+    let pool_slot = name_table_member_slot(w.names, ty_idx, member_idx)
+    let base = w.names.member_pool_base.to_u64()
+    if pool_slot >= base {
+        let pad_idx = pool_slot - base
+        if pad_idx < w.struct_member_pads.len() {
+            return w.struct_member_pads[pad_idx]
+        }
+    }
+    false
+}
+
+@inline
+priv fn push_global_ident(mut out: std.bytes.Bytes, names: NameTable, g_idx: u32) {
+    out.push_str(name_table_global(names, g_idx))
+}
+
+@inline
+priv fn push_fn_ident(mut out: std.bytes.Bytes, names: NameTable, f_idx: u32) {
+    out.push_str(name_table_fn(names, f_idx))
+}
+
+@inline
+priv fn push_arg_ident(mut out: std.bytes.Bytes, names: NameTable, origin: FunctionOrigin, arg_idx: u32) {
+    match origin {
+        FunctionOrigin.Helper { handle } => out.push_str(name_table_fn_arg(names, handle, arg_idx))
+        FunctionOrigin.EntryPoint { index } => out.push_str(name_table_ep_arg(names, index, arg_idx))
+    }
+}
+
+@inline
+priv fn push_local_ident(mut out: std.bytes.Bytes, names: NameTable, origin: FunctionOrigin, local_idx: u32) {
+    match origin {
+        FunctionOrigin.Helper { handle } => out.push_str(name_table_fn_local(names, handle, local_idx))
+        FunctionOrigin.EntryPoint { index } => out.push_str(name_table_ep_local(names, index, local_idx))
+    }
+}
+
+@inline
+priv fn push_oob_ident(mut out: std.bytes.Bytes, oob_tys: [u32], oob_names: [str], ty_idx: u32) {
+    let i: u64 = 0
+    let n = oob_tys.len()
+    while i < n {
+        if oob_tys[i] == ty_idx {
+            out.push_str(oob_names[i])
+            return
+        }
+        i += 1
+    }
+    out.push_str("oob")
+}
+
+@inline
+priv fn put_f32_bits(mut out: std.bytes.Bytes, bits: u32) {
+    // Fast path for the most frequent IEEE-754 float constants (single emit, zero bloat)
+    let lit = match bits {
+        0u32 => "0.0"
+        2147483648u32 => "-0.0"
+        1065353216u32 => "1.0"
+        3212836864u32 => "-1.0"
+        1056964608u32 => "0.5"
+        3204448256u32 => "-0.5"
+        1073741824u32 => "2.0"
+        1048576000u32 => "0.25"
+        1082130432u32 => "4.0"
+        2139095040u32 => "INFINITY"
+        4286578688u32 => "-INFINITY"
+        _ => ""
+    }
+    if lit.len() > 0 {
+        emit(mut out, lit)
+        return
+    }
+    put_f32_bits_slow(mut out, bits)
+}
+
+@cold
+priv fn put_f32_bits_slow(mut out: std.bytes.Bytes, bits: u32) {
+    let val = std.f32.from_bits(bits)
+    if std.f32.is_nan(val) {
+        out.push_str("NAN")
+        return
+    }
+    if std.f32.is_infinite(val) {
+        if (bits & 2147483648u32) != 0 {
+            out.push_str("-INFINITY")
+        } else {
+            out.push_str("INFINITY")
+        }
+        return
+    }
+    let s = std.text.show(val)
+    out.push_str(s)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        out.push_str(".0")
+    }
+}
+
+@inline
+priv fn put_literal(mut out: std.bytes.Bytes, lit: naga_ir_core.Literal) fails { MslError } {
+    match lit {
+        naga_ir_core.Literal.F64 { .. } => fail MslError.Float64NotSupported
+        naga_ir_core.Literal.F32 { v } => put_f32_bits(mut out, v)
+        naga_ir_core.Literal.U32 { v } => {
+            out.push_u64(v.to_u64())
+            out.push_byte(117)
+        }
+        naga_ir_core.Literal.I32 { v } => {
+            if v == -2147483648i32 {
+                out.push_str("(-2147483647 - 1)")
+            } else {
+                out.push_i64(v.to_i64())
+            }
+        }
+        naga_ir_core.Literal.U64 { v } => {
+            out.push_u64(v)
+            out.push_str("uL")
+        }
+        naga_ir_core.Literal.I64 { v } => {
+            if v == std.i64.MIN {
+                out.push_str("(-9223372036854775807L - 1L)")
+            } else {
+                out.push_i64(v)
+                out.push_byte(76)
+            }
+        }
+        naga_ir_core.Literal.Bool { v } => {
+            if v { out.push_str("true") } else { out.push_str("false") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct Type Name Streaming (Zero Temp Buffers)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn put_numeric_type_scalar(mut out: std.bytes.Bytes, scalar: naga_ir_core.Scalar) fails { MslError } {
+    if scalar.width == 4 {
+        match scalar.kind {
+            naga_ir_core.ScalarKind.Float => { out.push_u32_le(0x616f6c66u32); out.push_byte(116); return }
+            naga_ir_core.ScalarKind.Uint => { out.push_u32_le(0x746e6975u32); return }
+            naga_ir_core.ScalarKind.Sint => { out.push_u24_le(0x746e69u32); return }
+            _ => {}
+        }
+    } else if scalar.kind == naga_ir_core.ScalarKind.Bool {
+        out.push_u32_le(0x6c6f6f62u32)
+        return
+    } else if scalar.kind == naga_ir_core.ScalarKind.Float && scalar.width == 2 {
+        out.push_u32_le(0x666c6168u32)
+        return
+    }
+    out.push_str(scalar_to_msl_name(scalar)?)
+}
+
+priv fn put_numeric_type_vec(
+    mut out: std.bytes.Bytes,
+    scalar: naga_ir_core.Scalar,
+    size: naga_ir_core.VectorSize,
+) fails { MslError } {
+    let fast: str = if scalar.width == 4 {
+        match (scalar.kind, size) {
+            (naga_ir_core.ScalarKind.Float, naga_ir_core.VectorSize.Bi) => "metal::float2"
+            (naga_ir_core.ScalarKind.Float, naga_ir_core.VectorSize.Tri) => "metal::float3"
+            (naga_ir_core.ScalarKind.Float, naga_ir_core.VectorSize.Quad) => "metal::float4"
+            (naga_ir_core.ScalarKind.Uint, naga_ir_core.VectorSize.Bi) => "metal::uint2"
+            (naga_ir_core.ScalarKind.Uint, naga_ir_core.VectorSize.Tri) => "metal::uint3"
+            (naga_ir_core.ScalarKind.Uint, naga_ir_core.VectorSize.Quad) => "metal::uint4"
+            (naga_ir_core.ScalarKind.Sint, naga_ir_core.VectorSize.Bi) => "metal::int2"
+            (naga_ir_core.ScalarKind.Sint, naga_ir_core.VectorSize.Tri) => "metal::int3"
+            (naga_ir_core.ScalarKind.Sint, naga_ir_core.VectorSize.Quad) => "metal::int4"
+            _ => ""
+        }
+    } else if scalar.kind == naga_ir_core.ScalarKind.Bool {
+        match size {
+            naga_ir_core.VectorSize.Bi => "metal::bool2"
+            naga_ir_core.VectorSize.Tri => "metal::bool3"
+            naga_ir_core.VectorSize.Quad => "metal::bool4"
+        }
+    } else if scalar.kind == naga_ir_core.ScalarKind.Float && scalar.width == 2 {
+        match size {
+            naga_ir_core.VectorSize.Bi => "metal::half2"
+            naga_ir_core.VectorSize.Tri => "metal::half3"
+            naga_ir_core.VectorSize.Quad => "metal::half4"
+        }
+    } else {
+        ""
+    }
+    if fast.len() > 0 {
+        out.push_str(fast)
+        return
+    }
+    out.push_str("metal::")
+    out.push_str(scalar_to_msl_name(scalar)?)
+    out.push_str(vector_size_str(size))
+}
+
+priv fn put_numeric_type_mat(
+    mut out: std.bytes.Bytes,
+    scalar: naga_ir_core.Scalar,
+    columns: naga_ir_core.VectorSize,
+    rows: naga_ir_core.VectorSize,
+) fails { MslError } {
+    if scalar.kind == naga_ir_core.ScalarKind.Float && scalar.width == 4 {
+        let fast = match (columns, rows) {
+            (naga_ir_core.VectorSize.Quad, naga_ir_core.VectorSize.Quad) => "metal::float4x4"
+            (naga_ir_core.VectorSize.Tri, naga_ir_core.VectorSize.Tri) => "metal::float3x3"
+            (naga_ir_core.VectorSize.Bi, naga_ir_core.VectorSize.Bi) => "metal::float2x2"
+            (naga_ir_core.VectorSize.Quad, naga_ir_core.VectorSize.Tri) => "metal::float4x3"
+            (naga_ir_core.VectorSize.Tri, naga_ir_core.VectorSize.Quad) => "metal::float3x4"
+            _ => ""
+        }
+        if fast.len() > 0 {
+            out.push_str(fast)
+            return
+        }
+    }
+    out.push_str("metal::")
+    out.push_str(scalar_to_msl_name(scalar)?)
+    out.push_str(vector_size_str(columns))
+    out.push_byte(120)
+    out.push_str(vector_size_str(rows))
+}
+
+@inline
+priv fn put_vec_or_scalar_type(
+    mut out: std.bytes.Bytes,
+    scalar: naga_ir_core.Scalar,
+    vsize: Option<naga_ir_core.VectorSize>,
+) fails { MslError } {
+    match vsize {
+        .Some(sz) => put_numeric_type_vec(mut out, scalar, sz)?
+        .None => put_numeric_type_scalar(mut out, scalar)?
+    }
+}
+
+priv fn put_type_name(
+    mut out: std.bytes.Bytes,
+    module: naga_ir_core.Module,
+    names: NameTable,
+    ty_idx: u32,
+    storage_access: u32,
+    first_time: bool,
+) fails { MslError } {
+    let idx = ty_idx.to_u64()
+    if idx >= module.types.len() {
+        fail MslError.GenericValidation { detail: "type handle out of range" }
+    }
+    let ty = module.types[idx]
+    if type_needs_alias(ty) && !first_time {
+        push_type_ident(mut out, names, ty_idx)
+        return
+    }
+    match ty.inner {
+        naga_ir_core.TypeInner.Scalar { scalar } => put_numeric_type_scalar(mut out, scalar)?
+        naga_ir_core.TypeInner.Atomic { scalar } => {
+            out.push_str("metal::atomic_")
+            out.push_str(scalar_to_msl_name(scalar)?)
+        }
+        naga_ir_core.TypeInner.Vector { size, scalar } => put_numeric_type_vec(mut out, scalar, size)?
+        naga_ir_core.TypeInner.Matrix { columns, rows, scalar } => {
+            put_numeric_type_mat(mut out, scalar, columns, rows)?
+        }
+        naga_ir_core.TypeInner.Pointer { base, space } => {
+            if address_space_to_msl(space) is .Some(sp_name) {
+                out.push_str(sp_name)
+                out.push_byte(32)
+                put_type_name(mut out, module, names, base.index, storage_access, false)?
+                out.push_byte(38)
+            }
+        }
+        naga_ir_core.TypeInner.ValuePointer { size, scalar, space } => {
+            if address_space_to_msl(space) is .Some(sp_name) {
+                out.push_str(sp_name)
+                out.push_byte(32)
+                put_vec_or_scalar_type(mut out, scalar, size)?
+                out.push_byte(38)
+            }
+        }
+        naga_ir_core.TypeInner.Array { base, .. } => {
+            put_type_name(mut out, module, names, base.index, storage_access, false)?
+        }
+        naga_ir_core.TypeInner.Struct { .. } => {
+            push_type_ident(mut out, names, ty_idx)
+        }
+        naga_ir_core.TypeInner.Image { dim, arrayed, class } => {
+            let dim_str = match dim {
+                naga_ir_core.ImageDimension.D1 => "1d"
+                naga_ir_core.ImageDimension.D2 => "2d"
+                naga_ir_core.ImageDimension.D3 => "3d"
+                naga_ir_core.ImageDimension.Cube => "cube"
+            }
+            let array_str = if arrayed { "_array" } else { "" }
+            match class {
+                naga_ir_core.ImageClass.Sampled { kind, multi } => {
+                    let msaa = if multi { "_ms" } else { "" }
+                    let acc = if multi { ", metal::access::read>" } else { ", metal::access::sample>" }
+                    let sc = naga_ir_core.Scalar { kind: kind, width: 4 }
+                    out.push_str("metal::texture")
+                    out.push_str(dim_str)
+                    out.push_str(msaa)
+                    out.push_str(array_str)
+                    out.push_byte(60)
+                    out.push_str(scalar_to_msl_name(sc)?)
+                    out.push_str(acc)
+                }
+                naga_ir_core.ImageClass.Depth { multi } => {
+                    let msaa = if multi { "_ms" } else { "" }
+                    let acc = if multi { "<float, metal::access::read>" } else { "<float, metal::access::sample>" }
+                    out.push_str("metal::depth")
+                    out.push_str(dim_str)
+                    out.push_str(msaa)
+                    out.push_str(array_str)
+                    out.push_str(acc)
+                }
+                naga_ir_core.ImageClass.Storage { format, access } => {
+                    let eff_access = if storage_access != 0 { storage_access } else { access }
+                    let has_load = (eff_access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
+                    let has_store = (eff_access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
+                    let acc = if has_load && has_store {
+                        ", metal::access::read_write>"
+                    } else if has_store {
+                        ", metal::access::write>"
+                    } else {
+                        ", metal::access::read>"
+                    }
+                    let sc = storage_format_to_scalar(format)
+                    out.push_str("metal::texture")
+                    out.push_str(dim_str)
+                    out.push_str(array_str)
+                    out.push_byte(60)
+                    out.push_str(scalar_to_msl_name(sc)?)
+                    out.push_str(acc)
+                }
+            }
+        }
+        naga_ir_core.TypeInner.Sampler { .. } => {
+            out.push_str("metal::sampler")
+        }
+    }
+}
+
+priv fn put_resolved_type(
+    mut out: std.bytes.Bytes,
+    module: naga_ir_core.Module,
+    names: NameTable,
+    rt: ResolvedType,
+) fails { MslError } {
+    match rt {
+        ResolvedType.Handle { ty } => put_type_name(mut out, module, names, ty, 0, false)?
+        ResolvedType.Scalar { scalar } => put_numeric_type_scalar(mut out, scalar)?
+        ResolvedType.Vector { size, scalar } => put_numeric_type_vec(mut out, scalar, size)?
+        ResolvedType.Matrix { columns, rows, scalar } => put_numeric_type_mat(mut out, scalar, columns, rows)?
+        ResolvedType.Pointer { base, space } => {
+            if address_space_to_msl(space) is .Some(sp_name) {
+                out.push_str(sp_name)
+                out.push_byte(32)
+                put_type_name(mut out, module, names, base, 0, false)?
+                out.push_byte(38)
+            }
+        }
+        ResolvedType.ValuePointer { size, scalar, space } => {
+            if address_space_to_msl(space) is .Some(sp_name) {
+                out.push_str(sp_name)
+                out.push_byte(32)
+                put_vec_or_scalar_type(mut out, scalar, size)?
+                out.push_byte(38)
+            }
+        }
+        ResolvedType.Void => out.push_str("auto")
+    }
+}
+
+priv fn put_global_type(
+    mut out: std.bytes.Bytes,
+    module: naga_ir_core.Module,
+    names: NameTable,
+    g_idx: u32,
+    usage: u32,
+    reference: bool,
+) fails { MslError } {
+    let gv = module.global_variables[g_idx.to_u64()]
+    let storage_access: u32 = match gv.space {
+        naga_ir_core.AddressSpace.Storage { access } => access
+        _ => {
+            let ty_u = gv.ty.index.to_u64()
+            if ty_u < module.types.len() {
+                if module.types[ty_u].inner is naga_ir_core.TypeInner.Image { class, .. } {
+                    if class is naga_ir_core.ImageClass.Storage { access, .. } { access } else { 0 }
+                } else { 0 }
+            } else { 0 }
+        }
+    }
+    let is_const = address_space_needs_access_qualifier(gv.space) && (usage & GLOBAL_USE_WRITE) == 0
+    match address_space_to_msl(gv.space) {
+        .Some(sp) => {
+            if gv.space == naga_ir_core.AddressSpace.WorkGroup {
+                out.push_str(sp)
+                out.push_byte(32)
+                put_type_name(mut out, module, names, gv.ty.index, storage_access, false)?
+                if reference { out.push_byte(38) }
+            } else if reference {
+                out.push_str(sp)
+                out.push_byte(32)
+                put_type_name(mut out, module, names, gv.ty.index, storage_access, false)?
+                if is_const { out.push_str(" const") }
+                out.push_byte(38)
+            } else {
+                put_type_name(mut out, module, names, gv.ty.index, storage_access, false)?
+            }
+        }
+        .None => put_type_name(mut out, module, names, gv.ty.index, storage_access, false)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding Resolution (Direct Streaming)
+// ---------------------------------------------------------------------------
+
+priv fn get_entry_point_resources_view(options: Options, ep_name: str) -> Option<view EntryPointResources> {
+    options.per_entry_point_map.entries.get_view(ep_name)
+}
+
+priv fn get_resource_binding_target(
+    options: Options,
+    ep_name: str,
+    rb: naga_ir_core.ResourceBinding,
+) -> Option<BindTarget> {
+    if get_entry_point_resources_view(options, ep_name) is .Some(res) {
+        return binding_map_get(res.resources, rb)
+    }
+    .None
+}
+
+priv fn resolve_local_binding(
+    options: Options,
+    binding: naga_ir_core.Binding,
+    mode: LocationMode,
+    is_integer_type: bool,
+) -> ResolvedBinding fails { MslError } {
+    match binding {
+        naga_ir_core.Binding.BuiltIn { builtin } => {
+            if builtin == naga_ir_core.BuiltIn.InstanceIndex && lang_version_lt(options.lang_version, 1, 2) {
+                fail MslError.UnsupportedAttribute { name: "instance_id" }
+            }
+            ResolvedBinding.BuiltIn { builtin: builtin }
+        }
+        naga_ir_core.Binding.Location { location } => {
+            match mode {
+                LocationMode.VertexInput => ResolvedBinding.Attribute { index: location }
+                LocationMode.FragmentOutput => ResolvedBinding.Color { location: location }
+                LocationMode.VertexOutput | LocationMode.FragmentInput => {
+                    ResolvedBinding.User {
+                        spirv_cross: options.spirv_cross_compatibility,
+                        index: location,
+                        flat: is_integer_type,
+                        has_interp: true,
+                    }
+                }
+                LocationMode.Uniform => {
+                    fail MslError.GenericValidation { detail: "unexpected Location binding in compute stage" }
+                }
+            }
+        }
+    }
+}
+
+priv fn put_resolved_binding(mut out: std.bytes.Bytes, rb: ResolvedBinding) fails { MslError } {
+    match rb {
+        ResolvedBinding.BuiltIn { builtin } => {
+            let attr = match builtin {
+                naga_ir_core.BuiltIn.Position => " [[position]]"
+                naga_ir_core.BuiltIn.VertexIndex => " [[vertex_id]]"
+                naga_ir_core.BuiltIn.InstanceIndex => " [[instance_id]]"
+                naga_ir_core.BuiltIn.FrontFacing => " [[front_facing]]"
+                naga_ir_core.BuiltIn.FragDepth => " [[depth(any)]]"
+                naga_ir_core.BuiltIn.SampleIndex => " [[sample_id]]"
+                naga_ir_core.BuiltIn.SampleMask => " [[sample_mask]]"
+                naga_ir_core.BuiltIn.GlobalInvocationId => " [[thread_position_in_grid]]"
+                naga_ir_core.BuiltIn.LocalInvocationId => " [[thread_position_in_threadgroup]]"
+                naga_ir_core.BuiltIn.LocalInvocationIndex => " [[thread_index_in_threadgroup]]"
+                naga_ir_core.BuiltIn.WorkGroupId => " [[threadgroup_position_in_grid]]"
+                naga_ir_core.BuiltIn.NumWorkGroups => " [[threadgroups_per_grid]]"
+                naga_ir_core.BuiltIn.SubgroupSize => " [[threads_per_simdgroup]]"
+                naga_ir_core.BuiltIn.SubgroupInvocationId => " [[thread_index_in_simdgroup]]"
+            }
+            out.push_str(attr)
+        }
+        ResolvedBinding.Attribute { index } => {
+            match index {
+                0 => out.push_str(" [[attribute(0)]]")
+                1 => out.push_str(" [[attribute(1)]]")
+                2 => out.push_str(" [[attribute(2)]]")
+                3 => out.push_str(" [[attribute(3)]]")
+                _ => {
+                    out.push_str(" [[attribute(")
+                    out.push_u64(index.to_u64())
+                    out.push_str(")]]")
+                }
+            }
+        }
+        ResolvedBinding.Color { location } => {
+            match location {
+                0 => out.push_str(" [[color(0)]]")
+                1 => out.push_str(" [[color(1)]]")
+                2 => out.push_str(" [[color(2)]]")
+                3 => out.push_str(" [[color(3)]]")
+                _ => {
+                    out.push_str(" [[color(")
+                    out.push_u64(location.to_u64())
+                    out.push_str(")]]")
+                }
+            }
+        }
+        ResolvedBinding.User { spirv_cross, index, flat, has_interp } => {
+            if !spirv_cross && has_interp && !flat && index <= 3 {
+                match index {
+                    0 => { out.push_str(" [[user(loc0), center_perspective]]"); return }
+                    1 => { out.push_str(" [[user(loc1), center_perspective]]"); return }
+                    2 => { out.push_str(" [[user(loc2), center_perspective]]"); return }
+                    _ => { out.push_str(" [[user(loc3), center_perspective]]"); return }
+                }
+            }
+            out.push_str(if spirv_cross { " [[user(locn" } else { " [[user(loc" })
+            out.push_u64(index.to_u64())
+            if has_interp {
+                out.push_str(if flat { "), flat]]" } else { "), center_perspective]]" })
+            } else {
+                out.push_str(")]]")
+            }
+        }
+        ResolvedBinding.Fake => out.push_str(" [[user(fake0)]]")
+        ResolvedBinding.Resource { target } => {
+            if target.buffer is .Some(id) {
+                match id {
+                    0u8 => out.push_str(" [[buffer(0)]]")
+                    1u8 => out.push_str(" [[buffer(1)]]")
+                    2u8 => out.push_str(" [[buffer(2)]]")
+                    30u8 => out.push_str(" [[buffer(30)]]")
+                    _ => {
+                        out.push_str(" [[buffer(")
+                        out.push_u64(id.to_u64())
+                        out.push_str(")]]")
+                    }
+                }
+            } else if target.texture is .Some(id) {
+                match id {
+                    0u8 => out.push_str(" [[texture(0)]]")
+                    1u8 => out.push_str(" [[texture(1)]]")
+                    2u8 => out.push_str(" [[texture(2)]]")
+                    _ => {
+                        out.push_str(" [[texture(")
+                        out.push_u64(id.to_u64())
+                        out.push_str(")]]")
+                    }
+                }
+            } else if target.sampler is .Some(BindSamplerTarget.Resource { slot }) {
+                match slot {
+                    0u8 => out.push_str(" [[sampler(0)]]")
+                    1u8 => out.push_str(" [[sampler(1)]]")
+                    _ => {
+                        out.push_str(" [[sampler(")
+                        out.push_u64(slot.to_u64())
+                        out.push_str(")]]")
+                    }
+                }
+            } else {
+                fail MslError.UnimplementedBindTarget
+            }
+        }
+    }
+}
+
+priv fn type_is_integer_varying(module: naga_ir_core.Module, ty_idx: u32) -> bool {
+    if ty_idx.to_u64() >= module.types.len() {
+        return false
+    }
+    match resolved_scalar(module, ResolvedType.Handle { ty: ty_idx }) {
+        .Some(sc) => sc.kind == naga_ir_core.ScalarKind.Sint || sc.kind == naga_ir_core.ScalarKind.Uint
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header, DefaultConstructible, BufferSizes, Type Defs, Inline Samplers
+// ---------------------------------------------------------------------------
+
+priv fn put_default_constructible(mut out: std.bytes.Bytes) {
+    out.push_str("struct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n")
+}
+
+priv fn write_buffer_sizes_struct(
+    mut out: std.bytes.Bytes,
+    module: naga_ir_core.Module,
+    pipeline_options: PipelineOptions,
+) {
+    let any_dyn: bool = pipeline_options.vertex_buffer_mappings.len() > 0
+    if !any_dyn {
+        let g_i: u64 = 0
+        while g_i < module.global_variables.len() {
+            if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) {
+                any_dyn = true
+                break
+            }
+            g_i += 1
+        }
+    }
+    if !any_dyn {
+        return
+    }
+    out.push_str("struct _mslBufferSizes {\n")
+    let g_i: u64 = 0
+    while g_i < module.global_variables.len() {
+        if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) {
+            out.push_str("    uint size")
+            out.push_u64(g_i)
+            out.push_str(";\n")
+        }
+        g_i += 1
+    }
+    for vbm in pipeline_options.vertex_buffer_mappings {
+        out.push_str("    uint buffer_size")
+        out.push_u64(vbm.id.to_u64())
+        out.push_str(";\n")
+    }
+    out.push_str("};\n\n")
+}
+
+@overflow(wrap)
+priv fn write_type_defs(mut w: Writer, module: naga_ir_core.Module) fails { MslError } {
+    // Prepare flat padding vector aligned with struct members in w.names.pool
+    let total_members = w.names.member_count.to_u64()
+    w.struct_member_pads.clear()
+    w.struct_member_pads.reserve(total_members)
+    let pi: u64 = 0
+    while pi < total_members {
+        w.struct_member_pads.push(false)
+        pi += 1
+    }
+
+    let ty_i: u64 = 0
+    let n_types = module.types.len()
+    while ty_i < n_types {
+        let ty = module.types[ty_i]
+        let ty_idx = ty_i.to_u32()
+        if !type_needs_alias(ty) {
+            ty_i += 1
+            continue
+        }
+        match ty.inner {
+            naga_ir_core.TypeInner.Array { base, size, .. } => {
+                match size {
+                    .Some(len) => {
+                        w.out.push_str("struct ")
+                        push_type_ident(mut w.out, w.names, ty_idx)
+                        w.out.push_str(" {\n    metal::array<")
+                        put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                        w.out.push_str(", ")
+                        w.out.push_u64(len.to_u64())
+                        w.out.push_str("> inner;\n};\n")
+                    }
+                    .None => {
+                        w.out.push_str("typedef ")
+                        put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                        w.out.push_byte(32)
+                        push_type_ident(mut w.out, w.names, ty_idx)
+                        w.out.push_str("[1];\n")
+                    }
+                }
+            }
+            naga_ir_core.TypeInner.Struct { members, span } => {
+                w.out.push_str("struct ")
+                push_type_ident(mut w.out, w.names, ty_idx)
+                w.out.push_str(" {\n")
+                let member_base = name_table_member_slot(w.names, ty_idx, 0) - w.names.member_pool_base.to_u64()
+                let last_offset: u32 = 0
+                let m_i: u64 = 0
+                while m_i < members.len() {
+                    let member = members[m_i]
+                    if member.offset > last_offset {
+                        w.struct_member_pads[member_base + m_i] = true
+                        let pad = member.offset - last_offset
+                        w.out.push_str("    char _pad")
+                        w.out.push_u64(m_i)
+                        w.out.push_byte(91)
+                        w.out.push_u64(pad.to_u64())
+                        w.out.push_str("];\n")
+                    }
+                    let m_size = type_byte_size(module, member.ty.index)
+                    last_offset = member.offset + m_size
+
+                    match should_pack_struct_member(members, span, m_i, module) {
+                        .Some(sc) => {
+                            w.has_packed_vec3 = true
+                            w.out.push_str("    metal::packed_")
+                            w.out.push_str(scalar_to_msl_name(sc)?)
+                            w.out.push_u16_le(0x2033u16)
+                            push_member_ident(mut w.out, w.names, ty_idx, m_i.to_u32())
+                            push_semi_nl(mut w.out)
+                        }
+                        .None => {
+                            w.out.push_u32_le(0x20202020u32)
+                            put_type_name(mut w.out, module, w.names, member.ty.index, 0, false)?
+                            w.out.push_byte(32)
+                            push_member_ident(mut w.out, w.names, ty_idx, m_i.to_u32())
+                            push_semi_nl(mut w.out)
+                            let m_ty_u = member.ty.index.to_u64()
+                            if m_ty_u < n_types {
+                                if module.types[m_ty_u].inner is naga_ir_core.TypeInner.Vector { size: vsz, scalar: vsc } {
+                                    if vsz == naga_ir_core.VectorSize.Tri {
+                                        last_offset = last_offset + vsc.width.to_u32()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    m_i += 1
+                }
+                if last_offset < span {
+                    let pad = span - last_offset
+                    w.out.push_str("    char _pad")
+                    w.out.push_u64(members.len())
+                    w.out.push_byte(91)
+                    w.out.push_u64(pad.to_u64())
+                    w.out.push_str("];\n")
+                }
+                w.out.push_str("};\n")
+            }
+            _ => {
+                w.out.push_str("typedef ")
+                put_type_name(mut w.out, module, w.names, ty_idx, 0, true)?
+                w.out.push_byte(32)
+                push_type_ident(mut w.out, w.names, ty_idx)
+                w.out.push_str(";\n")
+            }
+        }
+        ty_i += 1
+    }
+}
+
+@cold
+priv fn put_inline_sampler_properties(
+    mut out: std.bytes.Bytes,
+    level: u32,
+    sampler: InlineSampler,
+    options: Options,
+) {
+    push_indent(mut out, level)
+    out.push_str("metal::s_address::")
+    out.push_str(address_as_str(sampler.address_s))
+    out.push_str(",\n")
+
+    push_indent(mut out, level)
+    out.push_str("metal::t_address::")
+    out.push_str(address_as_str(sampler.address_t))
+    out.push_str(",\n")
+
+    push_indent(mut out, level)
+    out.push_str("metal::r_address::")
+    out.push_str(address_as_str(sampler.address_r))
+    out.push_str(",\n")
+
+    push_indent(mut out, level)
+    out.push_str("metal::mag_filter::")
+    out.push_str(filter_as_str(sampler.mag_filter))
+    out.push_str(",\n")
+
+    push_indent(mut out, level)
+    out.push_str("metal::min_filter::")
+    out.push_str(filter_as_str(sampler.min_filter))
+    out.push_str(",\n")
+
+    if sampler.mip_filter is .Some(mf) {
+        push_indent(mut out, level)
+        out.push_str("metal::mip_filter::")
+        out.push_str(filter_as_str(mf))
+        out.push_str(",\n")
+    }
+
+    if sampler.border_color != BorderColor.TransparentBlack {
+        push_indent(mut out, level)
+        out.push_str("metal::border_color::")
+        out.push_str(border_color_as_str(sampler.border_color))
+        out.push_str(",\n")
+    }
+
+    if lang_version_ge(options.lang_version, 1, 2) {
+        if sampler.lod_clamp is .Some(lc) {
+            push_indent(mut out, level)
+            out.push_str("metal::lod_clamp(")
+            put_f32_bits(mut out, lc.start_bits)
+            out.push_byte(44)
+            put_f32_bits(mut out, lc.end_bits)
+            out.push_str("),\n")
+        }
+        if sampler.max_anisotropy is .Some(aniso) {
+            push_indent(mut out, level)
+            out.push_str("metal::max_anisotropy(")
+            out.push_u64(aniso.to_u64())
+            out.push_str("),\n")
+        }
+    }
+
+    if sampler.compare_func != CompareFunc.Never {
+        push_indent(mut out, level)
+        out.push_str("metal::compare_func::")
+        out.push_str(compare_func_as_str(sampler.compare_func))
+        out.push_str(",\n")
+    }
+
+    push_indent(mut out, level)
+    out.push_str("metal::coord::")
+    out.push_str(coord_as_str(sampler.coord))
+    out.push_byte(10)
+}
+
+// ---------------------------------------------------------------------------
+// Wrapped Helper Functions (Zero-Allocation Bitmask Deduplication)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn vec_size_slot(vsize: Option<naga_ir_core.VectorSize>) -> u64 {
+    match vsize {
+        .None => 0u64
+        .Some(naga_ir_core.VectorSize.Bi) => 1u64
+        .Some(naga_ir_core.VectorSize.Tri) => 2u64
+        .Some(naga_ir_core.VectorSize.Quad) => 3u64
+    }
+}
+
+@inline
+priv fn width_slot(w: u8) -> u64 {
+    if w == 2 { 0u64 } else if w == 4 { 1u64 } else { 2u64 }
+}
+
+// wrapped_lo bits [0..59]:
+//   neg sint: bits 0..11   (width_slot * 4 + vec_slot)
+//   div sint: bits 12..23
+//   div uint: bits 24..35
+//   mod sint: bits 36..47
+//   mod uint: bits 48..59
+// wrapped_hi bits [0..63]:
+//   f2int: ((src_is_f32 ? 1 : 0) * 24 + dst_slot * 4 + vec_slot)
+//   dst_slot: 0=i16, 1=u16, 2=i32, 3=u32, 4=i64, 5=u64 (48 bits total)
+
+@cold
+priv fn emit_wrapped_neg_slow(
+    mut out: std.bytes.Bytes,
+    sc: naga_ir_core.Scalar,
+    vsz: Option<naga_ir_core.VectorSize>,
+) fails { MslError } {
+    let usc = naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: sc.width }
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    emit(mut out, " naga_neg(")
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    emit(mut out, " val) {\n    return as_type<")
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    emit(mut out, ">(")
+    if sc.width < 4 {
+        emit(mut out, "static_cast<")
+        put_vec_or_scalar_type(mut out, usc, vsz)?
+        emit(mut out, ">(-as_type<")
+        put_vec_or_scalar_type(mut out, usc, vsz)?
+        emit(mut out, ">(val)));\n}\n\n")
+    } else {
+        emit(mut out, "-as_type<")
+        put_vec_or_scalar_type(mut out, usc, vsz)?
+        emit(mut out, ">(val));\n}\n\n")
+    }
+}
+
+@cold
+priv fn emit_wrapped_div_mod_slow(
+    mut out: std.bytes.Bytes,
+    op: naga_ir_core.BinaryOperator,
+    sc: naga_ir_core.Scalar,
+    vsz: Option<naga_ir_core.VectorSize>,
+) fails { MslError } {
+    let fn_name = if op == naga_ir_core.BinaryOperator.Divide { DIV_FUNCTION } else { MOD_FUNCTION }
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    out.push_byte(32)
+    emit(mut out, fn_name)
+    out.push_byte(40)
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    emit(mut out, " lhs, ")
+    put_vec_or_scalar_type(mut out, sc, vsz)?
+    emit(mut out, " rhs) {\n    ")
+    let is_sub32 = sc.width < 4
+    if sc.kind == naga_ir_core.ScalarKind.Sint {
+        let min_lit = if sc.width == 2 {
+            "static_cast<short>(-32768)"
+        } else if sc.width == 8 {
+            "(-9223372036854775807L - 1L)"
+        } else {
+            "(-2147483647 - 1)"
+        }
+        let sfx = if sc.width == 8 { "L" } else { "" }
+        if op == naga_ir_core.BinaryOperator.Divide {
+            emit(mut out, "return lhs / metal::select(rhs, ")
+        } else {
+            put_vec_or_scalar_type(mut out, sc, vsz)?
+            emit(mut out, " divisor = metal::select(rhs, ")
+        }
+        if is_sub32 { put_vec_or_scalar_type(mut out, sc, vsz)?; out.push_byte(40) }
+        out.push_byte(49)
+        emit(mut out, sfx)
+        if is_sub32 { out.push_byte(41) }
+        emit(mut out, ", (lhs == ")
+        emit(mut out, min_lit)
+        emit(mut out, " & rhs == ")
+        if is_sub32 { put_vec_or_scalar_type(mut out, sc, vsz)?; out.push_byte(40) }
+        emit(mut out, "-1")
+        emit(mut out, sfx)
+        if is_sub32 { out.push_byte(41) }
+        emit(mut out, ") | (rhs == ")
+        if is_sub32 { put_vec_or_scalar_type(mut out, sc, vsz)?; out.push_byte(40) }
+        out.push_byte(48)
+        emit(mut out, sfx)
+        if is_sub32 { out.push_byte(41) }
+        emit(mut out, "));\n")
+        if op == naga_ir_core.BinaryOperator.Modulo {
+            emit(mut out, "    return lhs - (lhs / divisor) * divisor;\n")
+        }
+        emit(mut out, "}\n\n")
+    } else {
+        let sfx = if sc.width == 8 { "uL" } else if sc.width == 4 { "u" } else { "" }
+        emit(mut out, if op == naga_ir_core.BinaryOperator.Divide {
+            "return lhs / metal::select(rhs, "
+        } else {
+            "return lhs % metal::select(rhs, "
+        })
+        if is_sub32 { put_vec_or_scalar_type(mut out, sc, vsz)?; out.push_byte(40) }
+        out.push_byte(49)
+        emit(mut out, sfx)
+        if is_sub32 { out.push_byte(41) }
+        emit(mut out, ", rhs == ")
+        if is_sub32 { put_vec_or_scalar_type(mut out, sc, vsz)?; out.push_byte(40) }
+        out.push_byte(48)
+        emit(mut out, sfx)
+        if is_sub32 { out.push_byte(41) }
+        emit(mut out, ");\n}\n\n")
+    }
+}
+
+@cold
+priv fn emit_wrapped_f2int_slow(
+    mut out: std.bytes.Bytes,
+    src_sc: naga_ir_core.Scalar,
+    kind: naga_ir_core.ScalarKind,
+    dst_width: u8,
+    vsz: Option<naga_ir_core.VectorSize>,
+) fails { MslError } {
+    let dst_sc = naga_ir_core.Scalar { kind: kind, width: dst_width }
+    let fn_name = match (kind, dst_width) {
+        (naga_ir_core.ScalarKind.Sint, 4) => F2I32_FUNCTION
+        (naga_ir_core.ScalarKind.Uint, 4) => F2U32_FUNCTION
+        (naga_ir_core.ScalarKind.Sint, 8) => F2I64_FUNCTION
+        (naga_ir_core.ScalarKind.Uint, 8) => F2U64_FUNCTION
+        _ => F2I32_FUNCTION
+    }
+    let (min_str, max_str) = float_to_int_clamp_literals(src_sc.width, kind, dst_width)
+    put_vec_or_scalar_type(mut out, dst_sc, vsz)?
+    out.push_byte(32)
+    emit(mut out, fn_name)
+    out.push_byte(40)
+    put_vec_or_scalar_type(mut out, src_sc, vsz)?
+    emit(mut out, " value) {\n    return static_cast<")
+    put_vec_or_scalar_type(mut out, dst_sc, vsz)?
+    emit(mut out, ">(metal::clamp(value, ")
+    emit(mut out, min_str)
+    push_comma_sp(mut out)
+    emit(mut out, max_str)
+    emit(mut out, "));\n}\n\n")
+}
+
+@overflow(wrap)
+priv fn write_wrapped_functions_for_fn(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    analysis: FunctionAnalysis,
+) fails { MslError } {
+    let i: u64 = 0
+    for expr in fun.expressions {
+        match expr {
+            naga_ir_core.Expression.Unary { op, expr: inner } => {
+                if op == naga_ir_core.UnaryOperator.Negate {
+                    let rt = analysis.expr_types[inner.index.to_u64()]
+                    if resolved_scalar(module, rt) is .Some(sc) {
+                        if sc.kind == naga_ir_core.ScalarKind.Sint {
+                            let vsz = resolved_vector_size(module, rt)
+                            let bit = 1u64 << (width_slot(sc.width) * 4u64 + vec_size_slot(vsz))
+                            if (w.wrapped_lo & bit) == 0u64 {
+                                w.wrapped_lo = w.wrapped_lo | bit
+                                if vsz.is_none() && sc.width == 4 {
+                                    emit(mut w.out, "int naga_neg(int val) {\n    return as_type<int>(-as_type<uint>(val));\n}\n\n")
+                                } else {
+                                    emit_wrapped_neg_slow(mut w.out, sc, vsz)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            naga_ir_core.Expression.Binary { op, .. } => {
+                if w.emit_int_div_checks && (op == naga_ir_core.BinaryOperator.Divide || op == naga_ir_core.BinaryOperator.Modulo) {
+                    let rt = analysis.expr_types[i]
+                    if resolved_scalar(module, rt) is .Some(sc) {
+                        if sc.kind == naga_ir_core.ScalarKind.Sint || sc.kind == naga_ir_core.ScalarKind.Uint {
+                            let vsz = resolved_vector_size(module, rt)
+                            let base_bit: u64 = if op == naga_ir_core.BinaryOperator.Divide {
+                                if sc.kind == naga_ir_core.ScalarKind.Sint { 12u64 } else { 24u64 }
+                            } else {
+                                if sc.kind == naga_ir_core.ScalarKind.Sint { 36u64 } else { 48u64 }
+                            }
+                            let bit = 1u64 << (base_bit + width_slot(sc.width) * 4u64 + vec_size_slot(vsz))
+                            if (w.wrapped_lo & bit) == 0u64 {
+                                w.wrapped_lo = w.wrapped_lo | bit
+                                if vsz.is_none() && sc.width == 4 {
+                                    let body = if op == naga_ir_core.BinaryOperator.Divide {
+                                        if sc.kind == naga_ir_core.ScalarKind.Sint {
+                                            "int naga_div(int lhs, int rhs) {\n    return lhs / metal::select(rhs, 1, (lhs == (-2147483647 - 1) & rhs == -1) | (rhs == 0));\n}\n\n"
+                                        } else {
+                                            "uint naga_div(uint lhs, uint rhs) {\n    return lhs / metal::select(rhs, 1u, rhs == 0u);\n}\n\n"
+                                        }
+                                    } else if sc.kind == naga_ir_core.ScalarKind.Sint {
+                                        "int naga_mod(int lhs, int rhs) {\n    int divisor = metal::select(rhs, 1, (lhs == (-2147483647 - 1) & rhs == -1) | (rhs == 0));\n    return lhs - (lhs / divisor) * divisor;\n}\n\n"
+                                    } else {
+                                        "uint naga_mod(uint lhs, uint rhs) {\n    return lhs % metal::select(rhs, 1u, rhs == 0u);\n}\n\n"
+                                    }
+                                    emit(mut w.out, body)
+                                } else {
+                                    emit_wrapped_div_mod_slow(mut w.out, op, sc, vsz)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            naga_ir_core.Expression.As { expr: inner, kind, convert } => {
+                if convert is .Some(dst_width) {
+                    let src_rt = analysis.expr_types[inner.index.to_u64()]
+                    if resolved_scalar(module, src_rt) is .Some(src_sc) {
+                        if src_sc.kind == naga_ir_core.ScalarKind.Float && (kind == naga_ir_core.ScalarKind.Sint || kind == naga_ir_core.ScalarKind.Uint) {
+                            let vsz = resolved_vector_size(module, src_rt)
+                            let dst_slot: u64 = width_slot(dst_width) * 2u64 + (if kind == naga_ir_core.ScalarKind.Uint { 1u64 } else { 0u64 })
+                            let src_slot: u64 = if src_sc.width == 4 { 24u64 } else { 0u64 }
+                            let bit = 1u64 << (src_slot + dst_slot * 4u64 + vec_size_slot(vsz))
+                            if (w.wrapped_hi & bit) == 0u64 {
+                                w.wrapped_hi = w.wrapped_hi | bit
+                                if vsz.is_none() && src_sc.width == 4 && dst_width == 4 {
+                                    emit(mut w.out, if kind == naga_ir_core.ScalarKind.Sint {
+                                        "int naga_f2i32(float value) {\n    return static_cast<int>(metal::clamp(value, -2147483648.0, 2147483520.0));\n}\n\n"
+                                    } else {
+                                        "uint naga_f2u32(float value) {\n    return static_cast<uint>(metal::clamp(value, 0.0, 4294967040.0));\n}\n\n"
+                                    })
+                                } else {
+                                    emit_wrapped_f2int_slow(mut w.out, src_sc, kind, dst_width, vsz)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn float_to_int_clamp_literals(
+    src_width: u8,
+    dst_kind: naga_ir_core.ScalarKind,
+    dst_width: u8,
+) -> (str, str) {
+    if src_width == 2 {
+        match dst_kind {
+            naga_ir_core.ScalarKind.Sint => ("-65504.0h", "65504.0h")
+            _ => ("0.0h", "65504.0h")
+        }
+    } else {
+        match (dst_kind, dst_width) {
+            (naga_ir_core.ScalarKind.Sint, 4) => ("-2147483648.0", "2147483520.0")
+            (naga_ir_core.ScalarKind.Uint, 4) => ("0.0", "4294967040.0")
+            (naga_ir_core.ScalarKind.Sint, 8) => ("-9223372036854775808.0", "9223371487098961920.0")
+            (naga_ir_core.ScalarKind.Uint, 8) => ("0.0", "18446742974197923840.0")
+            (naga_ir_core.ScalarKind.Sint, 2) => ("-32768.0", "32767.0")
+            _ => ("0.0", "65535.0")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Array Length, Bounds Checks, Access Chains
+// ---------------------------------------------------------------------------
+
+priv fn put_dynamic_array_max_index(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    global_idx: u32,
+) fails { MslError } {
+    if global_idx.to_u64() >= module.global_variables.len() {
+        fail MslError.GenericValidation { detail: "global handle out of range" }
+    }
+    let gv = module.global_variables[global_idx.to_u64()]
+    let gty_idx = gv.ty.index.to_u64()
+    if gty_idx >= module.types.len() {
+        fail MslError.GenericValidation { detail: "global type out of range" }
+    }
+    let offset: u32 = 0
+    let array_ty_idx: u32 = gv.ty.index
+    match module.types[gty_idx].inner {
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            if members.len() == 0 {
+                fail MslError.GenericValidation { detail: "empty struct for dynamic array" }
+            }
+            let last = members[members.len() - 1]
+            offset = last.offset
+            array_ty_idx = last.ty.index
+        }
+        naga_ir_core.TypeInner.Array { size, .. } => {
+            if size.is_some() {
+                fail MslError.GenericValidation { detail: "expected runtime-sized array" }
+            }
+            offset = 0
+            array_ty_idx = gv.ty.index
+        }
+        _ => fail MslError.GenericValidation { detail: "expected type with dynamic array" }
+    }
+    let arr_u = array_ty_idx.to_u64()
+    if arr_u >= module.types.len() {
+        fail MslError.GenericValidation { detail: "array type out of range" }
+    }
+    match module.types[arr_u].inner {
+        naga_ir_core.TypeInner.Array { base, stride, .. } => {
+            let elem_size = type_byte_size(module, base.index)
+            let eff_stride = if stride == 0 { elem_size } else { stride }
+            w.out.push_str("(_buffer_sizes.size")
+            w.out.push_u64(global_idx.to_u64())
+            w.out.push_str(" - ")
+            w.out.push_u64(offset.to_u64())
+            w.out.push_str(" - ")
+            w.out.push_u64(elem_size.to_u64())
+            w.out.push_str(") / ")
+            w.out.push_u64(eff_stride.to_u64())
+        }
+        _ => fail MslError.GenericValidation { detail: "expected array type" }
+    }
+}
+
+@overflow(wrap)
+priv fn collect_bounds_checks_into(
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    chain: u32,
+    mut items: Vec<BoundsCheckItem>,
+) {
+    items.clear()
+    let cur = chain
+    let guard: u32 = 0
+    while guard < 128 && cur.to_u64() < fun.expressions.len() {
+        match fun.expressions[cur.to_u64()] {
+            naga_ir_core.Expression.Access { base, index } => {
+                if access_needs_check_static(module, fun, expr_types, base.index, .None, .Some(index.index)) is .Some(len) {
+                    items.push(BoundsCheckItem {
+                        base: base.index,
+                        known_index: .None,
+                        expr_index: .Some(index.index),
+                        length: len,
+                    })
+                }
+                cur = base.index
+            }
+            naga_ir_core.Expression.AccessIndex { base, index } => {
+                if access_needs_check_static(module, fun, expr_types, base.index, .Some(index), .None) is .Some(len) {
+                    items.push(BoundsCheckItem {
+                        base: base.index,
+                        known_index: .Some(index),
+                        expr_index: .None,
+                        length: len,
+                    })
+                }
+                cur = base.index
+            }
+            _ => break
+        }
+        guard += 1
+    }
+}
+
+/// Detects if `expr_idx` refers to a packed `vec3` struct member (either directly via `AccessIndex`
+/// or via `Load` of a pointer `AccessIndex`).
+priv fn get_packed_vec_kind(
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_idx: u32,
+) -> Option<naga_ir_core.Scalar> {
+    if expr_idx.to_u64() >= fun.expressions.len() {
+        return .None
+    }
+    match fun.expressions[expr_idx.to_u64()] {
+        naga_ir_core.Expression.AccessIndex { base, index } => {
+            let derefed = resolved_deref(module, expr_types[base.index.to_u64()])
+            if derefed is ResolvedType.Handle { ty } {
+                if ty.to_u64() < module.types.len() {
+                    if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Struct { members, span } {
+                        return should_pack_struct_member(members, span, index.to_u64(), module)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn put_bounds_checks(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    chain: u32,
+    level: u32,
+    prefix: str,
+) -> bool fails { MslError } {
+    let cu = chain.to_u64()
+    if cu < fun.expressions.len() {
+        match fun.expressions[cu] {
+            naga_ir_core.Expression.GlobalVariable { .. }
+            | naga_ir_core.Expression.LocalVariable { .. }
+            | naga_ir_core.Expression.FunctionArgument { .. } => return false
+            _ => {}
+        }
+    }
+    collect_bounds_checks_into(module, fun, expr_types, chain, mut w.bounds_scratch)
+    let count = w.bounds_scratch.len()
+    if count == 0 {
+        return false
+    }
+    // Emit in base-to-leaf order (outermost check first, matching naga's bounds_check_iter)
+    let k: u64 = 0
+    while k < count {
+        let item = w.bounds_scratch[count - 1 - k]
+        if k > 0 {
+            w.out.push_u32_le(0x20262620u32)
+        } else {
+            push_indent(mut w.out, level)
+            w.out.push_str(prefix)
+        }
+        w.out.push_u32_le(0x746e6975u32)
+        w.out.push_byte(40)
+        match item.expr_index {
+            .Some(e) => put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, e, true)?
+            .None => {
+                if item.known_index is .Some(ki) {
+                    w.out.push_u64(ki.to_u64())
+                }
+            }
+        }
+        w.out.push_u32_le(0x203c2029u32)
+        match item.length {
+            IndexableLength.Known { count: lim } => w.out.push_u64(lim.to_u64())
+            IndexableLength.Dynamic => {
+                match originating_global(fun, item.base) {
+                    .Some(g) => {
+                        w.out.push_u32_le(0x202b2031u32)
+                        put_dynamic_array_max_index(mut w, module, g)?
+                    }
+                    .None => fail MslError.GenericValidation { detail: "could not find originating global for dynamic array" }
+                }
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn put_subscripted_access_chain(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    base: u32,
+    known_index: Option<u32>,
+    expr_index: Option<u32>,
+    policy: BoundsCheckPolicy,
+) fails { MslError } {
+    let base_deref = resolved_deref(module, expr_types[base.to_u64()])
+    let is_wrapped_fixed_array: bool = match base_deref {
+        ResolvedType.Handle { ty } => {
+            if ty.to_u64() < module.types.len() {
+                if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Array { size, .. } {
+                    size.is_some()
+                } else { false }
+            } else { false }
+        }
+        _ => false
+    }
+
+    put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, base, policy)?
+    if is_wrapped_fixed_array {
+        w.out.push_u32_le(0x6e6e692eu32)
+        w.out.push_u16_le(0x7265u16)
+    }
+    w.out.push_byte(91)
+
+    let restriction: Option<IndexableLength> = if policy == BoundsCheckPolicy.Restrict {
+        access_needs_check_static(module, fun, expr_types, base, known_index, expr_index)
+    } else {
+        .None
+    }
+
+    match restriction {
+        .Some(limit) => {
+            w.out.push_str("metal::min(unsigned(")
+            match expr_index {
+                .Some(e) => put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, e, true)?
+                .None => {
+                    if known_index is .Some(ki) {
+                        w.out.push_u64(ki.to_u64())
+                    }
+                }
+            }
+            w.out.push_u24_le(0x202c29u32)
+            match limit {
+                IndexableLength.Known { count } => {
+                    let max_i = if count > 0 { count - 1 } else { 0 }
+                    w.out.push_u64(max_i.to_u64())
+                    w.out.push_byte(117)
+                }
+                IndexableLength.Dynamic => {
+                    match originating_global(fun, base) {
+                        .Some(g) => put_dynamic_array_max_index(mut w, module, g)?
+                        .None => fail MslError.GenericValidation { detail: "missing originating global for dynamic array" }
+                    }
+                }
+            }
+            w.out.push_byte(41)
+        }
+        .None => {
+            match expr_index {
+                .Some(e) => put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, e, true)?
+                .None => {
+                    if known_index is .Some(ki) {
+                        w.out.push_u64(ki.to_u64())
+                    }
+                }
+            }
+        }
+    }
+
+    w.out.push_byte(93)
+}
+
+@overflow(wrap)
+priv fn put_access_chain(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    chain: u32,
+    policy: BoundsCheckPolicy,
+) fails { MslError } {
+    if chain.to_u64() >= fun.expressions.len() {
+        fail MslError.GenericValidation { detail: "expression handle out of range" }
+    }
+    match fun.expressions[chain.to_u64()] {
+        naga_ir_core.Expression.Access { base, index } => {
+            put_subscripted_access_chain(
+                mut w, module, fun, expr_types, expr_flags, origin, policies,
+                base.index, .None, .Some(index.index), policy,
+            )?
+        }
+        naga_ir_core.Expression.AccessIndex { base, index } => {
+            let base_deref = resolved_deref(module, expr_types[base.index.to_u64()])
+            match base_deref {
+                ResolvedType.Handle { ty } => {
+                    if ty.to_u64() < module.types.len() {
+                        match module.types[ty.to_u64()].inner {
+                            naga_ir_core.TypeInner.Struct { .. } => {
+                                put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, base.index, policy)?
+                                w.out.push_byte(46)
+                                push_member_ident(mut w.out, w.names, ty, index)
+                            }
+                            naga_ir_core.TypeInner.Vector { .. } => {
+                                put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, base.index, policy)?
+                                if get_packed_vec_kind(module, fun, expr_types, base.index).is_some() {
+                                    w.out.push_byte(91)
+                                    w.out.push_u64(index.to_u64())
+                                    w.out.push_byte(93)
+                                } else {
+                                    w.out.push_byte(46)
+                                    w.out.push_str(component_str(index))
+                                }
+                            }
+                            _ => {
+                                put_subscripted_access_chain(
+                                    mut w, module, fun, expr_types, expr_flags, origin, policies,
+                                    base.index, .Some(index), .None, policy,
+                                )?
+                            }
+                        }
+                    }
+                }
+                ResolvedType.Vector { .. } => {
+                    put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, base.index, policy)?
+                    if get_packed_vec_kind(module, fun, expr_types, base.index).is_some() {
+                        w.out.push_byte(91)
+                        w.out.push_u64(index.to_u64())
+                        w.out.push_byte(93)
+                    } else {
+                        w.out.push_byte(46)
+                        w.out.push_str(component_str(index))
+                    }
+                }
+                _ => {
+                    put_subscripted_access_chain(
+                        mut w, module, fun, expr_types, expr_flags, origin, policies,
+                        base.index, .Some(index), .None, policy,
+                    )?
+                }
+            }
+        }
+        _ => put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, chain, false)?
+    }
+}
+
+priv fn put_unchecked_load(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    pointer: u32,
+    policy: BoundsCheckPolicy,
+) fails { MslError } {
+    if resolved_is_atomic_pointer(module, expr_types[pointer.to_u64()]) {
+        w.out.push_str("metal::atomic_load_explicit(&")
+        put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+        w.out.push_str(", metal::memory_order_relaxed)")
+    } else if w.has_packed_vec3 && get_packed_vec_kind(module, fun, expr_types, pointer) is .Some(sc) {
+        // Unpack `metal::packed_<T>3` to `metal::<T>3` on load so downstream ops compile cleanly
+        w.out.push_str("metal::")
+        w.out.push_str(scalar_to_msl_name(sc)?)
+        w.out.push_str("3(")
+        put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+        w.out.push_byte(41)
+    } else {
+        put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+    }
+}
+
+priv fn put_load(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    pointer: u32,
+    is_scoped: bool,
+) fails { MslError } {
+    let policy = choose_bounds_check_policy(policies, module, expr_types[pointer.to_u64()])
+    if policy == BoundsCheckPolicy.ReadZeroSkipWrite {
+        let pfx = if is_scoped { "" } else { "(" }
+        if put_bounds_checks(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, 0, pfx)? {
+            w.out.push_u24_le(0x203f20u32)
+            put_unchecked_load(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+            w.out.push_str(" : DefaultConstructible()")
+            if !is_scoped { w.out.push_byte(41) }
+            return
+        }
+    }
+    put_unchecked_load(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn put_binary_op(mut out: std.bytes.Bytes, op: naga_ir_core.BinaryOperator) {
+    match op {
+        naga_ir_core.BinaryOperator.Add => out.push_u24_le(0x202b20u32)
+        naga_ir_core.BinaryOperator.Subtract => out.push_u24_le(0x202d20u32)
+        naga_ir_core.BinaryOperator.Multiply => out.push_u24_le(0x202a20u32)
+        naga_ir_core.BinaryOperator.Divide => out.push_u24_le(0x202f20u32)
+        naga_ir_core.BinaryOperator.Modulo => out.push_u24_le(0x202520u32)
+        naga_ir_core.BinaryOperator.Equal => out.push_u32_le(0x203d3d20u32)
+        naga_ir_core.BinaryOperator.NotEqual => out.push_u32_le(0x203d2120u32)
+        naga_ir_core.BinaryOperator.Less => out.push_u24_le(0x203c20u32)
+        naga_ir_core.BinaryOperator.LessEqual => out.push_u32_le(0x203d3c20u32)
+        naga_ir_core.BinaryOperator.Greater => out.push_u24_le(0x203e20u32)
+        naga_ir_core.BinaryOperator.GreaterEqual => out.push_u32_le(0x203d3e20u32)
+        naga_ir_core.BinaryOperator.And => out.push_u24_le(0x202620u32)
+        naga_ir_core.BinaryOperator.ExclusiveOr => out.push_u24_le(0x205e20u32)
+        naga_ir_core.BinaryOperator.InclusiveOr => out.push_u24_le(0x207c20u32)
+        naga_ir_core.BinaryOperator.LogicalAnd => out.push_u32_le(0x20262620u32)
+        naga_ir_core.BinaryOperator.LogicalOr => out.push_u32_le(0x207c7c20u32)
+        naga_ir_core.BinaryOperator.ShiftLeft => out.push_u32_le(0x203c3c20u32)
+        naga_ir_core.BinaryOperator.ShiftRight => out.push_u32_le(0x203e3e20u32)
+    }
+}
+
+@inline
+priv fn put_maybe_unpacked_expr(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    expr_idx: u32,
+    is_scoped: bool,
+) fails { MslError } {
+    if w.has_packed_vec3 {
+        if get_packed_vec_kind(module, fun, expr_types, expr_idx) is .Some(sc) {
+            w.out.push_str("metal::")
+            w.out.push_str(scalar_to_msl_name(sc)?)
+            w.out.push_str("3(")
+            put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, true)?
+            w.out.push_byte(41)
+            return
+        }
+    }
+    put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, is_scoped)?
+}
+
+priv fn put_unsigned_bitcast_expr(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    expr_idx: u32,
+) fails { MslError } {
+    let rt = expr_types[expr_idx.to_u64()]
+    if resolved_scalar(module, rt) is .Some(sc) {
+        let vsz = resolved_vector_size(module, rt)
+        let usc = naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: sc.width }
+        w.out.push_str("as_type<")
+        put_vec_or_scalar_type(mut w.out, usc, vsz)?
+        w.out.push_str(">(")
+        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, true)?
+        w.out.push_byte(41)
+    } else {
+        put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, false)?
+    }
+}
+
+@overflow(wrap)
+priv fn put_expression(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    expr_idx: u32,
+    is_scoped: bool,
+) fails { MslError } {
+    let idx_u = expr_idx.to_u64()
+    if idx_u >= fun.expressions.len() {
+        fail MslError.GenericValidation { detail: "expression handle out of range" }
+    }
+    // Check dense named/hoisted bitflags in 1 instruction (zero map lookup, zero str alloc)
+    if (expr_flags[idx_u] & (EXPR_FLAG_NAMED | EXPR_FLAG_HOISTED)) != 0u8 {
+        push_temp_name(mut w.out, expr_idx)
+        return
+    }
+
+    match fun.expressions[idx_u] {
+        naga_ir_core.Expression.Literal { value } => put_literal(mut w.out, value)?
+        naga_ir_core.Expression.Constant { handle } => {
+            w.out.push_str("const_")
+            w.out.push_u64(handle.index.to_u64())
+        }
+        naga_ir_core.Expression.ZeroValue { ty } => {
+            put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
+            w.out.push_str(" {}")
+        }
+        naga_ir_core.Expression.Compose { ty, components } => {
+            let ty_u = ty.index.to_u64()
+            if ty_u >= module.types.len() {
+                fail MslError.UnsupportedCompose { ty_index: ty.index }
+            }
+            put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
+            match module.types[ty_u].inner {
+                naga_ir_core.TypeInner.Scalar { .. }
+                | naga_ir_core.TypeInner.Vector { .. }
+                | naga_ir_core.TypeInner.Matrix { .. } => {
+                    w.out.push_byte(40)
+                    let c_i: u64 = 0
+                    while c_i < components.len() {
+                        if c_i > 0 { w.out.push_str(", ") }
+                        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, components[c_i].index, true)?
+                        c_i += 1
+                    }
+                    w.out.push_byte(41)
+                }
+                naga_ir_core.TypeInner.Array { .. } => {
+                    w.out.push_str(" { { { ")
+                    let c_i: u64 = 0
+                    while c_i < components.len() {
+                        if c_i > 0 { w.out.push_str(", ") }
+                        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, components[c_i].index, true)?
+                        c_i += 1
+                    }
+                    w.out.push_str(" } } }")
+                }
+                naga_ir_core.TypeInner.Struct { .. } => {
+                    w.out.push_str(" { ")
+                    let c_i: u64 = 0
+                    while c_i < components.len() {
+                        if c_i > 0 { w.out.push_str(", ") }
+                        if struct_member_is_padded(w, ty.index, c_i.to_u32()) {
+                            w.out.push_str("{}, ")
+                        }
+                        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, components[c_i].index, true)?
+                        c_i += 1
+                    }
+                    w.out.push_str(" }")
+                }
+                _ => fail MslError.UnsupportedCompose { ty_index: ty.index }
+            }
+        }
+        naga_ir_core.Expression.Access { base, .. }
+        | naga_ir_core.Expression.AccessIndex { base, .. } => {
+            let bty = expr_types[base.index.to_u64()]
+            let policy = choose_bounds_check_policy(policies, module, bty)
+            if policy == BoundsCheckPolicy.ReadZeroSkipWrite {
+                let pfx = if is_scoped { "" } else { "(" }
+                if put_bounds_checks(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, 0, pfx)? {
+                    w.out.push_str(" ? ")
+                    put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, policy)?
+                    w.out.push_str(" : ")
+                    if resolved_pointer_space(module, bty).is_some() {
+                        if expr_types[idx_u] is ResolvedType.Pointer { base: pointee, .. } {
+                            push_oob_ident(mut w.out, w.oob_tys, w.oob_names, pointee)
+                        } else {
+                            w.out.push_str("DefaultConstructible()")
+                        }
+                    } else {
+                        w.out.push_str("DefaultConstructible()")
+                    }
+                    if !is_scoped { w.out.push_byte(41) }
+                    return
+                }
+            }
+            put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, policy)?
+        }
+        naga_ir_core.Expression.FunctionArgument { index } => {
+            push_arg_ident(mut w.out, w.names, origin, index)
+        }
+        naga_ir_core.Expression.GlobalVariable { handle } => {
+            push_global_ident(mut w.out, w.names, handle.index)
+        }
+        naga_ir_core.Expression.LocalVariable { handle } => {
+            push_local_ident(mut w.out, w.names, origin, handle.index)
+        }
+        naga_ir_core.Expression.Load { pointer } => {
+            put_load(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer.index, is_scoped)?
+        }
+        naga_ir_core.Expression.Unary { op, expr: inner } => {
+            let op_str = match op {
+                naga_ir_core.UnaryOperator.Negate => {
+                    let is_sint = match resolved_scalar(module, expr_types[inner.index.to_u64()]) {
+                        .Some(sc) => sc.kind == naga_ir_core.ScalarKind.Sint
+                        .None => false
+                    }
+                    if is_sint { NEG_FUNCTION } else { "-" }
+                }
+                naga_ir_core.UnaryOperator.LogicalNot => "!"
+                naga_ir_core.UnaryOperator.BitwiseNot => "~"
+            }
+            w.out.push_str(op_str)
+            w.out.push_byte(40)
+            put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, false)?
+            w.out.push_byte(41)
+        }
+        naga_ir_core.Expression.Binary { op, left, right } => {
+            let lty = expr_types[left.index.to_u64()]
+            let lkind = match resolved_scalar(module, lty) {
+                .Some(sc) => sc.kind
+                .None => fail MslError.UnsupportedBinaryOp { op: op }
+            }
+            if op == naga_ir_core.BinaryOperator.Divide && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
+                w.out.push_str("naga_div(")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
+                w.out.push_str(", ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, true)?
+                w.out.push_byte(41)
+            } else if op == naga_ir_core.BinaryOperator.Modulo && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
+                w.out.push_str("naga_mod(")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
+                w.out.push_str(", ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, true)?
+                w.out.push_byte(41)
+            } else if op == naga_ir_core.BinaryOperator.Modulo && lkind == naga_ir_core.ScalarKind.Float {
+                w.out.push_str("metal::fmod(")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
+                w.out.push_str(", ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, true)?
+                w.out.push_byte(41)
+            } else if lkind == naga_ir_core.ScalarKind.Sint && (op == naga_ir_core.BinaryOperator.Add || op == naga_ir_core.BinaryOperator.Subtract || op == naga_ir_core.BinaryOperator.Multiply) {
+                let res_rt = expr_types[idx_u]
+                let res_sc = resolved_scalar(module, res_rt) ?? naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Sint, width: 4 }
+                let res_vsz = resolved_vector_size(module, res_rt)
+                let needs_trunc = res_sc.width < 4
+                w.out.push_str("as_type<")
+                put_vec_or_scalar_type(mut w.out, res_sc, res_vsz)?
+                w.out.push_str(">(")
+                if needs_trunc {
+                    let usc = naga_ir_core.Scalar { kind: naga_ir_core.ScalarKind.Uint, width: res_sc.width }
+                    w.out.push_str("static_cast<")
+                    put_vec_or_scalar_type(mut w.out, usc, res_vsz)?
+                    w.out.push_str(">(")
+                }
+                put_unsigned_bitcast_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index)?
+                put_binary_op(mut w.out, op)
+                put_unsigned_bitcast_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index)?
+                if needs_trunc { w.out.push_byte(41) }
+                w.out.push_byte(41)
+            } else {
+                if !is_scoped { w.out.push_byte(40) }
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, false)?
+                put_binary_op(mut w.out, op)
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, false)?
+                if !is_scoped { w.out.push_byte(41) }
+            }
+        }
+        naga_ir_core.Expression.Select { condition, accept, reject } => {
+            let cty = expr_types[condition.index.to_u64()]
+            if resolved_is_bool_vector(module, cty) {
+                w.out.push_str("metal::select(")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, reject.index, true)?
+                w.out.push_str(", ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, accept.index, true)?
+                w.out.push_str(", ")
+                put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, condition.index, true)?
+                w.out.push_byte(41)
+            } else {
+                if !is_scoped { w.out.push_byte(40) }
+                put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, condition.index, false)?
+                w.out.push_str(" ? ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, accept.index, false)?
+                w.out.push_str(" : ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, reject.index, false)?
+                if !is_scoped { w.out.push_byte(41) }
+            }
+        }
+        naga_ir_core.Expression.As { expr: inner, kind, convert } => {
+            let src_rt = expr_types[inner.index.to_u64()]
+            let dst_rt = expr_types[idx_u]
+            match convert {
+                .Some(dst_width) => {
+                    if resolved_is_matrix(module, dst_rt) {
+                        put_resolved_type(mut w.out, module, w.names, dst_rt)?
+                        w.out.push_byte(40)
+                        put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, true)?
+                        w.out.push_byte(41)
+                    } else {
+                        let is_f2i = match resolved_scalar(module, src_rt) {
+                            .Some(sc) => sc.kind == naga_ir_core.ScalarKind.Float && (kind == naga_ir_core.ScalarKind.Sint || kind == naga_ir_core.ScalarKind.Uint)
+                            .None => false
+                        }
+                        if is_f2i {
+                            let fn_name = match (kind, dst_width) {
+                                (naga_ir_core.ScalarKind.Sint, 4) => F2I32_FUNCTION
+                                (naga_ir_core.ScalarKind.Uint, 4) => F2U32_FUNCTION
+                                (naga_ir_core.ScalarKind.Sint, 8) => F2I64_FUNCTION
+                                (naga_ir_core.ScalarKind.Uint, 8) => F2U64_FUNCTION
+                                _ => F2I32_FUNCTION
+                            }
+                            w.out.push_str(fn_name)
+                            w.out.push_byte(40)
+                            put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, true)?
+                            w.out.push_byte(41)
+                        } else {
+                            w.out.push_str("static_cast<")
+                            put_resolved_type(mut w.out, module, w.names, dst_rt)?
+                            w.out.push_str(">(")
+                            put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, true)?
+                            w.out.push_byte(41)
+                        }
+                    }
+                }
+                .None => {
+                    w.out.push_str("as_type<")
+                    put_resolved_type(mut w.out, module, w.names, dst_rt)?
+                    w.out.push_str(">(")
+                    put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, true)?
+                    w.out.push_byte(41)
+                }
+            }
+        }
+        naga_ir_core.Expression.CallResult { .. } => {
+            fail MslError.GenericValidation { detail: "CallResult has no temporary holding it" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baking, Dense Continuing Hoisting, Barriers, Statements
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn should_bake_expr(
+    expr_flags: [u8],
+    expr_idx: u32,
+) -> bool {
+    let idx_u = expr_idx.to_u64()
+    idx_u < expr_flags.len() && (expr_flags[idx_u] & EXPR_FLAG_NEED_BAKE) != 0u8
+}
+
+priv fn mark_emitted_in_stmts(stmts: [naga_ir_core.Statement], mut marks: Vec<u8>) {
+    let n = marks.len()
+    for stmt in stmts {
+        match stmt {
+            naga_ir_core.Statement.Emit { start, end } => {
+                let e = start.to_u64()
+                let end_u = end.to_u64()
+                while e < end_u && e < n {
+                    marks[e] = marks[e] | 1u8
+                    e += 1
+                }
+            }
+            naga_ir_core.Statement.Block { body } => mark_emitted_in_stmts(body, mut marks)
+            naga_ir_core.Statement.If { accept, reject, .. } => {
+                mark_emitted_in_stmts(accept, mut marks)
+                mark_emitted_in_stmts(reject, mut marks)
+            }
+            naga_ir_core.Statement.Loop { body, continuing, .. } => {
+                mark_emitted_in_stmts(body, mut marks)
+                mark_emitted_in_stmts(continuing, mut marks)
+            }
+            naga_ir_core.Statement.Call { result, .. } => {
+                if result is .Some(r) {
+                    let idx = r.index.to_u64()
+                    if idx < n { marks[idx] = marks[idx] | 1u8 }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn mark_expr_deps(fun: naga_ir_core.Function, expr_idx: u32, mut marks: Vec<u8>) {
+    let idx = expr_idx.to_u64()
+    if idx >= marks.len() || (marks[idx] & 2u8) != 0u8 {
+        return
+    }
+    marks[idx] = marks[idx] | 2u8
+    match fun.expressions[idx] {
+        naga_ir_core.Expression.Compose { components, .. } => {
+            for c in components { mark_expr_deps(fun, c.index, mut marks) }
+        }
+        naga_ir_core.Expression.Access { base, index } => {
+            mark_expr_deps(fun, base.index, mut marks)
+            mark_expr_deps(fun, index.index, mut marks)
+        }
+        naga_ir_core.Expression.AccessIndex { base, .. } => mark_expr_deps(fun, base.index, mut marks)
+        naga_ir_core.Expression.Load { pointer } => mark_expr_deps(fun, pointer.index, mut marks)
+        naga_ir_core.Expression.Unary { expr: inner, .. } => mark_expr_deps(fun, inner.index, mut marks)
+        naga_ir_core.Expression.Binary { left, right, .. } => {
+            mark_expr_deps(fun, left.index, mut marks)
+            mark_expr_deps(fun, right.index, mut marks)
+        }
+        naga_ir_core.Expression.Select { condition, accept, reject } => {
+            mark_expr_deps(fun, condition.index, mut marks)
+            mark_expr_deps(fun, accept.index, mut marks)
+            mark_expr_deps(fun, reject.index, mut marks)
+        }
+        naga_ir_core.Expression.As { expr: inner, .. } => mark_expr_deps(fun, inner.index, mut marks)
+        _ => {}
+    }
+}
+
+priv fn mark_stmt_deps(fun: naga_ir_core.Function, stmts: [naga_ir_core.Statement], mut marks: Vec<u8>) {
+    for stmt in stmts {
+        match stmt {
+            naga_ir_core.Statement.Emit { start, end } => {
+                let e = start
+                while e < end {
+                    mark_expr_deps(fun, e, mut marks)
+                    e += 1
+                }
+            }
+            naga_ir_core.Statement.Block { body } => mark_stmt_deps(fun, body, mut marks)
+            naga_ir_core.Statement.If { condition, accept, reject } => {
+                mark_expr_deps(fun, condition.index, mut marks)
+                mark_stmt_deps(fun, accept, mut marks)
+                mark_stmt_deps(fun, reject, mut marks)
+            }
+            naga_ir_core.Statement.Loop { body, continuing, break_if } => {
+                mark_stmt_deps(fun, body, mut marks)
+                mark_stmt_deps(fun, continuing, mut marks)
+                if break_if is .Some(bi) { mark_expr_deps(fun, bi.index, mut marks) }
+            }
+            naga_ir_core.Statement.Return { value } => {
+                if value is .Some(v) { mark_expr_deps(fun, v.index, mut marks) }
+            }
+            naga_ir_core.Statement.Store { pointer, value } => {
+                mark_expr_deps(fun, pointer.index, mut marks)
+                mark_expr_deps(fun, value.index, mut marks)
+            }
+            naga_ir_core.Statement.Call { arguments, .. } => {
+                for a in arguments { mark_expr_deps(fun, a.index, mut marks) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn hoist_continuing_deps(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    mut expr_flags: Vec<u8>,
+    level: u32,
+    body: [naga_ir_core.Statement],
+    continuing: [naga_ir_core.Statement],
+    break_if: Option<naga_ir_core.Handle>,
+) fails { MslError } {
+    let n = fun.expressions.len()
+    w.hoist_marks.clear()
+    w.hoist_marks.reserve(n)
+    let mi: u64 = 0
+    while mi < n {
+        w.hoist_marks.push(0u8)
+        mi += 1
+    }
+    mark_emitted_in_stmts(body, mut w.hoist_marks)
+    mark_stmt_deps(fun, continuing, mut w.hoist_marks)
+    if break_if is .Some(bi) {
+        mark_expr_deps(fun, bi.index, mut w.hoist_marks)
+    }
+
+    let i: u64 = 0
+    while i < n {
+        if w.hoist_marks[i] == 3u8 && (expr_flags[i] & (EXPR_FLAG_NAMED | EXPR_FLAG_HOISTED)) == 0u8 {
+            let rt = expr_types[i]
+            if resolved_pointer_space(module, rt).is_none() {
+                push_indent(mut w.out, level)
+                put_resolved_type(mut w.out, module, w.names, rt)?
+                w.out.push_byte(32)
+                push_temp_name(mut w.out, i.to_u32())
+                w.out.push_str(" = {};\n")
+                expr_flags[i] = expr_flags[i] | EXPR_FLAG_HOISTED
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn write_barrier(mut out: std.bytes.Bytes, flags: u32, level: u32) {
+    if flags == 0 {
+        push_indent(mut out, level)
+        out.push_str("metal::threadgroup_barrier(metal::mem_flags::mem_none);\n")
+        return
+    }
+    if (flags & BARRIER_STORAGE) != 0 {
+        push_indent(mut out, level)
+        out.push_str("metal::threadgroup_barrier(metal::mem_flags::mem_device);\n")
+    }
+    if (flags & BARRIER_WORK_GROUP) != 0 {
+        push_indent(mut out, level)
+        out.push_str("metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n")
+    }
+    if (flags & BARRIER_SUB_GROUP) != 0 {
+        push_indent(mut out, level)
+        out.push_str("metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);\n")
+    }
+    if (flags & BARRIER_TEXTURE) != 0 {
+        push_indent(mut out, level)
+        out.push_str("metal::threadgroup_barrier(metal::mem_flags::mem_texture);\n")
+    }
+}
+
+priv fn put_unchecked_store(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+    pointer: u32,
+    value: u32,
+    policy: BoundsCheckPolicy,
+    level: u32,
+) fails { MslError } {
+    push_indent(mut w.out, level)
+    if resolved_is_atomic_pointer(module, expr_types[pointer.to_u64()]) {
+        w.out.push_str("metal::atomic_store_explicit(&")
+        put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+        w.out.push_str(", ")
+        put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, value, true)?
+        w.out.push_str(", metal::memory_order_relaxed);\n")
+    } else {
+        put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, policy)?
+        w.out.push_str(" = ")
+        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, value, true)?
+        w.out.push_str(";\n")
+    }
+}
+
+priv fn put_return_value(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    ctx: EmitCtx,
+    result_struct: Option<str>,
+    level: u32,
+    expr_idx: u32,
+) fails { MslError } {
+    let origin = ctx.origin
+    let policies = ctx.policies
+    match result_struct {
+        .Some(struct_name) => {
+            let res_ty = match fun.result {
+                .Some(r) => r.ty.index
+                .None => fail MslError.GenericValidation { detail: "missing function result type" }
+            }
+            let inject_ps = match origin {
+                FunctionOrigin.EntryPoint { index } => {
+                    ctx.allow_and_force_point_size && module.entry_points[index.to_u64()].stage == naga_ir_core.ShaderStage.Vertex
+                }
+                FunctionOrigin.Helper { .. } => false
+            }
+            let res_ty_u = res_ty.to_u64()
+            if res_ty_u < module.types.len() && module.types[res_ty_u].inner is naga_ir_core.TypeInner.Struct { members, .. } {
+                let tmp = namer_call_clean_hashed(mut w.namer, "_tmp", HASH_TMP)
+                push_indent(mut w.out, level)
+                w.out.push_str("const auto ")
+                w.out.push_str(tmp)
+                w.out.push_str(" = ")
+                put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, true)?
+                w.out.push_str(";\n")
+                push_indent(mut w.out, level)
+                w.out.push_str("return ")
+                w.out.push_str(struct_name)
+                w.out.push_str(" { ")
+                let m_i: u64 = 0
+                while m_i < members.len() {
+                    if m_i > 0 { w.out.push_str(", ") }
+                    w.out.push_str(tmp)
+                    w.out.push_byte(46)
+                    push_member_ident(mut w.out, w.names, res_ty, m_i.to_u32())
+                    m_i += 1
+                }
+                if inject_ps {
+                    if members.len() > 0 { w.out.push_str(", ") }
+                    w.out.push_str("1.0")
+                }
+                w.out.push_str(" };\n")
+            } else {
+                push_indent(mut w.out, level)
+                w.out.push_str("return ")
+                w.out.push_str(struct_name)
+                w.out.push_str(" { ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, true)?
+                if inject_ps { w.out.push_str(", 1.0") }
+                w.out.push_str(" };\n")
+            }
+        }
+        .None => {
+            push_indent(mut w.out, level)
+            w.out.push_str("return ")
+            put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, expr_idx, true)?
+            w.out.push_str(";\n")
+        }
+    }
+}
+
+@inline(never)
+priv fn emit_stmt_loop(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    mod_analysis: ModuleAnalysis,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    mut expr_flags: Vec<u8>,
+    ctx: EmitCtx,
+    result_struct: Option<str>,
+    level: u32,
+    body: [naga_ir_core.Statement],
+    continuing: [naga_ir_core.Statement],
+    break_if: Option<naga_ir_core.Handle>,
+) fails { MslError } {
+    let origin = ctx.origin
+    let policies = ctx.policies
+    let has_gate = continuing.len() > 0 || break_if.is_some()
+    let gate_name = if has_gate { namer_call_clean_hashed(mut w.namer, "loop_init", HASH_LOOP_INIT) } else { "" }
+    if has_gate {
+        hoist_continuing_deps(mut w, module, fun, expr_types, mut expr_flags, level, body, continuing, break_if)?
+    }
+    let loop_bound_name = if ctx.force_loop_bounding {
+        namer_call_clean_hashed(mut w.namer, "loop_bound", HASH_LOOP_BOUND)
+    } else {
+        ""
+    }
+    if ctx.force_loop_bounding {
+        push_indent(mut w.out, level)
+        emit(mut w.out, "uint2 ")
+        emit(mut w.out, loop_bound_name)
+        emit(mut w.out, " = uint2(4294967295u);\n")
+    }
+    if has_gate {
+        push_indent(mut w.out, level)
+        emit(mut w.out, "bool ")
+        emit(mut w.out, gate_name)
+        emit(mut w.out, " = true;\n")
+    }
+    push_indent(mut w.out, level)
+    emit(mut w.out, "while(true) {\n")
+    if ctx.force_loop_bounding {
+        push_indent(mut w.out, level + 1)
+        emit(mut w.out, "if (metal::all(")
+        emit(mut w.out, loop_bound_name)
+        emit(mut w.out, " == uint2(0u))) { break; }\n")
+        push_indent(mut w.out, level + 1)
+        emit(mut w.out, loop_bound_name)
+        emit(mut w.out, " -= uint2(")
+        emit(mut w.out, loop_bound_name)
+        emit(mut w.out, ".y == 0u, 1u);\n")
+    }
+    if has_gate {
+        push_indent(mut w.out, level + 1)
+        emit(mut w.out, "if (!")
+        emit(mut w.out, gate_name)
+        emit(mut w.out, ") {\n")
+        put_block(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level + 2, continuing)?
+        if break_if is .Some(cond) {
+            push_indent(mut w.out, level + 2)
+            emit(mut w.out, "if (")
+            put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, cond.index, true)?
+            emit(mut w.out, ") {\n")
+            push_indent(mut w.out, level + 3)
+            emit(mut w.out, "break;\n")
+            push_indent(mut w.out, level + 2)
+            push_close_block(mut w.out)
+        }
+        push_indent(mut w.out, level + 1)
+        push_close_block(mut w.out)
+        push_indent(mut w.out, level + 1)
+        emit(mut w.out, gate_name)
+        emit(mut w.out, " = false;\n")
+    }
+    put_block(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level + 1, body)?
+    push_indent(mut w.out, level)
+    push_close_block(mut w.out)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn emit_stmt_call(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    mod_analysis: ModuleAnalysis,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    mut expr_flags: Vec<u8>,
+    ctx: EmitCtx,
+    level: u32,
+    function: naga_ir_core.Handle,
+    arguments: [naga_ir_core.Handle],
+    result: Option<naga_ir_core.Handle>,
+) fails { MslError } {
+    let origin = ctx.origin
+    let policies = ctx.policies
+    push_indent(mut w.out, level)
+    if result is .Some(res_h) {
+        let res_idx = res_h.index
+        let res_u = res_idx.to_u64()
+        let is_hoisted = (expr_flags[res_u] & EXPR_FLAG_HOISTED) != 0u8
+        if is_hoisted {
+            expr_flags[res_u] = expr_flags[res_u] & (255u8 ^ EXPR_FLAG_HOISTED)
+        } else {
+            put_resolved_type(mut w.out, module, w.names, expr_types[res_u])?
+            w.out.push_byte(32)
+        }
+        push_temp_name(mut w.out, res_idx)
+        push_eq_sp(mut w.out)
+        expr_flags[res_u] = expr_flags[res_u] | EXPR_FLAG_NAMED
+    }
+    push_fn_ident(mut w.out, w.names, function.index)
+    w.out.push_byte(40)
+    let a_i: u64 = 0
+    for arg_h in arguments {
+        if a_i > 0 { push_comma_sp(mut w.out) }
+        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, arg_h.index, true)?
+        a_i += 1
+    }
+    let sep: bool = arguments.len() > 0
+    let callee_u = function.index.to_u64()
+    if callee_u < mod_analysis.functions.len() {
+        let callee_analysis = mod_analysis.functions[callee_u]
+        let g_i: u64 = 0
+        for gv in module.global_variables {
+            if callee_analysis.global_uses[g_i] != 0 && address_space_needs_pass_through(gv.space) {
+                if sep { push_comma_sp(mut w.out) } else { sep = true }
+                push_global_ident(mut w.out, w.names, g_i.to_u32())
+            }
+            g_i += 1
+        }
+        if callee_analysis.needs_buffer_sizes {
+            if sep { push_comma_sp(mut w.out) }
+            emit(mut w.out, "_buffer_sizes")
+        }
+    }
+    w.out.push_byte(41)
+    push_semi_nl(mut w.out)
+}
+
+@overflow(wrap)
+priv fn put_block(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    mod_analysis: ModuleAnalysis,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    mut expr_flags: Vec<u8>,
+    ctx: EmitCtx,
+    result_struct: Option<str>,
+    level: u32,
+    stmts: [naga_ir_core.Statement],
+) fails { MslError } {
+    let origin = ctx.origin
+    let policies = ctx.policies
+    for stmt in stmts {
+        match stmt {
+            naga_ir_core.Statement.Emit { start, end } => {
+                let e = start
+                while e < end {
+                    let eu = e.to_u64()
+                    let is_hoisted = (expr_flags[eu] & EXPR_FLAG_HOISTED) != 0u8
+                    if is_hoisted || should_bake_expr(expr_flags, e) {
+                        if is_hoisted {
+                            expr_flags[eu] = expr_flags[eu] & (255u8 ^ EXPR_FLAG_HOISTED)
+                        }
+                        push_indent(mut w.out, level)
+                        if !is_hoisted {
+                            put_resolved_type(mut w.out, module, w.names, expr_types[eu])?
+                            w.out.push_byte(32)
+                        }
+                        push_temp_name(mut w.out, e)
+                        push_eq_sp(mut w.out)
+                        put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, e, true)?
+                        expr_flags[eu] = expr_flags[eu] | EXPR_FLAG_NAMED
+                        push_semi_nl(mut w.out)
+                    }
+                    e += 1
+                }
+            }
+            naga_ir_core.Statement.Block { body } => {
+                if body.len() > 0 {
+                    push_indent(mut w.out, level)
+                    w.out.push_byte(123)
+                    w.out.push_byte(10)
+                    put_block(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level + 1, body)?
+                    push_indent(mut w.out, level)
+                    push_close_block(mut w.out)
+                }
+            }
+            naga_ir_core.Statement.If { condition, accept, reject } => {
+                push_indent(mut w.out, level)
+                emit(mut w.out, "if (")
+                put_expression(mut w, module, fun, expr_types, expr_flags, origin, policies, condition.index, true)?
+                emit(mut w.out, ") {\n")
+                put_block(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level + 1, accept)?
+                if reject.len() > 0 {
+                    push_indent(mut w.out, level)
+                    emit(mut w.out, "} else {\n")
+                    put_block(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level + 1, reject)?
+                }
+                push_indent(mut w.out, level)
+                push_close_block(mut w.out)
+            }
+            naga_ir_core.Statement.Loop { body, continuing, break_if } => {
+                emit_stmt_loop(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, result_struct, level, body, continuing, break_if)?
+            }
+            naga_ir_core.Statement.Break => {
+                push_indent(mut w.out, level)
+                emit(mut w.out, "break;\n")
+            }
+            naga_ir_core.Statement.Continue => {
+                push_indent(mut w.out, level)
+                emit(mut w.out, "continue;\n")
+            }
+            naga_ir_core.Statement.Return { value } => {
+                match value {
+                    .Some(v) => put_return_value(mut w, module, fun, expr_types, expr_flags, ctx, result_struct, level, v.index)?
+                    .None => {
+                        push_indent(mut w.out, level)
+                        emit(mut w.out, "return;\n")
+                    }
+                }
+            }
+            naga_ir_core.Statement.Kill => {
+                push_indent(mut w.out, level)
+                emit(mut w.out, "metal::discard_fragment();\n")
+            }
+            naga_ir_core.Statement.Barrier { flags } => write_barrier(mut w.out, flags, level)
+            naga_ir_core.Statement.Store { pointer, value } => {
+                let policy = choose_bounds_check_policy(policies, module, expr_types[pointer.index.to_u64()])
+                if policy == BoundsCheckPolicy.ReadZeroSkipWrite {
+                    if put_bounds_checks(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer.index, level, "if (")? {
+                        emit(mut w.out, ") {\n")
+                        put_unchecked_store(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer.index, value.index, policy, level + 1)?
+                        push_indent(mut w.out, level)
+                        push_close_block(mut w.out)
+                        continue
+                    }
+                }
+                put_unchecked_store(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer.index, value.index, policy, level)?
+            }
+            naga_ir_core.Statement.Call { function, arguments, result } => {
+                emit_stmt_call(mut w, module, mod_analysis, fun, expr_types, mut expr_flags, ctx, level, function, arguments, result)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locals & Zero-Allocation Recursive Workgroup Initialization
+// ---------------------------------------------------------------------------
+
+priv fn put_locals(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    expr_types: [ResolvedType],
+    expr_flags: [u8],
+    oob_local_types: [u32],
+    origin: FunctionOrigin,
+    policies: BoundsCheckPolicies,
+) fails { MslError } {
+    w.oob_tys.clear()
+    w.oob_names.clear()
+    for oob_ty in oob_local_types {
+        w.oob_tys.push(oob_ty)
+        w.oob_names.push(namer_call_clean_hashed(mut w.namer, "oob", HASH_OOB))
+    }
+
+    let l_i: u64 = 0
+    while l_i < fun.local_variables.len() {
+        let lv = fun.local_variables[l_i]
+        w.out.push_str("    ")
+        put_type_name(mut w.out, module, w.names, lv.ty.index, 0, false)?
+        w.out.push_byte(32)
+        push_local_ident(mut w.out, w.names, origin, l_i.to_u32())
+        match lv.init {
+            .Some(init_h) => {
+                w.out.push_str(" = ")
+                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, init_h.index, true)?
+            }
+            .None => w.out.push_str(" = {}")
+        }
+        w.out.push_str(";\n")
+        l_i += 1
+    }
+
+    let oi: u64 = 0
+    while oi < w.oob_tys.len() {
+        w.out.push_str("    ")
+        put_type_name(mut w.out, module, w.names, w.oob_tys[oi], 0, false)?
+        w.out.push_byte(32)
+        w.out.push_str(w.oob_names[oi])
+        w.out.push_str(" = {};\n")
+        oi += 1
+    }
+}
+
+priv fn push_wg_access_stack(mut out: std.bytes.Bytes, names: NameTable, stack: [WgAccessStep]) {
+    for step in stack {
+        match step {
+            WgAccessStep.Global { idx } => push_global_ident(mut out, names, idx)
+            WgAccessStep.Member { ty, idx } => {
+                out.push_byte(46)
+                push_member_ident(mut out, names, ty, idx)
+            }
+            WgAccessStep.Array { depth } => {
+                out.push_str(".inner[__i")
+                out.push_u64(depth.to_u64())
+                out.push_byte(93)
+            }
+        }
+    }
+}
+
+priv fn write_workgroup_var_init_recursive(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    ty_idx: u32,
+    mut stack: Vec<WgAccessStep>,
+    array_depth: u32,
+    level: u32,
+) fails { MslError } {
+    if type_is_constructible(module, ty_idx) {
+        push_indent(mut w.out, level)
+        push_wg_access_stack(mut w.out, w.names, stack)
+        w.out.push_str(" = {};\n")
+        return
+    }
+    let idx = ty_idx.to_u64()
+    if idx >= module.types.len() {
+        return
+    }
+    match module.types[idx].inner {
+        naga_ir_core.TypeInner.Atomic { scalar } => {
+            push_indent(mut w.out, level)
+            w.out.push_str("metal::atomic_store_explicit(&")
+            push_wg_access_stack(mut w.out, w.names, stack)
+            let zero_lit = match scalar.kind {
+                naga_ir_core.ScalarKind.Float => ", 0.0, metal::memory_order_relaxed);\n"
+                naga_ir_core.ScalarKind.Uint => if scalar.width == 8 { ", 0uL, metal::memory_order_relaxed);\n" } else { ", 0u, metal::memory_order_relaxed);\n" }
+                _ => ", 0, metal::memory_order_relaxed);\n"
+            }
+            w.out.push_str(zero_lit)
+        }
+        naga_ir_core.TypeInner.Array { base, size, .. } => {
+            if size is .Some(count) {
+                push_indent(mut w.out, level)
+                w.out.push_str("for (int __i")
+                w.out.push_u64(array_depth.to_u64())
+                w.out.push_str(" = 0; __i")
+                w.out.push_u64(array_depth.to_u64())
+                w.out.push_str(" < ")
+                w.out.push_u64(count.to_u64())
+                w.out.push_str("; __i")
+                w.out.push_u64(array_depth.to_u64())
+                w.out.push_str("++) {\n")
+                stack.push(WgAccessStep.Array { depth: array_depth })
+                write_workgroup_var_init_recursive(mut w, module, base.index, mut stack, array_depth + 1, level + 1)?
+                stack.truncate(stack.len() - 1)
+                push_indent(mut w.out, level)
+                w.out.push_str("}\n")
+            }
+        }
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            let m_i: u64 = 0
+            while m_i < members.len() {
+                stack.push(WgAccessStep.Member { ty: ty_idx, idx: m_i.to_u32() })
+                write_workgroup_var_init_recursive(mut w, module, members[m_i].ty.index, mut stack, array_depth, level)?
+                stack.truncate(stack.len() - 1)
+                m_i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn need_workgroup_init(
+    options: Options,
+    ep: naga_ir_core.EntryPoint,
+    module: naga_ir_core.Module,
+    analysis: FunctionAnalysis,
+) -> bool {
+    if !options.zero_initialize_workgroup_memory || ep.stage != naga_ir_core.ShaderStage.Compute {
+        return false
+    }
+    let g_i: u64 = 0
+    while g_i < module.global_variables.len() {
+        if analysis.global_uses[g_i] != 0 && module.global_variables[g_i].space == naga_ir_core.AddressSpace.WorkGroup {
+            return true
+        }
+        g_i += 1
+    }
+    false
+}
+
+priv fn write_workgroup_init(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    analysis: FunctionAnalysis,
+    local_invoc_idx_name: str,
+) fails { MslError } {
+    w.out.push_str("    if (")
+    w.out.push_str(local_invoc_idx_name)
+    w.out.push_str(" == 0u) {\n")
+    let stack = std.mem.replace(mut w.wg_stack, [])
+    let g_i: u64 = 0
+    while g_i < module.global_variables.len() {
+        if analysis.global_uses[g_i] != 0 && module.global_variables[g_i].space == naga_ir_core.AddressSpace.WorkGroup {
+            stack.clear()
+            stack.push(WgAccessStep.Global { idx: g_i.to_u32() })
+            write_workgroup_var_init_recursive(mut w, module, module.global_variables[g_i].ty.index, mut stack, 0, 2)?
+        }
+        g_i += 1
+    }
+    w.wg_stack = move stack
+    w.out.push_str("    }\n")
+    write_barrier(mut w.out, BARRIER_WORK_GROUP, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Functions & Entry Points (Direct Parameter Streaming)
+// ---------------------------------------------------------------------------
+
+priv fn write_helper_functions(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    mod_analysis: ModuleAnalysis,
+    options: Options,
+    pipeline_options: PipelineOptions,
+) fails { MslError } {
+    let f_i: u64 = 0
+    while f_i < module.functions.len() {
+        let fun = module.functions[f_i]
+        let f_idx = f_i.to_u32()
+        let analysis = mod_analysis.functions[f_i]
+        let origin = FunctionOrigin.Helper { handle: f_idx }
+
+        w.out.push_byte(10)
+        write_wrapped_functions_for_fn(mut w, module, fun, analysis)?
+
+        let pass_through_count: u64 = 0
+        let g_c: u64 = 0
+        while g_c < module.global_variables.len() {
+            if analysis.global_uses[g_c] != 0 && address_space_needs_pass_through(module.global_variables[g_c].space) {
+                pass_through_count += 1
+            }
+            g_c += 1
+        }
+
+        match fun.result {
+            .Some(res) => put_type_name(mut w.out, module, w.names, res.ty.index, 0, false)?
+            .None => w.out.push_str("void")
+        }
+        w.out.push_byte(32)
+        push_fn_ident(mut w.out, w.names, f_idx)
+        w.out.push_str("(\n")
+
+        let a_i: u64 = 0
+        while a_i < fun.arguments.len() {
+            let arg = fun.arguments[a_i]
+            let storage_acc: u32 = if arg.ty.index.to_u64() < module.types.len() {
+                if module.types[arg.ty.index.to_u64()].inner is naga_ir_core.TypeInner.Image { class, .. } {
+                    if class is naga_ir_core.ImageClass.Storage { access, .. } { access } else { 0 }
+                } else { 0 }
+            } else { 0 }
+            let has_more = a_i + 1 < fun.arguments.len() || pass_through_count > 0 || analysis.needs_buffer_sizes
+            w.out.push_str("    ")
+            put_type_name(mut w.out, module, w.names, arg.ty.index, storage_acc, false)?
+            w.out.push_byte(32)
+            push_arg_ident(mut w.out, w.names, origin, a_i.to_u32())
+            if has_more { w.out.push_byte(44) }
+            w.out.push_byte(10)
+            a_i += 1
+        }
+
+        let pt_seen: u64 = 0
+        let g_i: u64 = 0
+        while g_i < module.global_variables.len() {
+            if analysis.global_uses[g_i] != 0 && address_space_needs_pass_through(module.global_variables[g_i].space) {
+                pt_seen += 1
+                let has_more = pt_seen < pass_through_count || analysis.needs_buffer_sizes
+                w.out.push_str("    ")
+                put_global_type(mut w.out, module, w.names, g_i.to_u32(), analysis.global_uses[g_i], true)?
+                w.out.push_byte(32)
+                push_global_ident(mut w.out, w.names, g_i.to_u32())
+                if has_more { w.out.push_byte(44) }
+                w.out.push_byte(10)
+            }
+            g_i += 1
+        }
+
+        if analysis.needs_buffer_sizes {
+            w.out.push_str("    constant _mslBufferSizes& _buffer_sizes\n")
+        }
+
+        w.out.push_str(") {\n")
+        let expr_flags = std.mem.replace(mut w.expr_flags, [])
+        expr_flags.clear()
+        expr_flags.reserve(analysis.expr_flags.len())
+        for fl in analysis.expr_flags { expr_flags.push(fl) }
+        let ctx = EmitCtx {
+            origin: origin,
+            policies: options.bounds_check_policies,
+            force_loop_bounding: options.force_loop_bounding,
+            allow_and_force_point_size: pipeline_options.allow_and_force_point_size,
+        }
+        put_locals(mut w, module, fun, analysis.expr_types, expr_flags, analysis.oob_local_types, origin, options.bounds_check_policies)?
+        put_block(mut w, module, mod_analysis, fun, analysis.expr_types, mut expr_flags, ctx, .None, 1, fun.body)?
+        w.expr_flags = move expr_flags
+        w.out.push_str("}\n")
+        f_i += 1
+    }
+}
+
+priv fn validate_ep_bindings(
+    module: naga_ir_core.Module,
+    ep_res_opt: Option<view EntryPointResources>,
+    analysis: FunctionAnalysis,
+    options: Options,
+) -> Option<EntryPointError> {
+    if options.fake_missing_bindings {
+        return .None
+    }
+    let g_i: u64 = 0
+    while g_i < module.global_variables.len() {
+        if analysis.global_uses[g_i] == 0 {
+            g_i += 1
+            continue
+        }
+        let gv = module.global_variables[g_i]
+        match gv.space {
+            naga_ir_core.AddressSpace.Uniform
+            | naga_ir_core.AddressSpace.Storage { .. }
+            | naga_ir_core.AddressSpace.Handle => {
+                match gv.binding {
+                    .None => {
+                        let gname = (gv.name ?? "").clone()
+                        return .Some(EntryPointError.MissingBinding { name: gname })
+                    }
+                    .Some(rb) => {
+                        let target_opt: Option<BindTarget> = match ep_res_opt {
+                            .Some(res) => binding_map_get(res.resources, rb)
+                            .None => .None
+                        }
+                        match target_opt {
+                            .None => return .Some(EntryPointError.MissingBindTarget { group: rb.group, binding: rb.binding })
+                            .Some(target) => {
+                                let ty_u = gv.ty.index.to_u64()
+                                let good: bool = if ty_u < module.types.len() {
+                                    match module.types[ty_u].inner {
+                                        naga_ir_core.TypeInner.Image { .. } => target.texture.is_some()
+                                        naga_ir_core.TypeInner.Sampler { .. } => target.sampler.is_some()
+                                        _ => target.buffer.is_some()
+                                    }
+                                } else { false }
+                                if !good {
+                                    return .Some(EntryPointError.MissingBindTarget { group: rb.group, binding: rb.binding })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            naga_ir_core.AddressSpace.PushConstant => {
+                let has_imm = match ep_res_opt {
+                    .Some(res) => res.immediates_buffer.is_some()
+                    .None => false
+                }
+                if !has_imm {
+                    return .Some(EntryPointError.MissingImmediateData)
+                }
+            }
+            _ => {}
+        }
+        g_i += 1
+    }
+    if analysis.needs_buffer_sizes {
+        let has_sz = match ep_res_opt {
+            .Some(res) => res.sizes_buffer.is_some()
+            .None => false
+        }
+        if !has_sz {
+            return .Some(EntryPointError.MissingSizesBuffer)
+        }
+    }
+    .None
+}
+
+priv fn write_argument_buffer_wrapper_if_needed(
+    mut out: std.bytes.Bytes,
+    pipeline_options: PipelineOptions,
+) {
+    if pipeline_options.binding_array_length_map.len() > 0 {
+        out.push_str("template <typename T>\nstruct NagaArgumentBufferWrapper {\n    T inner;\n};\n\n")
+    }
+}
+
+@inline(never)
+priv fn emit_ep_stage_in_struct(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    options: Options,
+    in_mode: LocationMode,
+    stage_in_name: str,
+    flat_args: [FlattenedArg],
+    flat_names: [str],
+) fails { MslError } {
+    w.out.push_str("struct ")
+    w.out.push_str(stage_in_name)
+    w.out.push_str(" {\n")
+    for fa in flat_args {
+        if fa.binding is .Some(b) {
+            if b is naga_ir_core.Binding.Location { .. } {
+                let is_int = type_is_integer_varying(module, fa.ty)
+                let resolved = resolve_local_binding(options, b, in_mode, is_int)?
+                w.out.push_str("    ")
+                put_type_name(mut w.out, module, w.names, fa.ty, 0, false)?
+                w.out.push_byte(32)
+                w.out.push_str(flat_names[fa.name_idx.to_u64()])
+                put_resolved_binding(mut w.out, resolved)?
+                w.out.push_str(";\n")
+            }
+        }
+    }
+    w.out.push_str("};\n")
+}
+
+@inline(never)
+priv fn emit_ep_stage_out_struct(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    options: Options,
+    pipeline_options: PipelineOptions,
+    stage: naga_ir_core.ShaderStage,
+    out_mode: LocationMode,
+    res: naga_ir_core.FunctionResult,
+    stage_out_name: str,
+    result_member_name: str,
+) fails { MslError } {
+    w.out.push_str("struct ")
+    w.out.push_str(stage_out_name)
+    w.out.push_str(" {\n")
+    let rty_u = res.ty.index.to_u64()
+    if rty_u < module.types.len() && module.types[rty_u].inner is naga_ir_core.TypeInner.Struct { members, .. } {
+        let m_i: u64 = 0
+        while m_i < members.len() {
+            let member = members[m_i]
+            let mb = match member.binding {
+                .Some(b) => b
+                .None => fail MslError.GenericValidation { detail: "missing binding on output struct member" }
+            }
+            let is_int = type_is_integer_varying(module, member.ty.index)
+            let resolved = resolve_local_binding(options, mb, out_mode, is_int)?
+            w.out.push_str("    ")
+            put_type_name(mut w.out, module, w.names, member.ty.index, 0, true)?
+            w.out.push_byte(32)
+            push_member_ident(mut w.out, w.names, res.ty.index, m_i.to_u32())
+            put_resolved_binding(mut w.out, resolved)?
+            w.out.push_str(";\n")
+            m_i += 1
+        }
+    } else {
+        let rb = match res.binding {
+            .Some(b) => b
+            .None => fail MslError.GenericValidation { detail: "missing binding on entry point result" }
+        }
+        let is_int = type_is_integer_varying(module, res.ty.index)
+        let resolved = resolve_local_binding(options, rb, out_mode, is_int)?
+        w.out.push_str("    ")
+        put_type_name(mut w.out, module, w.names, res.ty.index, 0, true)?
+        w.out.push_byte(32)
+        w.out.push_str(result_member_name)
+        put_resolved_binding(mut w.out, resolved)?
+        w.out.push_str(";\n")
+    }
+    if pipeline_options.allow_and_force_point_size && stage == naga_ir_core.ShaderStage.Vertex {
+        w.out.push_str("    float _point_size [[point_size]];\n")
+    }
+    w.out.push_str("};\n")
+}
+
+@inline(never)
+priv fn emit_ep_recompose_args(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    origin: FunctionOrigin,
+    has_varyings: bool,
+    varyings_member_name: str,
+    flat_args: [FlattenedArg],
+    flat_names: [str],
+) {
+    let flat_cursor: u64 = 0
+    let ra_i: u64 = 0
+    while ra_i < fun.arguments.len() {
+        let arg = fun.arguments[ra_i]
+        let aty_u = arg.ty.index.to_u64()
+        if aty_u < module.types.len() && module.types[aty_u].inner is naga_ir_core.TypeInner.Struct { members, .. } {
+            w.out.push_str("    const ")
+            push_type_ident(mut w.out, w.names, arg.ty.index)
+            w.out.push_byte(32)
+            push_arg_ident(mut w.out, w.names, origin, ra_i.to_u32())
+            w.out.push_str(" = { ")
+            let m_i: u64 = 0
+            while m_i < members.len() {
+                if m_i > 0 { w.out.push_str(", ") }
+                if struct_member_is_padded(w, arg.ty.index, m_i.to_u32()) {
+                    w.out.push_str("{}, ")
+                }
+                if has_varyings && members[m_i].binding is .Some(naga_ir_core.Binding.Location { .. }) {
+                    w.out.push_str(varyings_member_name)
+                    w.out.push_byte(46)
+                }
+                w.out.push_str(flat_names[flat_args[flat_cursor].name_idx.to_u64()])
+                flat_cursor += 1
+                m_i += 1
+            }
+            w.out.push_str(" };\n")
+        } else {
+            if has_varyings && arg.binding is .Some(naga_ir_core.Binding.Location { .. }) {
+                w.out.push_str("    const auto ")
+                push_arg_ident(mut w.out, w.names, origin, ra_i.to_u32())
+                w.out.push_str(" = ")
+                w.out.push_str(varyings_member_name)
+                w.out.push_byte(46)
+                push_arg_ident(mut w.out, w.names, origin, ra_i.to_u32())
+                w.out.push_str(";\n")
+            }
+            flat_cursor += 1
+        }
+        ra_i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn emit_ep_global_params(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    ep: naga_ir_core.EntryPoint,
+    analysis: FunctionAnalysis,
+    options: Options,
+    ep_res_opt: Option<view EntryPointResources>,
+    first_param_in: bool,
+    mut inline_sampler_globals: Vec<(u32, u8)>,
+) fails { MslError } {
+    let first_param = first_param_in
+    inline_sampler_globals.clear()
+    let lt12 = lang_version_lt(options.lang_version, 1, 2)
+    let g_i: u64 = 0
+    for gv in module.global_variables {
+        let usage = analysis.global_uses[g_i]
+        if usage == 0 || gv.space == naga_ir_core.AddressSpace.Private {
+            g_i += 1
+            continue
+        }
+
+        if lt12 {
+            if gv.space is naga_ir_core.AddressSpace.Storage { access } {
+                if (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0 && ep.stage == naga_ir_core.ShaderStage.Fragment {
+                    fail MslError.UnsupportedWritableStorageBuffer
+                }
+            } else if gv.space == naga_ir_core.AddressSpace.Handle {
+                let ty_u = gv.ty.index.to_u64()
+                if ty_u < module.types.len() && module.types[ty_u].inner is naga_ir_core.TypeInner.Image { class, .. } {
+                    if class is naga_ir_core.ImageClass.Storage { access, .. } {
+                        let has_load = (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
+                        let has_store = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
+                        if has_store && (ep.stage == naga_ir_core.ShaderStage.Vertex || ep.stage == naga_ir_core.ShaderStage.Fragment) {
+                            fail MslError.UnsupportedWritableStorageTexture { stage: ep.stage }
+                        }
+                        if has_load && has_store {
+                            fail MslError.UnsupportedRWStorageTexture
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved_opt: Option<ResolvedBinding> = match gv.space {
+            naga_ir_core.AddressSpace.WorkGroup => .None
+            naga_ir_core.AddressSpace.PushConstant => {
+                let slot_opt: Option<u8> = match ep_res_opt {
+                    .Some(r) => r.immediates_buffer
+                    .None => .None
+                }
+                match slot_opt {
+                    .Some(slot) => .Some(ResolvedBinding.Resource { target: bind_buffer(slot) })
+                    .None => .Some(ResolvedBinding.Fake)
+                }
+            }
+            _ => {
+                let target_opt: Option<BindTarget> = match gv.binding {
+                    .Some(rb) => match ep_res_opt {
+                        .Some(r) => binding_map_get(r.resources, rb)
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                match target_opt {
+                    .Some(t) => .Some(ResolvedBinding.Resource { target: t })
+                    .None => .Some(ResolvedBinding.Fake)
+                }
+            }
+        }
+
+        if resolved_opt is .Some(ResolvedBinding.Resource { target }) {
+            if target.sampler is .Some(BindSamplerTarget.Inline { index: smp_idx }) {
+                inline_sampler_globals.push((g_i.to_u32(), smp_idx))
+                g_i += 1
+                continue
+            }
+        }
+
+        if first_param {
+            w.out.push_byte(32)
+            w.out.push_byte(32)
+        } else {
+            push_comma_sp(mut w.out)
+        }
+        first_param = false
+        put_global_type(mut w.out, module, w.names, g_i.to_u32(), usage, true)?
+        w.out.push_byte(32)
+        push_global_ident(mut w.out, w.names, g_i.to_u32())
+        if resolved_opt is .Some(rb) {
+            put_resolved_binding(mut w.out, rb)?
+        }
+        w.out.push_byte(10)
+        g_i += 1
+    }
+
+    if analysis.needs_buffer_sizes {
+        let sz_slot_opt: Option<u8> = match ep_res_opt {
+            .Some(r) => r.sizes_buffer
+            .None => .None
+        }
+        let sz_resolved = match sz_slot_opt {
+            .Some(slot) => ResolvedBinding.Resource { target: bind_buffer(slot) }
+            .None => ResolvedBinding.Fake
+        }
+        if first_param {
+            w.out.push_byte(32)
+            w.out.push_byte(32)
+        } else {
+            push_comma_sp(mut w.out)
+        }
+        emit(mut w.out, "constant _mslBufferSizes& _buffer_sizes")
+        put_resolved_binding(mut w.out, sz_resolved)?
+        w.out.push_byte(10)
+    }
+}
+
+@overflow(wrap)
+priv fn write_entry_points_into(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    mod_analysis: ModuleAnalysis,
+    options: Options,
+    pipeline_options: PipelineOptions,
+    mut ep_names: Vec<EntryPointNameResult>,
+) fails { MslError } {
+    let ep_indices = std.mem.replace(mut w.ep_indices, [])
+    ep_indices.clear()
+    match pipeline_options.entry_point {
+        .Some(sel) => {
+            let found: bool = false
+            let i: u64 = 0
+            while i < module.entry_points.len() {
+                let ep = module.entry_points[i]
+                if ep.stage == sel.stage && ep.name == sel.name {
+                    ep_indices.push(i)
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found {
+                w.ep_indices = move ep_indices
+                fail MslError.EntryPointNotFound { stage: sel.stage, name: sel.name.clone() }
+            }
+        }
+        .None => {
+            let i: u64 = 0
+            while i < module.entry_points.len() {
+                ep_indices.push(i)
+                i += 1
+            }
+        }
+    }
+
+    ep_names.clear()
+    ep_names.reserve(ep_indices.len())
+    let flat_args = std.mem.replace(mut w.flat_args, [])
+    let flat_names = std.mem.replace(mut w.flat_names, [])
+    let inline_sampler_globals = std.mem.replace(mut w.inline_sampler_globals, [])
+
+    let idx_pos: u64 = 0
+    while idx_pos < ep_indices.len() {
+        let ep_i = ep_indices[idx_pos]
+        let ep_idx = ep_i.to_u32()
+        let ep = module.entry_points[ep_i]
+        let fun = ep.function
+        let analysis = mod_analysis.entry_points[ep_i]
+        let origin = FunctionOrigin.EntryPoint { index: ep_idx }
+
+        let ep_res_opt = get_entry_point_resources_view(options, ep.name)
+        if validate_ep_bindings(module, ep_res_opt, analysis, options) is .Some(ep_err) {
+            ep_names.push(EntryPointNameResult.Err { err: ep_err })
+            idx_pos += 1
+            continue
+        }
+
+        let fun_name: str = name_table_ep(w.names, ep_idx).to_owned()
+        ep_names.push(EntryPointNameResult.Ok { name: fun_name.clone() })
+
+        w.out.push_byte(10)
+        write_wrapped_functions_for_fn(mut w, module, fun, analysis)?
+
+        let (stage_kw, in_mode, out_mode) = match ep.stage {
+            naga_ir_core.ShaderStage.Vertex => ("vertex ", LocationMode.VertexInput, LocationMode.VertexOutput)
+            naga_ir_core.ShaderStage.Fragment => ("fragment ", LocationMode.FragmentInput, LocationMode.FragmentOutput)
+            naga_ir_core.ShaderStage.Compute => ("kernel ", LocationMode.Uniform, LocationMode.Uniform)
+        }
+
+        // Flatten arguments (reusing scratch Vecs + varyings_namer)
+        namer_clear(mut w.varyings_namer)
+        flat_args.clear()
+        flat_names.clear()
+        let a_i: u64 = 0
+        while a_i < fun.arguments.len() {
+            let arg = fun.arguments[a_i]
+            let aty_u = arg.ty.index.to_u64()
+            if aty_u < module.types.len() && module.types[aty_u].inner is naga_ir_core.TypeInner.Struct { members, .. } {
+                let m_i: u64 = 0
+                while m_i < members.len() {
+                    let member = members[m_i]
+                    let raw_mname = name_table_member(w.names, arg.ty.index, m_i.to_u32()).to_owned()
+                    let fresh_name = match member.binding {
+                        .Some(naga_ir_core.Binding.Location { .. }) => namer_call(mut w.varyings_namer, raw_mname)
+                        _ => namer_call(mut w.namer, raw_mname)
+                    }
+                    let n_idx = flat_names.len().to_u32()
+                    flat_names.push(move fresh_name)
+                    flat_args.push(FlattenedArg {
+                        is_struct_member: true,
+                        struct_ty: arg.ty.index,
+                        member_or_arg_index: m_i.to_u32(),
+                        ty: member.ty.index,
+                        binding: member.binding,
+                        name_idx: n_idx,
+                    })
+                    m_i += 1
+                }
+            } else {
+                let n_idx = flat_names.len().to_u32()
+                flat_names.push(name_table_ep_arg(w.names, ep_idx, a_i.to_u32()).to_owned())
+                flat_args.push(FlattenedArg {
+                    is_struct_member: false,
+                    struct_ty: 0,
+                    member_or_arg_index: a_i.to_u32(),
+                    ty: arg.ty.index,
+                    binding: arg.binding,
+                    name_idx: n_idx,
+                })
+            }
+            a_i += 1
+        }
+
+        // Emit `<ep>Input` stage_in struct only when Location varyings exist
+        let has_varyings: bool = for fa in flat_args {
+            if fa.binding is .Some(naga_ir_core.Binding.Location { .. }) {
+                break true
+            }
+        } else {
+            false
+        }
+        let stage_in_name: str = ""
+        let varyings_member_name: str = ""
+        if has_varyings {
+            let raw_in = fun_name.clone()
+            raw_in.push("Input")
+            stage_in_name = namer_call(mut w.namer, raw_in)
+            varyings_member_name = namer_call_clean_hashed(mut w.namer, "varyings", HASH_VARYINGS)
+            emit_ep_stage_in_struct(mut w, module, options, in_mode, stage_in_name, flat_args, flat_names)?
+        }
+
+        // Emit `<ep>Output` struct only for non-void entry points
+        let stage_out_name: str = ""
+        let result_struct_opt: Option<str> = .None
+        let has_result_struct: bool = false
+        if fun.result is .Some(res) {
+            let raw_out = fun_name.clone()
+            raw_out.push("Output")
+            stage_out_name = namer_call(mut w.namer, raw_out)
+            let result_member_name = namer_call_clean_hashed(mut w.namer, "member", HASH_MEMBER)
+            emit_ep_stage_out_struct(
+                mut w, module, options, pipeline_options, ep.stage, out_mode, res, stage_out_name, result_member_name,
+            )?
+            has_result_struct = true
+            result_struct_opt = .Some(stage_out_name.clone())
+        }
+
+        if ep.stage == naga_ir_core.ShaderStage.Compute && lang_version_ge(options.lang_version, 2, 1) {
+            let wx = if ep.workgroup_size_x == 0 { 1u32 } else { ep.workgroup_size_x }
+            let wy = if ep.workgroup_size_y == 0 { 1u32 } else { ep.workgroup_size_y }
+            let wz = if ep.workgroup_size_z == 0 { 1u32 } else { ep.workgroup_size_z }
+            emit(mut w.out, "[[max_total_threads_per_threadgroup(")
+            w.out.push_u64((wx * wy * wz).to_u64())
+            emit(mut w.out, ")]] ")
+        }
+
+        // Stream entry point signature & parameters DIRECTLY into w.out
+        emit(mut w.out, stage_kw)
+        emit(mut w.out, if has_result_struct { stage_out_name } else { "void" })
+        w.out.push_byte(32)
+        emit(mut w.out, fun_name)
+        w.out.push_byte(40)
+        w.out.push_byte(10)
+
+        let first_param: bool = true
+        if has_varyings {
+            w.out.push_byte(32)
+            w.out.push_byte(32)
+            emit(mut w.out, stage_in_name)
+            w.out.push_byte(32)
+            emit(mut w.out, varyings_member_name)
+            emit(mut w.out, " [[stage_in]]\n")
+            first_param = false
+        }
+
+        let local_invoc_idx_slot: Option<u32> = .None
+        for fa in flat_args {
+            if fa.binding is .Some(b) {
+                if b is naga_ir_core.Binding.BuiltIn { builtin } {
+                    if builtin == naga_ir_core.BuiltIn.LocalInvocationIndex {
+                        local_invoc_idx_slot = .Some(fa.name_idx)
+                    }
+                    let resolved = resolve_local_binding(options, b, in_mode, false)?
+                    if first_param {
+                        w.out.push_byte(32)
+                        w.out.push_byte(32)
+                    } else {
+                        push_comma_sp(mut w.out)
+                    }
+                    first_param = false
+                    put_type_name(mut w.out, module, w.names, fa.ty, 0, false)?
+                    w.out.push_byte(32)
+                    emit(mut w.out, flat_names[fa.name_idx.to_u64()])
+                    put_resolved_binding(mut w.out, resolved)?
+                    w.out.push_byte(10)
+                }
+            }
+        }
+
+        let needs_wg_init = need_workgroup_init(options, ep, module, analysis)
+        if needs_wg_init && local_invoc_idx_slot.is_none() {
+            if first_param {
+                w.out.push_byte(32)
+                w.out.push_byte(32)
+            } else {
+                push_comma_sp(mut w.out)
+            }
+            first_param = false
+            emit(mut w.out, "uint __local_invocation_index [[thread_index_in_threadgroup]]\n")
+        }
+
+        emit_ep_global_params(mut w, module, ep, analysis, options, ep_res_opt, first_param, mut inline_sampler_globals)?
+
+        emit(mut w.out, ") {\n")
+
+        // Private globals as entry-point locals
+        let pg_i: u64 = 0
+        for pgv in module.global_variables {
+            if analysis.global_uses[pg_i] != 0 && pgv.space == naga_ir_core.AddressSpace.Private {
+                push_indent(mut w.out, 1)
+                put_global_type(mut w.out, module, w.names, pg_i.to_u32(), analysis.global_uses[pg_i], false)?
+                w.out.push_byte(32)
+                push_global_ident(mut w.out, w.names, pg_i.to_u32())
+                emit(mut w.out, " = {};\n")
+            }
+            pg_i += 1
+        }
+
+        // Inline samplers as `constexpr metal::sampler`
+        for pair in inline_sampler_globals {
+            let (g_idx, smp_idx) = pair
+            let smp = if smp_idx.to_u64() < options.inline_samplers.len() {
+                options.inline_samplers[smp_idx.to_u64()]
+            } else {
+                default_inline_sampler()
+            }
+            emit(mut w.out, "    constexpr metal::sampler ")
+            push_global_ident(mut w.out, w.names, g_idx)
+            w.out.push_byte(40)
+            w.out.push_byte(10)
+            put_inline_sampler_properties(mut w.out, 2, smp, options)
+            emit(mut w.out, "    );\n")
+        }
+
+        if needs_wg_init {
+            let idx_name = match local_invoc_idx_slot {
+                .Some(slot) => flat_names[slot.to_u64()]
+                .None => "__local_invocation_index"
+            }
+            write_workgroup_init(mut w, module, analysis, idx_name)?
+        }
+
+        // Re-compose flattened entry point arguments
+        if fun.arguments.len() > 0 {
+            emit_ep_recompose_args(mut w, module, fun, origin, has_varyings, varyings_member_name, flat_args, flat_names)
+        }
+
+        let expr_flags = std.mem.replace(mut w.expr_flags, [])
+        expr_flags.clear()
+        expr_flags.reserve(analysis.expr_flags.len())
+        for fl in analysis.expr_flags { expr_flags.push(fl) }
+        let ctx = EmitCtx {
+            origin: origin,
+            policies: options.bounds_check_policies,
+            force_loop_bounding: options.force_loop_bounding,
+            allow_and_force_point_size: pipeline_options.allow_and_force_point_size,
+        }
+        put_locals(mut w, module, fun, analysis.expr_types, expr_flags, analysis.oob_local_types, origin, options.bounds_check_policies)?
+        put_block(mut w, module, mod_analysis, fun, analysis.expr_types, mut expr_flags, ctx, result_struct_opt, 1, fun.body)?
+        w.expr_flags = move expr_flags
+        push_close_block(mut w.out)
+        if idx_pos + 1 < ep_indices.len() {
+            w.out.push_byte(10)
+        }
+        idx_pos += 1
+    }
+
+    w.ep_indices = move ep_indices
+    w.flat_args = move flat_args
+    w.flat_names = move flat_names
+    w.inline_sampler_globals = move inline_sampler_globals
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points (`writer_write_into`, `writer_write`, `write_string`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation MSL emission into a reused `Writer` and reused `TranslationInfo`.
+pub fn writer_write_into(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    options: Options,
+    pipeline_options: PipelineOptions,
+    mut info: TranslationInfo,
+) fails { MslError } {
+    w.out.clear()
+    w.emit_int_div_checks = options.emit_int_div_checks
+    w.wrapped_lo = 0u64
+    w.wrapped_hi = 0u64
+    w.has_packed_vec3 = false
+
+    namer_reset_flat(mut w.namer, mut w.local_namer, mut w.ep_fallbacks, module, mut w.names)
+    analyze_module_into(module, options.bounds_check_policies, mut w.analysis_scratch, mut w.analysis)
+
+    let has_rzsw = policies_contains(options.bounds_check_policies, BoundsCheckPolicy.ReadZeroSkipWrite)
+    if options.lang_version.major == 3 && options.lang_version.minor == 1 {
+        emit(mut w.out, if has_rzsw {
+            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\nstruct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n\n"
+        } else {
+            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n"
+        })
+    } else {
+        emit(mut w.out, "// language: metal")
+        w.out.push_u64(options.lang_version.major.to_u64())
+        w.out.push_byte(46)
+        w.out.push_u64(options.lang_version.minor.to_u64())
+        emit(mut w.out, "\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n")
+        if has_rzsw {
+            w.out.push_byte(10)
+            put_default_constructible(mut w.out)
+        }
+        w.out.push_byte(10)
+    }
+
+    write_argument_buffer_wrapper_if_needed(mut w.out, pipeline_options)
+    write_buffer_sizes_struct(mut w.out, module, pipeline_options)
+    write_type_defs(mut w, module)?
+    let mod_analysis = std.mem.replace(mut w.analysis, new_module_analysis())
+    write_helper_functions(mut w, module, mod_analysis, options, pipeline_options)?
+    write_entry_points_into(mut w, module, mod_analysis, options, pipeline_options, mut info.entry_point_names)?
+    w.analysis = move mod_analysis
+}
+
+pub fn writer_write(
+    mut w: Writer,
+    module: naga_ir_core.Module,
+    options: Options,
+    pipeline_options: PipelineOptions,
+) -> TranslationInfo fails { MslError } {
+    let info = TranslationInfo { entry_point_names: [] }
+    writer_write_into(mut w, module, options, pipeline_options, mut info)?
+    info
+}
+
+pub fn write_string(
+    module: naga_ir_core.Module,
+    options: Options,
+    pipeline_options: PipelineOptions,
+) -> WriteOutput fails { MslError } {
+    let w = new_writer_for_module(module)
+    let info = writer_write(mut w, module, options, pipeline_options)?
+    let source = writer_finish(move w)
+    WriteOutput { source: source, info: info }
+}

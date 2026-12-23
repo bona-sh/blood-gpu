@@ -1,0 +1,290 @@
+/// Exhaustive unit & property tests for `compact` (`KeepUnused.No` & `KeepUnused.Yes`).
+namespace naga_ir
+
+priv fn build_dead_heavy_module() -> Module {
+    let m = Module.new()
+    // Dead anonymous types before live types to force heavy handle remapping
+    let t_dead0 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_I16 } }, SPAN_UNDEFINED)
+    let t_dead_named = m.types.insert(
+        Type { name: .Some("UnusedNamed"), inner: .Scalar { scalar: SCALAR_F64 } },
+        SPAN_UNDEFINED,
+    )
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_abs = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_ABSTRACT_INT } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(
+        Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } },
+        SPAN_UNDEFINED,
+    )
+
+    // Global expressions: dead, live const init, abstract const init, override init
+    let _ge_dead = m.global_expressions.append(.Literal { value: .I16 { v: 99 } }, SPAN_UNDEFINED)
+    let ge_live = m.global_expressions.append(.Literal { value: Literal.f32(2.5) }, SPAN_UNDEFINED)
+    let ge_abs = m.global_expressions.append(.Literal { value: .AbstractInt { v: 42 } }, SPAN_UNDEFINED)
+    let ge_ov = m.global_expressions.append(.Literal { value: .U32 { v: 16 } }, SPAN_UNDEFINED)
+
+    // Constants: dead anon, live named concrete, dead named abstract
+    let _c_dead = m.constants.append(Constant { name: .None, ty: t_dead0, init: _ge_dead }, SPAN_UNDEFINED)
+    let c_named = m.constants.append(
+        Constant { name: .Some("GAIN"), ty: t_f32, init: ge_live },
+        SPAN_UNDEFINED,
+    )
+    let _c_abs = m.constants.append(
+        Constant { name: .Some("ABS_K"), ty: t_abs, init: ge_abs },
+        SPAN_UNDEFINED,
+    )
+
+    // Override used by a pending-size array type
+    let ov_h = m.overrides.append(
+        Override { name: .Some("ARR_LEN"), id: .Some(0), ty: t_u32, init: .Some(ge_ov) },
+        SPAN_UNDEFINED,
+    )
+    let _ov_dead = m.overrides.append(
+        Override { name: .Some("UNUSED_OV"), id: .Some(1), ty: t_u32, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let t_arr = m.types.insert(
+        Type { name: .None, inner: .Array { base: t_f32, size: .Pending { handle: ov_h }, stride: 4 } },
+        SPAN_UNDEFINED,
+    )
+
+    // Globals: dead global, live global
+    let _g_dead = m.global_variables.append(
+        GlobalVariable { name: .Some("dead_g"), space: .Private, binding: .None, ty: t_dead_named, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let g_live = m.global_variables.append(
+        GlobalVariable {
+            name: .Some("buf"),
+            space: .Storage { access: STORAGE_ACCESS_LOAD },
+            binding: .Some(ResourceBinding { group: 0, binding: 0 }),
+            ty: t_arr,
+            init: .None,
+        },
+        SPAN_UNDEFINED,
+    )
+
+    // Functions: fn0 (dead), fn1 (helper called by ep)
+    let fn_dead = Function.new(.Some("dead_helper"))
+    let _ = fn_dead.expressions.append(.Literal { value: .I16 { v: 1 } }, SPAN_UNDEFINED)
+    let _f0 = m.functions.append(move fn_dead, SPAN_UNDEFINED)
+
+    let fn_live = Function.new(.Some("live_helper"))
+    fn_live.arguments.push(FunctionArgument { name: .Some("x"), ty: t_f32 })
+    fn_live.result = .Some(FunctionResult { ty: t_f32 })
+    let _fe_dead0 = fn_live.expressions.append(.Literal { value: Literal.f32(999.0) }, SPAN_UNDEFINED)
+    let fe_arg = fn_live.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let fe_const = fn_live.expressions.append(.Constant { handle: c_named }, SPAN_UNDEFINED)
+    let _fe_dead1 = fn_live.expressions.append(.Literal { value: Literal.f32(888.0) }, SPAN_UNDEFINED)
+    let fe_mul = fn_live.expressions.append(
+        .Binary { op: .Multiply, left: fe_arg, right: fe_const },
+        SPAN_UNDEFINED,
+    )
+    fn_live.body.push(.Emit { range: HandleRange.new(0, 5) }, SPAN_UNDEFINED)
+    fn_live.body.push(.Return { value: .Some(fe_mul) }, SPAN_UNDEFINED)
+    let f1 = m.functions.append(move fn_live, SPAN_UNDEFINED)
+
+    // Entry point calling f1 and reading g_live[0]
+    let ep_fn = Function.new(.Some("vs_main"))
+    ep_fn.result = .Some(FunctionResult {
+        ty: t_v4f,
+        binding: .Some(.BuiltIn { builtin: .Position { invariant: false } }),
+    })
+    let _ep_dead = ep_fn.expressions.append(.Literal { value: Literal.f32(123.0) }, SPAN_UNDEFINED)
+    let ep_gv = ep_fn.expressions.append(.GlobalVariable { handle: g_live }, SPAN_UNDEFINED)
+    let ep_ptr = ep_fn.expressions.append(.AccessIndex { base: ep_gv, index: 0 }, SPAN_UNDEFINED)
+    let ep_val = ep_fn.expressions.append(.Load { pointer: ep_ptr }, SPAN_UNDEFINED)
+    let ep_call_res = ep_fn.expressions.append(.CallResult { function: f1 }, SPAN_UNDEFINED)
+    let ep_named = ep_fn.expressions.append(.Literal { value: Literal.f32(7.0) }, SPAN_UNDEFINED)
+    ep_fn.named_expressions.insert(ep_named, "kept_named")
+    let ep_splat = ep_fn.expressions.append(.Splat { size: .Quad, value: ep_call_res }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Emit { range: HandleRange.new(0, 4) }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Call { function: f1, arguments: [ep_val], result: .Some(ep_call_res) }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Emit { range: HandleRange.new(6, 7) }, SPAN_UNDEFINED)
+    ep_fn.body.push(.Return { value: .Some(ep_splat) }, SPAN_UNDEFINED)
+
+    m.entry_points.push(EntryPoint {
+        name: "vs_main",
+        stage: .Vertex,
+        workgroup_size: [1, 1, 1],
+        function: move ep_fn,
+    })
+    m
+}
+
+test "compact_keep_unused_no_prunes_and_remaps_densely" {
+    let m = build_dead_heavy_module()
+    assert m.types.len() == 7
+    assert m.constants.len() == 3
+    assert m.overrides.len() == 2
+    assert m.global_variables.len() == 2
+    assert m.functions.len() == 2
+
+    compact(mut m, .No)
+
+    // Dead items pruned:
+    // - t_dead0, t_dead_named, t_abs dropped -> 4 live types remain (t_f32, t_u32, t_v4f, t_arr)
+    assert m.types.len() == 4
+    // - c_dead and abstract c_abs dropped -> only c_named ("GAIN") remains
+    assert m.constants.len() == 1
+    assert m.constants.data[0].name == .Some("GAIN")
+    // - ov_dead dropped -> only ov_h ("ARR_LEN") remains
+    assert m.overrides.len() == 1
+    assert m.overrides.data[0].name == .Some("ARR_LEN")
+    // - g_dead dropped -> only g_live ("buf") remains
+    assert m.global_variables.len() == 1
+    assert m.global_variables.data[0].name == .Some("buf")
+    // - fn_dead dropped -> only fn_live ("live_helper") remains at Handle(0)
+    assert m.functions.len() == 1
+    assert m.functions.data[0].name == .Some("live_helper")
+    // - fn_live had 5 expressions with 2 dead literals -> 3 live expressions remain
+    assert m.functions.data[0].expressions.len() == 3
+    // - Emit range in fn_live shrunk cleanly to [0, 3)
+    assert m.functions.data[0].body.stmts[0] is .Emit { range } && range == HandleRange.new(0, 3)
+
+    // - Entry point kept named expression and remapped Call to function Handle(0)
+    let ep_fn = m.entry_points[0].function
+    assert ep_fn.named_expressions.len() == 1
+    assert ep_fn.body.stmts[1] is .Call { function, .. } && function == Handle.new(0)
+
+    // Post-compaction invariant: Layouter and Typifier succeed cleanly on every arena & function!
+    let layouter = Layouter.new()
+    layouter.update(m)?
+    assert layouter.len() == m.types.len()
+
+    let typ = Typifier.new()
+    typ.resolve_all_global(m)?
+    typ.resolve_all_function(m, m.functions.data[0])?
+    typ.resolve_all_function(m, m.entry_points[0].function)?
+}
+
+test "compact_keep_unused_yes_retains_named_items_but_drops_abstract_and_anon" {
+    let m = build_dead_heavy_module()
+    compact(mut m, .Yes)
+
+    // KeepUnused.Yes retains:
+    // - both functions (dead_helper + live_helper)
+    assert m.functions.len() == 2
+    // - both globals (dead_g + buf)
+    assert m.global_variables.len() == 2
+    // - both named overrides (ARR_LEN + UNUSED_OV)
+    assert m.overrides.len() == 2
+    // - concrete named constant kept, abstract constant & anon dead constant dropped -> 1
+    assert m.constants.len() == 1
+    // - UnusedNamed type kept, abstract type & anon dead i16 type dropped
+    assert m.types.len() == 5
+
+    let layouter = Layouter.new()
+    layouter.update(m)?
+    assert layouter.len() == m.types.len()
+}
+
+test "compact_idempotency_and_special_types" {
+    let m = build_dead_heavy_module()
+    let modf_h = m.generate_predeclared_type(.ModfResult { size: .None, scalar: SCALAR_F32 })
+    let _ = modf_h
+
+    compact(mut m, .No)
+    let types_after_1 = m.types.len()
+    let consts_after_1 = m.constants.len()
+    let ovs_after_1 = m.overrides.len()
+    let gexprs_after_1 = m.global_expressions.len()
+    let globals_after_1 = m.global_variables.len()
+    let funcs_after_1 = m.functions.len()
+    let ep_exprs_after_1 = m.entry_points[0].function.expressions.len()
+
+    // Special type survived compaction and its handle is valid
+    let .Some(remapped_modf) = m.special_types.predeclared_types.lookup(
+        .ModfResult { size: .None, scalar: SCALAR_F32 },
+    ) else {
+        assert false
+        return
+    }
+    assert remapped_modf.index < m.types.len()
+
+    // Running compact a second time is strictly idempotent
+    compact(mut m, .No)
+    assert m.types.len() == types_after_1
+    assert m.constants.len() == consts_after_1
+    assert m.overrides.len() == ovs_after_1
+    assert m.global_expressions.len() == gexprs_after_1
+    assert m.global_variables.len() == globals_after_1
+    assert m.functions.len() == funcs_after_1
+    assert m.entry_points[0].function.expressions.len() == ep_exprs_after_1
+}
+
+test "compact_switch_loop_atomic_workgroup_and_subgroup_remapping" {
+    let m = Module.new()
+    let _t_dead = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_I16 } }, SPAN_UNDEFINED)
+    let t_u32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let t_atom = m.types.insert(Type { name: .None, inner: .Atomic { scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+    let g_wg = m.global_variables.append(
+        GlobalVariable { name: .Some("wg_val"), space: .WorkGroup, binding: .None, ty: t_u32, init: .None },
+        SPAN_UNDEFINED,
+    )
+    let g_atom = m.global_variables.append(
+        GlobalVariable { name: .Some("wg_atom"), space: .WorkGroup, binding: .None, ty: t_atom, init: .None },
+        SPAN_UNDEFINED,
+    )
+
+    let ep = Function.new(.Some("cs_main"))
+    let _dead0 = ep.expressions.append(.Literal { value: .U32 { v: 999 } }, SPAN_UNDEFINED)
+    let e_sel = ep.expressions.append(.Literal { value: .U32 { v: 1 } }, SPAN_UNDEFINED)
+    let e_wg = ep.expressions.append(.GlobalVariable { handle: g_wg }, SPAN_UNDEFINED)
+    let e_wg_res = ep.expressions.append(.WorkGroupUniformLoadResult { ty: t_u32 }, SPAN_UNDEFINED)
+    let e_aptr = ep.expressions.append(.GlobalVariable { handle: g_atom }, SPAN_UNDEFINED)
+    let e_ares = ep.expressions.append(.AtomicResult { ty: t_u32, comparison: false }, SPAN_UNDEFINED)
+    let e_sres = ep.expressions.append(.SubgroupOperationResult { ty: t_u32 }, SPAN_UNDEFINED)
+
+    let case1_body = Block.new()
+    case1_body.push(.WorkGroupUniformLoad { pointer: e_wg, result: e_wg_res }, SPAN_UNDEFINED)
+    case1_body.push(
+        .Atomic { pointer: e_aptr, fun: .Add, value: e_wg_res, result: .Some(e_ares) },
+        SPAN_UNDEFINED,
+    )
+    case1_body.push(
+        .SubgroupCollectiveOperation {
+            op: .Add,
+            collective_op: .Reduce,
+            argument: e_ares,
+            result: e_sres,
+        },
+        SPAN_UNDEFINED,
+    )
+    let default_body = Block.new()
+    default_body.push(.ControlBarrier { flags: BARRIER_WORK_GROUP }, SPAN_UNDEFINED)
+
+    // Dead-only emit range [0, 1) must shrink to empty [0, 0)
+    ep.body.push(.Emit { range: HandleRange.new(0, 1) }, SPAN_UNDEFINED)
+    ep.body.push(
+        .Switch {
+            selector: e_sel,
+            cases: [
+                SwitchCase { value: .U32 { v: 1 }, body: move case1_body },
+                SwitchCase { value: .Default, body: move default_body },
+            ],
+        },
+        SPAN_UNDEFINED,
+    )
+    m.entry_points.push(EntryPoint {
+        name: "cs_main",
+        stage: .Compute,
+        workgroup_size: [64, 1, 1],
+        function: move ep,
+    })
+
+    compact(mut m, .No)
+    assert m.types.len() == 2
+    assert m.global_variables.len() == 2
+    let cfn = m.entry_points[0].function
+    // Dead literal 0 was removed -> 6 live expressions remain
+    assert cfn.expressions.len() == 6
+    assert cfn.body.stmts[0] is .Emit { range } && range.is_empty()
+
+    // Typifier and Layouter validate the compacted compute shader cleanly
+    let lay = Layouter.new()
+    lay.update(m)?
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, cfn)?
+    assert typ.len() == 6
+}

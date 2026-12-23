@@ -1,0 +1,215 @@
+/// Direct unit tests for `resolve.blood`: scalar coercion matrix, swizzle parser,
+/// WGSL type layout rules, topological declaration ordering, constant folding,
+/// address-space/format mappings, and diagnostic formatting.
+namespace naga_wgsl
+
+test "resolve_scalar_slot_bijection_all_12" {
+    let all: Vec<naga_ir_core.Scalar> = [
+        SCALAR_BOOL, SCALAR_I32, SCALAR_I64, SCALAR_I16,
+        SCALAR_U32, SCALAR_U64, SCALAR_U16,
+        SCALAR_F32, SCALAR_F16, SCALAR_F64,
+        SCALAR_ABSTRACT_INT, SCALAR_ABSTRACT_FLOAT,
+    ]
+    let i: u64 = 0
+    while i < all.len() {
+        let s = all[i]
+        let slot = scalar_slot(s)
+        assert slot == i
+        assert scalar_from_slot(slot.to_u8()) == s
+        i += 1
+    }
+    assert i == 12
+}
+
+test "resolve_scalar_auto_combine_full_matrix" {
+    // Reflexive for all 12 scalars
+    let all: Vec<naga_ir_core.Scalar> = [
+        SCALAR_BOOL, SCALAR_I32, SCALAR_I64, SCALAR_I16,
+        SCALAR_U32, SCALAR_U64, SCALAR_U16,
+        SCALAR_F32, SCALAR_F16, SCALAR_F64,
+        SCALAR_ABSTRACT_INT, SCALAR_ABSTRACT_FLOAT,
+    ]
+    for s in all {
+        assert scalar_auto_combine(s, s) == .Some(s)
+        assert scalar_auto_converts_to(s, s)
+    }
+
+    // AbstractInt converts to AbstractFloat and all concrete numeric types, NOT bool
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_ABSTRACT_FLOAT)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_I32)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_U32)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_I64)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_U64)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_F32)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_F16)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_F64)
+    assert !scalar_auto_converts_to(SCALAR_ABSTRACT_INT, SCALAR_BOOL)
+
+    // AbstractFloat converts ONLY to concrete floats, NOT ints or bool
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_F32)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_F16)
+    assert scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_F64)
+    assert !scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_I32)
+    assert !scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_U32)
+    assert !scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_BOOL)
+    assert !scalar_auto_converts_to(SCALAR_ABSTRACT_FLOAT, SCALAR_ABSTRACT_INT)
+
+    // Concrete types never implicitly convert to each other
+    assert scalar_auto_combine(SCALAR_I32, SCALAR_U32) == .None
+    assert scalar_auto_combine(SCALAR_I32, SCALAR_F32) == .None
+    assert scalar_auto_combine(SCALAR_F32, SCALAR_F16) == .None
+    assert scalar_auto_combine(SCALAR_F32, SCALAR_F64) == .None
+    assert scalar_auto_combine(SCALAR_I32, SCALAR_I64) == .None
+    assert scalar_auto_combine(SCALAR_BOOL, SCALAR_I32) == .None
+}
+
+test "resolve_swizzle_valid_and_invalid_exhaustively" {
+    let sp = span_new(0, 4)
+    let sw1 = parse_swizzle("x", 2, sp)?
+    assert sw1.count == 1 && sw1.c0 == 0
+    let sw2 = parse_swizzle("yx", 2, sp)?
+    assert sw2.count == 2 && sw2.c0 == 1 && sw2.c1 == 0
+    let sw3 = parse_swizzle("bgr", 3, sp)?
+    assert sw3.count == 3 && sw3.c0 == 2 && sw3.c1 == 1 && sw3.c2 == 0
+    let sw4 = parse_swizzle("abgr", 4, sp)?
+    assert sw4.count == 4 && sw4.c0 == 3 && sw4.c1 == 2 && sw4.c2 == 1 && sw4.c3 == 0
+    let sw_dup = parse_swizzle("wwww", 4, sp)?
+    assert sw_dup.count == 4 && sw_dup.c0 == 3 && sw_dup.c3 == 3
+
+    // Invalid swizzles: empty, >4, mixed sets, out-of-range, bad chars
+    let bad: Vec<(str, u32)> = [
+        ("", 4), ("xyzwx", 4), ("xr", 4), ("yg", 4), ("zb", 4), ("wa", 4),
+        ("z", 2), ("w", 3), ("b", 2), ("a", 3), ("q", 4), ("xyu", 4),
+    ]
+    for item in bad {
+        let r: Result<SwizzleSpec, WgslError> = try parse_swizzle(item.0, item.1, sp)
+        assert r.is_err()
+    }
+}
+
+test "resolve_type_layout_alignment_and_padding" {
+    let types: Vec<naga_ir_core.Type> = [
+        naga_ir_core.Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Scalar { scalar: SCALAR_F16 } },
+        naga_ir_core.Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F16 } },
+        naga_ir_core.Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Tri, scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Bi, scalar: SCALAR_F32 } },
+        naga_ir_core.Type { name: .None, inner: .Atomic { scalar: SCALAR_U32 } },
+    ]
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 0 }) == TypeLayout { size: 4, align: 4 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 1 }) == TypeLayout { size: 2, align: 2 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 2 }) == TypeLayout { size: 8, align: 8 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 3 }) == TypeLayout { size: 12, align: 16 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 4 }) == TypeLayout { size: 16, align: 16 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 5 }) == TypeLayout { size: 6, align: 8 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 6 }) == TypeLayout { size: 48, align: 16 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 7 }) == TypeLayout { size: 32, align: 8 }
+    assert compute_type_layout(types, naga_ir_core.Handle { index: 8 }) == TypeLayout { size: 4, align: 4 }
+}
+
+test "resolve_topo_sort_forward_chains_diamonds_and_cycles" {
+    // 6-deep reverse-ordered chain + diamond
+    let ok = """
+        const F = E + D;
+        const E = C + 1;
+        const D = C + 2;
+        const C = B * 2;
+        const B = A + 3;
+        const A = 10;
+        const_assert F == (26 + 1) + (26 + 2);
+    """
+    let m = parse_str(ok)?
+    assert m.entry_points.len() == 0
+
+    // 3-node cycle
+    let r3: Result<naga_ir_core.Module, WgslError> = try parse_str("const A = B; const B = C; const C = A;")
+    match r3 {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .CyclicDeclaration
+    }
+
+    // Mutual function recursion rejected in WGSL
+    let rf: Result<naga_ir_core.Module, WgslError> = try parse_str("fn a() { b(); } fn b() { a(); }")
+    match rf {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .CyclicDeclaration
+    }
+}
+
+test "resolve_const_val_casting_and_operators" {
+    let sp = span_new(0, 1)
+    let a = cv_scalar(SCALAR_ABSTRACT_INT, 15)
+    let b = cv_scalar(SCALAR_ABSTRACT_INT, 4)
+    assert fold_binary(.Add, a, b, sp)?.v0 == 19
+    assert fold_binary(.Subtract, a, b, sp)?.v0 == 11
+    assert fold_binary(.Multiply, a, b, sp)?.v0 == 60
+    assert fold_binary(.Divide, a, b, sp)?.v0 == 3
+    assert fold_binary(.Modulo, a, b, sp)?.v0 == 3
+    assert fold_binary(.And, a, b, sp)?.v0 == 4
+    assert fold_binary(.InclusiveOr, a, b, sp)?.v0 == 15
+    assert fold_binary(.ExclusiveOr, a, b, sp)?.v0 == 11
+    assert fold_binary(.ShiftLeft, b, cv_scalar(SCALAR_ABSTRACT_INT, 2), sp)?.v0 == 16
+    assert fold_binary(.ShiftRight, a, cv_scalar(SCALAR_ABSTRACT_INT, 1), sp)?.v0 == 7
+
+    let neg = fold_unary(.Negate, a, sp)?
+    assert neg.v0.to_i64() == -15
+    let bnot = fold_unary(.BitwiseNot, cv_scalar(SCALAR_U32, 0), sp)?
+    assert bnot.v0 == 0xFFFFFFFF
+
+    // Vector constant folding
+    let v1 = ConstVal { scalar: SCALAR_F32, lanes: 3, pad: 0, v0: (1.0f64).to_bits(), v1: (2.0f64).to_bits(), v2: (3.0f64).to_bits(), v3: 0 }
+    let v2 = ConstVal { scalar: SCALAR_F32, lanes: 3, pad: 0, v0: (4.0f64).to_bits(), v1: (5.0f64).to_bits(), v2: (6.0f64).to_bits(), v3: 0 }
+    let vsum = fold_binary(.Add, v1, v2, sp)?
+    assert vsum.lanes == 3
+    assert std.f64.from_bits(vsum.v0) == 5.0
+    assert std.f64.from_bits(vsum.v1) == 7.0
+    assert std.f64.from_bits(vsum.v2) == 9.0
+}
+
+test "resolve_address_spaces_access_modes_and_storage_formats" {
+    let sp = span_new(0, 4)
+    assert map_address_space("private", sp)? == .Private
+    assert map_address_space("workgroup", sp)? == .WorkGroup
+    assert map_address_space("uniform", sp)? == .Uniform
+    assert map_address_space("function", sp)? == .Function
+    assert map_address_space("push_constant", sp)? == .PushConstant
+    assert map_address_space("immediate", sp)? == .PushConstant
+    assert (try map_address_space("bogus", sp)).is_err()
+
+    assert map_access_mode("read", sp)? == naga_ir_core.STORAGE_ACCESS_LOAD
+    assert map_access_mode("write", sp)? == naga_ir_core.STORAGE_ACCESS_STORE
+    assert map_access_mode("read_write", sp)? == (naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE)
+    assert (try map_access_mode("bogus", sp)).is_err()
+
+    let fmts: Vec<str> = [
+        "rgba8unorm", "rgba8snorm", "rgba8uint", "rgba8sint",
+        "rgba16uint", "rgba16sint", "rgba16float",
+        "r32uint", "r32sint", "r32float",
+        "rg32uint", "rg32sint", "rg32float",
+        "rgba32uint", "rgba32sint", "rgba32float", "bgra8unorm",
+    ]
+    for f in fmts {
+        let code = map_storage_format(f, sp)?
+        assert code > 0
+    }
+    assert (try map_storage_format("invalid_fmt", sp)).is_err()
+}
+
+test "resolve_error_formatting_lines_columns_and_secondary_span" {
+    let src = "const A = 1;\r\nconst A = 2;\r\n"
+    let r: Result<naga_ir_core.Module, WgslError> = try parse_str(src)
+    match r {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.kind == .Redefinition
+            assert err.secondary_span.is_some()
+            let txt = format_error(src, err)
+            assert txt.contains("wgsl:2:")
+            assert txt.contains("error:")
+            assert txt.contains("^")
+        }
+    }
+}

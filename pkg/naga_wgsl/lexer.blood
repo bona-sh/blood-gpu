@@ -1,0 +1,1703 @@
+/// Ultra-fast WGSL 1.0 + wgpu extension lexer mirroring naga 31.0.1.
+/// Architecture:
+/// - 256-byte .rodata ASCII lookup tables
+/// - Fused single-pass word scan + FNV-1a hash + byte-level keyword dispatch (0 UTF-8 slice checks on hot path)
+/// - 16-byte `@derive(Copy)` compact `Token`
+/// - Zero-copy FNV-1a open-addressed symbol interner (`SymTable`) with cached flags & predeclared type tags
+/// - Fast exact IEEE-754 short decimal float path + full hex-float / overflow / inexact validation
+/// - Inline WGSL Template List Discovery Algorithm with packed `Vec<u32>` stack.
+namespace naga_wgsl
+
+pub const NONE_U32: u32 = 0xFFFFFFFF
+
+// Token tags (u8)
+pub const TOK_EOF: u8 = 0
+pub const TOK_LPAREN: u8 = 1
+pub const TOK_RPAREN: u8 = 2
+pub const TOK_LBRACE: u8 = 3
+pub const TOK_RBRACE: u8 = 4
+pub const TOK_LBRACKET: u8 = 5
+pub const TOK_RBRACKET: u8 = 6
+pub const TOK_COLON: u8 = 7
+pub const TOK_SEMICOLON: u8 = 8
+pub const TOK_COMMA: u8 = 9
+pub const TOK_DOT: u8 = 10
+pub const TOK_AT: u8 = 11
+pub const TOK_ARROW: u8 = 12
+pub const TOK_TEMPLATE_START: u8 = 13
+pub const TOK_TEMPLATE_END: u8 = 14
+pub const TOK_LESS: u8 = 15
+pub const TOK_GREATER: u8 = 16
+pub const TOK_LESS_EQUAL: u8 = 17
+pub const TOK_GREATER_EQUAL: u8 = 18
+pub const TOK_EQUAL_EQUAL: u8 = 19
+pub const TOK_BANG_EQUAL: u8 = 20
+pub const TOK_SHIFT_LEFT: u8 = 21
+pub const TOK_SHIFT_RIGHT: u8 = 22
+pub const TOK_PLUS: u8 = 23
+pub const TOK_MINUS: u8 = 24
+pub const TOK_STAR: u8 = 25
+pub const TOK_SLASH: u8 = 26
+pub const TOK_PERCENT: u8 = 27
+pub const TOK_AMP: u8 = 28
+pub const TOK_PIPE: u8 = 29
+pub const TOK_CARET: u8 = 30
+pub const TOK_TILDE: u8 = 31
+pub const TOK_BANG: u8 = 32
+pub const TOK_AMP_AMP: u8 = 33
+pub const TOK_PIPE_PIPE: u8 = 34
+pub const TOK_EQUAL: u8 = 35
+pub const TOK_PLUS_EQUAL: u8 = 36
+pub const TOK_MINUS_EQUAL: u8 = 37
+pub const TOK_STAR_EQUAL: u8 = 38
+pub const TOK_SLASH_EQUAL: u8 = 39
+pub const TOK_PERCENT_EQUAL: u8 = 40
+pub const TOK_AMP_EQUAL: u8 = 41
+pub const TOK_PIPE_EQUAL: u8 = 42
+pub const TOK_CARET_EQUAL: u8 = 43
+pub const TOK_SHIFT_LEFT_EQUAL: u8 = 44
+pub const TOK_SHIFT_RIGHT_EQUAL: u8 = 45
+pub const TOK_PLUS_PLUS: u8 = 46
+pub const TOK_MINUS_MINUS: u8 = 47
+
+// Identifiers, literals, errors
+pub const TOK_IDENT: u8 = 48
+pub const TOK_NUMBER: u8 = 49
+pub const TOK_NUMBER_ERR: u8 = 50
+pub const TOK_STRING: u8 = 51
+pub const TOK_UNTERM_STRING: u8 = 52
+pub const TOK_UNTERM_COMMENT: u8 = 53
+pub const TOK_UNKNOWN: u8 = 54
+
+// All 26 WGSL keywords directly tagged for O(1) parser dispatch
+pub const TOK_KW_ALIAS: u8 = 60
+pub const TOK_KW_BREAK: u8 = 61
+pub const TOK_KW_CASE: u8 = 62
+pub const TOK_KW_CONST: u8 = 63
+pub const TOK_KW_CONST_ASSERT: u8 = 64
+pub const TOK_KW_CONTINUE: u8 = 65
+pub const TOK_KW_CONTINUING: u8 = 66
+pub const TOK_KW_DEFAULT: u8 = 67
+pub const TOK_KW_DIAGNOSTIC: u8 = 68
+pub const TOK_KW_DISCARD: u8 = 69
+pub const TOK_KW_ELSE: u8 = 70
+pub const TOK_KW_ENABLE: u8 = 71
+pub const TOK_KW_FALSE: u8 = 72
+pub const TOK_KW_FN: u8 = 73
+pub const TOK_KW_FOR: u8 = 74
+pub const TOK_KW_IF: u8 = 75
+pub const TOK_KW_LET: u8 = 76
+pub const TOK_KW_LOOP: u8 = 77
+pub const TOK_KW_OVERRIDE: u8 = 78
+pub const TOK_KW_REQUIRES: u8 = 79
+pub const TOK_KW_RETURN: u8 = 80
+pub const TOK_KW_STRUCT: u8 = 81
+pub const TOK_KW_SWITCH: u8 = 82
+pub const TOK_KW_TRUE: u8 = 83
+pub const TOK_KW_VAR: u8 = 84
+pub const TOK_KW_WHILE: u8 = 85
+
+// Token flags
+pub const TOK_FLAG_NOT_REPRESENTABLE: u8 = 1
+
+// Symbol flags cached once per unique identifier
+pub const SYM_FLAG_RESERVED: u8 = 1
+pub const SYM_FLAG_UNDERSCORE: u8 = 2
+pub const SYM_FLAG_DOUBLE_UNDERSCORE: u8 = 4
+
+// Predeclared type tags cached per unique symbol (0 = not predeclared)
+pub const PT_NONE: u8 = 0
+pub const PT_BOOL: u8 = 1
+pub const PT_I32: u8 = 2
+pub const PT_U32: u8 = 3
+pub const PT_F32: u8 = 4
+pub const PT_I64: u8 = 5
+pub const PT_U64: u8 = 6
+pub const PT_F16: u8 = 7
+pub const PT_F64: u8 = 8
+pub const PT_I16: u8 = 9
+pub const PT_U16: u8 = 10
+pub const PT_VEC2I: u8 = 11
+pub const PT_VEC3I: u8 = 12
+pub const PT_VEC4I: u8 = 13
+pub const PT_VEC2U: u8 = 14
+pub const PT_VEC3U: u8 = 15
+pub const PT_VEC4U: u8 = 16
+pub const PT_VEC2F: u8 = 17
+pub const PT_VEC3F: u8 = 18
+pub const PT_VEC4F: u8 = 19
+pub const PT_VEC2H: u8 = 20
+pub const PT_VEC3H: u8 = 21
+pub const PT_VEC4H: u8 = 22
+pub const PT_MAT2X2F: u8 = 23
+pub const PT_MAT2X3F: u8 = 24
+pub const PT_MAT2X4F: u8 = 25
+pub const PT_MAT3X2F: u8 = 26
+pub const PT_MAT3X3F: u8 = 27
+pub const PT_MAT3X4F: u8 = 28
+pub const PT_MAT4X2F: u8 = 29
+pub const PT_MAT4X3F: u8 = 30
+pub const PT_MAT4X4F: u8 = 31
+pub const PT_MAT2X2H: u8 = 32
+pub const PT_MAT2X3H: u8 = 33
+pub const PT_MAT2X4H: u8 = 34
+pub const PT_MAT3X2H: u8 = 35
+pub const PT_MAT3X3H: u8 = 36
+pub const PT_MAT3X4H: u8 = 37
+pub const PT_MAT4X2H: u8 = 38
+pub const PT_MAT4X3H: u8 = 39
+pub const PT_MAT4X4H: u8 = 40
+pub const PT_SAMPLER: u8 = 41
+pub const PT_SAMPLER_CMP: u8 = 42
+pub const PT_TEX_DEPTH_2D: u8 = 43
+pub const PT_TEX_DEPTH_2D_ARR: u8 = 44
+pub const PT_TEX_DEPTH_CUBE: u8 = 45
+pub const PT_TEX_DEPTH_CUBE_ARR: u8 = 46
+pub const PT_TEX_DEPTH_MS_2D: u8 = 47
+pub const PT_TEX_EXTERNAL: u8 = 48
+pub const PT_GEN_VEC2: u8 = 49
+pub const PT_GEN_VEC3: u8 = 50
+pub const PT_GEN_VEC4: u8 = 51
+pub const PT_GEN_MAT2X2: u8 = 52
+pub const PT_GEN_MAT2X3: u8 = 53
+pub const PT_GEN_MAT2X4: u8 = 54
+pub const PT_GEN_MAT3X2: u8 = 55
+pub const PT_GEN_MAT3X3: u8 = 56
+pub const PT_GEN_MAT3X4: u8 = 57
+pub const PT_GEN_MAT4X2: u8 = 58
+pub const PT_GEN_MAT4X3: u8 = 59
+pub const PT_GEN_MAT4X4: u8 = 60
+pub const PT_GEN_ARRAY: u8 = 61
+pub const PT_GEN_ATOMIC: u8 = 62
+pub const PT_GEN_PTR: u8 = 63
+pub const PT_GEN_TEX_1D: u8 = 64
+pub const PT_GEN_TEX_2D: u8 = 65
+pub const PT_GEN_TEX_2D_ARR: u8 = 66
+pub const PT_GEN_TEX_3D: u8 = 67
+pub const PT_GEN_TEX_CUBE: u8 = 68
+pub const PT_GEN_TEX_CUBE_ARR: u8 = 69
+pub const PT_GEN_TEX_MS_2D: u8 = 70
+pub const PT_GEN_STEX_1D: u8 = 71
+pub const PT_GEN_STEX_2D: u8 = 72
+pub const PT_GEN_STEX_2D_ARR: u8 = 73
+pub const PT_GEN_STEX_3D: u8 = 74
+
+// Built-in function class IDs cached once per unique symbol in SymEntry.builtin_id (0 = not built-in)
+pub const BI_NONE: u8 = 0
+pub const BI_BITCAST: u8 = 1
+pub const BI_SELECT: u8 = 2
+// Pointer-first built-ins (BI_ARRAY_LENGTH..=BI_ATOMIC_CAS)
+pub const BI_ARRAY_LENGTH: u8 = 3
+pub const BI_WG_UNIFORM_LOAD: u8 = 4
+pub const BI_ATOMIC_LOAD: u8 = 5
+pub const BI_ATOMIC_STORE: u8 = 6
+pub const BI_ATOMIC_RMW: u8 = 7
+pub const BI_ATOMIC_CAS: u8 = 8
+// Barriers
+pub const BI_BARRIER_WG: u8 = 9
+pub const BI_BARRIER_STORAGE: u8 = 10
+pub const BI_BARRIER_TEXTURE: u8 = 11
+pub const BI_BARRIER_SUBGROUP: u8 = 12
+// Numeric / math / geom / bit / pack / texture / subgroup classes
+pub const BI_FLOAT_1: u8 = 13
+pub const BI_FLOAT_2: u8 = 14
+pub const BI_FLOAT_3: u8 = 15
+pub const BI_NUM_1: u8 = 16
+pub const BI_NUM_2: u8 = 17
+pub const BI_NUM_3: u8 = 18
+pub const BI_MIX: u8 = 19
+pub const BI_REFRACT: u8 = 20
+pub const BI_LDEXP: u8 = 21
+pub const BI_LENGTH: u8 = 22
+pub const BI_DISTANCE: u8 = 23
+pub const BI_NORMALIZE: u8 = 24
+pub const BI_DOT: u8 = 25
+pub const BI_CROSS: u8 = 26
+pub const BI_DOT4_I8: u8 = 27
+pub const BI_DOT4_U8: u8 = 28
+pub const BI_TRANSPOSE: u8 = 29
+pub const BI_DETERMINANT: u8 = 30
+pub const BI_INT_1: u8 = 31
+pub const BI_EXTRACT_BITS: u8 = 32
+pub const BI_INSERT_BITS: u8 = 33
+pub const BI_PACK_U32: u8 = 34
+pub const BI_UNPACK_4F: u8 = 35
+pub const BI_UNPACK_2F: u8 = 36
+pub const BI_UNPACK_4I: u8 = 37
+pub const BI_UNPACK_4U: u8 = 38
+pub const BI_BOOL_REDUCE: u8 = 39
+pub const BI_TEX_SAMPLE: u8 = 40
+pub const BI_TEX_SAMPLE_CMP: u8 = 41
+pub const BI_TEX_LOAD: u8 = 42
+pub const BI_TEX_STORE: u8 = 43
+pub const BI_TEX_GATHER: u8 = 44
+pub const BI_TEX_DIMS: u8 = 45
+pub const BI_TEX_NUM: u8 = 46
+pub const BI_SUBGROUP_BOOL: u8 = 47
+pub const BI_SUBGROUP_BALLOT: u8 = 48
+pub const BI_SUBGROUP_UNARY: u8 = 49
+pub const BI_SUBGROUP_BINARY: u8 = 50
+
+@derive(Copy, Eq, Hash)
+pub enum NumberLiteral {
+    AbstractInt { value: i64 }
+    AbstractFloat { bits: u64 }
+    I32 { value: i32 }
+    U32 { value: u32 }
+    I64 { value: i64 }
+    U64 { value: u64 }
+    F16 { f32_bits: u32 }
+    F32 { bits: u32 }
+    F64 { bits: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Token {
+    pub tag: u8
+    pub flags: u8
+    pub pad: u16
+    pub aux: u32
+    pub start: u32
+    pub end: u32
+}
+
+@inline
+pub fn token_span(t: Token) -> Span {
+    Span { start: t.start, end: t.end }
+}
+
+pub fn token_text(source: str, span: Span) -> view str {
+    let s = span.start.to_u64()
+    let e = span.end.to_u64()
+    if s <= e && e <= source.len() {
+        source[s..e]
+    } else {
+        source[0..0]
+    }
+}
+
+pub fn string_token_content(source: str, span: Span) -> view str {
+    let s = span.start.to_u64()
+    let e = span.end.to_u64()
+    if e >= s + 2 && e <= source.len() {
+        source[(s + 1)..(e - 1)]
+    } else {
+        source[0..0]
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SymEntry {
+    pub start: u32
+    pub end: u32
+    pub hash: u32
+    pub flags: u8
+    pub predecl_ty: u8
+    pub kw_tag: u8
+    pub builtin_id: u8
+}
+
+@derive(Copy, Eq)
+priv struct SymBucket {
+    key: u64
+    id_kw: u64  // bits 0..24: sym_id, bits 24..32: kw_tag, bits 32..64: generation (0 = empty)
+}
+
+const EMPTY_BUCKET: SymBucket = SymBucket { key: 0, id_kw: 0 }
+
+pub struct SymTable {
+    pub entries: Vec<SymEntry>
+    buckets: Vec<SymBucket>
+    mask: u64
+    gen: u64
+}
+
+pub fn sym_table_new(cap_hint: u64) -> SymTable {
+    let bcap: u64 = 64
+    while bcap < cap_hint * 2 {
+        bcap <<= 1
+    }
+    let buckets = Vec.with_capacity<SymBucket>(bcap)
+    let i: u64 = 0
+    while i < bcap {
+        buckets.push(EMPTY_BUCKET)
+        i += 1
+    }
+    SymTable {
+        entries: Vec.with_capacity<SymEntry>(cap_hint),
+        buckets,
+        mask: bcap - 1,
+        gen: 1,
+    }
+}
+
+/// O(1) generation-stamped reset: keeps all capacity, zero bucket clearing!
+@inline
+@overflow(wrap)
+pub fn sym_table_reset(mut syms: SymTable) {
+    syms.entries.clear()
+    syms.gen += 1
+    if syms.gen == 0 || syms.gen >= 0xFFFFFFFFu64 {
+        syms.gen = 1
+        let i: u64 = 0
+        let n = syms.buckets.len()
+        while i < n { syms.buckets[i] = EMPTY_BUCKET; i += 1 }
+    }
+}
+
+@inline
+pub fn sym_text(source: str, syms: SymTable, sym_id: u32) -> view str {
+    let e = syms.entries[sym_id.to_u64()]
+    source[e.start.to_u64()..e.end.to_u64()]
+}
+
+@inline
+pub fn sym_span(syms: SymTable, sym_id: u32) -> Span {
+    let e = syms.entries[sym_id.to_u64()]
+    Span { start: e.start, end: e.end }
+}
+
+pub struct LexOutput {
+    pub tokens: Vec<Token>
+    pub numbers: Vec<NumberLiteral>
+    pub syms: SymTable
+}
+
+// Bit 0: ASCII whitespace, Bit 1: digit, Bit 2: hex digit, Bit 3: ASCII word start, Bit 4: ASCII word part, Bit 5: non-ASCII (>=0x80)
+const ASCII_TBL: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 0, 0, 0, 0, 0, 0,
+    0, 28, 28, 28, 28, 28, 28, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 0, 0, 0, 0, 24,
+    0, 28, 28, 28, 28, 28, 28, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 0, 0, 0, 0, 0,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+]
+
+const POW10_F64: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0,
+    1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0,
+]
+
+const POW10_F32: [f32; 8] = [
+    1.0f32, 10.0f32, 100.0f32, 1000.0f32, 10000.0f32, 100000.0f32, 1000000.0f32, 10000000.0f32,
+]
+
+@inline
+priv fn hex_val(b: u8) -> u64 {
+    if b <= '9' { (b - '0').to_u64() }
+    else if b <= 'F' { (b - 'A' + 10).to_u64() }
+    else { (b - 'a' + 10).to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_eq_slice(bytes: [u8], a_start: u64, b_start: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    let sa = bytes[a_start..(a_start + len)]
+    let sb = bytes[b_start..(b_start + len)]
+    if sa[0] != sb[0] { return false }
+    if len == 1 { return true }
+    let i: u64 = 1
+    while i < len {
+        if sa[i] != sb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Zero-UTF8-check byte-level keyword matcher for the 26 WGSL keywords.
+@inline
+priv fn classify_keyword_bytes(bytes: [u8], start: u64, len: u64) -> u8 {
+    if len < 2 || len > 12 { return TOK_IDENT }
+    let b0 = bytes[start]
+    if b0 < 'a' || b0 > 'w' { return TOK_IDENT }
+    let b1 = bytes[start + 1]
+    match len {
+        2 => {
+            if b0 == 'f' && b1 == 'n' { return TOK_KW_FN }
+            if b0 == 'i' && b1 == 'f' { return TOK_KW_IF }
+            TOK_IDENT
+        }
+        3 => {
+            let b2 = bytes[start + 2]
+            if b0 == 'l' && b1 == 'e' && b2 == 't' { return TOK_KW_LET }
+            if b0 == 'v' && b1 == 'a' && b2 == 'r' { return TOK_KW_VAR }
+            if b0 == 'f' && b1 == 'o' && b2 == 'r' { return TOK_KW_FOR }
+            TOK_IDENT
+        }
+        4 => {
+            let b2 = bytes[start + 2]
+            let b3 = bytes[start + 3]
+            if b0 == 'e' && b1 == 'l' && b2 == 's' && b3 == 'e' { return TOK_KW_ELSE }
+            if b0 == 't' && b1 == 'r' && b2 == 'u' && b3 == 'e' { return TOK_KW_TRUE }
+            if b0 == 'c' && b1 == 'a' && b2 == 's' && b3 == 'e' { return TOK_KW_CASE }
+            if b0 == 'l' && b1 == 'o' && b2 == 'o' && b3 == 'p' { return TOK_KW_LOOP }
+            TOK_IDENT
+        }
+        5 => {
+            let b2 = bytes[start + 2]
+            let b3 = bytes[start + 3]
+            let b4 = bytes[start + 4]
+            if b0 == 'c' && b1 == 'o' && b2 == 'n' && b3 == 's' && b4 == 't' { return TOK_KW_CONST }
+            if b0 == 'f' && b1 == 'a' && b2 == 'l' && b3 == 's' && b4 == 'e' { return TOK_KW_FALSE }
+            if b0 == 'b' && b1 == 'r' && b2 == 'e' && b3 == 'a' && b4 == 'k' { return TOK_KW_BREAK }
+            if b0 == 'w' && b1 == 'h' && b2 == 'i' && b3 == 'l' && b4 == 'e' { return TOK_KW_WHILE }
+            if b0 == 'a' && b1 == 'l' && b2 == 'i' && b3 == 'a' && b4 == 's' { return TOK_KW_ALIAS }
+            TOK_IDENT
+        }
+        6 => {
+            if b0 == 'r' && b1 == 'e' && bytes[start + 2] == 't' && bytes[start + 3] == 'u' && bytes[start + 4] == 'r' && bytes[start + 5] == 'n' { return TOK_KW_RETURN }
+            if b0 == 's' {
+                if b1 == 't' && bytes[start + 2] == 'r' && bytes[start + 3] == 'u' && bytes[start + 4] == 'c' && bytes[start + 5] == 't' { return TOK_KW_STRUCT }
+                if b1 == 'w' && bytes[start + 2] == 'i' && bytes[start + 3] == 't' && bytes[start + 4] == 'c' && bytes[start + 5] == 'h' { return TOK_KW_SWITCH }
+            }
+            if b0 == 'e' && b1 == 'n' && bytes[start + 2] == 'a' && bytes[start + 3] == 'b' && bytes[start + 4] == 'l' && bytes[start + 5] == 'e' { return TOK_KW_ENABLE }
+            TOK_IDENT
+        }
+        7 => {
+            if b0 == 'd' {
+                if b1 == 'e' && bytes[start + 2] == 'f' && bytes[start + 3] == 'a' && bytes[start + 4] == 'u' && bytes[start + 5] == 'l' && bytes[start + 6] == 't' { return TOK_KW_DEFAULT }
+                if b1 == 'i' && bytes[start + 2] == 's' && bytes[start + 3] == 'c' && bytes[start + 4] == 'a' && bytes[start + 5] == 'r' && bytes[start + 6] == 'd' { return TOK_KW_DISCARD }
+            }
+            TOK_IDENT
+        }
+        8 => {
+            if b0 == 'c' && b1 == 'o' && bytes[start + 2] == 'n' && bytes[start + 3] == 't' && bytes[start + 4] == 'i' && bytes[start + 5] == 'n' && bytes[start + 6] == 'u' && bytes[start + 7] == 'e' { return TOK_KW_CONTINUE }
+            if b0 == 'o' && b1 == 'v' && bytes[start + 2] == 'e' && bytes[start + 3] == 'r' && bytes[start + 4] == 'r' && bytes[start + 5] == 'i' && bytes[start + 6] == 'd' && bytes[start + 7] == 'e' { return TOK_KW_OVERRIDE }
+            if b0 == 'r' && b1 == 'e' && bytes[start + 2] == 'q' && bytes[start + 3] == 'u' && bytes[start + 4] == 'i' && bytes[start + 5] == 'r' && bytes[start + 6] == 'e' && bytes[start + 7] == 's' { return TOK_KW_REQUIRES }
+            TOK_IDENT
+        }
+        10 => {
+            if b0 == 'c' && b1 == 'o' && bytes[start + 2] == 'n' && bytes[start + 3] == 't' && bytes[start + 4] == 'i' && bytes[start + 5] == 'n' && bytes[start + 6] == 'u' && bytes[start + 7] == 'i' && bytes[start + 8] == 'n' && bytes[start + 9] == 'g' { return TOK_KW_CONTINUING }
+            if b0 == 'd' && b1 == 'i' && bytes[start + 2] == 'a' && bytes[start + 3] == 'g' && bytes[start + 4] == 'n' && bytes[start + 5] == 'o' && bytes[start + 6] == 's' && bytes[start + 7] == 't' && bytes[start + 8] == 'i' && bytes[start + 9] == 'c' { return TOK_KW_DIAGNOSTIC }
+            TOK_IDENT
+        }
+        12 => {
+            if b0 == 'c' && b1 == 'o' && bytes[start + 2] == 'n' && bytes[start + 3] == 's' && bytes[start + 4] == 't' && bytes[start + 5] == '_' && bytes[start + 6] == 'a' && bytes[start + 7] == 's' && bytes[start + 8] == 's' && bytes[start + 9] == 'e' && bytes[start + 10] == 'r' && bytes[start + 11] == 't' { return TOK_KW_CONST_ASSERT }
+            TOK_IDENT
+        }
+        _ => TOK_IDENT
+    }
+}
+
+pub fn classify_keyword(word: str) -> u8 {
+    let bytes: [u8] = word
+    classify_keyword_bytes(bytes, 0, bytes.len())
+}
+
+pub fn is_wgsl_keyword(word: str) -> bool {
+    classify_keyword(word) != TOK_IDENT
+}
+
+pub fn is_reserved_word(word: str) -> bool {
+    let n = word.len()
+    if n < 2 || n > 16 { return false }
+    if classify_keyword(word) != TOK_IDENT { return true }
+    let b0 = word.byte(0)
+    match b0 {
+        'N' => word == "NULL"
+        'S' => word == "Self"
+        'a' => match word {
+            "abstract" | "active" | "alignas" | "alignof" | "as"
+            | "asm" | "asm_fragment" | "async" | "attribute" | "auto" | "await" => true
+            _ => false
+        }
+        'b' => word == "become"
+        'c' => match word {
+            "cast" | "catch" | "class" | "co_await" | "co_return" | "co_yield"
+            | "coherent" | "column_major" | "common" | "compile" | "compile_fragment"
+            | "concept" | "const_cast" | "consteval" | "constexpr" | "constinit" | "crate" => true
+            _ => false
+        }
+        'd' => match word {
+            "debugger" | "decltype" | "delete" | "demote" | "demote_to_helper" | "do" | "dynamic_cast" => true
+            _ => false
+        }
+        'e' => match word {
+            "enum" | "explicit" | "export" | "extends" | "extern" | "external" => true
+            _ => false
+        }
+        'f' => match word {
+            "fallthrough" | "filter" | "final" | "finally" | "friend" | "from" | "fxgroup" => true
+            _ => false
+        }
+        'g' => word == "get" || word == "goto" || word == "groupshared"
+        'h' => word == "highp"
+        'i' => match word {
+            "impl" | "implements" | "import" | "inline" | "instanceof" | "interface" => true
+            _ => false
+        }
+        'l' => word == "layout" || word == "lowp"
+        'm' => match word {
+            "macro" | "macro_rules" | "match" | "mediump" | "meta" | "mod" | "module" | "move" | "mut" | "mutable" => true
+            _ => false
+        }
+        'n' => match word {
+            "namespace" | "new" | "nil" | "noexcept" | "noinline" | "nointerpolation"
+            | "non_coherent" | "noncoherent" | "noperspective" | "null" | "nullptr" => true
+            _ => false
+        }
+        'o' => word == "of" || word == "operator"
+        'p' => match word {
+            "package" | "packoffset" | "partition" | "pass" | "patch" | "pixelfragment"
+            | "precise" | "precision" | "premerge" | "priv" | "protected" | "pub" | "public" => true
+            _ => false
+        }
+        'r' => match word {
+            "readonly" | "ref" | "regardless" | "register" | "reinterpret_cast" | "require" | "resource" | "restrict" => true
+            _ => false
+        }
+        's' => match word {
+            "self" | "set" | "shared" | "sizeof" | "smooth" | "snorm"
+            | "static" | "static_assert" | "static_cast" | "std" | "subroutine" | "super" => true
+            _ => false
+        }
+        't' => match word {
+            "target" | "template" | "this" | "thread_local" | "throw" | "trait"
+            | "try" | "type" | "typedef" | "typeid" | "typename" | "typeof" => true
+            _ => false
+        }
+        'u' => match word {
+            "union" | "unless" | "unorm" | "unsafe" | "unsized" | "use" | "using" => true
+            _ => false
+        }
+        'v' => word == "varying" || word == "virtual" || word == "volatile"
+        'w' => word == "wgsl" || word == "where" || word == "with" || word == "writeonly"
+        'y' => word == "yield"
+        _ => false
+    }
+}
+
+pub fn classify_predeclared_type(word: str) -> u8 {
+    let n = word.len()
+    if n < 3 || n > 29 { return PT_NONE }
+    let b0 = word.byte(0)
+    match b0 {
+        'f' => if n == 3 { if word == "f32" { PT_F32 } else if word == "f16" { PT_F16 } else if word == "f64" { PT_F64 } else { PT_NONE } } else { PT_NONE }
+        'i' => if n == 3 { if word == "i32" { PT_I32 } else if word == "i64" { PT_I64 } else if word == "i16" { PT_I16 } else { PT_NONE } } else { PT_NONE }
+        'u' => if n == 3 { if word == "u32" { PT_U32 } else if word == "u64" { PT_U64 } else if word == "u16" { PT_U16 } else { PT_NONE } } else { PT_NONE }
+        'b' => if n == 4 && word == "bool" { PT_BOOL } else { PT_NONE }
+        'p' => if n == 3 && word == "ptr" { PT_GEN_PTR } else { PT_NONE }
+        'a' => if n == 5 && word == "array" { PT_GEN_ARRAY } else if n == 6 && word == "atomic" { PT_GEN_ATOMIC } else { PT_NONE }
+        'v' => {
+            if n == 4 {
+                if word == "vec2" { return PT_GEN_VEC2 }
+                if word == "vec3" { return PT_GEN_VEC3 }
+                if word == "vec4" { return PT_GEN_VEC4 }
+            } else if n == 5 {
+                match word {
+                    "vec2f" => return PT_VEC2F
+                    "vec3f" => return PT_VEC3F
+                    "vec4f" => return PT_VEC4F
+                    "vec2i" => return PT_VEC2I
+                    "vec3i" => return PT_VEC3I
+                    "vec4i" => return PT_VEC4I
+                    "vec2u" => return PT_VEC2U
+                    "vec3u" => return PT_VEC3U
+                    "vec4u" => return PT_VEC4U
+                    "vec2h" => return PT_VEC2H
+                    "vec3h" => return PT_VEC3H
+                    "vec4h" => return PT_VEC4H
+                    _ => {}
+                }
+            }
+            PT_NONE
+        }
+        'm' => {
+            if n == 6 {
+                match word {
+                    "mat2x2" => return PT_GEN_MAT2X2
+                    "mat2x3" => return PT_GEN_MAT2X3
+                    "mat2x4" => return PT_GEN_MAT2X4
+                    "mat3x2" => return PT_GEN_MAT3X2
+                    "mat3x3" => return PT_GEN_MAT3X3
+                    "mat3x4" => return PT_GEN_MAT3X4
+                    "mat4x2" => return PT_GEN_MAT4X2
+                    "mat4x3" => return PT_GEN_MAT4X3
+                    "mat4x4" => return PT_GEN_MAT4X4
+                    _ => {}
+                }
+            } else if n == 7 {
+                match word {
+                    "mat2x2f" => return PT_MAT2X2F
+                    "mat2x3f" => return PT_MAT2X3F
+                    "mat2x4f" => return PT_MAT2X4F
+                    "mat3x2f" => return PT_MAT3X2F
+                    "mat3x3f" => return PT_MAT3X3F
+                    "mat3x4f" => return PT_MAT3X4F
+                    "mat4x2f" => return PT_MAT4X2F
+                    "mat4x3f" => return PT_MAT4X3F
+                    "mat4x4f" => return PT_MAT4X4F
+                    "mat2x2h" => return PT_MAT2X2H
+                    "mat2x3h" => return PT_MAT2X3H
+                    "mat2x4h" => return PT_MAT2X4H
+                    "mat3x2h" => return PT_MAT3X2H
+                    "mat3x3h" => return PT_MAT3X3H
+                    "mat3x4h" => return PT_MAT3X4H
+                    "mat4x2h" => return PT_MAT4X2H
+                    "mat4x3h" => return PT_MAT4X3H
+                    "mat4x4h" => return PT_MAT4X4H
+                    _ => {}
+                }
+            }
+            PT_NONE
+        }
+        's' => if n == 7 && word == "sampler" { PT_SAMPLER } else if n == 18 && word == "sampler_comparison" { PT_SAMPLER_CMP } else { PT_NONE }
+        't' => {
+            if n < 10 { return PT_NONE }
+            match word {
+                "texture_1d" => PT_GEN_TEX_1D
+                "texture_2d" => PT_GEN_TEX_2D
+                "texture_2d_array" => PT_GEN_TEX_2D_ARR
+                "texture_3d" => PT_GEN_TEX_3D
+                "texture_cube" => PT_GEN_TEX_CUBE
+                "texture_cube_array" => PT_GEN_TEX_CUBE_ARR
+                "texture_multisampled_2d" => PT_GEN_TEX_MS_2D
+                "texture_storage_1d" => PT_GEN_STEX_1D
+                "texture_storage_2d" => PT_GEN_STEX_2D
+                "texture_storage_2d_array" => PT_GEN_STEX_2D_ARR
+                "texture_storage_3d" => PT_GEN_STEX_3D
+                "texture_depth_2d" => PT_TEX_DEPTH_2D
+                "texture_depth_2d_array" => PT_TEX_DEPTH_2D_ARR
+                "texture_depth_cube" => PT_TEX_DEPTH_CUBE
+                "texture_depth_cube_array" => PT_TEX_DEPTH_CUBE_ARR
+                "texture_depth_multisampled_2d" => PT_TEX_DEPTH_MS_2D
+                "texture_external" => PT_TEX_EXTERNAL
+                _ => PT_NONE
+            }
+        }
+        _ => PT_NONE
+    }
+}
+
+pub fn classify_builtin_id(word: str) -> u8 {
+    let n = word.len()
+    if n < 3 || n > 29 { return BI_NONE }
+    let b0 = word.byte(0)
+    match b0 {
+        'a' => match word {
+            "abs" => BI_NUM_1
+            "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" => BI_FLOAT_1
+            "atan2" => BI_FLOAT_2
+            "all" | "any" => BI_BOOL_REDUCE
+            "arrayLength" => BI_ARRAY_LENGTH
+            "atomicLoad" => BI_ATOMIC_LOAD
+            "atomicStore" => BI_ATOMIC_STORE
+            "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin"
+            | "atomicAnd" | "atomicOr" | "atomicXor" | "atomicExchange" => BI_ATOMIC_RMW
+            "atomicCompareExchangeWeak" => BI_ATOMIC_CAS
+            _ => BI_NONE
+        }
+        'b' => if n == 7 && word == "bitcast" { BI_BITCAST } else { BI_NONE }
+        'c' => match word {
+            "clamp" => BI_NUM_3
+            "cos" | "cosh" | "ceil" => BI_FLOAT_1
+            "cross" => BI_CROSS
+            "countLeadingZeros" | "countOneBits" | "countTrailingZeros" => BI_INT_1
+            _ => BI_NONE
+        }
+        'd' => match word {
+            "dot" => BI_DOT
+            "distance" => BI_DISTANCE
+            "degrees" | "dpdx" | "dpdxCoarse" | "dpdxFine"
+            | "dpdy" | "dpdyCoarse" | "dpdyFine" => BI_FLOAT_1
+            "determinant" => BI_DETERMINANT
+            "dot4I8Packed" => BI_DOT4_I8
+            "dot4U8Packed" => BI_DOT4_U8
+            _ => BI_NONE
+        }
+        'e' => match word {
+            "exp" | "exp2" => BI_FLOAT_1
+            "extractBits" => BI_EXTRACT_BITS
+            _ => BI_NONE
+        }
+        'f' => match word {
+            "floor" | "fract" | "fwidth" | "fwidthCoarse" | "fwidthFine" => BI_FLOAT_1
+            "fma" | "faceForward" => BI_FLOAT_3
+            "firstLeadingBit" | "firstTrailingBit" => BI_INT_1
+            _ => BI_NONE
+        }
+        'i' => match word {
+            "inverseSqrt" => BI_FLOAT_1
+            "insertBits" => BI_INSERT_BITS
+            _ => BI_NONE
+        }
+        'l' => match word {
+            "length" => BI_LENGTH
+            "log" | "log2" => BI_FLOAT_1
+            "ldexp" => BI_LDEXP
+            _ => BI_NONE
+        }
+        'm' => match word {
+            "max" | "min" => BI_NUM_2
+            "mix" => BI_MIX
+            _ => BI_NONE
+        }
+        'n' => if n == 9 && word == "normalize" { BI_NORMALIZE } else { BI_NONE }
+        'p' => match word {
+            "pow" => BI_FLOAT_2
+            "pack4x8snorm" | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float"
+            | "pack4xI8" | "pack4xU8" | "pack4xI8Clamp" | "pack4xU8Clamp" => BI_PACK_U32
+            _ => BI_NONE
+        }
+        'q' => match word {
+            "quantizeToF16" => BI_FLOAT_1
+            "quadBroadcast" => BI_SUBGROUP_BINARY
+            "quadSwapX" | "quadSwapY" | "quadSwapDiagonal" => BI_SUBGROUP_UNARY
+            _ => BI_NONE
+        }
+        'r' => match word {
+            "radians" | "round" => BI_FLOAT_1
+            "reflect" => BI_FLOAT_2
+            "refract" => BI_REFRACT
+            "reverseBits" => BI_INT_1
+            _ => BI_NONE
+        }
+        's' => match word {
+            "select" => BI_SELECT
+            "sin" | "sinh" | "sqrt" | "saturate" => BI_FLOAT_1
+            "sign" => BI_NUM_1
+            "step" => BI_FLOAT_2
+            "smoothstep" => BI_FLOAT_3
+            "storageBarrier" => BI_BARRIER_STORAGE
+            "subgroupBarrier" => BI_BARRIER_SUBGROUP
+            "subgroupAll" | "subgroupAny" | "subgroupElect" => BI_SUBGROUP_BOOL
+            "subgroupBallot" => BI_SUBGROUP_BALLOT
+            "subgroupAdd" | "subgroupMul" | "subgroupMin" | "subgroupMax"
+            | "subgroupAnd" | "subgroupOr" | "subgroupXor"
+            | "subgroupExclusiveAdd" | "subgroupExclusiveMul"
+            | "subgroupInclusiveAdd" | "subgroupInclusiveMul"
+            | "subgroupBroadcastFirst" => BI_SUBGROUP_UNARY
+            "subgroupBroadcast" | "subgroupShuffle" | "subgroupShuffleXor"
+            | "subgroupShuffleUp" | "subgroupShuffleDown" => BI_SUBGROUP_BINARY
+            _ => BI_NONE
+        }
+        't' => match word {
+            "tan" | "tanh" | "trunc" => BI_FLOAT_1
+            "transpose" => BI_TRANSPOSE
+            "textureBarrier" => BI_BARRIER_TEXTURE
+            "textureSample" | "textureSampleBias" | "textureSampleLevel"
+            | "textureSampleGrad" | "textureSampleBaseClampToEdge" => BI_TEX_SAMPLE
+            "textureSampleCompare" | "textureSampleCompareLevel" => BI_TEX_SAMPLE_CMP
+            "textureLoad" => BI_TEX_LOAD
+            "textureStore" => BI_TEX_STORE
+            "textureGather" | "textureGatherCompare" => BI_TEX_GATHER
+            "textureDimensions" => BI_TEX_DIMS
+            "textureNumLayers" | "textureNumLevels" | "textureNumSamples" => BI_TEX_NUM
+            _ => BI_NONE
+        }
+        'u' => match word {
+            "unpack4x8snorm" | "unpack4x8unorm" => BI_UNPACK_4F
+            "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float" => BI_UNPACK_2F
+            "unpack4xI8" => BI_UNPACK_4I
+            "unpack4xU8" => BI_UNPACK_4U
+            _ => BI_NONE
+        }
+        'w' => match word {
+            "workgroupBarrier" => BI_BARRIER_WG
+            "workgroupUniformLoad" => BI_WG_UNIFORM_LOAD
+            _ => BI_NONE
+        }
+        _ => BI_NONE
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn sym_grow(mut syms: SymTable) {
+    let old_cap = syms.buckets.len()
+    let new_cap = old_cap * 2
+    let new_mask = new_cap - 1
+    let cur_gen = syms.gen
+    let nb = Vec.with_capacity<SymBucket>(new_cap)
+    let i: u64 = 0
+    while i < new_cap { nb.push(EMPTY_BUCKET); i += 1 }
+    let bi: u64 = 0
+    while bi < old_cap {
+        let bk = syms.buckets[bi]
+        if (bk.id_kw >> 32) == cur_gen {
+            let sid = bk.id_kw & 0xFFFFFF
+            let h = syms.entries[sid].hash
+            let slot = h.to_u64() & new_mask
+            while (nb[slot].id_kw >> 32) == cur_gen { slot = (slot + 1) & new_mask }
+            nb[slot] = bk
+        }
+        bi += 1
+    }
+    syms.buckets = nb
+    syms.mask = new_mask
+}
+
+/// Insert a previously unseen word (cold path — runs once per unique word/keyword).
+@inline(never)
+priv fn intern_sym_insert(source: str, bytes: [u8], mut syms: SymTable, start: u64, end: u64, key: u64, h: u32, slot: u64) -> (u8, u32) {
+    let s = slot
+    let cur_gen = syms.gen
+    if syms.entries.len() * 2 >= syms.buckets.len() {
+        sym_grow(mut syms)
+        let mask = syms.mask
+        s = h.to_u64() & mask
+        while (syms.buckets[s].id_kw >> 32) == cur_gen { s = (s + 1) & mask }
+    }
+    let len = end - start
+    let kw_tag = classify_keyword_bytes(bytes, start, len)
+    let flags: u8 = 0
+    let predecl_ty: u8 = PT_NONE
+    let builtin_id: u8 = BI_NONE
+    if kw_tag == TOK_IDENT {
+        let w: view str = source[start..end]
+        if len == 1 && bytes[start] == '_' {
+            flags = SYM_FLAG_UNDERSCORE
+        } else if len >= 2 && bytes[start] == '_' && bytes[start + 1] == '_' {
+            flags = SYM_FLAG_DOUBLE_UNDERSCORE
+        } else if is_reserved_word(w) {
+            flags = SYM_FLAG_RESERVED
+        }
+        if flags == 0 {
+            predecl_ty = classify_predeclared_type(w)
+            if predecl_ty == PT_NONE {
+                builtin_id = classify_builtin_id(w)
+            }
+        }
+    }
+    let id = syms.entries.len().to_u32()
+    syms.entries.push(SymEntry {
+        start: start.to_u32(),
+        end: end.to_u32(),
+        hash: h,
+        flags,
+        predecl_ty,
+        kw_tag,
+        builtin_id,
+    })
+    syms.buckets[s] = SymBucket { key, id_kw: (cur_gen << 32) | (kw_tag.to_u64() << 24) | id.to_u64() }
+    (kw_tag, id)
+}
+
+/// Ultra-fast SWAR lookup for 1..=8 byte words: 1 bucket load + generation & u64 key compare!
+/// Zero `entries` access, zero `bytes_eq_slice`, zero keyword check on hit.
+@inline(always)
+@overflow(wrap)
+priv fn intern_short_word(source: str, bytes: [u8], mut syms: SymTable, start: u64, end: u64, key: u64, h: u32) -> (u8, u32) {
+    let mask = syms.mask
+    let cur_gen = syms.gen
+    let slot = h.to_u64() & mask
+    while true {
+        let bk = syms.buckets[slot]
+        if (bk.id_kw >> 32) == cur_gen {
+            if bk.key == key {
+                return (((bk.id_kw >> 24) & 0xFF).to_u8(), (bk.id_kw & 0xFFFFFF).to_u32())
+            }
+        } else {
+            return intern_sym_insert(source, bytes, mut syms, start, end, key, h, slot)
+        }
+        slot = (slot + 1) & mask
+    }
+    (TOK_IDENT, 0)
+}
+
+/// Fallback lookup for >8 byte or non-ASCII words.
+@inline(never)
+@overflow(wrap)
+priv fn intern_long_word(source: str, bytes: [u8], mut syms: SymTable, start: u64, end: u64) -> (u8, u32) {
+    let len = end - start
+    let h: u32 = 2166136261u32
+    let i = start
+    while i < end {
+        h = (h ^ bytes[i].to_u32()) * 16777619u32
+        i += 1
+    }
+    let mask = syms.mask
+    let cur_gen = syms.gen
+    let slot = h.to_u64() & mask
+    while true {
+        let bk = syms.buckets[slot]
+        if (bk.id_kw >> 32) != cur_gen {
+            return intern_sym_insert(source, bytes, mut syms, start, end, 0, h, slot)
+        }
+        if bk.key == 0 {
+            let sid = (bk.id_kw & 0xFFFFFF).to_u32()
+            let ent = syms.entries[sid.to_u64()]
+            if ent.hash == h && (ent.end - ent.start).to_u64() == len {
+                if bytes_eq_slice(bytes, ent.start.to_u64(), start, len) {
+                    return (((bk.id_kw >> 24) & 0xFF).to_u8(), sid)
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    (TOK_IDENT, 0)
+}
+
+// --- Number parsing ---
+
+@derive(Copy, Eq)
+priv enum NumSuffix {
+    None
+    I32
+    U32
+    I64
+    U64
+    F16
+    F32
+    F64
+}
+
+priv fn parse_unsigned_digits(bytes: [u8], start: u64, end: u64, radix: u64) -> Option<u64> {
+    let acc: u64 = 0
+    let max_div = std.u64.MAX / radix
+    let max_rem = std.u64.MAX % radix
+    let i = start
+    while i < end {
+        let d = hex_val(bytes[i])
+        if acc > max_div || (acc == max_div && d > max_rem) { return .None }
+        acc = acc * radix + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn count_leading_zeros_u64(x: u64) -> u64 {
+    if x == 0 { return 64 }
+    let n: u64 = 0
+    let v = x
+    if (v & 0xFFFFFFFF00000000) == 0 { n += 32; v <<= 32 }
+    if (v & 0xFFFF000000000000) == 0 { n += 16; v <<= 16 }
+    if (v & 0xFF00000000000000) == 0 { n += 8; v <<= 8 }
+    if (v & 0xF000000000000000) == 0 { n += 4; v <<= 4 }
+    if (v & 0xC000000000000000) == 0 { n += 2; v <<= 2 }
+    if (v & 0x8000000000000000) == 0 { n += 1 }
+    n
+}
+
+priv fn convert_hex_float_bits(
+    mant: u64,
+    exp: i64,
+    mant_bits: u64,
+    precision: i64,
+    bias: i64,
+    max_exp: i64,
+    min_norm_exp: i64,
+) -> Option<u64> {
+    if mant == 0 { return .Some(0) }
+    let k = (63 - count_leading_zeros_u64(mant)).to_i64()
+    let normalexp = exp + k
+    if normalexp > max_exp { return .None }
+    let shift = k - (precision - 1)
+    let mant_mask = (1u64 << mant_bits) - 1
+    if normalexp >= min_norm_exp {
+        let mant_field: u64 = 0
+        if shift > 0 {
+            if shift >= 64 { return .None }
+            let sh = shift.to_u64()
+            if (mant & ((1u64 << sh) - 1)) != 0 { return .None }
+            mant_field = mant >> sh
+        } else {
+            mant_field = mant << (-shift).to_u64()
+        }
+        let expo_field = (normalexp + bias).to_u64()
+        .Some((expo_field << mant_bits) | (mant_field & mant_mask))
+    } else {
+        let shift_sub = exp - (min_norm_exp - (precision - 1))
+        let mant_field: u64 = 0
+        if shift_sub < 0 {
+            let rs = (-shift_sub).to_u64()
+            if rs >= 64 { return .None }
+            if (mant & ((1u64 << rs) - 1)) != 0 { return .None }
+            mant_field = mant >> rs
+        } else {
+            let ls = shift_sub.to_u64()
+            if ls >= 64 { return .None }
+            mant_field = mant << ls
+            if (mant_field >> mant_bits) != 0 { return .None }
+        }
+        if mant_field == 0 { return .None }
+        .Some(mant_field & mant_mask)
+    }
+}
+
+@inline
+priv fn push_num_ok(mut numbers: Vec<NumberLiteral>, val: NumberLiteral, start: u64, end: u64) -> Token {
+    let idx = numbers.len().to_u32()
+    numbers.push(val)
+    Token { tag: TOK_NUMBER, flags: 0, pad: 0, aux: idx, start: start.to_u32(), end: end.to_u32() }
+}
+
+@cold
+priv fn make_num_err(not_rep: bool, start: u64, end: u64) -> Token {
+    let fl: u8 = if not_rep { TOK_FLAG_NOT_REPRESENTABLE } else { 0 }
+    Token { tag: TOK_NUMBER_ERR, flags: fl, pad: 0, aux: 0, start: start.to_u32(), end: end.to_u32() }
+}
+
+priv fn emit_int_tok(
+    bytes: [u8],
+    d_start: u64,
+    d_end: u64,
+    radix: u64,
+    suffix: NumSuffix,
+    tok_start: u64,
+    tok_end: u64,
+    mut numbers: Vec<NumberLiteral>,
+) -> Token {
+    let .Some(val) = parse_unsigned_digits(bytes, d_start, d_end, radix) else {
+        return make_num_err(true, tok_start, tok_end)
+    }
+    match suffix {
+        .None => if val > 9223372036854775807 { make_num_err(true, tok_start, tok_end) } else { push_num_ok(mut numbers, .AbstractInt { value: val.to_i64() }, tok_start, tok_end) }
+        .I32 => if val > 2147483647 { make_num_err(true, tok_start, tok_end) } else { push_num_ok(mut numbers, .I32 { value: val.to_i32() }, tok_start, tok_end) }
+        .U32 => if val > 4294967295 { make_num_err(true, tok_start, tok_end) } else { push_num_ok(mut numbers, .U32 { value: val.to_u32() }, tok_start, tok_end) }
+        .I64 => if val > 9223372036854775807 { make_num_err(true, tok_start, tok_end) } else { push_num_ok(mut numbers, .I64 { value: val.to_i64() }, tok_start, tok_end) }
+        .U64 => push_num_ok(mut numbers, .U64 { value: val }, tok_start, tok_end)
+        _ => make_num_err(false, tok_start, tok_end)
+    }
+}
+
+priv fn emit_dec_float_tok(
+    bytes: [u8],
+    num_start: u64,
+    num_end: u64,
+    suffix: NumSuffix,
+    tok_end: u64,
+    has_exp: bool,
+    mut numbers: Vec<NumberLiteral>,
+) -> Token {
+    if !has_exp && (num_end - num_start) <= 15 {
+        let mant: u64 = 0
+        let frac: u64 = 0
+        let seen_dot = false
+        let sig: u64 = 0
+        let p = num_start
+        while p < num_end {
+            let ch = bytes[p]
+            if ch == '.' {
+                seen_dot = true
+            } else {
+                let d = (ch - '0').to_u64()
+                if mant != 0 || d != 0 { sig += 1 }
+                mant = mant * 10 + d
+                if seen_dot { frac += 1 }
+            }
+            p += 1
+        }
+        if frac < 16 {
+            match suffix {
+                .None => {
+                    let v = mant.to_f64() / POW10_F64[frac]
+                    return push_num_ok(mut numbers, .AbstractFloat { bits: v.to_bits() }, num_start, tok_end)
+                }
+                .F64 => {
+                    let v = mant.to_f64() / POW10_F64[frac]
+                    return push_num_ok(mut numbers, .F64 { bits: v.to_bits() }, num_start, tok_end)
+                }
+                .F32 => {
+                    if sig <= 7 && frac < 8 {
+                        let v = mant.to_f32() / POW10_F32[frac]
+                        return push_num_ok(mut numbers, .F32 { bits: v.to_bits() }, num_start, tok_end)
+                    }
+                }
+                .F16 => {
+                    if sig <= 7 && frac < 8 {
+                        let v = mant.to_f32() / POW10_F32[frac]
+                        if v > 65504.0f32 { return make_num_err(true, num_start, tok_end) }
+                        return push_num_ok(mut numbers, .F16 { f32_bits: v.to_bits() }, num_start, tok_end)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let slice = bytes[num_start..num_end]
+    match suffix {
+        .None => {
+            let v = try { std.num.parse_f64_bytes(slice)? } catch { std.Malformed { .. } => { return make_num_err(false, num_start, tok_end) } }
+            if !v.is_finite() { make_num_err(true, num_start, tok_end) } else { push_num_ok(mut numbers, .AbstractFloat { bits: v.to_bits() }, num_start, tok_end) }
+        }
+        .F32 => {
+            let v = try { std.num.parse_f32_bytes(slice)? } catch { std.Malformed { .. } => { return make_num_err(false, num_start, tok_end) } }
+            if !v.is_finite() { make_num_err(true, num_start, tok_end) } else { push_num_ok(mut numbers, .F32 { bits: v.to_bits() }, num_start, tok_end) }
+        }
+        .F64 => {
+            let v = try { std.num.parse_f64_bytes(slice)? } catch { std.Malformed { .. } => { return make_num_err(false, num_start, tok_end) } }
+            if !v.is_finite() { make_num_err(true, num_start, tok_end) } else { push_num_ok(mut numbers, .F64 { bits: v.to_bits() }, num_start, tok_end) }
+        }
+        .F16 => {
+            let v = try { std.num.parse_f32_bytes(slice)? } catch { std.Malformed { .. } => { return make_num_err(false, num_start, tok_end) } }
+            if !v.is_finite() || v > 65504.0f32 || v < -65504.0f32 { make_num_err(true, num_start, tok_end) } else { push_num_ok(mut numbers, .F16 { f32_bits: v.to_bits() }, num_start, tok_end) }
+        }
+        _ => make_num_err(false, num_start, tok_end)
+    }
+}
+
+priv fn emit_hex_float_tok(
+    bytes: [u8],
+    int_start: u64,
+    int_end: u64,
+    frac_start: u64,
+    frac_end: u64,
+    exp_val: i64,
+    exp_overflow: bool,
+    suffix: NumSuffix,
+    tok_start: u64,
+    tok_end: u64,
+    mut numbers: Vec<NumberLiteral>,
+) -> Token {
+    let mant: u64 = 0
+    let sig_started = false
+    let trailing_zeros: i64 = 0
+    let mant_overflow = false
+
+    let i = int_start
+    while i < int_end {
+        let d = hex_val(bytes[i])
+        if !sig_started && d == 0 { i += 1; continue }
+        sig_started = true
+        if d == 0 { trailing_zeros += 1 }
+        else {
+            let z: i64 = 0
+            while z < trailing_zeros {
+                if (mant >> 60) != 0 { mant_overflow = true } else { mant <<= 4 }
+                z += 1
+            }
+            trailing_zeros = 0
+            if (mant >> 60) != 0 { mant_overflow = true } else { mant = (mant << 4) | d }
+        }
+        i += 1
+    }
+    let nfracs: i64 = 0
+    let f = frac_start
+    while f < frac_end {
+        let d = hex_val(bytes[f])
+        nfracs += 1
+        if !sig_started && d == 0 { f += 1; continue }
+        sig_started = true
+        if d == 0 { trailing_zeros += 1 }
+        else {
+            let z: i64 = 0
+            while z < trailing_zeros {
+                if (mant >> 60) != 0 { mant_overflow = true } else { mant <<= 4 }
+                z += 1
+            }
+            trailing_zeros = 0
+            if (mant >> 60) != 0 { mant_overflow = true } else { mant = (mant << 4) | d }
+        }
+        f += 1
+    }
+
+    if mant == 0 {
+        match suffix {
+            .None => return push_num_ok(mut numbers, .AbstractFloat { bits: 0 }, tok_start, tok_end)
+            .F32 => return push_num_ok(mut numbers, .F32 { bits: 0 }, tok_start, tok_end)
+            .F64 => return push_num_ok(mut numbers, .F64 { bits: 0 }, tok_start, tok_end)
+            .F16 => return push_num_ok(mut numbers, .F16 { f32_bits: 0 }, tok_start, tok_end)
+            _ => return make_num_err(false, tok_start, tok_end)
+        }
+    }
+    if mant_overflow || exp_overflow { return make_num_err(true, tok_start, tok_end) }
+    let eff_exp = exp_val - 4 * nfracs + 4 * trailing_zeros
+    match suffix {
+        .None => match convert_hex_float_bits(mant, eff_exp, 52, 53, 1023, 1023, -1022) {
+            .Some(b) => push_num_ok(mut numbers, .AbstractFloat { bits: b }, tok_start, tok_end)
+            .None => make_num_err(true, tok_start, tok_end)
+        }
+        .F64 => match convert_hex_float_bits(mant, eff_exp, 52, 53, 1023, 1023, -1022) {
+            .Some(b) => push_num_ok(mut numbers, .F64 { bits: b }, tok_start, tok_end)
+            .None => make_num_err(true, tok_start, tok_end)
+        }
+        .F32 => match convert_hex_float_bits(mant, eff_exp, 23, 24, 127, 127, -126) {
+            .Some(b) => push_num_ok(mut numbers, .F32 { bits: b.to_u32() }, tok_start, tok_end)
+            .None => make_num_err(true, tok_start, tok_end)
+        }
+        .F16 => {
+            if convert_hex_float_bits(mant, eff_exp, 10, 11, 15, 15, -14).is_none() { return make_num_err(true, tok_start, tok_end) }
+            match convert_hex_float_bits(mant, eff_exp, 23, 24, 127, 127, -126) {
+                .Some(b) => push_num_ok(mut numbers, .F16 { f32_bits: b.to_u32() }, tok_start, tok_end)
+                .None => make_num_err(true, tok_start, tok_end)
+            }
+        }
+        _ => make_num_err(false, tok_start, tok_end)
+    }
+}
+
+@inline
+priv fn consume_float_suffix(bytes: [u8], pos: u64) -> (NumSuffix, u64) {
+    let n = bytes.len()
+    if pos >= n { return (.None, pos) }
+    let b = bytes[pos]
+    if b == 'f' { return (.F32, pos + 1) }
+    if b == 'h' { return (.F16, pos + 1) }
+    if b == 'l' && pos + 1 < n && bytes[pos + 1] == 'f' { return (.F64, pos + 2) }
+    (.None, pos)
+}
+
+@inline(never)
+priv fn scan_number(bytes: [u8], start: u64, mut numbers: Vec<NumberLiteral>) -> (Token, u64) {
+    let n = bytes.len()
+    let pos = start
+
+    if pos + 1 < n && bytes[pos] == '0' && (bytes[pos + 1] == 'x' || bytes[pos + 1] == 'X') {
+        pos += 2
+        let int_start = pos
+        while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 4) != 0 { pos += 1 }
+        let int_end = pos
+        if pos < n && bytes[pos] == '.' {
+            pos += 1
+            let frac_start = pos
+            while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 4) != 0 { pos += 1 }
+            let frac_end = pos
+            if (int_end - int_start) + (frac_end - frac_start) == 0 { return (make_num_err(false, start, pos), pos) }
+            let exp_val: i64 = 0
+            let exp_overflow = false
+            let suffix: NumSuffix = .None
+            if pos < n && (bytes[pos] == 'p' || bytes[pos] == 'P') {
+                pos += 1
+                let neg = false
+                if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') { neg = bytes[pos] == '-'; pos += 1 }
+                let es = pos
+                while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 {
+                    let d = (bytes[pos] - '0').to_i64()
+                    if exp_val < 100000000 { exp_val = exp_val * 10 + d } else { exp_overflow = true }
+                    pos += 1
+                }
+                if pos == es { return (make_num_err(false, start, pos), pos) }
+                if neg { exp_val = -exp_val }
+                let sr = consume_float_suffix(bytes, pos)
+                suffix = sr.0; pos = sr.1
+            }
+            return (emit_hex_float_tok(bytes, int_start, int_end, frac_start, frac_end, exp_val, exp_overflow, suffix, start, pos, mut numbers), pos)
+        }
+        if int_end == int_start { return (make_num_err(false, start, pos), pos) }
+        if pos < n && (bytes[pos] == 'p' || bytes[pos] == 'P') {
+            pos += 1
+            let neg = false
+            if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') { neg = bytes[pos] == '-'; pos += 1 }
+            let es = pos
+            let exp_val: i64 = 0
+            let exp_overflow = false
+            while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 {
+                let d = (bytes[pos] - '0').to_i64()
+                if exp_val < 100000000 { exp_val = exp_val * 10 + d } else { exp_overflow = true }
+                pos += 1
+            }
+            if pos == es { return (make_num_err(false, start, pos), pos) }
+            if neg { exp_val = -exp_val }
+            let sr = consume_float_suffix(bytes, pos)
+            return (emit_hex_float_tok(bytes, int_start, int_end, int_end, int_end, exp_val, exp_overflow, sr.0, start, sr.1, mut numbers), sr.1)
+        }
+        let suffix: NumSuffix = .None
+        if pos < n {
+            let b = bytes[pos]
+            if b == 'i' { suffix = .I32; pos += 1 }
+            else if b == 'u' { suffix = .U32; pos += 1 }
+            else if b == 'l' && pos + 1 < n {
+                if bytes[pos + 1] == 'i' { suffix = .I64; pos += 2 }
+                else if bytes[pos + 1] == 'u' { suffix = .U64; pos += 2 }
+            }
+        }
+        return (emit_int_tok(bytes, int_start, int_end, 16, suffix, start, pos, mut numbers), pos)
+    }
+
+    let is_first_zero = pos < n && bytes[pos] == '0'
+    let int_start = pos
+    while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 { pos += 1 }
+    let int_digits = pos - int_start
+
+    if pos < n && bytes[pos] == '.' {
+        pos += 1
+        let frac_start = pos
+        while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 { pos += 1 }
+        if int_digits + (pos - frac_start) == 0 { return (make_num_err(false, start, pos), pos) }
+        let has_exp = false
+        if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+            has_exp = true; pos += 1
+            if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+            let es = pos
+            while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 { pos += 1 }
+            if pos == es { return (make_num_err(false, start, pos), pos) }
+        }
+        let num_end = pos
+        let sr = consume_float_suffix(bytes, pos)
+        return (emit_dec_float_tok(bytes, start, num_end, sr.0, sr.1, has_exp, mut numbers), sr.1)
+    }
+
+    if int_digits == 0 { return (make_num_err(false, start, pos), pos) }
+
+    if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        let es = pos
+        while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 { pos += 1 }
+        if pos == es { return (make_num_err(false, start, pos), pos) }
+        let num_end = pos
+        let sr = consume_float_suffix(bytes, pos)
+        return (emit_dec_float_tok(bytes, start, num_end, sr.0, sr.1, true, mut numbers), sr.1)
+    }
+
+    if int_digits > 1 && is_first_zero { return (make_num_err(false, start, pos), pos) }
+
+    let num_end = pos
+    let suffix: NumSuffix = .None
+    if pos < n {
+        let b = bytes[pos]
+        if b == 'i' { suffix = .I32; pos += 1 }
+        else if b == 'u' { suffix = .U32; pos += 1 }
+        else if b == 'f' { suffix = .F32; pos += 1 }
+        else if b == 'h' { suffix = .F16; pos += 1 }
+        else if b == 'l' && pos + 1 < n {
+            let b1 = bytes[pos + 1]
+            if b1 == 'i' { suffix = .I64; pos += 2 }
+            else if b1 == 'u' { suffix = .U64; pos += 2 }
+            else if b1 == 'f' { suffix = .F64; pos += 2 }
+        }
+    }
+
+    match suffix {
+        .F16 | .F32 | .F64 => (emit_dec_float_tok(bytes, start, num_end, suffix, pos, false, mut numbers), pos)
+        _ => (emit_int_tok(bytes, start, num_end, 10, suffix, start, pos, mut numbers), pos)
+    }
+}
+
+@cold
+priv fn line_break_len_slow(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let b = bytes[pos]
+    if b == '\n' || b == '\r' || b == 11 || b == 12 { return 1 }
+    if b == 0xC2 && pos + 1 < n && bytes[pos + 1] == 0x85 { return 2 }
+    if b == 0xE2 && pos + 2 < n && bytes[pos + 1] == 0x80 && (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9) { return 3 }
+    0
+}
+
+@cold
+priv fn unicode_blankspace_len(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let b = bytes[pos]
+    if b == 0xC2 && pos + 1 < n && bytes[pos + 1] == 0x85 { return 2 }
+    if b == 0xE2 && pos + 2 < n && bytes[pos + 1] == 0x80 {
+        let b2 = bytes[pos + 2]
+        if b2 == 0x8E || b2 == 0x8F || b2 == 0xA8 || b2 == 0xA9 { return 3 }
+    }
+    0
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_unicode_word_end(bytes: [u8], start_pos: u64) -> u64 {
+    let n = bytes.len()
+    let pos = start_pos
+    while pos < n {
+        let ch = bytes[pos]
+        let cls = ASCII_TBL[ch.to_u64()]
+        if (cls & 48) == 0 { break }
+        if ch >= 0xC2 && unicode_blankspace_len(bytes, pos) > 0 { break }
+        pos += 1
+    }
+    pos
+}
+
+@cold
+@overflow(wrap)
+priv fn skip_comment_or_unicode(bytes: [u8], pos_in: u64) -> (u64, u32) {
+    let n = bytes.len()
+    let pos = pos_in
+    let b = bytes[pos]
+    if b == '/' && pos + 1 < n {
+        let b1 = bytes[pos + 1]
+        if b1 == '/' {
+            pos += 2
+            while pos < n {
+                let ch = bytes[pos]
+                if ch == '\n' || ch == '\r' || ch == 11 || ch == 12 { pos += 1; break }
+                if ch >= 0xC2 {
+                    let lb = line_break_len_slow(bytes, pos)
+                    if lb > 0 { pos += lb; break }
+                }
+                pos += 1
+            }
+            return (pos, 1)
+        }
+        if b1 == '*' {
+            pos += 2
+            let cdepth: u32 = 1
+            while pos < n && cdepth > 0 {
+                let cb = bytes[pos]
+                if cb == '/' && pos + 1 < n && bytes[pos + 1] == '*' { cdepth += 1; pos += 2 }
+                else if cb == '*' && pos + 1 < n && bytes[pos + 1] == '/' { cdepth -= 1; pos += 2 }
+                else { pos += 1 }
+            }
+            if cdepth > 0 { return (pos_in, 2) }
+            return (pos, 1)
+        }
+    }
+    if b >= 0xC2 {
+        let ubl = unicode_blankspace_len(bytes, pos)
+        if ubl > 0 { return (pos + ubl, 1) }
+    }
+    (pos, 0)
+}
+
+@cold
+priv fn scan_string_lit(bytes: [u8], pos_in: u64) -> (u64, u8) {
+    let n = bytes.len()
+    let pos = pos_in
+    let esc = false
+    while pos < n {
+        let ch = bytes[pos]
+        if esc { esc = false }
+        else if ch == '\\' { esc = true }
+        else if ch == '"' { return (pos + 1, TOK_STRING) }
+        pos += 1
+    }
+    (pos, TOK_UNTERM_STRING)
+}
+
+/// Zero-allocation lexer targeting caller-owned reusable buffers (used by `WgslFrontend` and `lex_program`).
+@overflow(wrap)
+pub fn lex_into(
+    source: str,
+    mut tokens: Vec<Token>,
+    mut numbers: Vec<NumberLiteral>,
+    mut syms: SymTable,
+    mut pending: Vec<u32>,
+) {
+    tokens.clear()
+    numbers.clear()
+    sym_table_reset(mut syms)
+    pending.clear()
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let depth: u32 = 0
+    let looking_for_template = false
+    let pos: u64 = 0
+
+    while true {
+        while pos < n {
+            let b = bytes[pos]
+            if b > ' ' {
+                if b != '/' && b < 0xC2 { break }
+                let sr = skip_comment_or_unicode(bytes, pos)
+                if sr.1 == 1 { pos = sr.0; continue }
+                if sr.1 == 2 {
+                    tokens.push(Token { tag: TOK_UNTERM_COMMENT, flags: 0, pad: 0, aux: 0, start: sr.0.to_u32(), end: n.to_u32() })
+                    tokens.push(Token { tag: TOK_EOF, flags: 0, pad: 0, aux: 0, start: n.to_u32(), end: n.to_u32() })
+                    return
+                }
+                break
+            }
+            if b == ' ' {
+                pos += 1
+                while pos < n && bytes[pos] == ' ' { pos += 1 }
+                continue
+            }
+            if b >= 9 && b <= 13 {
+                pos += 1
+                continue
+            }
+            break
+        }
+
+        if pos >= n {
+            tokens.push(Token { tag: TOK_EOF, flags: 0, pad: 0, aux: 0, start: n.to_u32(), end: n.to_u32() })
+            break
+        }
+
+        let start = pos
+        let b = bytes[pos]
+        let cls = ASCII_TBL[b.to_u64()]
+        let tok_idx = tokens.len()
+        let tag: u8 = TOK_UNKNOWN
+        let flags: u8 = 0
+        let aux: u32 = 0
+        let next_tpl = false
+
+        // Fast path 1: 64-bit SWAR word scan (branchless <=8 byte bound) + 1-multiply hash + inline SymBucket hit
+        if (cls & 40) != 0 {
+            let key: u64 = b.to_u64()
+            let shift: u64 = 8
+            pos += 1
+            let lim8 = if start + 8 < n { start + 8 } else { n }
+            while pos < lim8 {
+                let ch = bytes[pos]
+                if (ASCII_TBL[ch.to_u64()] & 16) == 0 { break }
+                key = key | (ch.to_u64() << shift)
+                shift += 8
+                pos += 1
+            }
+            let kw_sid = if (pos < lim8 || pos >= n || (ASCII_TBL[bytes[pos].to_u64()] & 48) == 0) && (pos >= n || bytes[pos] < 0x80) {
+                let h32 = ((key * 0x9E3779B97F4A7C15u64) >> 32).to_u32()
+                intern_short_word(source, bytes, mut syms, start, pos, key, h32)
+            } else {
+                while pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 16) != 0 { pos += 1 }
+                if pos < n && bytes[pos] >= 0x80 { pos = scan_unicode_word_end(bytes, pos) }
+                intern_long_word(source, bytes, mut syms, start, pos)
+            }
+            tag = kw_sid.0
+            aux = if tag == TOK_IDENT { kw_sid.1 } else { 0 }
+            next_tpl = true
+        } else if (cls & 2) != 0 {
+            // Fast path 2: Digit -> number literal
+            let nr = scan_number(bytes, start, mut numbers)
+            tag = nr.0.tag
+            flags = nr.0.flags
+            aux = nr.0.aux
+            pos = nr.1
+        } else {
+            // Fast path 3: Jump-table punctuation & operators
+            pos += 1
+            match b {
+                '(' => { tag = TOK_LPAREN; depth += 1 }
+                ')' => {
+                    tag = TOK_RPAREN
+                    while pending.len() > 0 && (pending[pending.len() - 1] >> 24) >= depth {
+                        pending.truncate(pending.len() - 1)
+                    }
+                    if depth > 0 { depth -= 1 }
+                }
+                ',' => { tag = TOK_COMMA }
+                ';' => { tag = TOK_SEMICOLON; pending.clear(); depth = 0 }
+                '.' => {
+                    if pos < n && (ASCII_TBL[bytes[pos].to_u64()] & 2) != 0 {
+                        let nr = scan_number(bytes, start, mut numbers)
+                        tag = nr.0.tag; flags = nr.0.flags; aux = nr.0.aux; pos = nr.1
+                    } else {
+                        tag = TOK_DOT
+                    }
+                }
+                ':' => { tag = TOK_COLON; pending.clear(); depth = 0 }
+                '{' => { tag = TOK_LBRACE; pending.clear(); depth = 0 }
+                '}' => { tag = TOK_RBRACE }
+                '[' => { tag = TOK_LBRACKET; depth += 1 }
+                ']' => {
+                    tag = TOK_RBRACKET
+                    while pending.len() > 0 && (pending[pending.len() - 1] >> 24) >= depth {
+                        pending.truncate(pending.len() - 1)
+                    }
+                    if depth > 0 { depth -= 1 }
+                }
+                '@' => { tag = TOK_AT }
+                '=' => {
+                    if pos < n && bytes[pos] == '=' {
+                        tag = TOK_EQUAL_EQUAL; pos += 1
+                    } else {
+                        tag = TOK_EQUAL; pending.clear(); depth = 0
+                    }
+                }
+                '<' => {
+                    if pos < n && bytes[pos] == '=' {
+                        tag = TOK_LESS_EQUAL; pos += 1
+                    } else if pos < n && bytes[pos] == '<' {
+                        pos += 1
+                        if pos < n && bytes[pos] == '=' { tag = TOK_SHIFT_LEFT_EQUAL; pos += 1 }
+                        else { tag = TOK_SHIFT_LEFT }
+                    } else {
+                        tag = TOK_LESS
+                        if looking_for_template && depth < 255 {
+                            pending.push((depth << 24) | tok_idx.to_u32())
+                        }
+                    }
+                }
+                '>' => {
+                    let waiting = pending.len() > 0 && (pending[pending.len() - 1] >> 24) == depth
+                    if waiting {
+                        tag = TOK_TEMPLATE_END
+                        let last_i = pending.len() - 1
+                        let open_idx = (pending[last_i] & 0x00FFFFFF).to_u64()
+                        pending.truncate(last_i)
+                        let ot = tokens[open_idx]
+                        tokens[open_idx] = Token { tag: TOK_TEMPLATE_START, flags: ot.flags, pad: 0, aux: ot.aux, start: ot.start, end: ot.end }
+                    } else if pos < n && bytes[pos] == '=' {
+                        tag = TOK_GREATER_EQUAL; pos += 1
+                    } else if pos < n && bytes[pos] == '>' {
+                        pos += 1
+                        if pos < n && bytes[pos] == '=' { tag = TOK_SHIFT_RIGHT_EQUAL; pos += 1 }
+                        else { tag = TOK_SHIFT_RIGHT }
+                    } else {
+                        tag = TOK_GREATER
+                    }
+                }
+                '+' => {
+                    if pos < n && bytes[pos] == '+' { tag = TOK_PLUS_PLUS; pos += 1 }
+                    else if pos < n && bytes[pos] == '=' { tag = TOK_PLUS_EQUAL; pos += 1 }
+                    else { tag = TOK_PLUS }
+                }
+                '-' => {
+                    if pos < n && bytes[pos] == '>' { tag = TOK_ARROW; pos += 1 }
+                    else if pos < n && bytes[pos] == '-' { tag = TOK_MINUS_MINUS; pos += 1 }
+                    else if pos < n && bytes[pos] == '=' { tag = TOK_MINUS_EQUAL; pos += 1 }
+                    else { tag = TOK_MINUS }
+                }
+                '*' => {
+                    if pos < n && bytes[pos] == '=' { tag = TOK_STAR_EQUAL; pos += 1 } else { tag = TOK_STAR }
+                }
+                '/' => {
+                    if pos < n && bytes[pos] == '=' { tag = TOK_SLASH_EQUAL; pos += 1 } else { tag = TOK_SLASH }
+                }
+                '%' => {
+                    if pos < n && bytes[pos] == '=' { tag = TOK_PERCENT_EQUAL; pos += 1 } else { tag = TOK_PERCENT }
+                }
+                '!' => {
+                    if pos < n && bytes[pos] == '=' { tag = TOK_BANG_EQUAL; pos += 1 } else { tag = TOK_BANG }
+                }
+                '&' => {
+                    if pos < n && bytes[pos] == '&' {
+                        tag = TOK_AMP_AMP; pos += 1
+                        while pending.len() > 0 && (pending[pending.len() - 1] >> 24) >= depth {
+                            pending.truncate(pending.len() - 1)
+                        }
+                    } else if pos < n && bytes[pos] == '=' { tag = TOK_AMP_EQUAL; pos += 1 }
+                    else { tag = TOK_AMP }
+                }
+                '|' => {
+                    if pos < n && bytes[pos] == '|' {
+                        tag = TOK_PIPE_PIPE; pos += 1
+                        while pending.len() > 0 && (pending[pending.len() - 1] >> 24) >= depth {
+                            pending.truncate(pending.len() - 1)
+                        }
+                    } else if pos < n && bytes[pos] == '=' { tag = TOK_PIPE_EQUAL; pos += 1 }
+                    else { tag = TOK_PIPE }
+                }
+                '^' => {
+                    if pos < n && bytes[pos] == '=' { tag = TOK_CARET_EQUAL; pos += 1 } else { tag = TOK_CARET }
+                }
+                '~' => { tag = TOK_TILDE }
+                '"' => {
+                    let sr = scan_string_lit(bytes, pos)
+                    pos = sr.0
+                    tag = sr.1
+                }
+                _ => {
+                    tag = TOK_UNKNOWN
+                    aux = b.to_u32()
+                }
+            }
+        }
+
+        tokens.push(Token { tag, flags, pad: 0, aux, start: start.to_u32(), end: pos.to_u32() })
+        looking_for_template = next_tpl
+    }
+}
+
+/// Tokenize an entire WGSL source string into freshly allocated buffers.
+pub fn lex_program(source: str) -> LexOutput {
+    let n = source.len()
+    let tokens = Vec.with_capacity<Token>(n / 3 + 64)
+    let numbers = Vec.with_capacity<NumberLiteral>(n / 48 + 8)
+    let syms = sym_table_new(n / 48 + 32)
+    let pending = Vec.with_capacity<u32>(8)
+    lex_into(source, mut tokens, mut numbers, mut syms, mut pending)
+    LexOutput { tokens, numbers, syms }
+}
+
+pub fn lex_all(source: str) -> Vec<Token> {
+    lex_program(source).tokens
+}

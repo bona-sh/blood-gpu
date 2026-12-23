@@ -1,0 +1,2768 @@
+/// High-performance, stack-allocated compile-time constant evaluator
+/// mirroring `naga::proc::ConstantEvaluator` (31.0.1).
+/// Uses `@derive(Copy)` stack `ConstVec` (<=4) and `ConstMat` (<=16) to eliminate
+/// intermediate heap allocations and supports full Naga 31.0.1 math, bitfield,
+/// packing/unpacking, matrix inverse/determinant/transpose, and concretization.
+namespace naga_ir
+
+/// Evaluation-time classification mirroring `naga::proc::ExpressionKind`.
+@derive(Copy, Eq, Hash, Ord)
+pub enum ExpressionKind {
+    Const
+    Override
+    Runtime
+}
+
+@inline
+pub fn ExpressionKind.max_kind(a: ExpressionKind, b: ExpressionKind) -> ExpressionKind {
+    match a {
+        .Runtime => .Runtime
+        .Override => if b == .Runtime { .Runtime } else { .Override }
+        .Const => b
+    }
+}
+
+/// Tracks the `ExpressionKind` of every expression in an arena.
+pub struct ExpressionKindTracker {
+    pub kinds: Vec<ExpressionKind>
+}
+
+pub fn ExpressionKindTracker.new() -> ExpressionKindTracker {
+    ExpressionKindTracker { kinds: [] }
+}
+
+@inline
+pub fn ExpressionKindTracker.type_of(tr: ExpressionKindTracker, h: Handle) -> ExpressionKind {
+    let idx = h.index.to_u64()
+    if idx < tr.kinds.len() {
+        tr.kinds[idx]
+    } else {
+        .Runtime
+    }
+}
+
+@inline
+pub fn ExpressionKindTracker.is_const(tr: ExpressionKindTracker, h: Handle) -> bool {
+    tr.type_of(h) == .Const
+}
+
+pub fn ExpressionKindTracker.classify_expr(
+    tr: ExpressionKindTracker,
+    expr: Expression,
+) -> ExpressionKind {
+    match expr {
+        .Literal { .. } | .Constant { .. } | .ZeroValue { .. } => .Const
+        .Override { .. } => .Override
+        .Compose { components, .. } => {
+            let acc: ExpressionKind = .Const
+            for c in components {
+                acc = acc.max_kind(tr.type_of(c))
+            }
+            acc
+        }
+        .Splat { value, .. } => tr.type_of(value)
+        .AccessIndex { base, .. } => tr.type_of(base)
+        .Access { base, index } => tr.type_of(base).max_kind(tr.type_of(index))
+        .Swizzle { vector, .. } => tr.type_of(vector)
+        .Unary { expr: e, .. } => tr.type_of(e)
+        .Binary { left, right, .. } => tr.type_of(left).max_kind(tr.type_of(right))
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            let k = tr.type_of(arg)
+            if arg1 is .Some(h) { k = k.max_kind(tr.type_of(h)) }
+            if arg2 is .Some(h) { k = k.max_kind(tr.type_of(h)) }
+            if arg3 is .Some(h) { k = k.max_kind(tr.type_of(h)) }
+            k
+        }
+        .As { expr: e, .. } | .Bitcast { expr: e, .. } => tr.type_of(e)
+        .Select { condition, accept, reject } => {
+            tr.type_of(condition).max_kind(tr.type_of(accept)).max_kind(tr.type_of(reject))
+        }
+        .Relational { argument, .. } => tr.type_of(argument)
+        _ => .Runtime
+    }
+}
+
+pub fn ExpressionKindTracker.from_arena(arena: Arena<Expression>) -> ExpressionKindTracker {
+    let tr = ExpressionKindTracker { kinds: Vec.with_capacity(arena.data.len()) }
+    for i in 0..arena.data.len() {
+        let k = tr.classify_expr(arena.data[i])
+        tr.kinds.push(k)
+    }
+    tr
+}
+
+/// Errors returned by constant evaluation mirroring `naga::proc::ConstantEvaluatorError`.
+@derive(Eq)
+pub enum ConstEvalError {
+    FunctionArg
+    GlobalVariable
+    LocalVariable
+    Call
+    WorkGroupUniformLoadResult
+    Atomic
+    Derivative
+    Load
+    ImageExpression
+    RayQueryExpression
+    SubgroupExpression
+    InvalidAccessBase
+    InvalidAccessIndex
+    InvalidAccessIndexTy
+    InvalidCastArg
+    InvalidUnaryOpArg
+    InvalidBinaryOpArgs
+    InvalidMathArg
+    InvalidMathArgCount
+    InvalidMathArgValue
+    BitfieldRangeTooLarge
+    InvalidRelationalArg
+    InvalidClamp
+    InvalidVectorComposeLength
+    InvalidVectorComposeComponent
+    SplatScalarOnly
+    SwizzleVectorOnly
+    SwizzleOutOfBounds
+    TypeNotConstructible
+    SubexpressionsAreNotConstant
+    NotImplemented { detail: str }
+    Overflow { detail: str }
+    AutomaticConversionLossy
+    DivisionByZero
+    RemainderByZero
+    ShiftedMoreThan32Bits
+    NonFiniteFloat
+    OverrideExpr
+    RuntimeExpr
+    SelectConditionInvalid
+    SelectTypeMismatch
+    CooperativeOperation
+    InvalidHandle
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Allocated Zero-Alloc Value Representations (`ConstVec`, `ConstMat`)
+// ---------------------------------------------------------------------------
+
+const ZERO_LIT_PLACEHOLDER: Literal = Literal.U32 { v: 0 }
+
+/// Stack-allocated scalar or 2/3/4-component vector of `Literal`s (ZERO heap allocation).
+@derive(Eq, Hash)
+pub struct ConstVec {
+    pub len: u8
+    pub is_vec: bool
+    pub elems: [Literal; 4]
+}
+
+@inline
+pub fn ConstVec.scalar(v: Literal) -> ConstVec {
+    ConstVec {
+        len: 1,
+        is_vec: false,
+        elems: [v, ZERO_LIT_PLACEHOLDER, ZERO_LIT_PLACEHOLDER, ZERO_LIT_PLACEHOLDER],
+    }
+}
+
+@inline
+pub fn ConstVec.vec_size(cv: ConstVec) -> Option<VectorSize> {
+    if !cv.is_vec {
+        return .None
+    }
+    VectorSize.from_u32(cv.len.to_u32())
+}
+
+/// Stack-allocated matrix of up to 4x4 `f64` values (column-major, ZERO heap allocation).
+pub struct ConstMat {
+    pub cols: VectorSize
+    pub rows: VectorSize
+    pub scalar: Scalar
+    pub vals: [f64; 16]
+}
+
+// ---------------------------------------------------------------------------
+// Validation, Zero-Clone Resolution & Stack Unpacking Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn check_finite_f32(v: f32) -> f32 fails { ConstEvalError } {
+    if !v.is_finite() {
+        fail ConstEvalError.NonFiniteFloat
+    }
+    v
+}
+
+@inline
+priv fn check_finite_f64(v: f64) -> f64 fails { ConstEvalError } {
+    if !v.is_finite() {
+        fail ConstEvalError.NonFiniteFloat
+    }
+    v
+}
+
+@inline
+priv fn validate_literal(lit: Literal) -> Literal fails { ConstEvalError } {
+    match lit {
+        .F32 { bits } => {
+            let _ = check_finite_f32(std.f32.from_bits(bits))?
+            lit
+        }
+        .F64 { bits } | .AbstractFloat { bits } => {
+            let _ = check_finite_f64(std.f64.from_bits(bits))?
+            lit
+        }
+        .F16 { bits } => {
+            let _ = check_finite_f32(std.f16.from_bits(bits).to_f32())?
+            lit
+        }
+        _ => lit
+    }
+}
+
+/// Concretize an abstract literal to a target concrete scalar, matching Naga's
+/// `AutomaticConversionLossy` checks.
+pub fn concretize_literal(lit: Literal, target: Scalar) -> Literal fails { ConstEvalError } {
+    match lit {
+        .AbstractInt { v } => match target.kind {
+            .Sint => match target.width {
+                2 => {
+                    if v < std.i16.MIN.to_i64() || v > std.i16.MAX.to_i64() {
+                        fail ConstEvalError.AutomaticConversionLossy
+                    }
+                    .I16 { v: v.to_i16() }
+                }
+                4 => {
+                    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+                        fail ConstEvalError.AutomaticConversionLossy
+                    }
+                    .I32 { v: v.to_i32() }
+                }
+                8 => .I64 { v }
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+            .Uint => {
+                if v < 0 {
+                    fail ConstEvalError.AutomaticConversionLossy
+                }
+                match target.width {
+                    2 => {
+                        if v > std.u16.MAX.to_i64() {
+                            fail ConstEvalError.AutomaticConversionLossy
+                        }
+                        .U16 { v: v.to_u16() }
+                    }
+                    4 => {
+                        if v > std.u32.MAX.to_i64() {
+                            fail ConstEvalError.AutomaticConversionLossy
+                        }
+                        .U32 { v: v.to_u32() }
+                    }
+                    8 => .U64 { v: v.to_u64() }
+                    _ => fail ConstEvalError.InvalidCastArg
+                }
+            }
+            .Float => match target.width {
+                2 => {
+                    let h = v.to_f64().to_f32().to_f16()
+                    if !h.to_f32().is_finite() { fail ConstEvalError.AutomaticConversionLossy }
+                    Literal.f16(h)
+                }
+                4 => Literal.f32(check_finite_f32(v.to_f64().to_f32())?)
+                8 => Literal.f64(v.to_f64())
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+            .AbstractFloat => Literal.abstract_float(v.to_f64())
+            .AbstractInt => lit
+            .Bool => fail ConstEvalError.InvalidCastArg
+        }
+        .AbstractFloat { bits } => {
+            let f = std.f64.from_bits(bits)
+            match target.kind {
+                .Float => match target.width {
+                    2 => {
+                        let h = f.to_f32().to_f16()
+                        if !h.to_f32().is_finite() { fail ConstEvalError.AutomaticConversionLossy }
+                        Literal.f16(h)
+                    }
+                    4 => {
+                        let f32v = f.to_f32()
+                        if !f32v.is_finite() { fail ConstEvalError.AutomaticConversionLossy }
+                        Literal.f32(f32v)
+                    }
+                    8 => Literal.f64(check_finite_f64(f)?)
+                    _ => fail ConstEvalError.InvalidCastArg
+                }
+                .AbstractFloat => lit
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+        }
+        _ => lit
+    }
+}
+
+@inline
+priv fn ensure_vector_type(mut module: Module, size: VectorSize, scalar: Scalar) -> Handle {
+    module.types.insert(
+        Type { name: .None, inner: .Vector { size, scalar } },
+        SPAN_UNDEFINED,
+    )
+}
+
+@inline
+priv fn ensure_matrix_type(
+    mut module: Module,
+    columns: VectorSize,
+    rows: VectorSize,
+    scalar: Scalar,
+) -> Handle {
+    module.types.insert(
+        Type { name: .None, inner: .Matrix { columns, rows, scalar } },
+        SPAN_UNDEFINED,
+    )
+}
+
+/// Follow `Constant` indirections without cloning expressions.
+@inline
+priv fn resolve_const_handle(module: Module, h: Handle) -> Handle fails { ConstEvalError } {
+    let cur = h
+    loop (depth: u32 = 0) {
+        if depth > 64 {
+            fail ConstEvalError.InvalidHandle
+        }
+        let idx = cur.index.to_u64()
+        if idx >= module.global_expressions.data.len() {
+            fail ConstEvalError.InvalidHandle
+        }
+        match module.global_expressions.data[idx] {
+            .Constant { handle: ch } => {
+                let cidx = ch.index.to_u64()
+                if cidx >= module.constants.data.len() {
+                    fail ConstEvalError.InvalidHandle
+                }
+                cur = module.constants.data[cidx].init
+                continue(depth + 1)
+            }
+            _ => break cur
+        }
+    }
+}
+
+/// Extract a scalar or vector directly into a stack `ConstVec` with ZERO heap allocations and ZERO clones!
+/// Handles `Literal`, `Constant`, `ZeroValue`, `Splat`, and `Compose` transparently.
+@inline
+pub fn extract_const_vec(module: Module, h: Handle) -> ConstVec fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .Literal { value } => ConstVec.scalar(value)
+        .ZeroValue { ty } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() {
+                fail ConstEvalError.TypeNotConstructible
+            }
+            match module.types.data[tidx].inner {
+                .Scalar { scalar } => {
+                    let .Some(z) = Literal.zero(scalar) else { fail ConstEvalError.TypeNotConstructible }
+                    ConstVec.scalar(z)
+                }
+                .Vector { size, scalar } => {
+                    let .Some(z) = Literal.zero(scalar) else { fail ConstEvalError.TypeNotConstructible }
+                    ConstVec { len: size.count().to_u8(), is_vec: true, elems: [z, z, z, z] }
+                }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+        }
+        .Splat { size, value } => {
+            let inner = extract_const_vec(module, value)?
+            if inner.is_vec {
+                fail ConstEvalError.SplatScalarOnly
+            }
+            let v = inner.elems[0]
+            ConstVec { len: size.count().to_u8(), is_vec: true, elems: [v, v, v, v] }
+        }
+        .Compose { ty, components } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() {
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            match module.types.data[tidx].inner {
+                .Vector { size, .. } => {
+                    let elems: [Literal; 4] = [
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                    ]
+                    let out_i: u64 = 0
+                    for ci in 0..components.len() {
+                        let sub = extract_const_vec(module, components[ci])?
+                        for k in 0..sub.len.to_u64() {
+                            if out_i >= 4 {
+                                fail ConstEvalError.InvalidVectorComposeLength
+                            }
+                            elems[out_i] = sub.elems[k]
+                            out_i += 1
+                        }
+                    }
+                    if out_i != size.count().to_u64() {
+                        fail ConstEvalError.InvalidVectorComposeLength
+                    }
+                    ConstVec { len: size.count().to_u8(), is_vec: true, elems }
+                }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+        }
+        _ => fail ConstEvalError.SubexpressionsAreNotConstant
+    }
+}
+
+/// Extract a matrix into a stack `ConstMat` with ZERO heap allocations!
+priv fn extract_const_mat(module: Module, h: Handle) -> ConstMat fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .ZeroValue { ty } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() {
+                fail ConstEvalError.TypeNotConstructible
+            }
+            match module.types.data[tidx].inner {
+                .Matrix { columns, rows, scalar } => ConstMat {
+                    cols: columns,
+                    rows,
+                    scalar,
+                    vals: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+        }
+        .Compose { ty, components } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() {
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            match module.types.data[tidx].inner {
+                .Matrix { columns, rows, scalar } => {
+                    let vals: [f64; 16] = [
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ]
+                    let r = rows.count().to_u64()
+                    for ci in 0..components.len() {
+                        let col_cv = extract_const_vec(module, components[ci])?
+                        for ri in 0..r {
+                            vals[ci * r + ri] = lit_to_f64(col_cv.elems[ri])?
+                        }
+                    }
+                    ConstMat { cols: columns, rows, scalar, vals }
+                }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+        }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+@inline
+priv fn is_matrix_expr(module: Module, h: Handle) -> bool {
+    let idx = h.index.to_u64()
+    if idx >= module.global_expressions.data.len() {
+        return false
+    }
+    match module.global_expressions.data[idx] {
+        .Compose { ty, .. } | .ZeroValue { ty } => {
+            let tidx = ty.index.to_u64()
+            tidx < module.types.data.len() && module.types.data[tidx].inner is .Matrix { .. }
+        }
+        .Constant { handle: ch } => {
+            let cidx = ch.index.to_u64()
+            if cidx < module.constants.data.len() {
+                let tidx = module.constants.data[cidx].ty.index.to_u64()
+                tidx < module.types.data.len() && module.types.data[tidx].inner is .Matrix { .. }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Append a stack `ConstVec` into `module.global_expressions`.
+/// Uniform vectors emit a zero-alloc `.Splat` (no `Vec<Handle>` allocation, no `UniqueArena` insert).
+priv fn emit_const_vec(mut module: Module, cv: ConstVec, span: Span) -> Handle fails { ConstEvalError } {
+    if !cv.is_vec {
+        let v = validate_literal(cv.elems[0])?
+        return module.global_expressions.append(.Literal { value: v }, span)
+    }
+    let .Some(sz) = VectorSize.from_u32(cv.len.to_u32()) else {
+        fail ConstEvalError.InvalidVectorComposeLength
+    }
+    let first = validate_literal(cv.elems[0])?
+    let all_same = for i in 1..cv.len.to_u64() {
+        if cv.elems[i] != first {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_same {
+        let lh = module.global_expressions.append(.Literal { value: first }, span)
+        return module.global_expressions.append(.Splat { size: sz, value: lh }, span)
+    }
+    let scalar = first.scalar()
+    let vec_ty = ensure_vector_type(mut module, sz, scalar)
+    let comps: Vec<Handle> = Vec.with_capacity(cv.len.to_u64())
+    comps.push(module.global_expressions.append(.Literal { value: first }, span))
+    for i in 1..cv.len.to_u64() {
+        let v = validate_literal(cv.elems[i])?
+        comps.push(module.global_expressions.append(.Literal { value: v }, span))
+    }
+    module.global_expressions.append(.Compose { ty: vec_ty, components: move comps }, span)
+}
+
+/// Append a stack `ConstMat` into `module.global_expressions`.
+priv fn emit_const_mat(mut module: Module, cm: ConstMat, span: Span) -> Handle fails { ConstEvalError } {
+    let template = Literal.zero(cm.scalar) ?? Literal.f32(0.0)
+    let col_ty = ensure_vector_type(mut module, cm.rows, cm.scalar)
+    let mat_ty = ensure_matrix_type(mut module, cm.cols, cm.rows, cm.scalar)
+    let c_cnt = cm.cols.count().to_u64()
+    let r_cnt = cm.rows.count().to_u64()
+    let col_handles: Vec<Handle> = Vec.with_capacity(c_cnt)
+    for c in 0..c_cnt {
+        let comps: Vec<Handle> = Vec.with_capacity(r_cnt)
+        for r in 0..r_cnt {
+            let lit = f64_to_like_lit(cm.vals[c * r_cnt + r], template)?
+            comps.push(module.global_expressions.append(.Literal { value: lit }, span))
+        }
+        col_handles.push(
+            module.global_expressions.append(.Compose { ty: col_ty, components: move comps }, span),
+        )
+    }
+    module.global_expressions.append(.Compose { ty: mat_ty, components: move col_handles }, span)
+}
+
+/// Expand a `ZeroValue` of arbitrary constructible type into `Literal` / `Compose`.
+priv fn expand_zero_value(mut module: Module, ty_h: Handle, span: Span) -> Handle fails { ConstEvalError } {
+    let tidx = ty_h.index.to_u64()
+    if tidx >= module.types.data.len() {
+        fail ConstEvalError.TypeNotConstructible
+    }
+    match module.types.data[tidx].inner {
+        .Scalar { scalar } => {
+            let .Some(lit) = Literal.zero(scalar) else { fail ConstEvalError.TypeNotConstructible }
+            module.global_expressions.append(.Literal { value: lit }, span)
+        }
+        .Vector { size, scalar } => {
+            let .Some(lit) = Literal.zero(scalar) else { fail ConstEvalError.TypeNotConstructible }
+            let z = module.global_expressions.append(.Literal { value: lit }, span)
+            let comps: Vec<Handle> = Vec.with_capacity(size.count().to_u64())
+            for _ in 0..size.count() { comps.push(z) }
+            module.global_expressions.append(.Compose { ty: ty_h, components: move comps }, span)
+        }
+        .Matrix { columns, rows, scalar } => {
+            let col_ty = ensure_vector_type(mut module, rows, scalar)
+            let col_zero = expand_zero_value(mut module, col_ty, span)?
+            let comps: Vec<Handle> = Vec.with_capacity(columns.count().to_u64())
+            for _ in 0..columns.count() { comps.push(col_zero) }
+            module.global_expressions.append(.Compose { ty: ty_h, components: move comps }, span)
+        }
+        .Array { base, size, .. } => match size {
+            .Constant { count } => {
+                let elem_zero = expand_zero_value(mut module, base, span)?
+                let comps: Vec<Handle> = Vec.with_capacity(count.to_u64())
+                for _ in 0..count { comps.push(elem_zero) }
+                module.global_expressions.append(.Compose { ty: ty_h, components: move comps }, span)
+            }
+            _ => fail ConstEvalError.TypeNotConstructible
+        }
+        .Struct { members, .. } => {
+            let m_tys: Vec<Handle> = Vec.with_capacity(members.len())
+            for m in members { m_tys.push(m.ty) }
+            let comps: Vec<Handle> = Vec.with_capacity(m_tys.len())
+            for mt in m_tys {
+                comps.push(expand_zero_value(mut module, mt, span)?)
+            }
+            module.global_expressions.append(.Compose { ty: ty_h, components: move comps }, span)
+        }
+        _ => fail ConstEvalError.TypeNotConstructible
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar Unary / Binary / Cast / Bitcast Kernels
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn eval_unary_literal(op: UnaryOperator, lit: Literal) -> Literal fails { ConstEvalError } {
+    match op {
+        .Negate => match lit {
+            .F64 { bits } => Literal.f64(-std.f64.from_bits(bits))
+            .F32 { bits } => Literal.f32(-std.f32.from_bits(bits))
+            .F16 { bits } => Literal.f16((-std.f16.from_bits(bits).to_f32()).to_f16())
+            .AbstractFloat { bits } => Literal.abstract_float(-std.f64.from_bits(bits))
+            .I16 { v } => {
+                if v == std.i16.MIN { fail ConstEvalError.Overflow { detail: "negate i16" } }
+                .I16 { v: -v }
+            }
+            .I32 { v } => {
+                if v == std.i32.MIN { fail ConstEvalError.Overflow { detail: "negate i32" } }
+                .I32 { v: -v }
+            }
+            .I64 { v } => {
+                if v == std.i64.MIN { fail ConstEvalError.Overflow { detail: "negate i64" } }
+                .I64 { v: -v }
+            }
+            .AbstractInt { v } => {
+                if v == std.i64.MIN { fail ConstEvalError.Overflow { detail: "negate abstract int" } }
+                .AbstractInt { v: -v }
+            }
+            _ => fail ConstEvalError.InvalidUnaryOpArg
+        }
+        .LogicalNot => match lit {
+            .Bool { v } => .Bool { v: !v }
+            _ => fail ConstEvalError.InvalidUnaryOpArg
+        }
+        .BitwiseNot => match lit {
+            .U16 { v } => .U16 { v: ~v }
+            .I16 { v } => .I16 { v: ~v }
+            .U32 { v } => .U32 { v: ~v }
+            .I32 { v } => .I32 { v: ~v }
+            .U64 { v } => .U64 { v: ~v }
+            .I64 { v } => .I64 { v: ~v }
+            .AbstractInt { v } => .AbstractInt { v: ~v }
+            _ => fail ConstEvalError.InvalidUnaryOpArg
+        }
+    }
+}
+
+@inline
+priv fn eval_binary_f64(op: BinaryOperator, a: f64, b: f64) -> Option<f64> fails { ConstEvalError } {
+    match op {
+        .Add => .Some(check_finite_f64(a + b)?)
+        .Subtract => .Some(check_finite_f64(a - b)?)
+        .Multiply => .Some(check_finite_f64(a * b)?)
+        .Divide => {
+            if b == 0.0 { fail ConstEvalError.DivisionByZero }
+            .Some(check_finite_f64(a / b)?)
+        }
+        .Modulo => {
+            if b == 0.0 { fail ConstEvalError.RemainderByZero }
+            .Some(check_finite_f64(a % b)?)
+        }
+        _ => .None
+    }
+}
+
+@inline
+priv fn eval_binary_f32(op: BinaryOperator, a: f32, b: f32) -> Option<f32> fails { ConstEvalError } {
+    match op {
+        .Add => .Some(check_finite_f32(a + b)?)
+        .Subtract => .Some(check_finite_f32(a - b)?)
+        .Multiply => .Some(check_finite_f32(a * b)?)
+        .Divide => {
+            if b == 0.0 { fail ConstEvalError.DivisionByZero }
+            .Some(check_finite_f32(a / b)?)
+        }
+        .Modulo => {
+            if b == 0.0 { fail ConstEvalError.RemainderByZero }
+            .Some(check_finite_f32(a % b)?)
+        }
+        _ => .None
+    }
+}
+
+@inline
+priv fn eval_cmp_f64(op: BinaryOperator, a: f64, b: f64) -> Option<bool> {
+    match op {
+        .Equal => .Some(a == b)
+        .NotEqual => .Some(a != b)
+        .Less => .Some(a < b)
+        .LessEqual => .Some(a <= b)
+        .Greater => .Some(a > b)
+        .GreaterEqual => .Some(a >= b)
+        _ => .None
+    }
+}
+
+priv fn eval_binary_i16(op: BinaryOperator, a: i16, b: i16) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => .I16 { v: try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i16 add" } } }
+        .Subtract => .I16 { v: try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i16 sub" } } }
+        .Multiply => .I16 { v: try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i16 mul" } } }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            if a == std.i16.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i16 div" } }
+            .I16 { v: a / b }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            if a == std.i16.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i16 rem" } }
+            .I16 { v: a % b }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => .I16 { v: a & b }
+        .ExclusiveOr => .I16 { v: a ^ b }
+        .InclusiveOr => .I16 { v: a | b }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+priv fn eval_binary_u16(op: BinaryOperator, a: u16, b: u16) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => .U16 { v: try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u16 add" } } }
+        .Subtract => .U16 { v: try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u16 sub" } } }
+        .Multiply => .U16 { v: try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u16 mul" } } }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            .U16 { v: a / b }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            .U16 { v: a % b }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => .U16 { v: a & b }
+        .ExclusiveOr => .U16 { v: a ^ b }
+        .InclusiveOr => .U16 { v: a | b }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+priv fn eval_binary_i32(op: BinaryOperator, a: i32, b: i32) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => .I32 { v: try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i32 add" } } }
+        .Subtract => .I32 { v: try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i32 sub" } } }
+        .Multiply => .I32 { v: try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i32 mul" } } }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            if a == std.i32.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i32 div" } }
+            .I32 { v: a / b }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            if a == std.i32.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i32 rem" } }
+            .I32 { v: a % b }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => .I32 { v: a & b }
+        .ExclusiveOr => .I32 { v: a ^ b }
+        .InclusiveOr => .I32 { v: a | b }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+priv fn eval_binary_u32(op: BinaryOperator, a: u32, b: u32) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => .U32 { v: try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u32 add" } } }
+        .Subtract => .U32 { v: try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u32 sub" } } }
+        .Multiply => .U32 { v: try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u32 mul" } } }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            .U32 { v: a / b }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            .U32 { v: a % b }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => .U32 { v: a & b }
+        .ExclusiveOr => .U32 { v: a ^ b }
+        .InclusiveOr => .U32 { v: a | b }
+        .ShiftLeft => {
+            if b >= 32 { fail ConstEvalError.ShiftedMoreThan32Bits }
+            .U32 { v: a << b }
+        }
+        .ShiftRight => {
+            if b >= 32 { fail ConstEvalError.ShiftedMoreThan32Bits }
+            .U32 { v: a >> b }
+        }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+priv fn eval_binary_i64(op: BinaryOperator, a: i64, b: i64, is_abstract: bool) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => {
+            let v = try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i64 add" } }
+            if is_abstract { .AbstractInt { v } } else { .I64 { v } }
+        }
+        .Subtract => {
+            let v = try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i64 sub" } }
+            if is_abstract { .AbstractInt { v } } else { .I64 { v } }
+        }
+        .Multiply => {
+            let v = try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "i64 mul" } }
+            if is_abstract { .AbstractInt { v } } else { .I64 { v } }
+        }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            if a == std.i64.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i64 div" } }
+            let v = a / b
+            if is_abstract { .AbstractInt { v } } else { .I64 { v } }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            if a == std.i64.MIN && b == -1 { fail ConstEvalError.Overflow { detail: "i64 rem" } }
+            let v = a % b
+            if is_abstract { .AbstractInt { v } } else { .I64 { v } }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => if is_abstract { .AbstractInt { v: a & b } } else { .I64 { v: a & b } }
+        .ExclusiveOr => if is_abstract { .AbstractInt { v: a ^ b } } else { .I64 { v: a ^ b } }
+        .InclusiveOr => if is_abstract { .AbstractInt { v: a | b } } else { .I64 { v: a | b } }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+priv fn eval_binary_u64(op: BinaryOperator, a: u64, b: u64) -> Literal fails { ConstEvalError } {
+    match op {
+        .Add => .U64 { v: try { a.checked_add(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u64 add" } } }
+        .Subtract => .U64 { v: try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u64 sub" } } }
+        .Multiply => .U64 { v: try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail ConstEvalError.Overflow { detail: "u64 mul" } } }
+        .Divide => {
+            if b == 0 { fail ConstEvalError.DivisionByZero }
+            .U64 { v: a / b }
+        }
+        .Modulo => {
+            if b == 0 { fail ConstEvalError.RemainderByZero }
+            .U64 { v: a % b }
+        }
+        .Equal => .Bool { v: a == b }
+        .NotEqual => .Bool { v: a != b }
+        .Less => .Bool { v: a < b }
+        .LessEqual => .Bool { v: a <= b }
+        .Greater => .Bool { v: a > b }
+        .GreaterEqual => .Bool { v: a >= b }
+        .And => .U64 { v: a & b }
+        .ExclusiveOr => .U64 { v: a ^ b }
+        .InclusiveOr => .U64 { v: a | b }
+        .ShiftLeft => {
+            if b >= 64 { fail ConstEvalError.ShiftedMoreThan32Bits }
+            .U64 { v: a << b }
+        }
+        .ShiftRight => {
+            if b >= 64 { fail ConstEvalError.ShiftedMoreThan32Bits }
+            .U64 { v: a >> b }
+        }
+        _ => fail ConstEvalError.InvalidBinaryOpArgs
+    }
+}
+
+@inline
+priv fn eval_binary_literal(op: BinaryOperator, left: Literal, right: Literal) -> Literal fails { ConstEvalError } {
+    if op == .ShiftLeft || op == .ShiftRight {
+        let shift_opt: Option<u32> = match right {
+            .U32 { v } => .Some(v)
+            .U16 { v } => .Some(v.to_u32())
+            .U64 { v } => if v < 64 { .Some(v.to_u32()) } else { fail ConstEvalError.ShiftedMoreThan32Bits }
+            .AbstractInt { v } => if v >= 0 && v < 64 { .Some(v.to_u32()) } else { fail ConstEvalError.ShiftedMoreThan32Bits }
+            _ => .None
+        }
+        if shift_opt is .Some(sh) {
+            match left {
+                .U16 { v } => {
+                    if sh >= 16 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .U16 { v: v << sh.to_u16() } } else { .U16 { v: v >> sh.to_u16() } }
+                }
+                .I16 { v } => {
+                    if sh >= 16 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .I16 { v: (v.to_u16() << sh.to_u16()).to_i16() } } else { .I16 { v: v >> sh.to_i16() } }
+                }
+                .U32 { v } => {
+                    if sh >= 32 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .U32 { v: v << sh } } else { .U32 { v: v >> sh } }
+                }
+                .I32 { v } => {
+                    if sh >= 32 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .I32 { v: (v.to_u32() << sh).to_i32() } } else { .I32 { v: v >> sh.to_i32() } }
+                }
+                .U64 { v } => {
+                    if sh >= 64 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .U64 { v: v << sh.to_u64() } } else { .U64 { v: v >> sh.to_u64() } }
+                }
+                .I64 { v } => {
+                    if sh >= 64 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .I64 { v: (v.to_u64() << sh.to_u64()).to_i64() } } else { .I64 { v: v >> sh.to_i64() } }
+                }
+                .AbstractInt { v } => {
+                    if sh >= 64 { fail ConstEvalError.ShiftedMoreThan32Bits }
+                    return if op == .ShiftLeft { .AbstractInt { v: (v.to_u64() << sh.to_u64()).to_i64() } } else { .AbstractInt { v: v >> sh.to_i64() } }
+                }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+        }
+    }
+
+    match left {
+        .F32 { bits: ab } => match right {
+            .F32 { bits: bb } => {
+                let a = std.f32.from_bits(ab)
+                let b = std.f32.from_bits(bb)
+                if eval_binary_f32(op, a, b)? is .Some(r) {
+                    return Literal.f32(r)
+                }
+                if eval_cmp_f64(op, a.to_f64(), b.to_f64()) is .Some(c) {
+                    return .Bool { v: c }
+                }
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .F64 { bits: ab } => match right {
+            .F64 { bits: bb } => {
+                let a = std.f64.from_bits(ab)
+                let b = std.f64.from_bits(bb)
+                if eval_binary_f64(op, a, b)? is .Some(r) {
+                    return Literal.f64(r)
+                }
+                if eval_cmp_f64(op, a, b) is .Some(c) {
+                    return .Bool { v: c }
+                }
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .AbstractFloat { bits: ab } => match right {
+            .AbstractFloat { bits: bb } => {
+                let a = std.f64.from_bits(ab)
+                let b = std.f64.from_bits(bb)
+                if eval_binary_f64(op, a, b)? is .Some(r) {
+                    return Literal.abstract_float(r)
+                }
+                if eval_cmp_f64(op, a, b) is .Some(c) {
+                    return .Bool { v: c }
+                }
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .F16 { bits: ab } => match right {
+            .F16 { bits: bb } => {
+                let a = std.f16.from_bits(ab).to_f32()
+                let b = std.f16.from_bits(bb).to_f32()
+                if eval_binary_f32(op, a, b)? is .Some(r) {
+                    let r16 = r.to_f16()
+                    let _ = check_finite_f32(r16.to_f32())?
+                    return Literal.f16(r16)
+                }
+                if eval_cmp_f64(op, a.to_f64(), b.to_f64()) is .Some(c) {
+                    return .Bool { v: c }
+                }
+                fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .I16 { v: a } => match right {
+            .I16 { v: b } => eval_binary_i16(op, a, b)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .U16 { v: a } => match right {
+            .U16 { v: b } => eval_binary_u16(op, a, b)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .I32 { v: a } => match right {
+            .I32 { v: b } => eval_binary_i32(op, a, b)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .U32 { v: a } => match right {
+            .U32 { v: b } => eval_binary_u32(op, a, b)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .I64 { v: a } => match right {
+            .I64 { v: b } => eval_binary_i64(op, a, b, false)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .AbstractInt { v: a } => match right {
+            .AbstractInt { v: b } => eval_binary_i64(op, a, b, true)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .U64 { v: a } => match right {
+            .U64 { v: b } => eval_binary_u64(op, a, b)?
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+        .Bool { v: a } => match right {
+            .Bool { v: b } => match op {
+                .Equal => .Bool { v: a == b }
+                .NotEqual => .Bool { v: a != b }
+                .LogicalAnd | .And => .Bool { v: a && b }
+                .LogicalOr | .InclusiveOr => .Bool { v: a || b }
+                .ExclusiveOr => .Bool { v: a != b }
+                _ => fail ConstEvalError.InvalidBinaryOpArgs
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+    }
+}
+
+priv fn cast_literal(lit: Literal, target: Scalar) -> Literal fails { ConstEvalError } {
+    match target.kind {
+        .Bool => {
+            let b: bool = match lit {
+                .Bool { v } => v
+                .I16 { v } => v != 0
+                .U16 { v } => v != 0
+                .I32 { v } => v != 0
+                .U32 { v } => v != 0
+                .I64 { v } | .AbstractInt { v } => v != 0
+                .U64 { v } => v != 0
+                .F32 { bits } => std.f32.from_bits(bits) != 0.0
+                .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits) != 0.0
+                .F16 { bits } => std.f16.from_bits(bits).to_f32() != 0.0
+            }
+            .Bool { v: b }
+        }
+        .Float => {
+            let f64_val: f64 = match lit {
+                .Bool { v } => if v { 1.0 } else { 0.0 }
+                .I16 { v } => v.to_f64()
+                .U16 { v } => v.to_f64()
+                .I32 { v } => v.to_f64()
+                .U32 { v } => v.to_f64()
+                .I64 { v } | .AbstractInt { v } => v.to_f64()
+                .U64 { v } => v.to_f64()
+                .F32 { bits } => std.f32.from_bits(bits).to_f64()
+                .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits)
+                .F16 { bits } => std.f16.from_bits(bits).to_f64()
+            }
+            match target.width {
+                2 => {
+                    let v16 = f64_val.to_f32().to_f16()
+                    let _ = check_finite_f32(v16.to_f32())?
+                    Literal.f16(v16)
+                }
+                4 => Literal.f32(check_finite_f32(f64_val.to_f32())?)
+                8 => Literal.f64(check_finite_f64(f64_val)?)
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+        }
+        .AbstractFloat => {
+            let f64_val: f64 = match lit {
+                .I64 { v } | .AbstractInt { v } => v.to_f64()
+                .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits)
+                .F32 { bits } => std.f32.from_bits(bits).to_f64()
+                .I32 { v } => v.to_f64()
+                .U32 { v } => v.to_f64()
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+            Literal.abstract_float(check_finite_f64(f64_val)?)
+        }
+        .Sint => match target.width {
+            2 => .I16 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v
+                    .U16 { v } => v.to_i16()
+                    .I32 { v } => v.to_i16()
+                    .U32 { v } => v.to_i16()
+                    .I64 { v } | .AbstractInt { v } => v.to_i16()
+                    .U64 { v } => v.to_i16()
+                    .F32 { bits } => std.f32.from_bits(bits).to_i16()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_i16()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_i16()
+                },
+            }
+            4 => .I32 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v.to_i32()
+                    .U16 { v } => v.to_i32()
+                    .I32 { v } => v
+                    .U32 { v } => v.to_i32()
+                    .I64 { v } | .AbstractInt { v } => v.to_i32()
+                    .U64 { v } => v.to_i32()
+                    .F32 { bits } => std.f32.from_bits(bits).to_i32()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_i32()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_i32()
+                },
+            }
+            8 => .I64 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v.to_i64()
+                    .U16 { v } => v.to_i64()
+                    .I32 { v } => v.to_i64()
+                    .U32 { v } => v.to_i64()
+                    .I64 { v } | .AbstractInt { v } => v
+                    .U64 { v } => v.to_i64()
+                    .F32 { bits } => std.f32.from_bits(bits).to_i64()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_i64()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_i64()
+                },
+            }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        .Uint => match target.width {
+            2 => .U16 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v.to_u16()
+                    .U16 { v } => v
+                    .I32 { v } => v.to_u16()
+                    .U32 { v } => v.to_u16()
+                    .I64 { v } | .AbstractInt { v } => v.to_u16()
+                    .U64 { v } => v.to_u16()
+                    .F32 { bits } => std.f32.from_bits(bits).to_u16()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_u16()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_u16()
+                },
+            }
+            4 => .U32 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v.to_u32()
+                    .U16 { v } => v.to_u32()
+                    .I32 { v } => v.to_u32()
+                    .U32 { v } => v
+                    .I64 { v } | .AbstractInt { v } => v.to_u32()
+                    .U64 { v } => v.to_u32()
+                    .F32 { bits } => std.f32.from_bits(bits).to_u32()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_u32()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_u32()
+                },
+            }
+            8 => .U64 {
+                v: match lit {
+                    .Bool { v } => if v { 1 } else { 0 }
+                    .I16 { v } => v.to_u64()
+                    .U16 { v } => v.to_u64()
+                    .I32 { v } => v.to_u64()
+                    .U32 { v } => v.to_u64()
+                    .I64 { v } | .AbstractInt { v } => v.to_u64()
+                    .U64 { v } => v
+                    .F32 { bits } => std.f32.from_bits(bits).to_u64()
+                    .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_u64()
+                    .F16 { bits } => std.f16.from_bits(bits).to_f32().to_u64()
+                },
+            }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        .AbstractInt => match lit {
+            .AbstractInt { v } | .I64 { v } => .AbstractInt { v }
+            .I32 { v } => .AbstractInt { v: v.to_i64() }
+            .U32 { v } => .AbstractInt { v: v.to_i64() }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+    }
+}
+
+/// Stack-allocated 32-byte little-endian buffer for zero-alloc `Bitcast`.
+priv fn write_lit_le_stack(mut buf: [u8; 32], off: u64, lit: Literal) -> u64 fails { ConstEvalError } {
+    match lit {
+        .F16 { bits } => {
+            buf[off] = (bits & 0xFF).to_u8()
+            buf[off + 1] = (bits >> 8).to_u8()
+            off + 2
+        }
+        .U16 { v } => {
+            buf[off] = (v & 0xFF).to_u8()
+            buf[off + 1] = (v >> 8).to_u8()
+            off + 2
+        }
+        .I16 { v } => {
+            let u = v.to_u16()
+            buf[off] = (u & 0xFF).to_u8()
+            buf[off + 1] = (u >> 8).to_u8()
+            off + 2
+        }
+        .F32 { bits } => {
+            buf[off] = (bits & 0xFF).to_u8()
+            buf[off + 1] = ((bits >> 8) & 0xFF).to_u8()
+            buf[off + 2] = ((bits >> 16) & 0xFF).to_u8()
+            buf[off + 3] = (bits >> 24).to_u8()
+            off + 4
+        }
+        .U32 { v } => {
+            buf[off] = (v & 0xFF).to_u8()
+            buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+            buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+            buf[off + 3] = (v >> 24).to_u8()
+            off + 4
+        }
+        .I32 { v } => {
+            let u = v.to_u32()
+            buf[off] = (u & 0xFF).to_u8()
+            buf[off + 1] = ((u >> 8) & 0xFF).to_u8()
+            buf[off + 2] = ((u >> 16) & 0xFF).to_u8()
+            buf[off + 3] = (u >> 24).to_u8()
+            off + 4
+        }
+        .F64 { bits } | .AbstractFloat { bits } => {
+            for k in 0u64..8 {
+                buf[off + k] = ((bits >> (k * 8)) & 0xFF).to_u8()
+            }
+            off + 8
+        }
+        .U64 { v } => {
+            for k in 0u64..8 {
+                buf[off + k] = ((v >> (k * 8)) & 0xFF).to_u8()
+            }
+            off + 8
+        }
+        .I64 { v } | .AbstractInt { v } => {
+            let u = v.to_u64()
+            for k in 0u64..8 {
+                buf[off + k] = ((u >> (k * 8)) & 0xFF).to_u8()
+            }
+            off + 8
+        }
+        .Bool { .. } => fail ConstEvalError.InvalidCastArg
+    }
+}
+
+@inline
+priv fn read_u16_le(b: [u8; 32], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+@inline
+priv fn read_u32_le(b: [u8; 32], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+@inline
+priv fn read_u64_le(b: [u8; 32], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4).to_u64() << 32)
+}
+
+priv fn decode_lit_le_stack(b: [u8; 32], off: u64, scalar: Scalar) -> Literal fails { ConstEvalError } {
+    match scalar.kind {
+        .Float => match scalar.width {
+            2 => validate_literal(.F16 { bits: read_u16_le(b, off) })?
+            4 => validate_literal(.F32 { bits: read_u32_le(b, off) })?
+            8 => validate_literal(.F64 { bits: read_u64_le(b, off) })?
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        .Uint => match scalar.width {
+            2 => .U16 { v: read_u16_le(b, off) }
+            4 => .U32 { v: read_u32_le(b, off) }
+            8 => .U64 { v: read_u64_le(b, off) }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        .Sint => match scalar.width {
+            2 => .I16 { v: read_u16_le(b, off).to_i16() }
+            4 => .I32 { v: read_u32_le(b, off).to_i32() }
+            8 => .I64 { v: read_u64_le(b, off).to_i64() }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        _ => fail ConstEvalError.InvalidCastArg
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete Naga 31.0.1 Math, Bitfield, Packing/Unpacking & Matrix Kernels
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn lit_to_f64(lit: Literal) -> f64 fails { ConstEvalError } {
+    match lit {
+        .F32 { bits } => std.f32.from_bits(bits).to_f64()
+        .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits)
+        .F16 { bits } => std.f16.from_bits(bits).to_f64()
+        _ => fail ConstEvalError.InvalidMathArg
+    }
+}
+
+@inline
+priv fn f64_to_like_lit(v: f64, template: Literal) -> Literal fails { ConstEvalError } {
+    let checked = check_finite_f64(v)?
+    match template {
+        .F32 { .. } => Literal.f32(check_finite_f32(checked.to_f32())?)
+        .F64 { .. } => Literal.f64(checked)
+        .AbstractFloat { .. } => Literal.abstract_float(checked)
+        .F16 { .. } => {
+            let h = checked.to_f32().to_f16()
+            let _ = check_finite_f32(h.to_f32())?
+            Literal.f16(h)
+        }
+        _ => fail ConstEvalError.InvalidMathArg
+    }
+}
+
+@inline
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn eval_math_unary_lit(fun: MathFunction, x: Literal) -> Literal fails { ConstEvalError } {
+    match fun {
+        .Abs => match x {
+            .I16 { v } => {
+                if v == std.i16.MIN { fail ConstEvalError.Overflow { detail: "abs i16" } }
+                .I16 { v: if v < 0 { -v } else { v } }
+            }
+            .I32 { v } => {
+                if v == std.i32.MIN { fail ConstEvalError.Overflow { detail: "abs i32" } }
+                .I32 { v: if v < 0 { -v } else { v } }
+            }
+            .I64 { v } => {
+                if v == std.i64.MIN { fail ConstEvalError.Overflow { detail: "abs i64" } }
+                .I64 { v: if v < 0 { -v } else { v } }
+            }
+            .AbstractInt { v } => {
+                if v == std.i64.MIN { fail ConstEvalError.Overflow { detail: "abs abstract int" } }
+                .AbstractInt { v: if v < 0 { -v } else { v } }
+            }
+            .U16 { .. } | .U32 { .. } | .U64 { .. } => x
+            _ => f64_to_like_lit(lit_to_f64(x)?.abs(), x)?
+        }
+        .Sign => match x {
+            .I16 { v } => .I16 { v: if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+            .I32 { v } => .I32 { v: if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+            .I64 { v } => .I64 { v: if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+            .AbstractInt { v } => .AbstractInt { v: if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+            _ => {
+                let f = lit_to_f64(x)?
+                let s: f64 = if f > 0.0 { 1.0 } else if f < 0.0 { -1.0 } else { 0.0 }
+                f64_to_like_lit(s, x)?
+            }
+        }
+        .Saturate => f64_to_like_lit(clamp_f64(lit_to_f64(x)?, 0.0, 1.0), x)?
+        .Floor => f64_to_like_lit(lit_to_f64(x)?.floor(), x)?
+        .Ceil => f64_to_like_lit(lit_to_f64(x)?.ceil(), x)?
+        .Round => f64_to_like_lit(lit_to_f64(x)?.round_ties_even(), x)?
+        .Trunc => f64_to_like_lit(lit_to_f64(x)?.trunc(), x)?
+        .Fract => {
+            let f = lit_to_f64(x)?
+            f64_to_like_lit(f - f.floor(), x)?
+        }
+        .Sqrt => {
+            let f = lit_to_f64(x)?
+            if f < 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(f.sqrt(), x)?
+        }
+        .InverseSqrt => {
+            let f = lit_to_f64(x)?
+            if f <= 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(1.0 / f.sqrt(), x)?
+        }
+        .Sin => f64_to_like_lit(lit_to_f64(x)?.sin(), x)?
+        .Cos => f64_to_like_lit(lit_to_f64(x)?.cos(), x)?
+        .Tan => f64_to_like_lit(lit_to_f64(x)?.tan(), x)?
+        .Asin => {
+            let f = lit_to_f64(x)?
+            if f < -1.0 || f > 1.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(f.asin(), x)?
+        }
+        .Acos => {
+            let f = lit_to_f64(x)?
+            if f < -1.0 || f > 1.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(f.acos(), x)?
+        }
+        .Atan => f64_to_like_lit(lit_to_f64(x)?.atan(), x)?
+        .Sinh => f64_to_like_lit(lit_to_f64(x)?.sinh(), x)?
+        .Cosh => f64_to_like_lit(lit_to_f64(x)?.cosh(), x)?
+        .Tanh => f64_to_like_lit(lit_to_f64(x)?.tanh(), x)?
+        .Asinh => {
+            let f = lit_to_f64(x)?
+            // asinh(x) = ln(x + sqrt(x^2 + 1)) with sign symmetry for numerical stability
+            let ax = f.abs()
+            let r = (ax + (ax * ax + 1.0).sqrt()).ln()
+            f64_to_like_lit(if f < 0.0 { -r } else { r }, x)?
+        }
+        .Acosh => {
+            let f = lit_to_f64(x)?
+            if f < 1.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit((f + (f * f - 1.0).sqrt()).ln(), x)?
+        }
+        .Atanh => {
+            let f = lit_to_f64(x)?
+            if f <= -1.0 || f >= 1.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(0.5 * ((1.0 + f) / (1.0 - f)).ln(), x)?
+        }
+        .Radians => f64_to_like_lit(lit_to_f64(x)? * (std.f64.PI / 180.0), x)?
+        .Degrees => f64_to_like_lit(lit_to_f64(x)? * (180.0 / std.f64.PI), x)?
+        .Exp => f64_to_like_lit(lit_to_f64(x)?.exp(), x)?
+        .Exp2 => f64_to_like_lit(lit_to_f64(x)?.exp2(), x)?
+        .Log => {
+            let f = lit_to_f64(x)?
+            if f <= 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(f.ln(), x)?
+        }
+        .Log2 => {
+            let f = lit_to_f64(x)?
+            if f <= 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            f64_to_like_lit(f.log2(), x)?
+        }
+        .QuantizeToF16 => match x {
+            .F32 { bits } => {
+                let q = std.f32.from_bits(bits).to_f16().to_f32()
+                Literal.f32(check_finite_f32(q)?)
+            }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .CountOneBits => match x {
+            .U32 { v } => .U32 { v: v.popcount() }
+            .I32 { v } => .I32 { v: v.to_u32().popcount().to_i32() }
+            .U64 { v } => .U64 { v: v.popcount() }
+            .I64 { v } => .I64 { v: v.to_u64().popcount().to_i64() }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .CountLeadingZeros => match x {
+            .U32 { v } => .U32 { v: v.leading_zeros() }
+            .I32 { v } => .I32 { v: v.to_u32().leading_zeros().to_i32() }
+            .U64 { v } => .U64 { v: v.leading_zeros() }
+            .I64 { v } => .I64 { v: v.to_u64().leading_zeros().to_i64() }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .CountTrailingZeros => match x {
+            .U32 { v } => .U32 { v: v.trailing_zeros() }
+            .I32 { v } => .I32 { v: v.to_u32().trailing_zeros().to_i32() }
+            .U64 { v } => .U64 { v: v.trailing_zeros() }
+            .I64 { v } => .I64 { v: v.to_u64().trailing_zeros().to_i64() }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .ReverseBits => match x {
+            .U32 { v } => .U32 { v: v.reverse_bits() }
+            .I32 { v } => .I32 { v: v.reverse_bits() }
+            .U64 { v } => .U64 { v: v.reverse_bits() }
+            .I64 { v } => .I64 { v: v.reverse_bits() }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .FirstTrailingBit => match x {
+            .U32 { v } => .U32 { v: if v == 0 { std.u32.MAX } else { v.trailing_zeros() } }
+            .I32 { v } => .I32 { v: if v == 0 { -1 } else { v.to_u32().trailing_zeros().to_i32() } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .FirstLeadingBit => match x {
+            .U32 { v } => .U32 { v: if v == 0 { std.u32.MAX } else { 31 - v.leading_zeros() } }
+            .I32 { v } => {
+                if v == 0 || v == -1 {
+                    .I32 { v: -1 }
+                } else {
+                    let bits = if v < 0 { (~v).to_u32() } else { v.to_u32() }
+                    .I32 { v: (31 - bits.leading_zeros()).to_i32() }
+                }
+            }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        _ => fail ConstEvalError.NotImplemented { detail: "unary math" }
+    }
+}
+
+priv fn eval_min_max_lit(is_max: bool, a: Literal, b: Literal) -> Literal fails { ConstEvalError } {
+    match a {
+        .I16 { v: x } => match b {
+            .I16 { v: y } => .I16 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .U16 { v: x } => match b {
+            .U16 { v: y } => .U16 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .I32 { v: x } => match b {
+            .I32 { v: y } => .I32 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .U32 { v: x } => match b {
+            .U32 { v: y } => .U32 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .I64 { v: x } => match b {
+            .I64 { v: y } => .I64 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .AbstractInt { v: x } => match b {
+            .AbstractInt { v: y } => .AbstractInt { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .U64 { v: x } => match b {
+            .U64 { v: y } => .U64 { v: if is_max { if x > y { x } else { y } } else { if x < y { x } else { y } } }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        _ => {
+            let fx = lit_to_f64(a)?
+            let fy = lit_to_f64(b)?
+            let r = if is_max { if fx > fy { fx } else { fy } } else { if fx < fy { fx } else { fy } }
+            f64_to_like_lit(r, a)?
+        }
+    }
+}
+
+priv fn eval_math_binary_lit(fun: MathFunction, a: Literal, b: Literal) -> Literal fails { ConstEvalError } {
+    match fun {
+        .Min => eval_min_max_lit(false, a, b)?
+        .Max => eval_min_max_lit(true, a, b)?
+        .Pow => f64_to_like_lit(lit_to_f64(a)?.pow(lit_to_f64(b)?), a)?
+        .Atan2 => f64_to_like_lit(lit_to_f64(a)?.atan2(lit_to_f64(b)?), a)?
+        .Step => {
+            let edge = lit_to_f64(a)?
+            let x = lit_to_f64(b)?
+            f64_to_like_lit(if x < edge { 0.0 } else { 1.0 }, a)?
+        }
+        .Ldexp => {
+            let x = lit_to_f64(a)?
+            let exp_f: f64 = match b {
+                .I32 { v } => v.to_f64()
+                .AbstractInt { v } => v.to_f64()
+                _ => fail ConstEvalError.InvalidMathArg
+            }
+            f64_to_like_lit(x * exp_f.exp2(), a)?
+        }
+        _ => fail ConstEvalError.NotImplemented { detail: "binary math" }
+    }
+}
+
+/// WGSL `extractBits` with exact `offset + count <= 32` check & signed sign-extension.
+priv fn eval_extract_bits_lit(e: Literal, offset: u32, count: u32) -> Literal fails { ConstEvalError } {
+    if offset.to_u64() + count.to_u64() > 32 {
+        fail ConstEvalError.BitfieldRangeTooLarge
+    }
+    match e {
+        .U32 { v } => {
+            if count == 0 { return .U32 { v: 0 } }
+            if count == 32 { return .U32 { v } }
+            let mask = (1u32 << count) - 1
+            .U32 { v: (v >> offset) & mask }
+        }
+        .I32 { v } => {
+            if count == 0 { return .I32 { v: 0 } }
+            if count == 32 { return .I32 { v } }
+            let sh = 32 - count
+            let bits = v.to_u32() >> offset
+            .I32 { v: (bits << sh).to_i32() >> sh.to_i32() }
+        }
+        _ => fail ConstEvalError.InvalidMathArg
+    }
+}
+
+/// WGSL `insertBits` with exact `offset + count <= 32` check.
+priv fn eval_insert_bits_lit(e: Literal, newbits: Literal, offset: u32, count: u32) -> Literal fails { ConstEvalError } {
+    if offset.to_u64() + count.to_u64() > 32 {
+        fail ConstEvalError.BitfieldRangeTooLarge
+    }
+    match e {
+        .U32 { v: orig } => match newbits {
+            .U32 { v: nb } => {
+                if count == 0 { return .U32 { v: orig } }
+                if count == 32 { return .U32 { v: nb } }
+                let mask = ((1u32 << count) - 1) << offset
+                .U32 { v: (orig & ~mask) | ((nb << offset) & mask) }
+            }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        .I32 { v: orig } => match newbits {
+            .I32 { v: nb } => {
+                if count == 0 { return .I32 { v: orig } }
+                if count == 32 { return .I32 { v: nb } }
+                let mask = ((1u32 << count) - 1) << offset
+                let out = (orig.to_u32() & ~mask) | ((nb.to_u32() << offset) & mask)
+                .I32 { v: out.to_i32() }
+            }
+            _ => fail ConstEvalError.InvalidMathArg
+        }
+        _ => fail ConstEvalError.InvalidMathArg
+    }
+}
+
+/// Matrix inverse for 2x2, 3x3, and 4x4 column-major matrices (`ConstMat`).
+priv fn invert_const_mat(cm: ConstMat) -> ConstMat fails { ConstEvalError } {
+    if cm.cols != cm.rows {
+        fail ConstEvalError.InvalidMathArg
+    }
+    let m = cm.vals
+    let out: [f64; 16] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    match cm.cols {
+        .Bi => {
+            let det = m[0] * m[3] - m[2] * m[1]
+            if det == 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            let inv_d = 1.0 / det
+            out[0] = m[3] * inv_d
+            out[1] = -m[1] * inv_d
+            out[2] = -m[2] * inv_d
+            out[3] = m[0] * inv_d
+        }
+        .Tri => {
+            // Column-major 3x3: col c, row r -> m[c*3 + r]
+            let c00 = m[4] * m[8] - m[7] * m[5]
+            let c10 = -(m[1] * m[8] - m[7] * m[2])
+            let c20 = m[1] * m[5] - m[4] * m[2]
+            let det = m[0] * c00 + m[3] * c10 + m[6] * c20
+            if det == 0.0 { fail ConstEvalError.InvalidMathArgValue }
+            let inv_d = 1.0 / det
+            // adjugate = transpose of cofactor matrix
+            out[0] = c00 * inv_d
+            out[1] = -(m[3] * m[8] - m[6] * m[5]) * inv_d
+            out[2] = (m[3] * m[7] - m[6] * m[4]) * inv_d
+            out[3] = c10 * inv_d
+            out[4] = (m[0] * m[8] - m[6] * m[2]) * inv_d
+            out[5] = -(m[0] * m[7] - m[6] * m[1]) * inv_d
+            out[6] = c20 * inv_d
+            out[7] = -(m[0] * m[5] - m[3] * m[2]) * inv_d
+            out[8] = (m[0] * m[4] - m[3] * m[1]) * inv_d
+        }
+        .Quad => {
+            // Gauss-Jordan elimination on 4x4 augmented with identity (exact, zero heap allocs)
+            let a: [f64; 16] = m
+            let inv: [f64; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ]
+            for col in 0u64..4 {
+                // Find pivot row in `col..4`
+                let pivot_row = col
+                let max_abs = a[col * 4 + col].abs()
+                for r in (col + 1)..4 {
+                    let v = a[col * 4 + r].abs()
+                    if v > max_abs {
+                        max_abs = v
+                        pivot_row = r
+                    }
+                }
+                if max_abs == 0.0 {
+                    fail ConstEvalError.InvalidMathArgValue
+                }
+                if pivot_row != col {
+                    for c in 0u64..4 {
+                        let tmp_a = a[c * 4 + col]
+                        a[c * 4 + col] = a[c * 4 + pivot_row]
+                        a[c * 4 + pivot_row] = tmp_a
+                        let tmp_i = inv[c * 4 + col]
+                        inv[c * 4 + col] = inv[c * 4 + pivot_row]
+                        inv[c * 4 + pivot_row] = tmp_i
+                    }
+                }
+                let piv = a[col * 4 + col]
+                let inv_piv = 1.0 / piv
+                for c in 0u64..4 {
+                    a[c * 4 + col] *= inv_piv
+                    inv[c * 4 + col] *= inv_piv
+                }
+                for r in 0u64..4 {
+                    if r != col {
+                        let factor = a[col * 4 + r]
+                        if factor != 0.0 {
+                            for c in 0u64..4 {
+                                a[c * 4 + r] -= factor * a[c * 4 + col]
+                                inv[c * 4 + r] -= factor * inv[c * 4 + col]
+                            }
+                        }
+                    }
+                }
+            }
+            for k in 0u64..16 {
+                out[k] = check_finite_f64(inv[k])?
+            }
+        }
+    }
+    ConstMat { cols: cm.cols, rows: cm.rows, scalar: cm.scalar, vals: out }
+}
+
+// ---------------------------------------------------------------------------
+// Stack Matrix Binary Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_matrix_binary(
+    mut module: Module,
+    op: BinaryOperator,
+    sl: Handle,
+    sr: Handle,
+    l_is_mat: bool,
+    r_is_mat: bool,
+    span: Span,
+) -> Handle fails { ConstEvalError } {
+    if l_is_mat && r_is_mat {
+        let lm = extract_const_mat(module, sl)?
+        let rm = extract_const_mat(module, sr)?
+        match op {
+            .Add | .Subtract => {
+                if lm.cols != rm.cols || lm.rows != rm.rows {
+                    fail ConstEvalError.InvalidBinaryOpArgs
+                }
+                let out_vals = lm.vals
+                let total = (lm.cols.count() * lm.rows.count()).to_u64()
+                for i in 0..total {
+                    let r = if op == .Add { lm.vals[i] + rm.vals[i] } else { lm.vals[i] - rm.vals[i] }
+                    out_vals[i] = check_finite_f64(r)?
+                }
+                emit_const_mat(
+                    mut module,
+                    ConstMat { cols: lm.cols, rows: lm.rows, scalar: lm.scalar, vals: out_vals },
+                    span,
+                )?
+            }
+            .Multiply => {
+                if lm.cols != rm.rows {
+                    fail ConstEvalError.InvalidBinaryOpArgs
+                }
+                let m_rows = lm.rows.count().to_u64()
+                let m_inner = lm.cols.count().to_u64()
+                let m_cols = rm.cols.count().to_u64()
+                let out_vals: [f64; 16] = [
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ]
+                for col in 0..m_cols {
+                    for row in 0..m_rows {
+                        let sum: f64 = 0.0
+                        for k in 0..m_inner {
+                            sum += lm.vals[k * m_rows + row] * rm.vals[col * m_inner + k]
+                        }
+                        out_vals[col * m_rows + row] = check_finite_f64(sum)?
+                    }
+                }
+                emit_const_mat(
+                    mut module,
+                    ConstMat { cols: rm.cols, rows: lm.rows, scalar: lm.scalar, vals: out_vals },
+                    span,
+                )?
+            }
+            _ => fail ConstEvalError.InvalidBinaryOpArgs
+        }
+    } else if l_is_mat && !r_is_mat {
+        if op != .Multiply { fail ConstEvalError.InvalidBinaryOpArgs }
+        let lm = extract_const_mat(module, sl)?
+        let rcv = extract_const_vec(module, sr)?
+        if !rcv.is_vec {
+            let s = lit_to_f64(rcv.elems[0])?
+            let out_vals = lm.vals
+            let total = (lm.cols.count() * lm.rows.count()).to_u64()
+            for i in 0..total {
+                out_vals[i] = check_finite_f64(lm.vals[i] * s)?
+            }
+            emit_const_mat(
+                mut module,
+                ConstMat { cols: lm.cols, rows: lm.rows, scalar: lm.scalar, vals: out_vals },
+                span,
+            )?
+        } else {
+            if rcv.len.to_u32() != lm.cols.count() { fail ConstEvalError.InvalidBinaryOpArgs }
+            let rows = lm.rows.count().to_u64()
+            let cols = lm.cols.count().to_u64()
+            let template = rcv.elems[0]
+            let elems = rcv.elems
+            for row in 0..rows {
+                let sum: f64 = 0.0
+                for col in 0..cols {
+                    sum += lm.vals[col * rows + row] * lit_to_f64(rcv.elems[col])?
+                }
+                elems[row] = f64_to_like_lit(sum, template)?
+            }
+            emit_const_vec(
+                mut module,
+                ConstVec { len: lm.rows.count().to_u8(), is_vec: true, elems },
+                span,
+            )?
+        }
+    } else {
+        if op != .Multiply { fail ConstEvalError.InvalidBinaryOpArgs }
+        let rm = extract_const_mat(module, sr)?
+        let lcv = extract_const_vec(module, sl)?
+        if !lcv.is_vec {
+            let s = lit_to_f64(lcv.elems[0])?
+            let out_vals = rm.vals
+            let total = (rm.cols.count() * rm.rows.count()).to_u64()
+            for i in 0..total {
+                out_vals[i] = check_finite_f64(s * rm.vals[i])?
+            }
+            emit_const_mat(
+                mut module,
+                ConstMat { cols: rm.cols, rows: rm.rows, scalar: rm.scalar, vals: out_vals },
+                span,
+            )?
+        } else {
+            if lcv.len.to_u32() != rm.rows.count() { fail ConstEvalError.InvalidBinaryOpArgs }
+            let rows = rm.rows.count().to_u64()
+            let cols = rm.cols.count().to_u64()
+            let template = lcv.elems[0]
+            let elems = lcv.elems
+            for col in 0..cols {
+                let sum: f64 = 0.0
+                for row in 0..rows {
+                    sum += lit_to_f64(lcv.elems[row])? * rm.vals[col * rows + row]
+                }
+                elems[col] = f64_to_like_lit(sum, template)?
+            }
+            emit_const_vec(
+                mut module,
+                ConstVec { len: rm.cols.count().to_u8(), is_vec: true, elems },
+                span,
+            )?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Naga 31.0.1 Math Expression Evaluator (Stack ConstVec/ConstMat)
+// ---------------------------------------------------------------------------
+
+priv fn eval_math_to_vec(
+    module: Module,
+    fun: MathFunction,
+    arg: Handle,
+    arg1: Option<Handle>,
+    arg2: Option<Handle>,
+    arg3: Option<Handle>,
+) -> ConstVec fails { ConstEvalError } {
+    match fun {
+        // Unary component-wise
+        .Abs | .Sign | .Saturate | .Floor | .Ceil | .Round | .Trunc | .Fract
+        | .Sqrt | .InverseSqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan
+        | .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .Radians | .Degrees
+        | .Exp | .Exp2 | .Log | .Log2 | .QuantizeToF16 | .CountOneBits
+        | .CountLeadingZeros | .CountTrailingZeros | .ReverseBits
+        | .FirstTrailingBit | .FirstLeadingBit => {
+            let cv = extract_const_vec(module, arg)?
+            let out = cv
+            for i in 0..cv.len.to_u64() {
+                out.elems[i] = eval_math_unary_lit(fun, cv.elems[i])?
+            }
+            out
+        }
+
+        // Binary component-wise
+        .Min | .Max | .Pow | .Atan2 | .Step | .Ldexp => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            if cv0.is_vec != cv1.is_vec || cv0.len != cv1.len {
+                fail ConstEvalError.InvalidMathArg
+            }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                out.elems[i] = eval_math_binary_lit(fun, cv0.elems[i], cv1.elems[i])?
+            }
+            out
+        }
+
+        // Clamp(e, low, high)
+        .Clamp => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if cv0.is_vec != cv1.is_vec || cv0.is_vec != cv2.is_vec || cv0.len != cv1.len || cv0.len != cv2.len {
+                fail ConstEvalError.InvalidMathArg
+            }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                let cmp = eval_binary_literal(.Greater, cv1.elems[i], cv2.elems[i])?
+                if cmp is .Bool { v: true } { fail ConstEvalError.InvalidClamp }
+                let hi_c = eval_min_max_lit(false, cv0.elems[i], cv2.elems[i])?
+                out.elems[i] = eval_min_max_lit(true, hi_c, cv1.elems[i])?
+            }
+            out
+        }
+
+        // Fma(a, b, c)
+        .Fma => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if cv0.len != cv1.len || cv0.len != cv2.len { fail ConstEvalError.InvalidMathArg }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                let r = lit_to_f64(cv0.elems[i])?.fma(lit_to_f64(cv1.elems[i])?, lit_to_f64(cv2.elems[i])?)
+                out.elems[i] = f64_to_like_lit(r, cv0.elems[i])?
+            }
+            out
+        }
+
+        // Mix(e1, e2, t)
+        .Mix => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if cv0.is_vec != cv1.is_vec || cv0.len != cv1.len { fail ConstEvalError.InvalidMathArg }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                let a = lit_to_f64(cv0.elems[i])?
+                let b = lit_to_f64(cv1.elems[i])?
+                let t = if !cv2.is_vec {
+                    lit_to_f64(cv2.elems[0])?
+                } else {
+                    if cv2.len != cv0.len { fail ConstEvalError.InvalidMathArg }
+                    lit_to_f64(cv2.elems[i])?
+                }
+                out.elems[i] = f64_to_like_lit(a + (b - a) * t, cv0.elems[i])?
+            }
+            out
+        }
+
+        // SmoothStep(low, high, x)
+        .SmoothStep => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if cv0.len != cv1.len || cv0.len != cv2.len { fail ConstEvalError.InvalidMathArg }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                let lo = lit_to_f64(cv0.elems[i])?
+                let hi = lit_to_f64(cv1.elems[i])?
+                let x = lit_to_f64(cv2.elems[i])?
+                if lo == hi { fail ConstEvalError.DivisionByZero }
+                let t = clamp_f64((x - lo) / (hi - lo), 0.0, 1.0)
+                out.elems[i] = f64_to_like_lit(t * t * (3.0 - 2.0 * t), cv0.elems[i])?
+            }
+            out
+        }
+
+        // Dot(vecA, vecB) -> scalar
+        .Dot => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            if !cv0.is_vec || !cv1.is_vec || cv0.len != cv1.len { fail ConstEvalError.InvalidMathArg }
+            let acc = eval_binary_literal(.Multiply, cv0.elems[0], cv1.elems[0])?
+            for i in 1..cv0.len.to_u64() {
+                let prod = eval_binary_literal(.Multiply, cv0.elems[i], cv1.elems[i])?
+                acc = eval_binary_literal(.Add, acc, prod)?
+            }
+            ConstVec.scalar(acc)
+        }
+
+        // Cross(vec3, vec3) -> vec3
+        .Cross => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            if !cv0.is_vec || cv0.len != 3 || !cv1.is_vec || cv1.len != 3 {
+                fail ConstEvalError.InvalidMathArg
+            }
+            let ax = lit_to_f64(cv0.elems[0])?
+            let ay = lit_to_f64(cv0.elems[1])?
+            let az = lit_to_f64(cv0.elems[2])?
+            let bx = lit_to_f64(cv1.elems[0])?
+            let by = lit_to_f64(cv1.elems[1])?
+            let bz = lit_to_f64(cv1.elems[2])?
+            let out = cv0
+            out.elems[0] = f64_to_like_lit(ay * bz - az * by, cv0.elems[0])?
+            out.elems[1] = f64_to_like_lit(az * bx - ax * bz, cv0.elems[0])?
+            out.elems[2] = f64_to_like_lit(ax * by - ay * bx, cv0.elems[0])?
+            out
+        }
+
+        // Length(x)
+        .Length => {
+            let cv0 = extract_const_vec(module, arg)?
+            let sum_sq: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                let v = lit_to_f64(cv0.elems[i])?
+                sum_sq += v * v
+            }
+            ConstVec.scalar(f64_to_like_lit(sum_sq.sqrt(), cv0.elems[0])?)
+        }
+
+        // Distance(a, b)
+        .Distance => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            if cv0.is_vec != cv1.is_vec || cv0.len != cv1.len { fail ConstEvalError.InvalidMathArg }
+            let sum_sq: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                let d = lit_to_f64(cv0.elems[i])? - lit_to_f64(cv1.elems[i])?
+                sum_sq += d * d
+            }
+            ConstVec.scalar(f64_to_like_lit(sum_sq.sqrt(), cv0.elems[0])?)
+        }
+
+        // Normalize(vec)
+        .Normalize => {
+            let cv0 = extract_const_vec(module, arg)?
+            if !cv0.is_vec { fail ConstEvalError.InvalidMathArg }
+            let sum_sq: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                let v = lit_to_f64(cv0.elems[i])?
+                sum_sq += v * v
+            }
+            let len = sum_sq.sqrt()
+            if len == 0.0 { fail ConstEvalError.DivisionByZero }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                out.elems[i] = f64_to_like_lit(lit_to_f64(cv0.elems[i])? / len, cv0.elems[i])?
+            }
+            out
+        }
+
+        // FaceForward(e1, e2, e3): returns e1 if dot(e2, e3) < 0 else -e1
+        .FaceForward => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if !cv0.is_vec || cv0.len != cv1.len || cv0.len != cv2.len {
+                fail ConstEvalError.InvalidMathArg
+            }
+            let d: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                d += lit_to_f64(cv1.elems[i])? * lit_to_f64(cv2.elems[i])?
+            }
+            if d < 0.0 {
+                cv0
+            } else {
+                let out = cv0
+                for i in 0..cv0.len.to_u64() {
+                    out.elems[i] = eval_unary_literal(.Negate, cv0.elems[i])?
+                }
+                out
+            }
+        }
+
+        // Reflect(e1, e2) = e1 - 2 * dot(e2, e1) * e2
+        .Reflect => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            if !cv0.is_vec || cv0.len != cv1.len { fail ConstEvalError.InvalidMathArg }
+            let d: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                d += lit_to_f64(cv1.elems[i])? * lit_to_f64(cv0.elems[i])?
+            }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                let r = lit_to_f64(cv0.elems[i])? - 2.0 * d * lit_to_f64(cv1.elems[i])?
+                out.elems[i] = f64_to_like_lit(r, cv0.elems[i])?
+            }
+            out
+        }
+
+        // Refract(e1, e2, e3)
+        .Refract => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let cv2 = extract_const_vec(module, h2)?
+            if !cv0.is_vec || cv0.len != cv1.len || cv2.is_vec {
+                fail ConstEvalError.InvalidMathArg
+            }
+            let eta = lit_to_f64(cv2.elems[0])?
+            let d: f64 = 0.0
+            for i in 0..cv0.len.to_u64() {
+                d += lit_to_f64(cv1.elems[i])? * lit_to_f64(cv0.elems[i])?
+            }
+            let k = 1.0 - eta * eta * (1.0 - d * d)
+            let out = cv0
+            if k < 0.0 {
+                for i in 0..cv0.len.to_u64() {
+                    out.elems[i] = f64_to_like_lit(0.0, cv0.elems[i])?
+                }
+            } else {
+                let f = eta * d + k.sqrt()
+                for i in 0..cv0.len.to_u64() {
+                    let r = eta * lit_to_f64(cv0.elems[i])? - f * lit_to_f64(cv1.elems[i])?
+                    out.elems[i] = f64_to_like_lit(r, cv0.elems[i])?
+                }
+            }
+            out
+        }
+
+        // ExtractBits(e, offset, count)
+        .ExtractBits => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let off_cv = extract_const_vec(module, h1)?
+            let cnt_cv = extract_const_vec(module, h2)?
+            let .U32 { v: offset } = off_cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let .U32 { v: count } = cnt_cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                out.elems[i] = eval_extract_bits_lit(cv0.elems[i], offset, count)?
+            }
+            out
+        }
+
+        // InsertBits(e, newbits, offset, count)
+        .InsertBits => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h2) = arg2 else { fail ConstEvalError.InvalidMathArgCount }
+            let .Some(h3) = arg3 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let off_cv = extract_const_vec(module, h2)?
+            let cnt_cv = extract_const_vec(module, h3)?
+            if cv0.is_vec != cv1.is_vec || cv0.len != cv1.len { fail ConstEvalError.InvalidMathArg }
+            let .U32 { v: offset } = off_cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let .U32 { v: count } = cnt_cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let out = cv0
+            for i in 0..cv0.len.to_u64() {
+                out.elems[i] = eval_insert_bits_lit(cv0.elems[i], cv1.elems[i], offset, count)?
+            }
+            out
+        }
+
+        // Packing builtins
+        .Pack4x8snorm => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 4 { fail ConstEvalError.InvalidMathArg }
+            let acc: u32 = 0
+            for i in 0u64..4 {
+                let v = (clamp_f64(lit_to_f64(cv.elems[i])?, -1.0, 1.0) * 127.0).round_ties_even().to_i8().to_u8()
+                acc |= v.to_u32() << (i.to_u32() * 8)
+            }
+            ConstVec.scalar(.U32 { v: acc })
+        }
+        .Pack4x8unorm => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 4 { fail ConstEvalError.InvalidMathArg }
+            let acc: u32 = 0
+            for i in 0u64..4 {
+                let v = (clamp_f64(lit_to_f64(cv.elems[i])?, 0.0, 1.0) * 255.0).round_ties_even().to_u8()
+                acc |= v.to_u32() << (i.to_u32() * 8)
+            }
+            ConstVec.scalar(.U32 { v: acc })
+        }
+        .Pack2x16snorm => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 2 { fail ConstEvalError.InvalidMathArg }
+            let lo = (clamp_f64(lit_to_f64(cv.elems[0])?, -1.0, 1.0) * 32767.0).round_ties_even().to_i16().to_u16()
+            let hi = (clamp_f64(lit_to_f64(cv.elems[1])?, -1.0, 1.0) * 32767.0).round_ties_even().to_i16().to_u16()
+            ConstVec.scalar(.U32 { v: lo.to_u32() | (hi.to_u32() << 16) })
+        }
+        .Pack2x16unorm => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 2 { fail ConstEvalError.InvalidMathArg }
+            let lo = (clamp_f64(lit_to_f64(cv.elems[0])?, 0.0, 1.0) * 65535.0).round_ties_even().to_u16()
+            let hi = (clamp_f64(lit_to_f64(cv.elems[1])?, 0.0, 1.0) * 65535.0).round_ties_even().to_u16()
+            ConstVec.scalar(.U32 { v: lo.to_u32() | (hi.to_u32() << 16) })
+        }
+        .Pack2x16float => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 2 { fail ConstEvalError.InvalidMathArg }
+            let lo = lit_to_f64(cv.elems[0])?.to_f32().to_f16().to_bits()
+            let hi = lit_to_f64(cv.elems[1])?.to_f32().to_f16().to_bits()
+            ConstVec.scalar(.U32 { v: lo.to_u32() | (hi.to_u32() << 16) })
+        }
+        .Pack4xI8 | .Pack4xI8Clamp => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 4 { fail ConstEvalError.InvalidMathArg }
+            let acc: u32 = 0
+            for i in 0u64..4 {
+                let .I32 { v } = cv.elems[i] else { fail ConstEvalError.InvalidMathArg }
+                let clamped = if fun == .Pack4xI8Clamp {
+                    if v < -128 { -128 } else if v > 127 { 127 } else { v }
+                } else {
+                    v
+                }
+                acc |= (clamped.to_u32() & 0xFF) << (i.to_u32() * 8)
+            }
+            ConstVec.scalar(.U32 { v: acc })
+        }
+        .Pack4xU8 | .Pack4xU8Clamp => {
+            let cv = extract_const_vec(module, arg)?
+            if !cv.is_vec || cv.len != 4 { fail ConstEvalError.InvalidMathArg }
+            let acc: u32 = 0
+            for i in 0u64..4 {
+                let .U32 { v } = cv.elems[i] else { fail ConstEvalError.InvalidMathArg }
+                let clamped = if fun == .Pack4xU8Clamp && v > 255 { 255 } else { v }
+                acc |= (clamped & 0xFF) << (i.to_u32() * 8)
+            }
+            ConstVec.scalar(.U32 { v: acc })
+        }
+
+        // Unpacking builtins
+        .Unpack4x8snorm => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let elems: [Literal; 4] = [
+                Literal.f32(clamp_f64(((v & 0xFF).to_i8().to_f64()) / 127.0, -1.0, 1.0).to_f32()),
+                Literal.f32(clamp_f64((((v >> 8) & 0xFF).to_i8().to_f64()) / 127.0, -1.0, 1.0).to_f32()),
+                Literal.f32(clamp_f64((((v >> 16) & 0xFF).to_i8().to_f64()) / 127.0, -1.0, 1.0).to_f32()),
+                Literal.f32(clamp_f64((((v >> 24) & 0xFF).to_i8().to_f64()) / 127.0, -1.0, 1.0).to_f32()),
+            ]
+            ConstVec { len: 4, is_vec: true, elems }
+        }
+        .Unpack4x8unorm => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let elems: [Literal; 4] = [
+                Literal.f32(((v & 0xFF).to_f64() / 255.0).to_f32()),
+                Literal.f32((((v >> 8) & 0xFF).to_f64() / 255.0).to_f32()),
+                Literal.f32((((v >> 16) & 0xFF).to_f64() / 255.0).to_f32()),
+                Literal.f32((((v >> 24) & 0xFF).to_f64() / 255.0).to_f32()),
+            ]
+            ConstVec { len: 4, is_vec: true, elems }
+        }
+        .Unpack2x16snorm => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let lo = clamp_f64((v & 0xFFFF).to_i16().to_f64() / 32767.0, -1.0, 1.0).to_f32()
+            let hi = clamp_f64(((v >> 16) & 0xFFFF).to_i16().to_f64() / 32767.0, -1.0, 1.0).to_f32()
+            ConstVec {
+                len: 2,
+                is_vec: true,
+                elems: [Literal.f32(lo), Literal.f32(hi), ZERO_LIT_PLACEHOLDER, ZERO_LIT_PLACEHOLDER],
+            }
+        }
+        .Unpack2x16unorm => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let lo = ((v & 0xFFFF).to_f64() / 65535.0).to_f32()
+            let hi = (((v >> 16) & 0xFFFF).to_f64() / 65535.0).to_f32()
+            ConstVec {
+                len: 2,
+                is_vec: true,
+                elems: [Literal.f32(lo), Literal.f32(hi), ZERO_LIT_PLACEHOLDER, ZERO_LIT_PLACEHOLDER],
+            }
+        }
+        .Unpack2x16float => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let lo = check_finite_f32(std.f16.from_bits((v & 0xFFFF).to_u16()).to_f32())?
+            let hi = check_finite_f32(std.f16.from_bits((v >> 16).to_u16()).to_f32())?
+            ConstVec {
+                len: 2,
+                is_vec: true,
+                elems: [Literal.f32(lo), Literal.f32(hi), ZERO_LIT_PLACEHOLDER, ZERO_LIT_PLACEHOLDER],
+            }
+        }
+        .Unpack4xI8 => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let elems: [Literal; 4] = [
+                .I32 { v: (v & 0xFF).to_i8().to_i32() },
+                .I32 { v: ((v >> 8) & 0xFF).to_i8().to_i32() },
+                .I32 { v: ((v >> 16) & 0xFF).to_i8().to_i32() },
+                .I32 { v: ((v >> 24) & 0xFF).to_i8().to_i32() },
+            ]
+            ConstVec { len: 4, is_vec: true, elems }
+        }
+        .Unpack4xU8 => {
+            let cv = extract_const_vec(module, arg)?
+            let .U32 { v } = cv.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let elems: [Literal; 4] = [
+                .U32 { v: v & 0xFF },
+                .U32 { v: (v >> 8) & 0xFF },
+                .U32 { v: (v >> 16) & 0xFF },
+                .U32 { v: (v >> 24) & 0xFF },
+            ]
+            ConstVec { len: 4, is_vec: true, elems }
+        }
+        .Dot4I8Packed => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .U32 { v: a } = extract_const_vec(module, arg)?.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let .U32 { v: b } = extract_const_vec(module, h1)?.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let acc: i32 = 0
+            for i in 0u32..4 {
+                let sa = ((a >> (i * 8)) & 0xFF).to_i8().to_i32()
+                let sb = ((b >> (i * 8)) & 0xFF).to_i8().to_i32()
+                acc += sa * sb
+            }
+            ConstVec.scalar(.I32 { v: acc })
+        }
+        .Dot4U8Packed => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let .U32 { v: a } = extract_const_vec(module, arg)?.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let .U32 { v: b } = extract_const_vec(module, h1)?.elems[0] else { fail ConstEvalError.InvalidMathArg }
+            let acc: u32 = 0
+            for i in 0u32..4 {
+                let ua = (a >> (i * 8)) & 0xFF
+                let ub = (b >> (i * 8)) & 0xFF
+                acc += ua * ub
+            }
+            ConstVec.scalar(.U32 { v: acc })
+        }
+
+        // Determinant(matNxN) -> scalar
+        .Determinant => {
+            let cm = extract_const_mat(module, arg)?
+            if cm.cols != cm.rows { fail ConstEvalError.InvalidMathArg }
+            let m = cm.vals
+            let det: f64 = match cm.cols {
+                .Bi => m[0] * m[3] - m[2] * m[1]
+                .Tri => {
+                    m[0] * (m[4] * m[8] - m[7] * m[5])
+                        - m[3] * (m[1] * m[8] - m[7] * m[2])
+                        + m[6] * (m[1] * m[5] - m[4] * m[2])
+                }
+                .Quad => {
+                    let c00 = m[5] * (m[10] * m[15] - m[14] * m[11])
+                        - m[9] * (m[6] * m[15] - m[14] * m[7])
+                        + m[13] * (m[6] * m[11] - m[10] * m[7])
+                    let c01 = m[1] * (m[10] * m[15] - m[14] * m[11])
+                        - m[9] * (m[2] * m[15] - m[14] * m[3])
+                        + m[13] * (m[2] * m[11] - m[10] * m[3])
+                    let c02 = m[1] * (m[6] * m[15] - m[14] * m[7])
+                        - m[5] * (m[2] * m[15] - m[14] * m[3])
+                        + m[13] * (m[2] * m[7] - m[6] * m[3])
+                    let c03 = m[1] * (m[6] * m[11] - m[10] * m[7])
+                        - m[5] * (m[2] * m[11] - m[10] * m[3])
+                        + m[9] * (m[2] * m[7] - m[6] * m[3])
+                    m[0] * c00 - m[4] * c01 + m[8] * c02 - m[12] * c03
+                }
+            }
+            let template = Literal.zero(cm.scalar) ?? Literal.f32(0.0)
+            ConstVec.scalar(f64_to_like_lit(det, template)?)
+        }
+
+        _ => fail ConstEvalError.NotImplemented { detail: "math builtin" }
+    }
+}
+
+/// Evaluate a constant expression directly to a stack `ConstVec` with ZERO heap allocations!
+/// Ideal for hot compile-time folds (splat/swizzle/unary/binary/select/as/bitcast/relational/math).
+pub fn eval_expr_to_const_vec(module: Module, expr: Expression) -> ConstVec fails { ConstEvalError } {
+    match expr {
+        .Literal { value } => ConstVec.scalar(validate_literal(value)?)
+        .Constant { handle } => {
+            let cidx = handle.index.to_u64()
+            if cidx >= module.constants.data.len() { fail ConstEvalError.InvalidHandle }
+            extract_const_vec(module, module.constants.data[cidx].init)?
+        }
+        .Splat { size, value } => {
+            let v = extract_const_vec(module, value)?
+            if v.is_vec { fail ConstEvalError.SplatScalarOnly }
+            let s = v.elems[0]
+            ConstVec { len: size.count().to_u8(), is_vec: true, elems: [s, s, s, s] }
+        }
+        .Swizzle { size, vector, pattern } => {
+            let src = extract_const_vec(module, vector)?
+            if !src.is_vec { fail ConstEvalError.SwizzleVectorOnly }
+            let src_len = src.len.to_u32()
+            let out_elems = src.elems
+            let out_n = size.count()
+            for i in 0..out_n.to_u64() {
+                let ci = pattern[i].index()
+                if ci >= src_len { fail ConstEvalError.SwizzleOutOfBounds }
+                out_elems[i] = src.elems[ci.to_u64()]
+            }
+            ConstVec { len: out_n.to_u8(), is_vec: true, elems: out_elems }
+        }
+        .Unary { op, expr: operand } => {
+            let cv = extract_const_vec(module, operand)?
+            let out = cv
+            for i in 0..cv.len.to_u64() {
+                out.elems[i] = eval_unary_literal(op, cv.elems[i])?
+            }
+            out
+        }
+        .Binary { op, left, right } => {
+            let lcv = extract_const_vec(module, left)?
+            let rcv = extract_const_vec(module, right)?
+            if !lcv.is_vec && !rcv.is_vec {
+                ConstVec.scalar(eval_binary_literal(op, lcv.elems[0], rcv.elems[0])?)
+            } else if !lcv.is_vec && rcv.is_vec {
+                if op != .Multiply { fail ConstEvalError.InvalidBinaryOpArgs }
+                let out = rcv
+                for i in 0..rcv.len.to_u64() {
+                    out.elems[i] = eval_binary_literal(op, lcv.elems[0], rcv.elems[i])?
+                }
+                out
+            } else if lcv.is_vec && !rcv.is_vec {
+                if op != .Multiply { fail ConstEvalError.InvalidBinaryOpArgs }
+                let out = lcv
+                for i in 0..lcv.len.to_u64() {
+                    out.elems[i] = eval_binary_literal(op, lcv.elems[i], rcv.elems[0])?
+                }
+                out
+            } else {
+                if lcv.len != rcv.len { fail ConstEvalError.InvalidBinaryOpArgs }
+                let out = lcv
+                for i in 0..lcv.len.to_u64() {
+                    out.elems[i] = eval_binary_literal(op, lcv.elems[i], rcv.elems[i])?
+                }
+                out
+            }
+        }
+        .Select { condition, accept, reject } => {
+            let ccv = extract_const_vec(module, condition)?
+            let acv = extract_const_vec(module, accept)?
+            let rcv = extract_const_vec(module, reject)?
+            if acv.is_vec != rcv.is_vec || acv.len != rcv.len {
+                fail ConstEvalError.SelectTypeMismatch
+            }
+            if !ccv.is_vec {
+                let .Bool { v: cond } = ccv.elems[0] else { fail ConstEvalError.SelectConditionInvalid }
+                if cond { acv } else { rcv }
+            } else {
+                if !acv.is_vec || ccv.len != acv.len { fail ConstEvalError.SelectConditionInvalid }
+                let out = acv
+                for i in 0..acv.len.to_u64() {
+                    let .Bool { v: cond } = ccv.elems[i] else { fail ConstEvalError.SelectConditionInvalid }
+                    out.elems[i] = if cond { acv.elems[i] } else { rcv.elems[i] }
+                }
+                out
+            }
+        }
+        .As { expr: operand, target } => {
+            let cv = extract_const_vec(module, operand)?
+            let out = cv
+            for i in 0..cv.len.to_u64() {
+                out.elems[i] = cast_literal(cv.elems[i], target)?
+            }
+            out
+        }
+        .Bitcast { expr: operand, ty } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() { fail ConstEvalError.InvalidCastArg }
+            let src = extract_const_vec(module, operand)?
+            let buf: [u8; 32] = [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+            let byte_len: u64 = 0
+            for i in 0..src.len.to_u64() {
+                byte_len = write_lit_le_stack(mut buf, byte_len, src.elems[i])?
+            }
+            match module.types.data[tidx].inner {
+                .Scalar { scalar } => {
+                    if byte_len != scalar.width.to_u64() { fail ConstEvalError.InvalidCastArg }
+                    ConstVec.scalar(decode_lit_le_stack(buf, 0, scalar)?)
+                }
+                .Vector { size, scalar } => {
+                    let cnt = size.count().to_u64()
+                    let w = scalar.width.to_u64()
+                    if byte_len != cnt * w { fail ConstEvalError.InvalidCastArg }
+                    let elems: [Literal; 4] = [
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                        ZERO_LIT_PLACEHOLDER,
+                    ]
+                    for i in 0..cnt {
+                        elems[i] = decode_lit_le_stack(buf, i * w, scalar)?
+                    }
+                    ConstVec { len: size.count().to_u8(), is_vec: true, elems }
+                }
+                _ => fail ConstEvalError.InvalidCastArg
+            }
+        }
+        .Relational { fun, argument } => {
+            let cv = extract_const_vec(module, argument)?
+            match fun {
+                .All => {
+                    let all_t = true
+                    for i in 0..cv.len.to_u64() {
+                        match cv.elems[i] {
+                            .Bool { v } => { if !v { all_t = false } }
+                            _ => fail ConstEvalError.InvalidRelationalArg
+                        }
+                    }
+                    ConstVec.scalar(.Bool { v: all_t })
+                }
+                .Any => {
+                    let any_t = false
+                    for i in 0..cv.len.to_u64() {
+                        match cv.elems[i] {
+                            .Bool { v } => { if v { any_t = true } }
+                            _ => fail ConstEvalError.InvalidRelationalArg
+                        }
+                    }
+                    ConstVec.scalar(.Bool { v: any_t })
+                }
+                .IsNan | .IsInf => {
+                    let out = cv
+                    for i in 0..cv.len.to_u64() {
+                        let f = lit_to_f64(cv.elems[i])?
+                        out.elems[i] = .Bool { v: if fun == .IsNan { f.is_nan() } else { f.is_infinite() } }
+                    }
+                    out
+                }
+            }
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => eval_math_to_vec(module, fun, arg, arg1, arg2, arg3)?
+        _ => fail ConstEvalError.SubexpressionsAreNotConstant
+    }
+}
+
+/// Evaluate `expr` at compile time against `module.global_expressions`, appending
+/// the reduced constant expression into `module.global_expressions` and returning its handle.
+pub fn const_eval_and_append(
+    mut module: Module,
+    expr: Expression,
+    span: Span,
+) -> Handle fails { ConstEvalError } {
+    match expr {
+        .Literal { value } => {
+            let v = validate_literal(value)?
+            module.global_expressions.append(.Literal { value: v }, span)
+        }
+        .Constant { handle } => {
+            let cidx = handle.index.to_u64()
+            if cidx >= module.constants.data.len() { fail ConstEvalError.InvalidHandle }
+            module.constants.data[cidx].init
+        }
+        .Override { .. } => fail ConstEvalError.OverrideExpr
+        .FunctionArgument { .. } => fail ConstEvalError.FunctionArg
+        .GlobalVariable { .. } => fail ConstEvalError.GlobalVariable
+        .LocalVariable { .. } => fail ConstEvalError.LocalVariable
+        .CallResult { .. } => fail ConstEvalError.Call
+        .Load { .. } => fail ConstEvalError.Load
+        .AtomicResult { .. } => fail ConstEvalError.Atomic
+        .Derivative { .. } => fail ConstEvalError.Derivative
+        .WorkGroupUniformLoadResult { .. } => fail ConstEvalError.WorkGroupUniformLoadResult
+        .ImageSample { .. } | .ImageLoad { .. } | .ImageQuery { .. } => {
+            fail ConstEvalError.ImageExpression
+        }
+        .RayQueryProceedResult
+        | .RayQueryGetIntersection { .. }
+        | .RayQueryVertexPositions { .. }
+        | .HitObjectQuery { .. } => fail ConstEvalError.RayQueryExpression
+        .SubgroupBallotResult | .SubgroupOperationResult { .. } => {
+            fail ConstEvalError.SubgroupExpression
+        }
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => {
+            fail ConstEvalError.CooperativeOperation
+        }
+        .ZeroValue { ty } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() || !module.types.data[tidx].inner.is_constructible(module.types) {
+                fail ConstEvalError.TypeNotConstructible
+            }
+            module.global_expressions.append(.ZeroValue { ty }, span)
+        }
+        .Splat { size, value } => {
+            let cv = extract_const_vec(module, value)?
+            if cv.is_vec { fail ConstEvalError.SplatScalarOnly }
+            let rh = resolve_const_handle(module, value)?
+            let scalar_h = if module.global_expressions.data[rh.index.to_u64()] is .Literal { .. } {
+                rh
+            } else {
+                module.global_expressions.append(.Literal { value: cv.elems[0] }, span)
+            }
+            module.global_expressions.append(.Splat { size, value: scalar_h }, span)
+        }
+        .Compose { ty, components } => {
+            let tidx = ty.index.to_u64()
+            if tidx >= module.types.data.len() { fail ConstEvalError.TypeNotConstructible }
+            match module.types.data[tidx].inner {
+                .Vector { size, .. } => {
+                    let flat: Vec<Handle> = Vec.with_capacity(size.count().to_u64())
+                    for ci in 0..components.len() {
+                        let ch = resolve_const_handle(module, components[ci])?
+                        match module.global_expressions.data[ch.index.to_u64()] {
+                            .Literal { .. } => flat.push(ch)
+                            .Compose { components: sub_comps, .. } => {
+                                let sc_len = sub_comps.len()
+                                for k in 0..sc_len {
+                                    flat.push(resolve_const_handle(module, sub_comps[k])?)
+                                }
+                            }
+                            .ZeroValue { .. } | .Splat { .. } => {
+                                let sub_cv = extract_const_vec(module, ch)?
+                                for k in 0..sub_cv.len.to_u64() {
+                                    flat.push(
+                                        module.global_expressions.append(.Literal { value: sub_cv.elems[k] }, span),
+                                    )
+                                }
+                            }
+                            _ => fail ConstEvalError.InvalidVectorComposeComponent
+                        }
+                    }
+                    if flat.len() != size.count().to_u64() {
+                        fail ConstEvalError.InvalidVectorComposeLength
+                    }
+                    module.global_expressions.append(.Compose { ty, components: move flat }, span)
+                }
+                .Matrix { .. } | .Array { .. } | .Struct { .. } => {
+                    let resolved: Vec<Handle> = Vec.with_capacity(components.len())
+                    for c in components {
+                        resolved.push(resolve_const_handle(module, c)?)
+                    }
+                    module.global_expressions.append(.Compose { ty, components: move resolved }, span)
+                }
+                _ => fail ConstEvalError.TypeNotConstructible
+            }
+        }
+        .AccessIndex { base, index } => {
+            let rb = resolve_const_handle(module, base)?
+            match module.global_expressions.data[rb.index.to_u64()] {
+                .Compose { components, .. } => {
+                    if index.to_u64() >= components.len() { fail ConstEvalError.InvalidAccessIndex }
+                    components[index.to_u64()]
+                }
+                .Splat { size, value } => {
+                    if index >= size.count() { fail ConstEvalError.InvalidAccessIndex }
+                    value
+                }
+                .ZeroValue { ty } => {
+                    let expanded = expand_zero_value(mut module, ty, span)?
+                    match module.global_expressions.data[expanded.index.to_u64()] {
+                        .Compose { components, .. } => {
+                            if index.to_u64() >= components.len() { fail ConstEvalError.InvalidAccessIndex }
+                            components[index.to_u64()]
+                        }
+                        _ => fail ConstEvalError.InvalidAccessBase
+                    }
+                }
+                _ => fail ConstEvalError.InvalidAccessBase
+            }
+        }
+        .Access { base, index } => {
+            let idx_cv = extract_const_vec(module, index)?
+            if idx_cv.is_vec { fail ConstEvalError.InvalidAccessIndexTy }
+            let idx_u32: u32 = match idx_cv.elems[0] {
+                .U32 { v } => v
+                .I32 { v } => if v >= 0 { v.to_u32() } else { fail ConstEvalError.InvalidAccessIndex }
+                .U16 { v } => v.to_u32()
+                .I16 { v } => if v >= 0 { v.to_u32() } else { fail ConstEvalError.InvalidAccessIndex }
+                .AbstractInt { v } => {
+                    if v >= 0 && v <= std.u32.MAX.to_i64() { v.to_u32() } else { fail ConstEvalError.InvalidAccessIndex }
+                }
+                _ => fail ConstEvalError.InvalidAccessIndexTy
+            }
+            const_eval_and_append(mut module, .AccessIndex { base, index: idx_u32 }, span)?
+        }
+        .Binary { op, left, right } => {
+            let l_mat = is_matrix_expr(module, left)
+            let r_mat = is_matrix_expr(module, right)
+            if l_mat || r_mat {
+                return eval_matrix_binary(mut module, op, left, right, l_mat, r_mat, span)?
+            }
+            let cv = eval_expr_to_const_vec(module, .Binary { op, left, right })?
+            emit_const_vec(mut module, cv, span)?
+        }
+        .As { expr: operand, target } => {
+            if is_matrix_expr(module, operand) {
+                let cm = extract_const_mat(module, operand)?
+                return emit_const_mat(
+                    mut module,
+                    ConstMat { cols: cm.cols, rows: cm.rows, scalar: target, vals: cm.vals },
+                    span,
+                )?
+            }
+            let cv = eval_expr_to_const_vec(module, .As { expr: operand, target })?
+            emit_const_vec(mut module, cv, span)?
+        }
+        .Math { fun: .Transpose, arg, .. } => {
+            let cm = extract_const_mat(module, arg)?
+            let c = cm.cols.count().to_u64()
+            let r = cm.rows.count().to_u64()
+            let out_vals: [f64; 16] = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ]
+            for nc in 0..r {
+                for nr in 0..c {
+                    out_vals[nc * c + nr] = cm.vals[nr * r + nc]
+                }
+            }
+            emit_const_mat(
+                mut module,
+                ConstMat { cols: cm.rows, rows: cm.cols, scalar: cm.scalar, vals: out_vals },
+                span,
+            )?
+        }
+        .Math { fun: .Inverse, arg, .. } => {
+            let cm = extract_const_mat(module, arg)?
+            let inv = invert_const_mat(cm)?
+            emit_const_mat(mut module, inv, span)?
+        }
+        .Math { fun: .Outer, arg, arg1, .. } => {
+            let .Some(h1) = arg1 else { fail ConstEvalError.InvalidMathArgCount }
+            let cv0 = extract_const_vec(module, arg)?
+            let cv1 = extract_const_vec(module, h1)?
+            let .Some(cols) = cv0.vec_size() else { fail ConstEvalError.InvalidMathArg }
+            let .Some(rows) = cv1.vec_size() else { fail ConstEvalError.InvalidMathArg }
+            let out_vals: [f64; 16] = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ]
+            let r = rows.count().to_u64()
+            for c in 0..cols.count().to_u64() {
+                let a = lit_to_f64(cv0.elems[c])?
+                for row in 0..r {
+                    out_vals[c * r + row] = check_finite_f64(a * lit_to_f64(cv1.elems[row])?)?
+                }
+            }
+            emit_const_mat(
+                mut module,
+                ConstMat { cols, rows, scalar: cv0.elems[0].scalar(), vals: out_vals },
+                span,
+            )?
+        }
+        .Swizzle { .. }
+        | .Unary { .. }
+        | .Select { .. }
+        | .Bitcast { .. }
+        | .Relational { .. }
+        | .Math { .. } => {
+            let cv = eval_expr_to_const_vec(module, expr)?
+            emit_const_vec(mut module, cv, span)?
+        }
+        .ArrayLength { .. } => fail ConstEvalError.NotImplemented { detail: "ArrayLength" }
+    }
+}
+
+/// Extract a constant `u32` from a global expression handle.
+pub fn eval_global_to_u32(module: Module, h: Handle) -> u32 fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .Literal { value } => match value {
+            .U32 { v } => v
+            .I32 { v } => if v >= 0 { v.to_u32() } else { fail ConstEvalError.InvalidCastArg }
+            .U16 { v } => v.to_u32()
+            .I16 { v } => if v >= 0 { v.to_u32() } else { fail ConstEvalError.InvalidCastArg }
+            .AbstractInt { v } => {
+                if v >= 0 && v <= std.u32.MAX.to_i64() { v.to_u32() } else { fail ConstEvalError.InvalidCastArg }
+            }
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        _ => fail ConstEvalError.SubexpressionsAreNotConstant
+    }
+}
+
+/// Extract a constant `i32` from a global expression handle.
+pub fn eval_global_to_i32(module: Module, h: Handle) -> i32 fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .Literal { value } => match value {
+            .I32 { v } => v
+            .I16 { v } => v.to_i32()
+            .AbstractInt { v } => v.to_i32()
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        _ => fail ConstEvalError.SubexpressionsAreNotConstant
+    }
+}
+
+/// Extract a constant `f32` from a global expression handle.
+pub fn eval_global_to_f32(module: Module, h: Handle) -> f32 fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .Literal { value } => match value {
+            .F32 { bits } => std.f32.from_bits(bits)
+            .F64 { bits } | .AbstractFloat { bits } => std.f64.from_bits(bits).to_f32()
+            .F16 { bits } => std.f16.from_bits(bits).to_f32()
+            _ => fail ConstEvalError.InvalidCastArg
+        }
+        _ => fail ConstEvalError.SubexpressionsAreNotConstant
+    }
+}
+
+/// Extract a constant `bool` from a global expression handle.
+pub fn eval_global_to_bool(module: Module, h: Handle) -> bool fails { ConstEvalError } {
+    let rh = resolve_const_handle(module, h)?
+    match module.global_expressions.data[rh.index.to_u64()] {
+        .Literal { value: .Bool { v } } => v
+        _ => fail ConstEvalError.InvalidCastArg
+    }
+}

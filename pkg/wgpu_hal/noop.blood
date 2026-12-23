@@ -1,0 +1,1553 @@
+/// Deterministic high-throughput Noop HAL backend mirroring `wgpu-hal 31.0.1` (`src/noop/`).
+/// Backed by `PackedCommandTape` (1-byte opcodes + flat `u32` words) for zero-alloc hot
+/// encoding, full mip-level-aware CPU buffer & texture memory, query set simulation,
+/// surface lifecycle, render-pass color clear execution, and monotonic fence simulation.
+namespace wgpu_hal
+
+// ============================================================================
+// Noop Options & Capabilities
+// ============================================================================
+
+@derive(Eq)
+pub struct NoopBackendOptions {
+    pub enable: bool = true
+    pub subgroup_min_size: u32 = 4
+    pub subgroup_max_size: u32 = 128
+    pub limits: Option<wgpu_types_core.Limits> = .None
+}
+
+pub fn NoopBackendOptions.default() -> NoopBackendOptions {
+    NoopBackendOptions {
+        enable: true,
+        subgroup_min_size: 4,
+        subgroup_max_size: 128,
+        limits: .None,
+    }
+}
+
+pub fn noop_capabilities() -> HalCapabilities {
+    HalCapabilities {
+        limits: wgpu_types_core.default_limits(),
+        alignments: HalAlignments {
+            buffer_copy_offset: 1,
+            buffer_copy_pitch: 1,
+            uniform_bounds_check_alignment: 1,
+            raw_tlas_instance_size: 0,
+            ray_tracing_scratch_buffer_alignment: 1,
+            ray_tracing_pipeline_group_data_size: 1,
+            ray_tracing_pipeline_group_data_alignment: 1,
+            ray_tracing_pipeline_data_offset_alignment: 1,
+        },
+        downlevel: DownlevelCapabilities {
+            flags: DOWNLEVEL_FLAG_ALL,
+            shader_model: .Sm5,
+        },
+    }
+}
+
+pub fn noop_ordered_buffer_usages() -> BufferUses {
+    BufferUses { bits: BUFFER_USE_INCLUSIVE | BUFFER_USE_MAP_WRITE }
+}
+
+pub fn noop_ordered_texture_usages() -> TextureUses {
+    TextureUses {
+        bits: TEXTURE_USE_INCLUSIVE
+            | TEXTURE_USE_COLOR_TARGET
+            | TEXTURE_USE_DEPTH_WRITE
+            | TEXTURE_USE_STENCIL_WRITE,
+    }
+}
+
+// ============================================================================
+// CPU-Backed Buffer, Mip-Aware Texture, QuerySet, Surface & Fence Resources
+// ============================================================================
+
+pub struct NoopBuffer {
+    pub id: BufferId
+    pub label: Option<str>
+    pub size: u64
+    pub usage: BufferUses
+    pub memory_flags: MemoryFlags
+    pub data: Vec<u8>
+    pub mapped: bool
+    pub mapped_range: Option<MemoryRange>
+    pub destroyed: bool
+}
+
+pub struct NoopTexture {
+    pub id: TextureId
+    pub label: Option<str>
+    pub size: wgpu_types_core.Extent3d
+    pub copy_size: CopyExtent
+    pub mip_level_count: u32
+    pub sample_count: u32
+    pub dimension: wgpu_types_core.TextureDimension
+    pub format: wgpu_types_core.TextureFormat
+    pub usage: TextureUses
+    pub bytes_per_pixel: u32
+    pub mip_offsets: Vec<u64>
+    pub data: Vec<u8>
+    pub destroyed: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct NoopTextureView {
+    pub id: TextureViewId
+    pub texture: TextureId
+    pub format: wgpu_types_core.TextureFormat
+    pub dimension: wgpu_types_core.TextureViewDimension
+    pub range: ImageSubresourceRange
+    pub destroyed: bool
+}
+
+pub struct NoopQuerySet {
+    pub id: QuerySetId
+    pub ty: QueryType
+    pub count: u32
+    pub values: Vec<u64>
+    pub destroyed: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct NoopFence {
+    pub id: FenceId
+    pub value: u64
+    pub destroyed: bool
+}
+
+pub struct NoopSurface {
+    pub configured: bool
+    pub config: Option<SurfaceConfiguration>
+}
+
+pub fn NoopSurface.new() -> NoopSurface {
+    NoopSurface { configured: false, config: .None }
+}
+
+pub fn NoopSurface.configure(
+    mut surface: NoopSurface,
+    move config: SurfaceConfiguration,
+) -> Result<(), SurfaceError> {
+    surface.configured = true
+    surface.config = .Some(config)
+    .Ok(())
+}
+
+pub fn NoopSurface.unconfigure(mut surface: NoopSurface) {
+    surface.configured = false
+    surface.config = .None
+}
+
+/// Matches Rust `wgpu-hal::noop::Surface::acquire_texture` which always returns `Err(Timeout)`.
+pub fn NoopSurface.acquire_texture(_surface: NoopSurface) -> Result<TextureId, SurfaceError> {
+    .Err(.Timeout)
+}
+
+@derive(Eq, Hash)
+pub struct NoopCounters {
+    pub buffers_created: u64 = 0
+    pub buffers_destroyed: u64 = 0
+    pub textures_created: u64 = 0
+    pub textures_destroyed: u64 = 0
+    pub submits: u64 = 0
+    pub commands_executed: u64 = 0
+    pub bytes_copied: u64 = 0
+    pub bytes_cleared: u64 = 0
+    pub render_passes_executed: u64 = 0
+    pub compute_passes_executed: u64 = 0
+    pub draws_executed: u64 = 0
+    pub dispatches_executed: u64 = 0
+}
+
+// ============================================================================
+// High-Throughput Packed Noop Command Encoder & Command Buffer
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum NoopEncoderState {
+    Closed
+    Recording
+    InRenderPass
+    InComputePass
+}
+
+pub struct NoopCommandBuffer {
+    pub id: CommandBufferId
+    pub tape: PackedCommandTape
+}
+
+pub struct NoopCommandEncoder {
+    pub state: NoopEncoderState
+    pub tape: PackedCommandTape
+    pub next_cmd_buf_id: u32
+    pub recycled_count: u64
+}
+
+pub fn NoopCommandEncoder.new() -> NoopCommandEncoder {
+    NoopCommandEncoder {
+        state: .Closed,
+        tape: PackedCommandTape.new(.None),
+        next_cmd_buf_id: 1,
+        recycled_count: 0,
+    }
+}
+
+pub fn NoopCommandEncoder.with_capacity(cap: u64) -> NoopCommandEncoder {
+    NoopCommandEncoder {
+        state: .Closed,
+        tape: PackedCommandTape.with_capacity(.None, cap),
+        next_cmd_buf_id: 1,
+        recycled_count: 0,
+    }
+}
+
+@inline
+pub fn NoopCommandEncoder.begin_encoding(
+    mut enc: NoopCommandEncoder,
+    label: Option<str>,
+) -> Result<(), DeviceError> {
+    if enc.state != .Closed {
+        return .Err(.Unexpected)
+    }
+    if label.is_some() || enc.tape.label.is_some() {
+        enc.tape.label = label.clone()
+    }
+    enc.tape.clear()
+    enc.state = .Recording
+    .Ok(())
+}
+
+@inline
+pub fn NoopCommandEncoder.discard_encoding(mut enc: NoopCommandEncoder) {
+    enc.tape.clear()
+    if enc.tape.label.is_some() {
+        enc.tape.label = .None
+    }
+    enc.state = .Closed
+}
+
+pub fn NoopCommandEncoder.end_encoding(
+    mut enc: NoopCommandEncoder,
+) -> Result<NoopCommandBuffer, DeviceError> {
+    if enc.state != .Recording {
+        return .Err(.Unexpected)
+    }
+    let id = CommandBufferId { raw: enc.next_cmd_buf_id }
+    enc.next_cmd_buf_id += 1
+    let tape = std.mem.replace(mut enc.tape, PackedCommandTape.new(.None))
+    enc.state = .Closed
+    .Ok(NoopCommandBuffer { id, tape })
+}
+
+pub fn NoopCommandEncoder.reset_all(
+    mut enc: NoopCommandEncoder,
+    command_buffers: [NoopCommandBuffer],
+) {
+    enc.recycled_count += command_buffers.len()
+    enc.tape.clear()
+    enc.state = .Closed
+}
+
+pub fn NoopCommandEncoder.transition_buffers(
+    mut enc: NoopCommandEncoder,
+    barriers: [BufferBarrier],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.buffer_barriers.len().to_u32()
+    for b in barriers {
+        enc.tape.buffer_barriers.push(b)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_TRANSITION_BUFFERS,
+        aux: 0,
+        tag: 0,
+        a: start,
+        b: barriers.len().to_u32(),
+        c: 0,
+    })
+}
+
+pub fn NoopCommandEncoder.transition_textures(
+    mut enc: NoopCommandEncoder,
+    barriers: [TextureBarrier],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.texture_barriers.len().to_u32()
+    for b in barriers {
+        enc.tape.texture_barriers.push(b)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_TRANSITION_TEXTURES,
+        aux: 0,
+        tag: 0,
+        a: start,
+        b: barriers.len().to_u32(),
+        c: 0,
+    })
+}
+
+@inline
+pub fn NoopCommandEncoder.clear_buffer(
+    mut enc: NoopCommandEncoder,
+    buffer: BufferId,
+    range: MemoryRange,
+) {
+    if range.end <= std.u32.MAX.to_u64() {
+        enc.tape.cmds.push(TapeCmd {
+            op: CMD_CLEAR_BUFFER,
+            aux: 0,
+            tag: 0,
+            a: buffer.raw,
+            b: range.start.to_u32(),
+            c: range.end.to_u32(),
+        })
+    } else {
+        let w = enc.tape.words.len().to_u32()
+        enc.tape.push_u64(range.start)
+        enc.tape.push_u64(range.end)
+        enc.tape.cmds.push(TapeCmd { op: CMD_CLEAR_BUFFER, aux: 1, tag: 0, a: buffer.raw, b: w, c: 0 })
+    }
+}
+
+pub fn NoopCommandEncoder.copy_buffer_to_buffer(
+    mut enc: NoopCommandEncoder,
+    src: BufferId,
+    dst: BufferId,
+    regions: [BufferCopy],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.buffer_copies.len().to_u32()
+    for r in regions {
+        enc.tape.buffer_copies.push(r)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_COPY_BUFFER_TO_BUFFER,
+        aux: 0,
+        tag: regions.len().to_u16(),
+        a: src.raw,
+        b: dst.raw,
+        c: start,
+    })
+}
+
+pub fn NoopCommandEncoder.copy_texture_to_texture(
+    mut enc: NoopCommandEncoder,
+    src: TextureId,
+    src_usage: TextureUses,
+    dst: TextureId,
+    regions: [TextureCopy],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.texture_copies.len().to_u32()
+    for r in regions {
+        enc.tape.texture_copies.push(r)
+    }
+    let w = enc.tape.words.len().to_u32()
+    enc.tape.words.push(src_usage.bits)
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_COPY_TEXTURE_TO_TEXTURE,
+        aux: 0,
+        tag: regions.len().to_u16(),
+        a: src.raw,
+        b: dst.raw,
+        c: start,
+    })
+    let _ = w
+}
+
+pub fn NoopCommandEncoder.copy_buffer_to_texture(
+    mut enc: NoopCommandEncoder,
+    src: BufferId,
+    dst: TextureId,
+    regions: [BufferTextureCopy],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.buffer_texture_copies.len().to_u32()
+    for r in regions {
+        enc.tape.buffer_texture_copies.push(r)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_COPY_BUFFER_TO_TEXTURE,
+        aux: 0,
+        tag: regions.len().to_u16(),
+        a: src.raw,
+        b: dst.raw,
+        c: start,
+    })
+}
+
+pub fn NoopCommandEncoder.copy_texture_to_buffer(
+    mut enc: NoopCommandEncoder,
+    src: TextureId,
+    src_usage: TextureUses,
+    dst: BufferId,
+    regions: [BufferTextureCopy],
+) {
+    enc.tape.side_tables_dirty = 1
+    let start = enc.tape.buffer_texture_copies.len().to_u32()
+    for r in regions {
+        enc.tape.buffer_texture_copies.push(r)
+    }
+    let _ = src_usage
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_COPY_TEXTURE_TO_BUFFER,
+        aux: 0,
+        tag: regions.len().to_u16(),
+        a: src.raw,
+        b: dst.raw,
+        c: start,
+    })
+}
+
+@inline
+pub fn NoopCommandEncoder.begin_query(mut enc: NoopCommandEncoder, set: QuerySetId, index: u32) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_BEGIN_QUERY, aux: 0, tag: 0, a: set.raw, b: index, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.end_query(mut enc: NoopCommandEncoder, set: QuerySetId, index: u32) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_END_QUERY, aux: 0, tag: 0, a: set.raw, b: index, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.write_timestamp(mut enc: NoopCommandEncoder, set: QuerySetId, index: u32) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_WRITE_TIMESTAMP, aux: 0, tag: 0, a: set.raw, b: index, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.reset_queries(mut enc: NoopCommandEncoder, set: QuerySetId, start: u32, end: u32) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_RESET_QUERIES, aux: 0, tag: 0, a: set.raw, b: start, c: end })
+}
+
+@inline
+pub fn NoopCommandEncoder.copy_query_results(
+    mut enc: NoopCommandEncoder,
+    set: QuerySetId,
+    start: u32,
+    end: u32,
+    buffer: BufferId,
+    offset: u64,
+    stride: u64,
+) {
+    let w = enc.tape.words.len().to_u32()
+    enc.tape.words.push(buffer.raw)
+    enc.tape.push_u64(offset)
+    enc.tape.push_u64(stride)
+    enc.tape.cmds.push(TapeCmd { op: CMD_COPY_QUERY_RESULTS, aux: 0, tag: (end - start).to_u16(), a: set.raw, b: start, c: w })
+}
+
+pub fn NoopCommandEncoder.begin_render_pass(
+    mut enc: NoopCommandEncoder,
+    move desc: RenderPassDescriptor,
+) -> Result<(), DeviceError> {
+    if enc.state != .Recording {
+        return .Err(.Unexpected)
+    }
+    enc.state = .InRenderPass
+    enc.tape.side_tables_dirty = 1
+    let idx = enc.tape.render_passes.len().to_u32()
+    enc.tape.render_passes.push(move desc)
+    enc.tape.cmds.push(TapeCmd { op: CMD_BEGIN_RENDER_PASS, aux: 0, tag: 0, a: idx, b: 0, c: 0 })
+    .Ok(())
+}
+
+@inline
+pub fn NoopCommandEncoder.end_render_pass(mut enc: NoopCommandEncoder) {
+    if enc.state == .InRenderPass {
+        enc.state = .Recording
+    }
+    enc.tape.cmds.push(TapeCmd { op: CMD_END_RENDER_PASS, aux: 0, tag: 0, a: 0, b: 0, c: 0 })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.set_render_pipeline(mut enc: NoopCommandEncoder, pipeline: RenderPipelineId) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_SET_RENDER_PIPELINE, aux: 0, tag: 0, a: pipeline.raw, b: 0, c: 0 })
+}
+
+pub fn NoopCommandEncoder.set_bind_group(
+    mut enc: NoopCommandEncoder,
+    layout: PipelineLayoutId,
+    index: u32,
+    group: BindGroupId,
+    dynamic_offsets: [u32],
+) {
+    if !dynamic_offsets.is_empty() {
+        enc.tape.side_tables_dirty = 1
+    }
+    let w = enc.tape.words.len().to_u32()
+    for off in dynamic_offsets {
+        enc.tape.words.push(off)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_SET_BIND_GROUP,
+        aux: index.to_u8(),
+        tag: dynamic_offsets.len().to_u16(),
+        a: layout.raw,
+        b: group.raw,
+        c: w,
+    })
+}
+
+pub fn NoopCommandEncoder.set_immediates(
+    mut enc: NoopCommandEncoder,
+    layout: PipelineLayoutId,
+    offset_bytes: u32,
+    data: [u32],
+) {
+    if !data.is_empty() {
+        enc.tape.side_tables_dirty = 1
+    }
+    let w = enc.tape.words.len().to_u32()
+    for val in data {
+        enc.tape.words.push(val)
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_SET_IMMEDIATES,
+        aux: 0,
+        tag: data.len().to_u16(),
+        a: layout.raw,
+        b: offset_bytes,
+        c: w,
+    })
+}
+
+@inline
+pub fn NoopCommandEncoder.set_index_buffer(
+    mut enc: NoopCommandEncoder,
+    binding: BufferBinding,
+    format: wgpu_types_core.IndexFormat,
+) {
+    let fmt_tag: u8 = match format {
+        .Uint16 => 0
+        .Uint32 => 1
+    }
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_SET_INDEX_BUFFER,
+        aux: fmt_tag,
+        tag: 0,
+        a: binding.buffer.raw,
+        b: binding.offset.to_u32(),
+        c: binding.size.to_u32(),
+    })
+}
+
+@inline
+pub fn NoopCommandEncoder.set_vertex_buffer(
+    mut enc: NoopCommandEncoder,
+    index: u32,
+    binding: BufferBinding,
+) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_SET_VERTEX_BUFFER,
+        aux: index.to_u8(),
+        tag: 0,
+        a: binding.buffer.raw,
+        b: binding.offset.to_u32(),
+        c: binding.size.to_u32(),
+    })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.set_viewport(
+    mut enc: NoopCommandEncoder,
+    rect: RectF32,
+    depth_min: f32,
+    depth_max: f32,
+) {
+    enc.tape.side_tables_dirty = 1
+    let w = enc.tape.words.len().to_u32()
+    enc.tape.words.push(rect.x.to_bits())
+    enc.tape.words.push(rect.y.to_bits())
+    enc.tape.words.push(rect.w.to_bits())
+    enc.tape.words.push(rect.h.to_bits())
+    enc.tape.words.push(depth_min.to_bits())
+    enc.tape.words.push(depth_max.to_bits())
+    enc.tape.cmds.push(TapeCmd { op: CMD_SET_VIEWPORT, aux: 0, tag: 0, a: w, b: 0, c: 0 })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.set_scissor_rect(mut enc: NoopCommandEncoder, rect: RectU32) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_SET_SCISSOR_RECT,
+        aux: 0,
+        tag: rect.x.to_u16(),
+        a: rect.y,
+        b: rect.w,
+        c: rect.h,
+    })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.set_stencil_reference(mut enc: NoopCommandEncoder, value: u32) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_SET_STENCIL_REFERENCE, aux: 0, tag: 0, a: value, b: 0, c: 0 })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.set_blend_constants(
+    mut enc: NoopCommandEncoder,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    enc.tape.side_tables_dirty = 1
+    let w = enc.tape.words.len().to_u32()
+    enc.tape.words.push(r.to_bits())
+    enc.tape.words.push(g.to_bits())
+    enc.tape.words.push(b.to_bits())
+    enc.tape.words.push(a.to_bits())
+    enc.tape.cmds.push(TapeCmd { op: CMD_SET_BLEND_CONSTANTS, aux: 0, tag: 0, a: w, b: 0, c: 0 })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.draw(
+    mut enc: NoopCommandEncoder,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_DRAW,
+        aux: 0,
+        tag: first_instance.to_u16(),
+        a: first_vertex,
+        b: vertex_count,
+        c: instance_count,
+    })
+}
+
+@inline
+@overflow(wrap)
+pub fn NoopCommandEncoder.draw_indexed(
+    mut enc: NoopCommandEncoder,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    enc.tape.side_tables_dirty = 1
+    let w = enc.tape.words.len().to_u32()
+    enc.tape.words.push(base_vertex.to_u32())
+    enc.tape.words.push(first_instance)
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_DRAW_INDEXED,
+        aux: 0,
+        tag: 0,
+        a: first_index,
+        b: index_count,
+        c: instance_count | (w & 0),
+    })
+    let _ = w
+}
+
+@inline
+pub fn NoopCommandEncoder.draw_indirect(
+    mut enc: NoopCommandEncoder,
+    buffer: BufferId,
+    offset: u64,
+    draw_count: u32,
+) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_DRAW_INDIRECT,
+        aux: 0,
+        tag: 0,
+        a: buffer.raw,
+        b: offset.to_u32(),
+        c: draw_count,
+    })
+}
+
+@inline
+pub fn NoopCommandEncoder.draw_indexed_indirect(
+    mut enc: NoopCommandEncoder,
+    buffer: BufferId,
+    offset: u64,
+    draw_count: u32,
+) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_DRAW_INDEXED_INDIRECT,
+        aux: 0,
+        tag: 0,
+        a: buffer.raw,
+        b: offset.to_u32(),
+        c: draw_count,
+    })
+}
+
+pub fn NoopCommandEncoder.begin_compute_pass(
+    mut enc: NoopCommandEncoder,
+    move desc: ComputePassDescriptor,
+) -> Result<(), DeviceError> {
+    if enc.state != .Recording {
+        return .Err(.Unexpected)
+    }
+    enc.state = .InComputePass
+    enc.tape.side_tables_dirty = 1
+    let idx = enc.tape.compute_passes.len().to_u32()
+    enc.tape.compute_passes.push(move desc)
+    enc.tape.cmds.push(TapeCmd { op: CMD_BEGIN_COMPUTE_PASS, aux: 0, tag: 0, a: idx, b: 0, c: 0 })
+    .Ok(())
+}
+
+@inline
+pub fn NoopCommandEncoder.end_compute_pass(mut enc: NoopCommandEncoder) {
+    if enc.state == .InComputePass {
+        enc.state = .Recording
+    }
+    enc.tape.cmds.push(TapeCmd { op: CMD_END_COMPUTE_PASS, aux: 0, tag: 0, a: 0, b: 0, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.set_compute_pipeline(
+    mut enc: NoopCommandEncoder,
+    pipeline: ComputePipelineId,
+) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_SET_COMPUTE_PIPELINE, aux: 0, tag: 0, a: pipeline.raw, b: 0, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.dispatch_workgroups(
+    mut enc: NoopCommandEncoder,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_DISPATCH_WORKGROUPS, aux: 0, tag: 0, a: x, b: y, c: z })
+}
+
+@inline
+pub fn NoopCommandEncoder.dispatch_workgroups_indirect(
+    mut enc: NoopCommandEncoder,
+    buffer: BufferId,
+    offset: u64,
+) {
+    enc.tape.cmds.push(TapeCmd {
+        op: CMD_DISPATCH_WORKGROUPS_INDIRECT,
+        aux: 0,
+        tag: 0,
+        a: buffer.raw,
+        b: offset.to_u32(),
+        c: (offset >> 32).to_u32(),
+    })
+}
+
+pub fn NoopCommandEncoder.insert_debug_marker(mut enc: NoopCommandEncoder, label: str) {
+    enc.tape.side_tables_dirty = 1
+    let idx = enc.tape.labels.len().to_u32()
+    enc.tape.labels.push(label.clone())
+    enc.tape.cmds.push(TapeCmd { op: CMD_INSERT_DEBUG_MARKER, aux: 0, tag: 0, a: idx, b: 0, c: 0 })
+}
+
+pub fn NoopCommandEncoder.begin_debug_marker(mut enc: NoopCommandEncoder, label: str) {
+    enc.tape.side_tables_dirty = 1
+    let idx = enc.tape.labels.len().to_u32()
+    enc.tape.labels.push(label.clone())
+    enc.tape.cmds.push(TapeCmd { op: CMD_BEGIN_DEBUG_MARKER, aux: 0, tag: 0, a: idx, b: 0, c: 0 })
+}
+
+@inline
+pub fn NoopCommandEncoder.end_debug_marker(mut enc: NoopCommandEncoder) {
+    enc.tape.cmds.push(TapeCmd { op: CMD_END_DEBUG_MARKER, aux: 0, tag: 0, a: 0, b: 0, c: 0 })
+}
+
+// ============================================================================
+// Noop Instance & Device (CPU-Backed Execution + Query + Mip + Fence Sim)
+// ============================================================================
+
+pub struct NoopInstance {
+    pub options: NoopBackendOptions
+}
+
+pub fn NoopInstance.init(move options: NoopBackendOptions) -> Result<NoopInstance, InstanceError> {
+    if options.enable {
+        .Ok(NoopInstance { options })
+    } else {
+        .Err(InstanceError {
+            message: "noop backend disabled because NoopBackendOptions::enable is false",
+        })
+    }
+}
+
+pub struct NoopDevice {
+    pub options: NoopBackendOptions
+    pub capabilities: HalCapabilities
+    pub buffers: Vec<NoopBuffer>
+    pub textures: Vec<NoopTexture>
+    pub texture_views: Vec<NoopTextureView>
+    pub query_sets: Vec<NoopQuerySet>
+    pub fences: Vec<NoopFence>
+    pub timestamp_clock: u64
+    pub next_sampler_id: u32
+    pub next_bgl_id: u32
+    pub next_bg_id: u32
+    pub next_pl_id: u32
+    pub next_shader_id: u32
+    pub next_render_pipeline_id: u32
+    pub next_compute_pipeline_id: u32
+    pub next_as_id: u32
+    pub next_cache_id: u32
+    pub counters: NoopCounters
+    pub submitted_tape_digests: Vec<u64>
+    pub max_allocation_bytes: u64
+}
+
+pub fn NoopDevice.new(move options: NoopBackendOptions) -> NoopDevice {
+    let caps = noop_capabilities()
+    let resolved_caps = match options.limits {
+        .Some(lim) => HalCapabilities {
+            limits: lim,
+            alignments: caps.alignments,
+            downlevel: caps.downlevel,
+        }
+        .None => caps
+    }
+    NoopDevice {
+        options,
+        capabilities: resolved_caps,
+        buffers: [],
+        textures: [],
+        texture_views: [],
+        query_sets: [],
+        fences: [],
+        timestamp_clock: 1000,
+        next_sampler_id: 1,
+        next_bgl_id: 1,
+        next_bg_id: 1,
+        next_pl_id: 1,
+        next_shader_id: 1,
+        next_render_pipeline_id: 1,
+        next_compute_pipeline_id: 1,
+        next_as_id: 1,
+        next_cache_id: 1,
+        counters: NoopCounters {},
+        submitted_tape_digests: [],
+        max_allocation_bytes: 268435456,
+    }
+}
+
+pub fn NoopDevice.create_buffer(
+    mut dev: NoopDevice,
+    desc: BufferDescriptor,
+) -> Result<(BufferId, u64), DeviceError> {
+    if desc.size > dev.max_allocation_bytes {
+        return .Err(.OutOfMemory)
+    }
+    let id = BufferId { raw: dev.buffers.len().to_u32() }
+    let data: Vec<u8> = Vec.with_capacity(desc.size)
+    for _ in 0..desc.size {
+        data.push(0)
+    }
+    dev.buffers.push(NoopBuffer {
+        id,
+        label: desc.label.clone(),
+        size: desc.size,
+        usage: desc.usage,
+        memory_flags: desc.memory_flags,
+        data,
+        mapped: false,
+        mapped_range: .None,
+        destroyed: false,
+    })
+    dev.counters.buffers_created += 1
+    .Ok((id, desc.size))
+}
+
+pub fn NoopDevice.destroy_buffer(mut dev: NoopDevice, id: BufferId) {
+    let idx = id.raw.to_u64()
+    if idx < dev.buffers.len() && !dev.buffers[idx].destroyed {
+        dev.buffers[idx].destroyed = true
+        dev.buffers[idx].data.clear()
+        dev.counters.buffers_destroyed += 1
+    }
+}
+
+pub fn NoopDevice.map_buffer(
+    mut dev: NoopDevice,
+    id: BufferId,
+    range: MemoryRange,
+) -> Result<bool, DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.buffers.len() || dev.buffers[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    if range.start > range.end || range.end > dev.buffers[idx].size {
+        return .Err(.Unexpected)
+    }
+    dev.buffers[idx].mapped = true
+    dev.buffers[idx].mapped_range = .Some(range)
+    .Ok(true)
+}
+
+pub fn NoopDevice.unmap_buffer(mut dev: NoopDevice, id: BufferId) {
+    let idx = id.raw.to_u64()
+    if idx < dev.buffers.len() {
+        dev.buffers[idx].mapped = false
+        dev.buffers[idx].mapped_range = .None
+    }
+}
+
+pub fn NoopDevice.write_buffer(
+    mut dev: NoopDevice,
+    id: BufferId,
+    offset: u64,
+    bytes: [u8],
+) -> Result<(), DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.buffers.len() || dev.buffers[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    let end = offset + bytes.len()
+    if end > dev.buffers[idx].size {
+        return .Err(.Unexpected)
+    }
+    for i in 0..bytes.len() {
+        dev.buffers[idx].data[offset + i] = bytes[i]
+    }
+    .Ok(())
+}
+
+pub fn NoopDevice.read_buffer(
+    dev: NoopDevice,
+    id: BufferId,
+    range: MemoryRange,
+) -> Result<Vec<u8>, DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.buffers.len() || dev.buffers[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    if range.start > range.end || range.end > dev.buffers[idx].size {
+        return .Err(.Unexpected)
+    }
+    let out: Vec<u8> = Vec.with_capacity(range.len())
+    for i in range.start..range.end {
+        out.push(dev.buffers[idx].data[i])
+    }
+    .Ok(out)
+}
+
+/// Computes mip-level byte offsets and total allocation size across all mips & layers.
+priv fn calc_texture_mip_layout(
+    size: wgpu_types_core.Extent3d,
+    dim: wgpu_types_core.TextureDimension,
+    mip_levels: u32,
+    bpp: u32,
+) -> (Vec<u64>, u64) {
+    let mips = if mip_levels == 0 { 1 } else { mip_levels }
+    let offsets: Vec<u64> = Vec.with_capacity(mips.to_u64())
+    let total: u64 = 0
+    let layers: u64 = match dim {
+        .D1 | .D3 => 1
+        .D2 => size.depth_or_array_layers.to_u64()
+    }
+    let base_copy = CopyExtent.map_extent_to_copy_size(size, dim)
+    for m in 0..mips {
+        offsets.push(total)
+        let ext = base_copy.at_mip_level(m)
+        let mip_bytes = ext.width.to_u64()
+            * ext.height.to_u64()
+            * ext.depth.to_u64()
+            * layers
+            * bpp.to_u64()
+        total += mip_bytes
+    }
+    (offsets, total)
+}
+
+pub fn NoopDevice.create_texture(
+    mut dev: NoopDevice,
+    desc: TextureDescriptor,
+) -> Result<TextureId, DeviceError> {
+    let bpp = format_bytes_per_pixel(desc.format)
+    let mips = if desc.mip_level_count == 0 { 1 } else { desc.mip_level_count }
+    let (mip_offsets, total_bytes) = calc_texture_mip_layout(desc.size, desc.dimension, mips, bpp)
+    if total_bytes > dev.max_allocation_bytes {
+        return .Err(.OutOfMemory)
+    }
+    let id = TextureId { raw: dev.textures.len().to_u32() }
+    let data: Vec<u8> = Vec.with_capacity(total_bytes)
+    for _ in 0..total_bytes {
+        data.push(0)
+    }
+    dev.textures.push(NoopTexture {
+        id,
+        label: desc.label.clone(),
+        size: desc.size,
+        copy_size: desc.copy_extent(),
+        mip_level_count: mips,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage: desc.usage,
+        bytes_per_pixel: bpp,
+        mip_offsets,
+        data,
+        destroyed: false,
+    })
+    dev.counters.textures_created += 1
+    .Ok(id)
+}
+
+pub fn NoopDevice.destroy_texture(mut dev: NoopDevice, id: TextureId) {
+    let idx = id.raw.to_u64()
+    if idx < dev.textures.len() && !dev.textures[idx].destroyed {
+        dev.textures[idx].destroyed = true
+        dev.textures[idx].data.clear()
+        dev.counters.textures_destroyed += 1
+    }
+}
+
+pub fn NoopDevice.create_texture_view(
+    mut dev: NoopDevice,
+    texture: TextureId,
+    desc: TextureViewDescriptor,
+) -> Result<TextureViewId, DeviceError> {
+    let tidx = texture.raw.to_u64()
+    if tidx >= dev.textures.len() || dev.textures[tidx].destroyed {
+        return .Err(.Unexpected)
+    }
+    let id = TextureViewId { raw: dev.texture_views.len().to_u32() }
+    dev.texture_views.push(NoopTextureView {
+        id,
+        texture,
+        format: desc.format,
+        dimension: desc.dimension,
+        range: desc.range,
+        destroyed: false,
+    })
+    .Ok(id)
+}
+
+pub fn NoopDevice.read_texture_bytes(dev: NoopDevice, id: TextureId) -> Result<Vec<u8>, DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.textures.len() || dev.textures[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    .Ok(dev.textures[idx].data.clone())
+}
+
+pub fn NoopDevice.create_sampler(mut dev: NoopDevice, _desc: SamplerDescriptor) -> SamplerId {
+    let id = SamplerId { raw: dev.next_sampler_id }
+    dev.next_sampler_id += 1
+    id
+}
+
+pub fn NoopDevice.create_bind_group_layout(
+    mut dev: NoopDevice,
+    _desc: BindGroupLayoutDescriptor,
+) -> BindGroupLayoutId {
+    let id = BindGroupLayoutId { raw: dev.next_bgl_id }
+    dev.next_bgl_id += 1
+    id
+}
+
+pub fn NoopDevice.create_pipeline_layout(
+    mut dev: NoopDevice,
+    _desc: PipelineLayoutDescriptor,
+) -> PipelineLayoutId {
+    let id = PipelineLayoutId { raw: dev.next_pl_id }
+    dev.next_pl_id += 1
+    id
+}
+
+pub fn NoopDevice.create_bind_group(mut dev: NoopDevice, _desc: BindGroupDescriptor) -> BindGroupId {
+    let id = BindGroupId { raw: dev.next_bg_id }
+    dev.next_bg_id += 1
+    id
+}
+
+pub fn NoopDevice.create_shader_module(
+    mut dev: NoopDevice,
+    _desc: ShaderModuleDescriptor,
+    _input: ShaderInput,
+) -> ShaderModuleId {
+    let id = ShaderModuleId { raw: dev.next_shader_id }
+    dev.next_shader_id += 1
+    id
+}
+
+pub fn NoopDevice.create_render_pipeline(
+    mut dev: NoopDevice,
+    _desc: RenderPipelineDescriptor,
+) -> RenderPipelineId {
+    let id = RenderPipelineId { raw: dev.next_render_pipeline_id }
+    dev.next_render_pipeline_id += 1
+    id
+}
+
+pub fn NoopDevice.create_compute_pipeline(
+    mut dev: NoopDevice,
+    _desc: ComputePipelineDescriptor,
+) -> ComputePipelineId {
+    let id = ComputePipelineId { raw: dev.next_compute_pipeline_id }
+    dev.next_compute_pipeline_id += 1
+    id
+}
+
+pub fn NoopDevice.create_query_set(mut dev: NoopDevice, count: u32) -> QuerySetId {
+    let id = QuerySetId { raw: dev.query_sets.len().to_u32() }
+    let vals: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        vals.push(0)
+    }
+    dev.query_sets.push(NoopQuerySet {
+        id,
+        ty: .Timestamp,
+        count,
+        values: vals,
+        destroyed: false,
+    })
+    id
+}
+
+pub fn NoopDevice.create_acceleration_structure(
+    mut dev: NoopDevice,
+    _desc: AccelerationStructureDescriptor,
+) -> AccelerationStructureId {
+    let id = AccelerationStructureId { raw: dev.next_as_id }
+    dev.next_as_id += 1
+    id
+}
+
+pub fn NoopDevice.create_pipeline_cache(mut dev: NoopDevice) -> PipelineCacheId {
+    let id = PipelineCacheId { raw: dev.next_cache_id }
+    dev.next_cache_id += 1
+    id
+}
+
+pub fn NoopDevice.create_fence(mut dev: NoopDevice) -> FenceId {
+    let id = FenceId { raw: dev.fences.len().to_u32() }
+    dev.fences.push(NoopFence { id, value: 0, destroyed: false })
+    id
+}
+
+pub fn NoopDevice.destroy_fence(mut dev: NoopDevice, id: FenceId) {
+    let idx = id.raw.to_u64()
+    if idx < dev.fences.len() {
+        dev.fences[idx].destroyed = true
+    }
+}
+
+pub fn NoopDevice.get_fence_value(dev: NoopDevice, id: FenceId) -> Result<u64, DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.fences.len() || dev.fences[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    .Ok(dev.fences[idx].value)
+}
+
+pub fn NoopDevice.wait_fence(
+    dev: NoopDevice,
+    id: FenceId,
+    value: u64,
+) -> Result<bool, DeviceError> {
+    let idx = id.raw.to_u64()
+    if idx >= dev.fences.len() || dev.fences[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    .Ok(dev.fences[idx].value >= value)
+}
+
+priv fn noop_exec_clear_buffer(
+    mut dev: NoopDevice,
+    buffer: BufferId,
+    range: MemoryRange,
+) -> Result<(), DeviceError> {
+    let idx = buffer.raw.to_u64()
+    if idx >= dev.buffers.len() || dev.buffers[idx].destroyed {
+        return .Err(.Unexpected)
+    }
+    if range.start > range.end || range.end > dev.buffers[idx].size {
+        return .Err(.Unexpected)
+    }
+    for i in range.start..range.end {
+        dev.buffers[idx].data[i] = 0
+    }
+    dev.counters.bytes_cleared += range.len()
+    .Ok(())
+}
+
+priv fn noop_exec_copy_b2b(
+    mut dev: NoopDevice,
+    src: BufferId,
+    dst: BufferId,
+    regions: [BufferCopy],
+) -> Result<(), DeviceError> {
+    let sidx = src.raw.to_u64()
+    let didx = dst.raw.to_u64()
+    if sidx >= dev.buffers.len() || didx >= dev.buffers.len() {
+        return .Err(.Unexpected)
+    }
+    if dev.buffers[sidx].destroyed || dev.buffers[didx].destroyed {
+        return .Err(.Unexpected)
+    }
+    for r in regions {
+        if r.src_offset + r.size > dev.buffers[sidx].size
+            || r.dst_offset + r.size > dev.buffers[didx].size
+        {
+            return .Err(.Unexpected)
+        }
+        if sidx == didx {
+            let staging: Vec<u8> = Vec.with_capacity(r.size)
+            for i in 0..r.size {
+                staging.push(dev.buffers[sidx].data[r.src_offset + i])
+            }
+            for i in 0..r.size {
+                dev.buffers[didx].data[r.dst_offset + i] = staging[i]
+            }
+        } else {
+            for i in 0..r.size {
+                dev.buffers[didx].data[r.dst_offset + i] = dev.buffers[sidx].data[r.src_offset + i]
+            }
+        }
+        dev.counters.bytes_copied += r.size
+    }
+    .Ok(())
+}
+
+priv fn noop_exec_copy_b2t(
+    mut dev: NoopDevice,
+    src: BufferId,
+    dst: TextureId,
+    regions: [BufferTextureCopy],
+) -> Result<(), DeviceError> {
+    let sidx = src.raw.to_u64()
+    let tidx = dst.raw.to_u64()
+    if sidx >= dev.buffers.len() || tidx >= dev.textures.len() {
+        return .Err(.Unexpected)
+    }
+    let copy_size = dev.textures[tidx].copy_size
+    let bpp = dev.textures[tidx].bytes_per_pixel.to_u64()
+    for raw_reg in regions {
+        let reg = raw_reg.clamped_to_virtual(copy_size)
+        let mip = reg.texture_base.mip_level
+        if mip.to_u64() >= dev.textures[tidx].mip_offsets.len() {
+            return .Err(.Unexpected)
+        }
+        let mip_base = dev.textures[tidx].mip_offsets[mip.to_u64()]
+        let mip_ext = copy_size.at_mip_level(mip)
+        let tex_w = mip_ext.width.to_u64()
+        let tex_h = mip_ext.height.to_u64()
+        let row_bytes = reg.size.width.to_u64() * bpp
+        let buf_bpr = match reg.buffer_layout.bytes_per_row {
+            .Some(bpr) => bpr.to_u64()
+            .None => row_bytes
+        }
+        let buf_rpi = match reg.buffer_layout.rows_per_image {
+            .Some(rpi) => rpi.to_u64()
+            .None => reg.size.height.to_u64()
+        }
+        for z in 0..reg.size.depth.to_u64() {
+            let dz = reg.texture_base.origin.z.to_u64() + reg.texture_base.array_layer.to_u64() + z
+            for y in 0..reg.size.height.to_u64() {
+                let dy = reg.texture_base.origin.y.to_u64() + y
+                let src_row_off = reg.buffer_layout.offset + z * buf_rpi * buf_bpr + y * buf_bpr
+                let dst_row_off = mip_base
+                    + (dz * tex_h * tex_w + dy * tex_w + reg.texture_base.origin.x.to_u64()) * bpp
+                if src_row_off + row_bytes > dev.buffers[sidx].size
+                    || dst_row_off + row_bytes > dev.textures[tidx].data.len()
+                {
+                    return .Err(.Unexpected)
+                }
+                for b in 0..row_bytes {
+                    dev.textures[tidx].data[dst_row_off + b] = dev.buffers[sidx].data[src_row_off + b]
+                }
+                dev.counters.bytes_copied += row_bytes
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn noop_exec_copy_t2b(
+    mut dev: NoopDevice,
+    src: TextureId,
+    dst: BufferId,
+    regions: [BufferTextureCopy],
+) -> Result<(), DeviceError> {
+    let tidx = src.raw.to_u64()
+    let didx = dst.raw.to_u64()
+    if tidx >= dev.textures.len() || didx >= dev.buffers.len() {
+        return .Err(.Unexpected)
+    }
+    let copy_size = dev.textures[tidx].copy_size
+    let bpp = dev.textures[tidx].bytes_per_pixel.to_u64()
+    for raw_reg in regions {
+        let reg = raw_reg.clamped_to_virtual(copy_size)
+        let mip = reg.texture_base.mip_level
+        if mip.to_u64() >= dev.textures[tidx].mip_offsets.len() {
+            return .Err(.Unexpected)
+        }
+        let mip_base = dev.textures[tidx].mip_offsets[mip.to_u64()]
+        let mip_ext = copy_size.at_mip_level(mip)
+        let tex_w = mip_ext.width.to_u64()
+        let tex_h = mip_ext.height.to_u64()
+        let row_bytes = reg.size.width.to_u64() * bpp
+        let buf_bpr = match reg.buffer_layout.bytes_per_row {
+            .Some(bpr) => bpr.to_u64()
+            .None => row_bytes
+        }
+        let buf_rpi = match reg.buffer_layout.rows_per_image {
+            .Some(rpi) => rpi.to_u64()
+            .None => reg.size.height.to_u64()
+        }
+        for z in 0..reg.size.depth.to_u64() {
+            let sz = reg.texture_base.origin.z.to_u64() + reg.texture_base.array_layer.to_u64() + z
+            for y in 0..reg.size.height.to_u64() {
+                let sy = reg.texture_base.origin.y.to_u64() + y
+                let src_row_off = mip_base
+                    + (sz * tex_h * tex_w + sy * tex_w + reg.texture_base.origin.x.to_u64()) * bpp
+                let dst_row_off = reg.buffer_layout.offset + z * buf_rpi * buf_bpr + y * buf_bpr
+                if src_row_off + row_bytes > dev.textures[tidx].data.len()
+                    || dst_row_off + row_bytes > dev.buffers[didx].size
+                {
+                    return .Err(.Unexpected)
+                }
+                for b in 0..row_bytes {
+                    dev.buffers[didx].data[dst_row_off + b] = dev.textures[tidx].data[src_row_off + b]
+                }
+                dev.counters.bytes_copied += row_bytes
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn noop_exec_copy_t2t(
+    mut dev: NoopDevice,
+    src: TextureId,
+    dst: TextureId,
+    regions: [TextureCopy],
+) -> Result<(), DeviceError> {
+    let sidx = src.raw.to_u64()
+    let didx = dst.raw.to_u64()
+    if sidx >= dev.textures.len() || didx >= dev.textures.len() {
+        return .Err(.Unexpected)
+    }
+    let src_copy = dev.textures[sidx].copy_size
+    let dst_copy = dev.textures[didx].copy_size
+    let bpp = dev.textures[sidx].bytes_per_pixel.to_u64()
+    for raw_reg in regions {
+        let reg = raw_reg.clamped_to_virtual(src_copy, dst_copy)
+        let smip = reg.src_base.mip_level
+        let dmip = reg.dst_base.mip_level
+        if smip.to_u64() >= dev.textures[sidx].mip_offsets.len()
+            || dmip.to_u64() >= dev.textures[didx].mip_offsets.len()
+        {
+            return .Err(.Unexpected)
+        }
+        let smip_base = dev.textures[sidx].mip_offsets[smip.to_u64()]
+        let dmip_base = dev.textures[didx].mip_offsets[dmip.to_u64()]
+        let sext = src_copy.at_mip_level(smip)
+        let dext = dst_copy.at_mip_level(dmip)
+        let sw = sext.width.to_u64()
+        let sh = sext.height.to_u64()
+        let dw = dext.width.to_u64()
+        let dh = dext.height.to_u64()
+        let row_bytes = reg.size.width.to_u64() * bpp
+        for z in 0..reg.size.depth.to_u64() {
+            let sz = reg.src_base.origin.z.to_u64() + reg.src_base.array_layer.to_u64() + z
+            let dz = reg.dst_base.origin.z.to_u64() + reg.dst_base.array_layer.to_u64() + z
+            for y in 0..reg.size.height.to_u64() {
+                let sy = reg.src_base.origin.y.to_u64() + y
+                let dy = reg.dst_base.origin.y.to_u64() + y
+                let src_off = smip_base + (sz * sh * sw + sy * sw + reg.src_base.origin.x.to_u64()) * bpp
+                let dst_off = dmip_base + (dz * dh * dw + dy * dw + reg.dst_base.origin.x.to_u64()) * bpp
+                if src_off + row_bytes > dev.textures[sidx].data.len()
+                    || dst_off + row_bytes > dev.textures[didx].data.len()
+                {
+                    return .Err(.Unexpected)
+                }
+                let staging: Vec<u8> = Vec.with_capacity(row_bytes)
+                for b in 0..row_bytes {
+                    staging.push(dev.textures[sidx].data[src_off + b])
+                }
+                for b in 0..row_bytes {
+                    dev.textures[didx].data[dst_off + b] = staging[b]
+                }
+                dev.counters.bytes_copied += row_bytes
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn noop_exec_copy_queries(
+    mut dev: NoopDevice,
+    set_id: QuerySetId,
+    start: u32,
+    end: u32,
+    dst_buf: BufferId,
+    offset: u64,
+    stride: u64,
+) -> Result<(), DeviceError> {
+    let qidx = set_id.raw.to_u64()
+    let bidx = dst_buf.raw.to_u64()
+    if qidx >= dev.query_sets.len() || bidx >= dev.buffers.len() {
+        return .Err(.Unexpected)
+    }
+    let step = if stride < QUERY_SIZE { QUERY_SIZE } else { stride }
+    let write_off = offset
+    for q in start..end {
+        if q.to_u64() >= dev.query_sets[qidx].values.len() {
+            return .Err(.Unexpected)
+        }
+        if write_off + QUERY_SIZE > dev.buffers[bidx].size {
+            return .Err(.Unexpected)
+        }
+        let val = dev.query_sets[qidx].values[q.to_u64()]
+        for b in 0u64..8 {
+            dev.buffers[bidx].data[write_off + b] = ((val >> (b * 8)) & 0xFF).to_u8()
+        }
+        write_off += step
+        dev.counters.bytes_copied += QUERY_SIZE
+    }
+    .Ok(())
+}
+
+priv fn noop_exec_render_pass_clears(
+    mut dev: NoopDevice,
+    desc: RenderPassDescriptor,
+) {
+    for maybe_cat in desc.color_attachments {
+        if maybe_cat is .Some(cat) {
+            if !cat.ops.contains(ATTACHMENT_OP_LOAD_CLEAR) {
+                continue
+            }
+            let vidx = cat.target.view.raw.to_u64()
+            if vidx >= dev.texture_views.len() {
+                continue
+            }
+            let tidx = dev.texture_views[vidx].texture.raw.to_u64()
+            if tidx >= dev.textures.len() || dev.textures[tidx].destroyed {
+                continue
+            }
+            if dev.textures[tidx].format == .Rgba8Unorm || dev.textures[tidx].format == .Rgba8UnormSrgb {
+                let r = (std.num.clamp(cat.clear_value.r, 0.0, 1.0) * 255.0).to_u8()
+                let g = (std.num.clamp(cat.clear_value.g, 0.0, 1.0) * 255.0).to_u8()
+                let b = (std.num.clamp(cat.clear_value.b, 0.0, 1.0) * 255.0).to_u8()
+                let a = (std.num.clamp(cat.clear_value.a, 0.0, 1.0) * 255.0).to_u8()
+                let mip = dev.texture_views[vidx].range.base_mip_level
+                if mip.to_u64() < dev.textures[tidx].mip_offsets.len() {
+                    let base = dev.textures[tidx].mip_offsets[mip.to_u64()]
+                    let ext = dev.textures[tidx].copy_size.at_mip_level(mip)
+                    let pixels = ext.width.to_u64() * ext.height.to_u64()
+                    for p in 0..pixels {
+                        let off = base + p * 4
+                        if off + 4 <= dev.textures[tidx].data.len() {
+                            dev.textures[tidx].data[off] = r
+                            dev.textures[tidx].data[off + 1] = g
+                            dev.textures[tidx].data[off + 2] = b
+                            dev.textures[tidx].data[off + 3] = a
+                        }
+                    }
+                    dev.counters.bytes_cleared += pixels * 4
+                }
+            }
+        }
+    }
+}
+
+/// Synchronously executes packed command buffers on CPU-backed memory and
+/// advances `fence` monotonically to `fence_value`.
+pub fn NoopDevice.submit(
+    mut dev: NoopDevice,
+    command_buffers: [NoopCommandBuffer],
+    fence: FenceId,
+    fence_value: u64,
+) -> Result<(), DeviceError> {
+    let fidx = fence.raw.to_u64()
+    if fidx >= dev.fences.len() || dev.fences[fidx].destroyed {
+        return .Err(.Unexpected)
+    }
+    for cb in command_buffers {
+        dev.submitted_tape_digests.push(cb.tape.digest())
+        for idx in 0..cb.tape.cmds.len() {
+            let e = cb.tape.cmds[idx]
+            dev.counters.commands_executed += 1
+            if e.op == CMD_CLEAR_BUFFER {
+                let range = if e.aux == 0 {
+                    MemoryRange { start: e.b.to_u64(), end: e.c.to_u64() }
+                } else {
+                    let wi = e.b.to_u64()
+                    MemoryRange { start: cb.tape.read_u64(wi), end: cb.tape.read_u64(wi + 2) }
+                }
+                noop_exec_clear_buffer(mut dev, BufferId { raw: e.a }, range)?
+            } else if e.op == CMD_COPY_BUFFER_TO_BUFFER {
+                let rstart = e.c.to_u64()
+                let rcount = e.tag.to_u64()
+                let slice = cb.tape.buffer_copies.view_of()[rstart..rstart + rcount]
+                noop_exec_copy_b2b(mut dev, BufferId { raw: e.a }, BufferId { raw: e.b }, slice)?
+            } else if e.op == CMD_COPY_TEXTURE_TO_TEXTURE {
+                let rstart = e.c.to_u64()
+                let rcount = e.tag.to_u64()
+                let slice = cb.tape.texture_copies.view_of()[rstart..rstart + rcount]
+                noop_exec_copy_t2t(mut dev, TextureId { raw: e.a }, TextureId { raw: e.b }, slice)?
+            } else if e.op == CMD_COPY_BUFFER_TO_TEXTURE {
+                let rstart = e.c.to_u64()
+                let rcount = e.tag.to_u64()
+                let slice = cb.tape.buffer_texture_copies.view_of()[rstart..rstart + rcount]
+                noop_exec_copy_b2t(mut dev, BufferId { raw: e.a }, TextureId { raw: e.b }, slice)?
+            } else if e.op == CMD_COPY_TEXTURE_TO_BUFFER {
+                let rstart = e.c.to_u64()
+                let rcount = e.tag.to_u64()
+                let slice = cb.tape.buffer_texture_copies.view_of()[rstart..rstart + rcount]
+                noop_exec_copy_t2b(mut dev, TextureId { raw: e.a }, BufferId { raw: e.b }, slice)?
+            } else if e.op == CMD_WRITE_TIMESTAMP {
+                let qset = e.a.to_u64()
+                let qslot = e.b.to_u64()
+                if qset < dev.query_sets.len() && qslot < dev.query_sets[qset].values.len() {
+                    dev.timestamp_clock += 100
+                    dev.query_sets[qset].values[qslot] = dev.timestamp_clock
+                }
+            } else if e.op == CMD_RESET_QUERIES {
+                let qset = e.a.to_u64()
+                if qset < dev.query_sets.len() {
+                    for qi in e.b..e.c {
+                        if qi.to_u64() < dev.query_sets[qset].values.len() {
+                            dev.query_sets[qset].values[qi.to_u64()] = 0
+                        }
+                    }
+                }
+            } else if e.op == CMD_COPY_QUERY_RESULTS {
+                let wi = e.c.to_u64()
+                let buf = BufferId { raw: cb.tape.words[wi] }
+                let off = cb.tape.read_u64(wi + 1)
+                let stride = cb.tape.read_u64(wi + 3)
+                noop_exec_copy_queries(
+                    mut dev,
+                    QuerySetId { raw: e.a },
+                    e.b,
+                    e.b + e.tag.to_u32(),
+                    buf,
+                    off,
+                    stride,
+                )?
+            } else if e.op == CMD_BEGIN_RENDER_PASS {
+                dev.counters.render_passes_executed += 1
+                let rp_idx = e.a.to_u64()
+                if rp_idx < cb.tape.render_passes.len() {
+                    noop_exec_render_pass_clears(mut dev, cb.tape.render_passes[rp_idx])
+                }
+            } else if e.op == CMD_BEGIN_COMPUTE_PASS {
+                dev.counters.compute_passes_executed += 1
+            } else if e.op == CMD_DRAW || e.op == CMD_DRAW_INDEXED || e.op == CMD_DRAW_INDIRECT || e.op == CMD_DRAW_INDEXED_INDIRECT {
+                dev.counters.draws_executed += 1
+            } else if e.op == CMD_DISPATCH_WORKGROUPS || e.op == CMD_DISPATCH_WORKGROUPS_INDIRECT {
+                dev.counters.dispatches_executed += 1
+            }
+        }
+    }
+    if fence_value > dev.fences[fidx].value {
+        dev.fences[fidx].value = fence_value
+    }
+    dev.counters.submits += 1
+    .Ok(())
+}

@@ -1,0 +1,454 @@
+/// Seeded property/fuzz tests (`(seed: u64)`) and large-scale stress tests for
+/// `UniqueArena`, `HandleSet`/`HandleMap`, `Layouter`, `Typifier`, `ConstEval`, and `Compactor`.
+namespace naga_ir
+
+@derive(Copy)
+priv struct Lcg {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn Lcg.next(mut r: Lcg) -> u64 {
+    r.state = r.state * 6364136223846793005u64 + 1442695040888963407u64
+    r.state ^ (r.state >> 32)
+}
+
+priv fn Lcg.next_u32(mut r: Lcg, bound: u32) -> u32 {
+    (r.next() % bound.to_u64()).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Seeded UniqueArena fuzz test (linear -> hashed -> multi-resize -> reindex)
+// ---------------------------------------------------------------------------
+
+test "fuzz_unique_arena_dedup_growth_and_replace" (seed: u64) {
+    let rng = Lcg { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let ua: UniqueArena<Type> = UniqueArena.new()
+    let expected_handles: Vec<Handle> = []
+    let count: u32 = 160
+    for i in 0u32..count {
+        let kind: ScalarKind = match i % 4 {
+            0 => .Float
+            1 => .Sint
+            2 => .Uint
+            _ => .Bool
+        }
+        let width: u8 = if kind == .Bool { 1 } else { 4 }
+        let ty = Type { name: .Some("U_$i"), inner: .Scalar { scalar: Scalar { kind, width } } }
+        let h = ua.insert(move ty, Span.new(i * 2, i * 2 + 1))
+        expected_handles.push(h)
+        assert h.index == i
+    }
+    assert ua.len() == count
+
+    // 400 random duplicate lookups & inserts must return exact original handle & span
+    for _ in 0..400 {
+        let k = rng.next_u32(count)
+        let kind: ScalarKind = match k % 4 {
+            0 => .Float
+            1 => .Sint
+            2 => .Uint
+            _ => .Bool
+        }
+        let width: u8 = if kind == .Bool { 1 } else { 4 }
+        let ty = Type { name: .Some("U_$k"), inner: .Scalar { scalar: Scalar { kind, width } } }
+        let h = ua.insert(ty.clone(), Span.new(9999, 10000))
+        assert h == expected_handles[k.to_u64()]
+        assert ua.get(ty) == .Some(h)
+        assert ua.get_span(h) == Span.new(k * 2, k * 2 + 1)
+    }
+    assert ua.len() == count
+}
+
+// ---------------------------------------------------------------------------
+// 2. Seeded HandleSet & HandleMap differential oracle (<= 64 bitmask vs > 64 table)
+// ---------------------------------------------------------------------------
+
+test "fuzz_handle_set_and_map_differential_small_and_large" (seed: u64) {
+    let rng = Lcg { state: seed ^ 0xBF58_476D_1CE4_E5B9u64 }
+    let sizes: [u32; 4] = [1, 32, 64, 195]
+    for sz in sizes {
+        let hs = HandleSet.for_len(sz)
+        let ref_bits: Vec<bool> = []
+        for _ in 0u32..sz { ref_bits.push(false) }
+
+        let ops = sz * 2
+        for _ in 0u32..ops {
+            let idx = rng.next_u32(sz)
+            let h = Handle.new(idx)
+            if (rng.next() & 3) == 0 {
+                let removed = hs.remove(h)
+                assert removed == ref_bits[idx.to_u64()]
+                ref_bits[idx.to_u64()] = false
+            } else {
+                let inserted = hs.insert(h)
+                assert inserted == !ref_bits[idx.to_u64()]
+                ref_bits[idx.to_u64()] = true
+            }
+        }
+
+        // Build naive oracle mapping
+        let oracle_map: Vec<Option<u32>> = []
+        let next_i: u32 = 0
+        for i in 0u32..sz {
+            if ref_bits[i.to_u64()] {
+                oracle_map.push(.Some(next_i))
+                next_i += 1
+            } else {
+                oracle_map.push(.None)
+            }
+        }
+        assert hs.count() == next_i
+
+        let hm = HandleMap.from_set(hs)
+        assert hm.kept_count == next_i
+        for i in 0u32..sz {
+            let h = Handle.new(i)
+            assert hm.used(h) == ref_bits[i.to_u64()]
+            match oracle_map[i.to_u64()] {
+                .Some(ni) => {
+                    assert hm.try_adjust(h) == .Some(Handle.new(ni))
+                    assert hm.adjust(h) == Handle.new(ni)
+                }
+                .None => {
+                    assert hm.try_adjust(h) == .None
+                }
+            }
+        }
+
+        // Differential check on 40 random HandleRanges
+        for _ in 0..40 {
+            let a = rng.next_u32(sz + 1)
+            let b = rng.next_u32(sz + 1)
+            let start = if a < b { a } else { b }
+            let end = if a < b { b } else { a }
+            let got = hm.adjust_range(HandleRange.new(start, end))
+
+            let exp_first: Option<u32> = .None
+            let exp_last: u32 = 0
+            for i in start..end {
+                if oracle_map[i.to_u64()] is .Some(ni) {
+                    if exp_first.is_none() { exp_first = .Some(ni) }
+                    exp_last = ni
+                }
+            }
+            let expected = match exp_first {
+                .Some(f) => HandleRange.new(f, exp_last + 1)
+                .None => HandleRange.empty()
+            }
+            assert got == expected
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Seeded Layouter cross-backend invariants (WGSL, std140, std430, MSL)
+// ---------------------------------------------------------------------------
+
+test "fuzz_layouter_cross_backend_invariants" (seed: u64) {
+    let rng = Lcg { state: seed ^ 0x94D0_49BB_1331_11EBu64 }
+    let m = Module.new()
+    let pool: Vec<Handle> = [
+        m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F16 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_U32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F64 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Vector { size: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Vector { size: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Matrix { columns: .Bi, rows: .Bi, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Matrix { columns: .Tri, rows: .Tri, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+        m.types.insert(Type { name: .None, inner: .Matrix { columns: .Quad, rows: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED),
+    ]
+    let arr_t = m.types.insert(
+        Type { name: .None, inner: .Array { base: pool[1], size: .Constant { count: 4 }, stride: 4 } },
+        SPAN_UNDEFINED,
+    )
+    pool.push(arr_t)
+
+    let wgsl_l = layout_module_with_rule(m, .Wgsl)?
+    let s140_l = layout_module_with_rule(m, .Std140)?
+    let s430_l = layout_module_with_rule(m, .Std430)?
+    let msl_l = layout_module_with_rule(m, .Msl)?
+
+    for trial in 0..20 {
+        let _ = trial
+        let n_fields = 1 + rng.next_u32(10)
+        let members: Vec<Handle> = []
+        for _ in 0u32..n_fields {
+            members.push(pool[rng.next_u32(pool.len().to_u32()).to_u64()])
+        }
+        let sw = compute_struct_layout(m, members, .Wgsl)?
+        let s140 = compute_struct_layout(m, members, .Std140)?
+        let s430 = compute_struct_layout(m, members, .Std430)?
+        let smsl = compute_struct_layout(m, members, .Msl)?
+
+        // Cross-rule structural laws
+        assert sw == s430
+        assert s140.alignment.value >= 16
+        assert s140.size >= s430.size
+        assert smsl.size >= sw.size
+        assert sw.alignment.is_aligned(sw.size)
+        assert s140.alignment.is_aligned(s140.size)
+        assert smsl.alignment.is_aligned(smsl.size)
+
+        // Verify every offset is aligned & non-overlapping in all 4 rules
+        for fi in 0..members.len() {
+            let mh = members[fi].index_u64()
+            assert wgsl_l[mh].alignment.is_aligned(sw.offsets[fi])
+            assert s140_l[mh].alignment.is_aligned(s140.offsets[fi])
+            assert s430_l[mh].alignment.is_aligned(s430.offsets[fi])
+            assert msl_l[mh].alignment.is_aligned(smsl.offsets[fi])
+            if fi + 1 < members.len() {
+                assert sw.offsets[fi] + wgsl_l[mh].size <= sw.offsets[fi + 1]
+                assert s140.offsets[fi] + s140_l[mh].size <= s140.offsets[fi + 1]
+                assert smsl.offsets[fi] + msl_l[mh].size <= smsl.offsets[fi + 1]
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Seeded ConstEval algebraic & bitfield property fuzzing
+// ---------------------------------------------------------------------------
+
+test "fuzz_const_eval_bitfield_pack_and_algebraic_laws" (seed: u64) {
+    let rng = Lcg { state: seed ^ 0xA24B_AED4_963E_E407u64 }
+    let m = Module.new()
+    let t_v4u = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_U32 } }, SPAN_UNDEFINED)
+
+    for _ in 0..40 {
+        let orig = rng.next().to_u32()
+        let nb = rng.next().to_u32()
+        let off = rng.next_u32(32)
+        let max_cnt = 32 - off
+        let cnt = if max_cnt == 0 { 0u32 } else { 1 + rng.next_u32(max_cnt) }
+
+        let h_orig = const_eval_and_append(mut m, .Literal { value: .U32 { v: orig } }, SPAN_UNDEFINED)?
+        let h_nb = const_eval_and_append(mut m, .Literal { value: .U32 { v: nb } }, SPAN_UNDEFINED)?
+        let h_off = const_eval_and_append(mut m, .Literal { value: .U32 { v: off } }, SPAN_UNDEFINED)?
+        let h_cnt = const_eval_and_append(mut m, .Literal { value: .U32 { v: cnt } }, SPAN_UNDEFINED)?
+
+        // Law: extractBits(insertBits(orig, nb, off, cnt), off, cnt) == (nb & low_mask(cnt))
+        let ins = const_eval_and_append(
+            mut m,
+            .Math { fun: .InsertBits, arg: h_orig, arg1: .Some(h_nb), arg2: .Some(h_off), arg3: .Some(h_cnt) },
+            SPAN_UNDEFINED,
+        )?
+        let ext = const_eval_and_append(
+            mut m,
+            .Math { fun: .ExtractBits, arg: ins, arg1: .Some(h_off), arg2: .Some(h_cnt) },
+            SPAN_UNDEFINED,
+        )?
+        let mask: u32 = if cnt == 32 { std.u32.MAX } else { (1u32 << cnt) - 1 }
+        assert eval_global_to_u32(m, ext)? == (nb & mask)
+
+        // Law: reverseBits(reverseBits(x)) == x
+        let rev1 = const_eval_and_append(mut m, .Math { fun: .ReverseBits, arg: h_orig }, SPAN_UNDEFINED)?
+        let rev2 = const_eval_and_append(mut m, .Math { fun: .ReverseBits, arg: rev1 }, SPAN_UNDEFINED)?
+        assert eval_global_to_u32(m, rev2)? == orig
+
+        // Law: countOneBits(x) + countOneBits(~x) == 32
+        let not_x = const_eval_and_append(mut m, .Unary { op: .BitwiseNot, expr: h_orig }, SPAN_UNDEFINED)?
+        let c1 = const_eval_and_append(mut m, .Math { fun: .CountOneBits, arg: h_orig }, SPAN_UNDEFINED)?
+        let c2 = const_eval_and_append(mut m, .Math { fun: .CountOneBits, arg: not_x }, SPAN_UNDEFINED)?
+        assert eval_global_to_u32(m, c1)? + eval_global_to_u32(m, c2)? == 32
+
+        // Law: unpack4xU8(pack4xU8([b0, b1, b2, b3])) == [b0, b1, b2, b3]
+        let b0 = const_eval_and_append(mut m, .Literal { value: .U32 { v: orig & 0xFF } }, SPAN_UNDEFINED)?
+        let b1 = const_eval_and_append(mut m, .Literal { value: .U32 { v: (orig >> 8) & 0xFF } }, SPAN_UNDEFINED)?
+        let b2 = const_eval_and_append(mut m, .Literal { value: .U32 { v: (orig >> 16) & 0xFF } }, SPAN_UNDEFINED)?
+        let b3 = const_eval_and_append(mut m, .Literal { value: .U32 { v: (orig >> 24) & 0xFF } }, SPAN_UNDEFINED)?
+        let v4 = const_eval_and_append(mut m, .Compose { ty: t_v4u, components: [b0, b1, b2, b3] }, SPAN_UNDEFINED)?
+        let pk = const_eval_and_append(mut m, .Math { fun: .Pack4xU8, arg: v4 }, SPAN_UNDEFINED)?
+        assert eval_global_to_u32(m, pk)? == orig
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Seeded Compactor fuzzing: random dead/live graphs + post-compact validation
+// ---------------------------------------------------------------------------
+
+test "fuzz_compactor_random_modules_validity_and_idempotency" (seed: u64) {
+    let rng = Lcg { state: seed ^ 0xD1B5_4A32_D192_ED03u64 }
+    let m = Module.new()
+
+    // Random mix of 30..90 types (some dead, some live)
+    let dead_types = 20 + rng.next_u32(60)
+    for i in 0u32..dead_types {
+        let _ = m.types.insert(
+            Type { name: .Some("D_$i"), inner: .Scalar { scalar: SCALAR_I16 } },
+            SPAN_UNDEFINED,
+        )
+    }
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    // Random mix of dead & live globals
+    let live_g: Vec<Handle> = []
+    let n_globals = 4 + rng.next_u32(10)
+    for i in 0u32..n_globals {
+        let is_live = (rng.next() & 1) == 0
+        let ty = if is_live { t_f32 } else { Handle.new(0) }
+        let gh = m.global_variables.append(
+            GlobalVariable { name: .Some("g_$i"), space: .Uniform, binding: .None, ty, init: .None },
+            SPAN_UNDEFINED,
+        )
+        if is_live { live_g.push(gh) }
+    }
+
+    // Random acyclic call graph of functions
+    let n_fns = 3 + rng.next_u32(8)
+    let fn_handles: Vec<Handle> = []
+    for fi in 0u32..n_fns {
+        let f = Function.new(.Some("fn_$fi"))
+        f.result = .Some(FunctionResult { ty: t_f32 })
+        // Inject 1..12 random dead expressions
+        let dead_e = 1 + rng.next_u32(12)
+        for _ in 0u32..dead_e {
+            let _ = f.expressions.append(.Literal { value: Literal.f32(99.0) }, SPAN_UNDEFINED)
+        }
+        let lit = f.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+        let ret_e = lit
+        if fi > 0 && (rng.next() & 1) == 0 {
+            let target = fn_handles[rng.next_u32(fi).to_u64()]
+            let cr = f.expressions.append(.CallResult { function: target }, SPAN_UNDEFINED)
+            f.body.push(.Emit { range: HandleRange.new(0, dead_e + 1) }, SPAN_UNDEFINED)
+            f.body.push(.Call { function: target, arguments: [], result: .Some(cr) }, SPAN_UNDEFINED)
+            let sum = f.expressions.append(.Binary { op: .Add, left: lit, right: cr }, SPAN_UNDEFINED)
+            f.body.push(.Emit { range: HandleRange.new(sum.index, sum.index + 1) }, SPAN_UNDEFINED)
+            ret_e = sum
+        } else {
+            f.body.push(.Emit { range: HandleRange.new(0, dead_e + 1) }, SPAN_UNDEFINED)
+        }
+        f.body.push(.Return { value: .Some(ret_e) }, SPAN_UNDEFINED)
+        fn_handles.push(m.functions.append(move f, SPAN_UNDEFINED))
+    }
+
+    // Entry point calling a random subset of functions & globals
+    let ep = Function.new(.Some("main"))
+    ep.result = .Some(FunctionResult { ty: t_v4f })
+    let acc = ep.expressions.append(.Literal { value: Literal.f32(0.0) }, SPAN_UNDEFINED)
+    for gh in live_g {
+        let eg = ep.expressions.append(.GlobalVariable { handle: gh }, SPAN_UNDEFINED)
+        let el = ep.expressions.append(.Load { pointer: eg }, SPAN_UNDEFINED)
+        acc = ep.expressions.append(.Binary { op: .Add, left: acc, right: el }, SPAN_UNDEFINED)
+    }
+    let root_fn = fn_handles[rng.next_u32(n_fns).to_u64()]
+    let cr = ep.expressions.append(.CallResult { function: root_fn }, SPAN_UNDEFINED)
+    let before_call = ep.expressions.len() - 1
+    ep.body.push(.Emit { range: HandleRange.new(0, before_call) }, SPAN_UNDEFINED)
+    ep.body.push(.Call { function: root_fn, arguments: [], result: .Some(cr) }, SPAN_UNDEFINED)
+    let sum = ep.expressions.append(.Binary { op: .Add, left: acc, right: cr }, SPAN_UNDEFINED)
+    let sp = ep.expressions.append(.Splat { size: .Quad, value: sum }, SPAN_UNDEFINED)
+    ep.body.push(.Emit { range: HandleRange.new(sum.index, sp.index + 1) }, SPAN_UNDEFINED)
+    ep.body.push(.Return { value: .Some(sp) }, SPAN_UNDEFINED)
+    m.entry_points.push(EntryPoint { name: "main", stage: .Vertex, function: move ep })
+
+    compact(mut m, .No)
+
+    // Invariants: Layouter + Typifier succeed on compacted module & every remaining function
+    let lay = Layouter.new()
+    lay.update(m)?
+    assert lay.len() == m.types.len()
+    let typ = Typifier.new()
+    typ.resolve_all_global(m)?
+    for fi in 0..m.functions.data.len() {
+        typ.resolve_all_function(m, m.functions.data[fi])?
+    }
+    typ.resolve_all_function(m, m.entry_points[0].function)?
+
+    // Strict idempotency
+    let snap_t = m.types.len()
+    let snap_f = m.functions.len()
+    let snap_g = m.global_variables.len()
+    let snap_e = m.entry_points[0].function.expressions.len()
+    compact(mut m, .No)
+    assert m.types.len() == snap_t
+    assert m.functions.len() == snap_f
+    assert m.global_variables.len() == snap_g
+    assert m.entry_points[0].function.expressions.len() == snap_e
+}
+
+// ---------------------------------------------------------------------------
+// 6. Large-Scale Stress Tests (500 types, 1000 expressions, 100 functions)
+// ---------------------------------------------------------------------------
+
+test "stress_500_types_1000_exprs_and_100_functions" {
+    let m = Module.new()
+    let t_f32 = m.types.insert(Type { name: .None, inner: .Scalar { scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+    let t_v4f = m.types.insert(Type { name: .None, inner: .Vector { size: .Quad, scalar: SCALAR_F32 } }, SPAN_UNDEFINED)
+
+    // Build 500 distinct nested struct/array types
+    let prev = t_v4f
+    for i in 0u32..250 {
+        let arr = m.types.insert(
+            Type { name: .Some("Arr_$i"), inner: .Array { base: t_v4f, size: .Constant { count: (i % 8) + 1 }, stride: 16 } },
+            SPAN_UNDEFINED,
+        )
+        prev = m.types.insert(
+            Type {
+                name: .Some("Node_$i"),
+                inner: .Struct {
+                    members: [
+                        StructMember { name: .Some("a"), ty: arr, offset: 0 },
+                        StructMember { name: .Some("b"), ty: t_f32, offset: ((i % 8) + 1) * 16 },
+                    ],
+                    span: ((i % 8) + 2) * 16,
+                },
+            },
+            SPAN_UNDEFINED,
+        )
+    }
+    assert m.types.len() == 502
+
+    let lay = Layouter.new()
+    lay.update(m)?
+    assert lay.len() == 502
+    assert lay.get(prev).alignment == ALIGN_SIXTEEN
+
+    // Build 1,000-expression function DAG and typify it
+    let big_fn = Function.new(.Some("stress_1000"))
+    big_fn.arguments.push(FunctionArgument { name: .Some("v"), ty: t_v4f })
+    let cur = big_fn.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    for _ in 0..200 {
+        let sw = big_fn.expressions.append(.Swizzle { size: .Tri, vector: cur, pattern: [.X, .Y, .Z, .X] }, SPAN_UNDEFINED)
+        let nrm = big_fn.expressions.append(.Math { fun: .Normalize, arg: sw }, SPAN_UNDEFINED)
+        let d = big_fn.expressions.append(.Math { fun: .Dot, arg: nrm, arg1: .Some(sw) }, SPAN_UNDEFINED)
+        let sp = big_fn.expressions.append(.Splat { size: .Quad, value: d }, SPAN_UNDEFINED)
+        cur = big_fn.expressions.append(.Binary { op: .Add, left: cur, right: sp }, SPAN_UNDEFINED)
+    }
+    assert big_fn.expressions.len() == 1001
+    let typ = Typifier.new()
+    typ.resolve_all_function(m, big_fn)?
+    assert typ.len() == 1001
+    assert typ.get_fast(cur) == .Handle { handle: t_v4f }
+    assert compare_resolved_types(typ.get_fast(cur), .Vector { size: .Quad, scalar: SCALAR_F32 }, m.types)
+
+    // 100 functions (99 dead, 1 live) + compaction
+    for i in 0u32..99 {
+        let df = Function.new(.Some("dead_stress_$i"))
+        let _ = df.expressions.append(.Literal { value: Literal.f32(1.0) }, SPAN_UNDEFINED)
+        let _ = m.functions.append(move df, SPAN_UNDEFINED)
+    }
+    big_fn.result = .Some(FunctionResult { ty: t_v4f })
+    big_fn.body.push(.Emit { range: HandleRange.new(1, 1001) }, SPAN_UNDEFINED)
+    big_fn.body.push(.Return { value: .Some(cur) }, SPAN_UNDEFINED)
+    let live_fh = m.functions.append(move big_fn, SPAN_UNDEFINED)
+
+    let ep = Function.new(.Some("main"))
+    ep.arguments.push(FunctionArgument { name: .Some("in_v"), ty: t_v4f })
+    ep.result = .Some(FunctionResult { ty: t_v4f })
+    let ea = ep.expressions.append(.FunctionArgument { index: 0 }, SPAN_UNDEFINED)
+    let cr = ep.expressions.append(.CallResult { function: live_fh }, SPAN_UNDEFINED)
+    ep.body.push(.Call { function: live_fh, arguments: [ea], result: .Some(cr) }, SPAN_UNDEFINED)
+    ep.body.push(.Return { value: .Some(cr) }, SPAN_UNDEFINED)
+    m.entry_points.push(EntryPoint { name: "main", stage: .Vertex, function: move ep })
+
+    compact(mut m, .No)
+    assert m.types.len() == 1
+    assert m.functions.len() == 1
+    assert m.functions.data[0].expressions.len() == 1001
+    typ.resolve_all_function(m, m.functions.data[0])?
+    typ.resolve_all_function(m, m.entry_points[0].function)?
+}

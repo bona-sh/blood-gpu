@@ -1,0 +1,1798 @@
+/// Zero-copy, compact flat-arena WGSL 1.0 + wgpu extension recursive-descent parser
+/// mirroring naga 31.0.1.
+/// Zero `source.clone()` on the `parse_str` fast path, packed `SymParseSlot` array,
+/// O(1) keyword tag dispatch, O(1) local scope undo stack, and LIFO scratch buffers.
+namespace naga_wgsl
+
+const MAX_RECURSION_DEPTH: u32 = 200
+const MAX_BRACE_NESTING: u32 = 127
+
+@derive(Copy, Eq)
+priv struct SymParseSlot {
+    dep_stamp: u32
+    member_stamp: u32
+    local_id: u32
+    local_depth: u32
+    local_span: Span
+}
+
+priv const EMPTY_SYM_SLOT: SymParseSlot = SymParseSlot {
+    dep_stamp: 0,
+    member_stamp: 0,
+    local_id: NONE_U32,
+    local_depth: 0,
+    local_span: SPAN_UNDEFINED,
+}
+
+@derive(Copy, Eq)
+priv struct LocalUndo {
+    sym: u32
+    prev_local_id: u32
+    prev_depth: u32
+    prev_span: Span
+    scope_depth: u32
+}
+
+@derive(Copy, Eq)
+priv struct ElseIfBranch {
+    start_span: Span
+    cond: u32
+    body: SliceRange
+    end_span: Span
+}
+
+@derive(Copy, Eq)
+priv struct BindingAttrBuilder {
+    location: Option<u32>
+    builtin: Option<naga_ir_core.BuiltIn>
+    interpolation: Option<InterpolationKind>
+    sampling: Option<SamplingKind>
+    invariant: bool
+    blend_src: Option<u32>
+    span: Span
+}
+
+pub struct ParserState {
+    pub tokens: Vec<Token>
+    pub numbers: Vec<NumberLiteral>
+    pub syms: SymTable
+    pub pending: Vec<u32>
+    pos: u64
+    cur: Token
+    pub enable_extensions: u32
+    pub language_ext_count: u32
+    pub diagnostic_filters: Vec<DiagnosticFilter>
+    pub decls: Vec<GlobalDecl>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub ty_pool: Vec<TemplateIdent>
+    pub u32_pool: Vec<u32>
+    pub members_pool: Vec<StructMemberDecl>
+    pub params_pool: Vec<ParamDecl>
+    pub switch_selectors: Vec<SwitchSelector>
+    pub switch_cases: Vec<SwitchCase>
+    pub deps_pool: Vec<Dependency>
+    scratch_u32: Vec<u32>
+    scratch_sel: Vec<SwitchSelector>
+    scratch_case: Vec<SwitchCase>
+    scratch_unary: Vec<u64>
+    sym_slots: Vec<SymParseSlot>
+    decl_seq: u32
+    struct_seq: u32
+    local_undo: Vec<LocalUndo>
+    scope_depth: u32
+    next_local_id: u32
+    lookup_suppressed: bool
+    recursion_depth: u32
+}
+
+pub fn parser_workspace_new() -> ParserState {
+    ParserState {
+        tokens: Vec.with_capacity<Token>(256),
+        numbers: Vec.with_capacity<NumberLiteral>(32),
+        syms: sym_table_new(64),
+        pending: Vec.with_capacity<u32>(8),
+        pos: 0,
+        cur: Token { tag: TOK_EOF, flags: 0, pad: 0, aux: 0, start: 0, end: 0 },
+        enable_extensions: 0,
+        language_ext_count: 0,
+        diagnostic_filters: [],
+        decls: Vec.with_capacity<GlobalDecl>(16),
+        exprs: Vec.with_capacity<Expr>(256),
+        stmts: Vec.with_capacity<Stmt>(64),
+        ty_pool: Vec.with_capacity<TemplateIdent>(64),
+        u32_pool: Vec.with_capacity<u32>(256),
+        members_pool: Vec.with_capacity<StructMemberDecl>(16),
+        params_pool: Vec.with_capacity<ParamDecl>(16),
+        switch_selectors: [],
+        switch_cases: [],
+        deps_pool: Vec.with_capacity<Dependency>(64),
+        scratch_u32: Vec.with_capacity<u32>(32),
+        scratch_sel: [],
+        scratch_case: [],
+        scratch_unary: [],
+        sym_slots: Vec.with_capacity<SymParseSlot>(128),
+        decl_seq: 0,
+        struct_seq: 0,
+        local_undo: Vec.with_capacity<LocalUndo>(16),
+        scope_depth: 0,
+        next_local_id: 0,
+        lookup_suppressed: false,
+        recursion_depth: 0,
+    }
+}
+
+priv fn parser_new(src_len: u64, move lex: LexOutput) -> ParserState {
+    let n_syms = lex.syms.entries.len()
+    let sym_slots = Vec.with_capacity<SymParseSlot>(n_syms)
+    let i: u64 = 0
+    while i < n_syms {
+        sym_slots.push(EMPTY_SYM_SLOT)
+        i += 1
+    }
+    let tokens = lex.tokens
+    let eof_tok = tokens[tokens.len() - 1]
+    tokens.push(eof_tok)
+    let cur = tokens[0]
+
+    ParserState {
+        tokens,
+        numbers: lex.numbers,
+        syms: lex.syms,
+        pending: [],
+        pos: 0,
+        cur,
+        enable_extensions: 0,
+        language_ext_count: 0,
+        diagnostic_filters: [],
+        decls: Vec.with_capacity<GlobalDecl>(src_len / 300 + 8),
+        exprs: Vec.with_capacity<Expr>(src_len / 10 + 16),
+        stmts: Vec.with_capacity<Stmt>(src_len / 48 + 8),
+        ty_pool: Vec.with_capacity<TemplateIdent>(src_len / 40 + 8),
+        u32_pool: Vec.with_capacity<u32>(src_len / 12 + 16),
+        members_pool: Vec.with_capacity<StructMemberDecl>(src_len / 200 + 4),
+        params_pool: Vec.with_capacity<ParamDecl>(src_len / 200 + 4),
+        switch_selectors: [],
+        switch_cases: [],
+        deps_pool: Vec.with_capacity<Dependency>(src_len / 64 + 8),
+        scratch_u32: Vec.with_capacity<u32>(32),
+        scratch_sel: [],
+        scratch_case: [],
+        scratch_unary: [],
+        sym_slots,
+        decl_seq: 0,
+        struct_seq: 0,
+        local_undo: Vec.with_capacity<LocalUndo>(16),
+        scope_depth: 0,
+        next_local_id: 0,
+        lookup_suppressed: false,
+        recursion_depth: 0,
+    }
+}
+
+@inline(always)
+priv fn peek_tok(p: ParserState) -> Token {
+    p.cur
+}
+
+@inline(always)
+priv fn peek_tag(p: ParserState) -> u8 {
+    p.cur.tag
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn advance(mut p: ParserState) {
+    if p.cur.tag != TOK_EOF {
+        p.pos += 1
+        p.cur = p.tokens[p.pos]
+    }
+}
+
+@inline(always)
+priv fn rewind(mut p: ParserState, saved_pos: u64) {
+    p.pos = saved_pos
+    p.cur = p.tokens[saved_pos]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn peek_tag_at(p: ParserState, offset: u64) -> u8 {
+    if offset == 0 { return p.cur.tag }
+    if offset == 1 && p.cur.tag != TOK_EOF { return p.tokens[p.pos + 1].tag }
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].tag } else { TOK_EOF }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_tok(mut p: ParserState) -> Token {
+    let tok = p.cur
+    if tok.tag != TOK_EOF {
+        p.pos += 1
+        p.cur = p.tokens[p.pos]
+    }
+    tok
+}
+
+@inline(always)
+priv fn prev_span(p: ParserState) -> Span {
+    if p.pos > 0 { token_span(p.tokens[p.pos - 1]) } else { SPAN_UNDEFINED }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eat_tag(mut p: ParserState, tag: u8) -> bool {
+    if p.cur.tag == tag {
+        if tag != TOK_EOF {
+            p.pos += 1
+            p.cur = p.tokens[p.pos]
+        }
+        true
+    } else {
+        false
+    }
+}
+
+@cold
+priv fn expect_tag_fail(tok: Token, label: str) -> Span fails { WgslError } {
+    let sp = token_span(tok)
+    if tok.tag == TOK_UNTERM_COMMENT { fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment") }
+    if tok.tag == TOK_UNTERM_STRING { fail wgsl_error(.UnterminatedString, sp, "unterminated string literal") }
+    if tok.tag == TOK_EOF { fail wgsl_error(.UnexpectedEof, sp, "unexpected end of file, expected $label") }
+    fail wgsl_error(.UnexpectedToken, sp, "expected $label")
+}
+
+@inline(always)
+priv fn expect_tag(mut p: ParserState, tag: u8, label: str) -> Span fails { WgslError } {
+    let tok = next_tok(mut p)
+    if tok.tag == tag { return token_span(tok) }
+    expect_tag_fail(tok, label)?
+}
+
+priv fn next_raw_ident(source: str, mut p: ParserState) -> (u32, Span) fails { WgslError } {
+    let tok = next_tok(mut p)
+    let sp = token_span(tok)
+    if tok.tag == TOK_IDENT {
+        let fl = p.syms.entries[tok.aux.to_u64()].flags
+        if (fl & (SYM_FLAG_UNDERSCORE | SYM_FLAG_DOUBLE_UNDERSCORE)) == 0 {
+            return (tok.aux, sp)
+        }
+        if (fl & SYM_FLAG_UNDERSCORE) != 0 {
+            fail wgsl_error(.InvalidIdentifierUnderscore, sp, "invalid identifier '_'")
+        }
+        fail wgsl_error(.ReservedIdentifierPrefix, sp, "identifier cannot start with '__'")
+    }
+    if tok.tag == TOK_UNTERM_COMMENT {
+        fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment")
+    }
+    if tok.tag >= TOK_KW_ALIAS && tok.tag <= TOK_KW_WHILE {
+        let w: view str = token_text(source, sp)
+        fail wgsl_error(.ReservedKeyword, sp, "reserved keyword '$w' cannot be used as an identifier")
+    }
+    fail wgsl_error(.UnexpectedToken, sp, "expected identifier")
+}
+
+priv fn next_attr_name(mut p: ParserState) -> (u8, u32, Span) fails { WgslError } {
+    let tok = next_tok(mut p)
+    let sp = token_span(tok)
+    if tok.tag == TOK_KW_DIAGNOSTIC { return (TOK_KW_DIAGNOSTIC, NONE_U32, sp) }
+    if tok.tag == TOK_IDENT {
+        let fl = p.syms.entries[tok.aux.to_u64()].flags
+        if (fl & SYM_FLAG_UNDERSCORE) != 0 { fail wgsl_error(.InvalidIdentifierUnderscore, sp, "invalid identifier '_'") }
+        if (fl & SYM_FLAG_DOUBLE_UNDERSCORE) != 0 { fail wgsl_error(.ReservedIdentifierPrefix, sp, "identifier cannot start with '__'") }
+        return (TOK_IDENT, tok.aux, sp)
+    }
+    fail wgsl_error(.UnexpectedToken, sp, "expected attribute name")
+}
+
+@inline
+priv fn next_ident(source: str, mut p: ParserState) -> (u32, Span) fails { WgslError } {
+    let res = next_raw_ident(source, mut p)?
+    let fl = p.syms.entries[res.0.to_u64()].flags
+    if (fl & SYM_FLAG_RESERVED) != 0 {
+        let w: view str = sym_text(source, p.syms, res.0)
+        fail wgsl_error(.ReservedKeyword, res.1, "reserved keyword '$w' cannot be used as an identifier")
+    }
+    res
+}
+
+@inline
+priv fn push_expr(mut p: ParserState, kind: ExprKind, span: Span) -> u32 {
+    let id = p.exprs.len().to_u32()
+    p.exprs.push(Expr { kind, span })
+    id
+}
+
+@inline
+priv fn push_stmt(mut p: ParserState, kind: StmtKind, span: Span) -> u32 {
+    let id = p.stmts.len().to_u32()
+    p.stmts.push(Stmt { kind, span })
+    id
+}
+
+@inline
+priv fn push_ty_ident(mut p: ParserState, ident: TemplateIdent) -> u32 {
+    let id = p.ty_pool.len().to_u32()
+    p.ty_pool.push(ident)
+    id
+}
+
+priv fn commit_u32_slice(mut p: ParserState, mark: u64) -> SliceRange {
+    let len = p.scratch_u32.len() - mark
+    if len == 0 { return EMPTY_RANGE }
+    let start = p.u32_pool.len().to_u32()
+    let i = mark
+    let end = p.scratch_u32.len()
+    while i < end {
+        p.u32_pool.push(p.scratch_u32[i])
+        i += 1
+    }
+    p.scratch_u32.truncate(mark)
+    SliceRange { start, len: len.to_u32() }
+}
+
+priv fn commit_sel_slice(mut p: ParserState, mark: u64) -> SliceRange {
+    let len = p.scratch_sel.len() - mark
+    if len == 0 { return EMPTY_RANGE }
+    let start = p.switch_selectors.len().to_u32()
+    let i = mark
+    while i < p.scratch_sel.len() { p.switch_selectors.push(p.scratch_sel[i]); i += 1 }
+    p.scratch_sel.truncate(mark)
+    SliceRange { start, len: len.to_u32() }
+}
+
+priv fn commit_case_slice(mut p: ParserState, mark: u64) -> SliceRange {
+    let len = p.scratch_case.len() - mark
+    if len == 0 { return EMPTY_RANGE }
+    let start = p.switch_cases.len().to_u32()
+    let i = mark
+    while i < p.scratch_case.len() { p.switch_cases.push(p.scratch_case[i]); i += 1 }
+    p.scratch_case.truncate(mark)
+    SliceRange { start, len: len.to_u32() }
+}
+
+@inline
+priv fn push_single_u32(mut p: ParserState, v: u32) -> SliceRange {
+    let start = p.u32_pool.len().to_u32()
+    p.u32_pool.push(v)
+    SliceRange { start, len: 1 }
+}
+
+@inline
+priv fn enter_recursion(mut p: ParserState, span: Span) fails { WgslError } {
+    p.recursion_depth += 1
+    if p.recursion_depth >= MAX_RECURSION_DEPTH {
+        fail wgsl_error(.ExceededRecursionLimit, span, "parser recursion limit exceeded")
+    }
+}
+
+@inline
+priv fn leave_recursion(mut p: ParserState) {
+    if p.recursion_depth > 0 { p.recursion_depth -= 1 }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_scope(mut p: ParserState) {
+    p.scope_depth += 1
+}
+
+priv fn pop_scope(mut p: ParserState) {
+    while p.local_undo.len() > 0 {
+        let last = p.local_undo.len() - 1
+        let u = p.local_undo[last]
+        if u.scope_depth < p.scope_depth { break }
+        let idx = u.sym.to_u64()
+        let sl = p.sym_slots[idx]
+        p.sym_slots[idx] = SymParseSlot {
+            local_id: u.prev_local_id,
+            local_depth: u.prev_depth,
+            local_span: u.prev_span,
+            ..sl
+        }
+        p.local_undo.truncate(last)
+    }
+    if p.scope_depth > 0 { p.scope_depth -= 1 }
+}
+
+priv fn declare_local(source: str, mut p: ParserState, sym: u32, span: Span) -> u32 fails { WgslError } {
+    let idx = sym.to_u64()
+    let sl = p.sym_slots[idx]
+    if sl.local_id != NONE_U32 && sl.local_depth == p.scope_depth {
+        let w: view str = sym_text(source, p.syms, sym)
+        fail wgsl_error_with_secondary(.Redefinition, span, sl.local_span, "redefinition of local '$w'")
+    }
+    let id = p.next_local_id
+    p.next_local_id += 1
+    p.local_undo.push(LocalUndo {
+        sym,
+        prev_local_id: sl.local_id,
+        prev_depth: sl.local_depth,
+        prev_span: sl.local_span,
+        scope_depth: p.scope_depth,
+    })
+    p.sym_slots[idx] = SymParseSlot { local_id: id, local_depth: p.scope_depth, local_span: span, ..sl }
+    id
+}
+
+@inline
+priv fn lookup_local(p: ParserState, sym: u32) -> u32 {
+    if p.lookup_suppressed { NONE_U32 } else { p.sym_slots[sym.to_u64()].local_id }
+}
+
+@inline
+priv fn record_dependency(mut p: ParserState, sym: u32, span: Span) {
+    let idx = sym.to_u64()
+    let sl = p.sym_slots[idx]
+    if sl.dep_stamp != p.decl_seq {
+        p.sym_slots[idx] = SymParseSlot { dep_stamp: p.decl_seq, ..sl }
+        p.deps_pool.push(Dependency { sym, span })
+    }
+}
+
+priv fn map_enable_extension(word: str, span: Span) -> u32 fails { WgslError } {
+    match word {
+        "f16" => EXT_F16
+        "dual_source_blending" => EXT_DUAL_SOURCE_BLENDING
+        "clip_distances" => EXT_CLIP_DISTANCES
+        "wgpu_mesh_shader" => EXT_WGPU_MESH_SHADER
+        "wgpu_ray_query" => EXT_WGPU_RAY_QUERY
+        "wgpu_ray_query_vertex_return" => EXT_WGPU_RAY_QUERY_VERTEX_RETURN
+        "wgpu_ray_tracing_pipeline" => EXT_WGPU_RAY_TRACING_PIPELINE
+        "wgpu_ray_tracing_invocation_reorder" => EXT_WGPU_RAY_TRACING_INVOCATION_REORDER
+        "wgpu_cooperative_matrix" => EXT_WGPU_COOPERATIVE_MATRIX
+        "draw_index" => EXT_DRAW_INDEX
+        "primitive_index" => EXT_PRIMITIVE_INDEX
+        "wgpu_per_vertex" => EXT_WGPU_PER_VERTEX
+        "wgpu_binding_array" => EXT_WGPU_BINDING_ARRAY
+        "wgpu_f64" => EXT_WGPU_F64
+        "wgpu_int16" => EXT_WGPU_INT16
+        "wgpu_debug_printf" => EXT_WGPU_DEBUG_PRINTF
+        "subgroups" => EXT_SUBGROUPS
+        _ => fail wgsl_error(.UnknownEnableExtension, span, "unknown enable extension '$word'")
+    }
+}
+
+priv fn is_known_language_extension(word: str) -> bool {
+    match word {
+        "readonly_and_readwrite_storage_textures"
+        | "packed_4x8_integer_dot_product"
+        | "unrestricted_pointer_parameters"
+        | "pointer_composite_access" => true
+        _ => false
+    }
+}
+
+priv fn map_diagnostic_severity(word: str, span: Span) -> DiagnosticSeverity fails { WgslError } {
+    match word {
+        "error" => .Error
+        "warning" => .Warning
+        "info" => .Info
+        "off" => .Off
+        _ => fail wgsl_error(.InvalidDiagnosticSeverity, span, "invalid diagnostic severity '$word'")
+    }
+}
+
+priv fn parse_diagnostic_filter(source: str, mut p: ParserState, start_span: Span) -> DiagnosticFilter fails { WgslError } {
+    let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+    let sev_id = next_raw_ident(source, mut p)?
+    let severity = map_diagnostic_severity(sym_text(source, p.syms, sev_id.0), sev_id.1)?
+    let _ = expect_tag(mut p, TOK_COMMA, "','")?
+    let r1 = next_raw_ident(source, mut p)?
+    let r2: u32 = if eat_tag(mut p, TOK_DOT) { next_raw_ident(source, mut p)?.0 } else { NONE_U32 }
+    let _ = eat_tag(mut p, TOK_COMMA)
+    let end_span = expect_tag(mut p, TOK_RPAREN, "')'")?
+    DiagnosticFilter { severity, rule_first_sym: r1.0, rule_second_sym: r2, span: span_merge(start_span, end_span) }
+}
+
+priv fn add_diagnostic_filter(mut filters: Vec<DiagnosticFilter>, filter: DiagnosticFilter, conflict_on_equal: bool) fails { WgslError } {
+    for existing in filters {
+        if existing.rule_first_sym == filter.rule_first_sym && existing.rule_second_sym == filter.rule_second_sym {
+            if conflict_on_equal || existing.severity != filter.severity {
+                fail wgsl_error_with_secondary(.DuplicateDiagnosticRule, filter.span, existing.span, "conflicting diagnostic rule")
+            }
+            return
+        }
+    }
+    filters.push(filter)
+}
+
+priv fn map_builtin_name(exts: u32, word: str, span: Span) -> naga_ir_core.BuiltIn fails { WgslError } {
+    match word {
+        "position" => .Position
+        "vertex_index" => .VertexIndex
+        "instance_index" => .InstanceIndex
+        "front_facing" => .FrontFacing
+        "frag_depth" => .FragDepth
+        "sample_index" => .SampleIndex
+        "sample_mask" => .SampleMask
+        "global_invocation_id" => .GlobalInvocationId
+        "local_invocation_id" => .LocalInvocationId
+        "local_invocation_index" => .LocalInvocationIndex
+        "workgroup_id" => .WorkGroupId
+        "num_workgroups" => .NumWorkGroups
+        "subgroup_size" => .SubgroupSize
+        "subgroup_invocation_id" => .SubgroupInvocationId
+        "clip_distances" => {
+            if (exts & EXT_CLIP_DISTANCES) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "enable extension 'clip_distances' is not enabled") }
+            .Position
+        }
+        "primitive_index" => {
+            if (exts & EXT_PRIMITIVE_INDEX) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "enable extension 'primitive_index' is not enabled") }
+            .InstanceIndex
+        }
+        "draw_index" => {
+            if (exts & EXT_DRAW_INDEX) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "enable extension 'draw_index' is not enabled") }
+            .InstanceIndex
+        }
+        _ => fail wgsl_error(.UnknownBuiltin, span, "unknown builtin '$word'")
+    }
+}
+
+priv fn map_interpolation_name(exts: u32, word: str, span: Span) -> InterpolationKind fails { WgslError } {
+    match word {
+        "perspective" => .Perspective
+        "linear" => .Linear
+        "flat" => .Flat
+        "per_vertex" => {
+            if (exts & EXT_WGPU_PER_VERTEX) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, span, "enable extension 'wgpu_per_vertex' is not enabled") }
+            .PerVertex
+        }
+        _ => fail wgsl_error(.UnknownInterpolation, span, "unknown interpolation type '$word'")
+    }
+}
+
+priv fn map_sampling_name(word: str, span: Span) -> SamplingKind fails { WgslError } {
+    match word {
+        "center" => .Center
+        "centroid" => .Centroid
+        "sample" => .Sample
+        "first" => .First
+        "either" => .Either
+        _ => fail wgsl_error(.UnknownSampling, span, "unknown sampling mode '$word'")
+    }
+}
+
+priv fn parse_template_list(source: str, mut p: ParserState) -> (SliceRange, Span) fails { WgslError } {
+    if peek_tag(p) != TOK_TEMPLATE_START { return (EMPTY_RANGE, SPAN_UNDEFINED) }
+    let start_span = token_span(next_tok(mut p))
+    let mark = p.scratch_u32.len()
+    let e0 = parse_expr(source, mut p)?
+    p.scratch_u32.push(e0)
+    while eat_tag(mut p, TOK_COMMA) {
+        if peek_tag(p) == TOK_TEMPLATE_END { break }
+        let ei = parse_expr(source, mut p)?
+        p.scratch_u32.push(ei)
+    }
+    let end_span = expect_tag(mut p, TOK_TEMPLATE_END, "'>'")?
+    (commit_u32_slice(mut p, mark), span_merge(start_span, end_span))
+}
+
+priv fn parse_template_ident_from(source: str, mut p: ParserState, sym: u32, name_span: Span) -> TemplateIdent fails { WgslError } {
+    let lid = lookup_local(p, sym)
+    if lid == NONE_U32 { record_dependency(mut p, sym, name_span) }
+    let tl = parse_template_list(source, mut p)?
+    TemplateIdent { sym, name_span, local_id: lid, targs: tl.0, template_span: tl.1 }
+}
+
+priv fn parse_type_specifier_idx(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let id = next_raw_ident(source, mut p)?
+    let ti = parse_template_ident_from(source, mut p, id.0, id.1)?
+    push_ty_ident(mut p, ti)
+}
+
+priv fn parse_arguments(source: str, mut p: ParserState) -> (SliceRange, Span) fails { WgslError } {
+    let start_span = expect_tag(mut p, TOK_LPAREN, "'('")?
+    let mark = p.scratch_u32.len()
+    if !eat_tag(mut p, TOK_RPAREN) {
+        while true {
+            let arg = parse_expr(source, mut p)?
+            p.scratch_u32.push(arg)
+            if eat_tag(mut p, TOK_COMMA) {
+                if eat_tag(mut p, TOK_RPAREN) { break }
+            } else {
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+                break
+            }
+        }
+    }
+    (commit_u32_slice(mut p, mark), span_merge(start_span, prev_span(p)))
+}
+
+priv fn parse_postfix(source: str, mut p: ParserState, start_span: Span, base_id: u32) -> u32 fails { WgslError } {
+    let cur = base_id
+    while true {
+        let tag = peek_tag(p)
+        if tag == TOK_DOT {
+            advance(mut p)
+            let field = next_ident(source, mut p)?
+            cur = push_expr(mut p, .Member { base: cur, field_sym: field.0, field_span: field.1 }, span_merge(start_span, field.1))
+        } else if tag == TOK_LBRACKET {
+            advance(mut p)
+            let index = parse_expr(source, mut p)?
+            let end_span = expect_tag(mut p, TOK_RBRACKET, "']'")?
+            cur = push_expr(mut p, .Index { base: cur, index }, span_merge(start_span, end_span))
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn parse_primary_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let tok = next_tok(mut p)
+    let sp = token_span(tok)
+    let tag = tok.tag
+    if tag == TOK_IDENT {
+        let sym = tok.aux
+        let fl = p.syms.entries[sym.to_u64()].flags
+        if fl != 0 {
+            if (fl & SYM_FLAG_UNDERSCORE) != 0 { fail wgsl_error(.InvalidIdentifierUnderscore, sp, "invalid identifier '_'") }
+            if (fl & SYM_FLAG_DOUBLE_UNDERSCORE) != 0 { fail wgsl_error(.ReservedIdentifierPrefix, sp, "identifier cannot start with '__'") }
+            let w: view str = sym_text(source, p.syms, sym)
+            fail wgsl_error(.ReservedKeyword, sp, "unexpected reserved keyword '$w' in expression")
+        }
+        let next_t = peek_tag(p)
+        if next_t != TOK_TEMPLATE_START && next_t != TOK_LPAREN {
+            // Ultra-fast bare identifier path (no ty_pool push!)
+            let lid = lookup_local(p, sym)
+            if lid == NONE_U32 { record_dependency(mut p, sym, sp) }
+            return push_expr(mut p, .Ident { sym, local_id: lid, targs_start: 0, targs_len: 0 }, sp)
+        }
+        let ident = parse_template_ident_from(source, mut p, sym, sp)?
+        if peek_tag(p) == TOK_LPAREN {
+            let fn_idx = push_ty_ident(mut p, ident)
+            let args = parse_arguments(source, mut p)?
+            return push_expr(mut p, .Call { fn_idx, args: args.0 }, span_merge(sp, args.1))
+        }
+        let end_s = if ident.targs.len > 0 { ident.template_span } else { sp }
+        return push_expr(
+            mut p,
+            .Ident { sym: ident.sym, local_id: ident.local_id, targs_start: ident.targs.start, targs_len: ident.targs.len },
+            span_merge(sp, end_s),
+        )
+    }
+    if tag == TOK_NUMBER {
+        let num = p.numbers[tok.aux.to_u64()]
+        if num is .F16 && (p.enable_extensions & EXT_F16) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, sp, "f16 literal requires 'enable f16;'") }
+        if num is .F64 && (p.enable_extensions & EXT_WGPU_F64) == 0 { fail wgsl_error(.EnableExtensionNotEnabled, sp, "f64 literal requires 'enable wgpu_f64;'") }
+        return push_expr(mut p, .NumberLit { num_idx: tok.aux }, sp)
+    }
+    if tag == TOK_LPAREN {
+        let inner = parse_expr(source, mut p)?
+        let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+        return inner
+    }
+    if tag == TOK_KW_TRUE { return push_expr(mut p, .BoolLit { value: true }, sp) }
+    if tag == TOK_KW_FALSE { return push_expr(mut p, .BoolLit { value: false }, sp) }
+    if tag == TOK_NUMBER_ERR {
+        if (tok.flags & TOK_FLAG_NOT_REPRESENTABLE) != 0 { fail wgsl_error(.NumberNotRepresentable, sp, "numeric literal is not representable in its type") }
+        fail wgsl_error(.InvalidNumber, sp, "invalid numeric literal")
+    }
+    if tag == TOK_STRING { return push_expr(mut p, .StringLit { span: sp }, sp) }
+    if tag == TOK_UNTERM_STRING { fail wgsl_error(.UnterminatedString, sp, "unterminated string literal") }
+    if tag == TOK_UNTERM_COMMENT { fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment") }
+    if tag == TOK_EOF { fail wgsl_error(.UnexpectedEof, sp, "unexpected end of file in expression") }
+    fail wgsl_error(.UnexpectedToken, sp, "expected primary expression")
+}
+
+priv fn parse_singular_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let start_span = token_span(peek_tok(p))
+    let primary = parse_primary_expr(source, mut p)?
+    let next_t = peek_tag(p)
+    if next_t == TOK_DOT || next_t == TOK_LBRACKET {
+        return parse_postfix(source, mut p, start_span, primary)?
+    }
+    primary
+}
+
+// O(1) Pratt precedence table indexed by token tag (0 = not a binary operator).
+// 1:||  2:&&  3:|  4:^  5:&  6:== !=  7:< > <= >=  8:<< >>  9:+ -  10:* / %
+const BINOP_PREC: [u8; 96] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    7, 7, 7, 7, 6, 6, 8, 8, 9, 9, 10, 10, 10, 5, 3, 4, 0,
+    0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline(always)
+priv fn tag_to_binop(tag: u8) -> naga_ir_core.BinaryOperator {
+    match tag {
+        TOK_STAR => .Multiply
+        TOK_SLASH => .Divide
+        TOK_PERCENT => .Modulo
+        TOK_PLUS => .Add
+        TOK_MINUS => .Subtract
+        TOK_SHIFT_LEFT => .ShiftLeft
+        TOK_SHIFT_RIGHT => .ShiftRight
+        TOK_LESS => .Less
+        TOK_GREATER => .Greater
+        TOK_LESS_EQUAL => .LessEqual
+        TOK_GREATER_EQUAL => .GreaterEqual
+        TOK_EQUAL_EQUAL => .Equal
+        TOK_BANG_EQUAL => .NotEqual
+        TOK_AMP => .And
+        TOK_CARET => .ExclusiveOr
+        TOK_PIPE => .InclusiveOr
+        TOK_AMP_AMP => .LogicalAnd
+        _ => .LogicalOr
+    }
+}
+
+@overflow(wrap)
+priv fn parse_unary_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let tag0 = peek_tag(p)
+    if tag0 != TOK_MINUS && tag0 != TOK_BANG && tag0 != TOK_TILDE && tag0 != TOK_STAR && tag0 != TOK_AMP {
+        return parse_singular_expr(source, mut p)?
+    }
+    let mark = p.scratch_unary.len()
+    while true {
+        let tok = peek_tok(p)
+        let tag = tok.tag
+        if tag == TOK_MINUS || tag == TOK_BANG || tag == TOK_TILDE || tag == TOK_STAR || tag == TOK_AMP {
+            advance(mut p)
+            p.scratch_unary.push((tag.to_u64() << 32) | tok.start.to_u64())
+        } else {
+            break
+        }
+    }
+    let expr = parse_singular_expr(source, mut p)?
+    let end_u32 = p.exprs[expr.to_u64()].span.end
+    while p.scratch_unary.len() > mark {
+        let last = p.scratch_unary.len() - 1
+        let packed = p.scratch_unary[last]
+        p.scratch_unary.truncate(last)
+        let op_tag = (packed >> 32).to_u8()
+        let sp = span_new((packed & 0xFFFFFFFF).to_u32(), end_u32)
+        if op_tag == TOK_MINUS { expr = push_expr(mut p, .Unary { op: .Negate, expr }, sp) }
+        else if op_tag == TOK_BANG { expr = push_expr(mut p, .Unary { op: .LogicalNot, expr }, sp) }
+        else if op_tag == TOK_TILDE { expr = push_expr(mut p, .Unary { op: .BitwiseNot, expr }, sp) }
+        else if op_tag == TOK_STAR { expr = push_expr(mut p, .Deref { expr }, sp) }
+        else { expr = push_expr(mut p, .AddrOf { expr }, sp) }
+    }
+    expr
+}
+
+@overflow(wrap)
+priv fn parse_expr_prec(source: str, mut p: ParserState, min_prec: u8) -> u32 fails { WgslError } {
+    let left = parse_unary_expr(source, mut p)?
+    while true {
+        let op_tag = p.cur.tag
+        let prec = BINOP_PREC[op_tag.to_u64()]
+        if prec < min_prec { break }
+        advance(mut p)
+        let right = parse_expr_prec(source, mut p, prec + 1)?
+        let span = span_merge(p.exprs[left.to_u64()].span, p.exprs[right.to_u64()].span)
+        left = push_expr(mut p, .Binary { op: tag_to_binop(op_tag), left, right }, span)
+    }
+    left
+}
+
+@overflow(wrap)
+priv fn parse_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let start_span = token_span(peek_tok(p))
+    enter_recursion(mut p, start_span)?
+    let res = parse_expr_prec(source, mut p, 1)?
+    leave_recursion(mut p)
+    res
+}
+
+priv fn parse_lhs_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    let tok = next_tok(mut p)
+    let sp = token_span(tok)
+    enter_recursion(mut p, sp)?
+    let tag = tok.tag
+    let res: u32 = if tag == TOK_STAR {
+        let inner = parse_lhs_expr(source, mut p)?
+        push_expr(mut p, .Deref { expr: inner }, span_merge(sp, p.exprs[inner.to_u64()].span))
+    } else if tag == TOK_AMP {
+        let inner = parse_lhs_expr(source, mut p)?
+        push_expr(mut p, .AddrOf { expr: inner }, span_merge(sp, p.exprs[inner.to_u64()].span))
+    } else if tag == TOK_LPAREN {
+        let inner = parse_lhs_expr(source, mut p)?
+        let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+        parse_postfix(source, mut p, sp, inner)?
+    } else if tag == TOK_IDENT {
+        let sym = tok.aux
+        let fl = p.syms.entries[sym.to_u64()].flags
+        if fl != 0 {
+            leave_recursion(mut p)
+            if (fl & SYM_FLAG_UNDERSCORE) != 0 { fail wgsl_error(.InvalidIdentifierUnderscore, sp, "invalid identifier '_'") }
+            let w: view str = sym_text(source, p.syms, sym)
+            fail wgsl_error(.ReservedKeyword, sp, "unexpected reserved keyword '$w' on left-hand side")
+        }
+        let lid = lookup_local(p, sym)
+        if lid == NONE_U32 { record_dependency(mut p, sym, sp) }
+        let id_expr = push_expr(mut p, .Ident { sym, local_id: lid, targs_start: 0, targs_len: 0 }, sp)
+        parse_postfix(source, mut p, sp, id_expr)?
+    } else {
+        leave_recursion(mut p)
+        fail wgsl_error(.UnexpectedToken, sp, "expected left-hand side expression")
+    }
+    leave_recursion(mut p)
+    res
+}
+
+priv fn parse_optionally_typed_ident(source: str, mut p: ParserState) -> (u32, Span, u32) fails { WgslError } {
+    let id = next_ident(source, mut p)?
+    let ty_idx: u32 = if eat_tag(mut p, TOK_COLON) {
+        parse_type_specifier_idx(source, mut p)?
+    } else {
+        NONE_U32
+    }
+    (id.0, id.1, ty_idx)
+}
+
+priv fn binding_builder_new(span: Span) -> BindingAttrBuilder {
+    BindingAttrBuilder {
+        location: .None, builtin: .None, interpolation: .None, sampling: .None,
+        invariant: false, blend_src: .None, span,
+    }
+}
+
+priv fn parse_binding_attr_item(
+    source: str,
+    mut p: ParserState,
+    mut b: BindingAttrBuilder,
+    attr_sym: u32,
+    attr_span: Span,
+) fails { WgslError } {
+    let attr_name: view str = sym_text(source, p.syms, attr_sym)
+    match attr_name {
+        "location" => {
+            if b.location.is_some() { fail wgsl_error(.RepeatedAttribute, attr_span, "repeated @location attribute") }
+            let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+            let expr = parse_expr(source, mut p)?
+            let _ = eat_tag(mut p, TOK_COMMA)
+            let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            b.location = .Some(expr)
+        }
+        "builtin" => {
+            if b.builtin.is_some() { fail wgsl_error(.RepeatedAttribute, attr_span, "repeated @builtin attribute") }
+            let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+            let raw = next_raw_ident(source, mut p)?
+            let bi = map_builtin_name(p.enable_extensions, sym_text(source, p.syms, raw.0), raw.1)?
+            let _ = eat_tag(mut p, TOK_COMMA)
+            let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            b.builtin = .Some(bi)
+        }
+        "interpolate" => {
+            if b.interpolation.is_some() { fail wgsl_error(.RepeatedAttribute, attr_span, "repeated @interpolate attribute") }
+            let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+            let raw = next_raw_ident(source, mut p)?
+            let interp = map_interpolation_name(p.enable_extensions, sym_text(source, p.syms, raw.0), raw.1)?
+            b.interpolation = .Some(interp)
+            if eat_tag(mut p, TOK_COMMA) && peek_tag(p) != TOK_RPAREN {
+                let sraw = next_raw_ident(source, mut p)?
+                b.sampling = .Some(map_sampling_name(sym_text(source, p.syms, sraw.0), sraw.1)?)
+                let _ = eat_tag(mut p, TOK_COMMA)
+            }
+            let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+        }
+        "invariant" => {
+            if b.invariant { fail wgsl_error(.RepeatedAttribute, attr_span, "repeated @invariant attribute") }
+            b.invariant = true
+        }
+        "blend_src" => {
+            if (p.enable_extensions & EXT_DUAL_SOURCE_BLENDING) == 0 {
+                fail wgsl_error(.EnableExtensionNotEnabled, attr_span, "@blend_src requires 'enable dual_source_blending;'")
+            }
+            if b.blend_src.is_some() { fail wgsl_error(.RepeatedAttribute, attr_span, "repeated @blend_src attribute") }
+            let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+            let expr = parse_expr(source, mut p)?
+            let _ = eat_tag(mut p, TOK_COMMA)
+            let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            b.blend_src = .Some(expr)
+        }
+        _ => fail wgsl_error(.UnknownAttribute, attr_span, "unknown attribute '@$attr_name'")
+    }
+}
+
+priv fn finish_binding_attr(b: BindingAttrBuilder, span: Span) -> Option<BindingAttr> fails { WgslError } {
+    if b.location is .Some(loc) {
+        if b.builtin.is_some() || b.invariant { fail wgsl_error(.InconsistentBinding, span, "inconsistent binding attributes") }
+        return .Some(.Location { location: loc, interpolation: b.interpolation, sampling: b.sampling, blend_src: b.blend_src, span })
+    }
+    if b.builtin is .Some(bi) {
+        if b.interpolation.is_some() || b.sampling.is_some() || b.blend_src.is_some() {
+            fail wgsl_error(.InconsistentBinding, span, "inconsistent binding attributes with @builtin")
+        }
+        if b.invariant && !(bi is .Position) {
+            fail wgsl_error(.InconsistentBinding, span, "@invariant is only valid with @builtin(position)")
+        }
+        return .Some(.BuiltIn { builtin: bi, invariant: b.invariant, span })
+    }
+    if b.interpolation.is_some() || b.sampling.is_some() || b.invariant || b.blend_src.is_some() {
+        fail wgsl_error(.InconsistentBinding, span, "binding modifier without @location or @builtin")
+    }
+    .None
+}
+
+priv fn parse_varying_binding(source: str, mut p: ParserState) -> Option<BindingAttr> fails { WgslError } {
+    if peek_tag(p) != TOK_AT { return .None }
+    let start_span = token_span(peek_tok(p))
+    let builder = binding_builder_new(start_span)
+    while eat_tag(mut p, TOK_AT) {
+        let attr = next_raw_ident(source, mut p)?
+        parse_binding_attr_item(source, mut p, mut builder, attr.0, attr.1)?
+    }
+    finish_binding_attr(builder, span_merge(start_span, prev_span(p)))?
+}
+
+priv fn parse_compound_block(source: str, mut p: ParserState, brace_depth: u32) -> (SliceRange, Span) fails { WgslError } {
+    let start_span = token_span(peek_tok(p))
+    let blk_diags: Vec<DiagnosticFilter> = []
+    while eat_tag(mut p, TOK_AT) {
+        let attr = next_attr_name(mut p)?
+        if attr.0 == TOK_KW_DIAGNOSTIC {
+            let filter = parse_diagnostic_filter(source, mut p, attr.2)?
+            add_diagnostic_filter(mut blk_diags, filter, true)?
+        } else {
+            fail wgsl_error(.UnknownAttribute, attr.2, "expected @diagnostic attribute on compound statement")
+        }
+    }
+    let brace_span = expect_tag(mut p, TOK_LBRACE, "'{'")?
+    let next_depth = brace_depth + 1
+    if next_depth > MAX_BRACE_NESTING {
+        fail wgsl_error(.ExceededBraceNestingLimit, brace_span, "brace nesting limit (127) exceeded")
+    }
+    push_scope(mut p)
+    let mark = p.scratch_u32.len()
+    while !eat_tag(mut p, TOK_RBRACE) {
+        if peek_tag(p) == TOK_EOF {
+            pop_scope(mut p)
+            fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed '{' block")
+        }
+        parse_statement_push(source, mut p, next_depth)?
+    }
+    pop_scope(mut p)
+    (commit_u32_slice(mut p, mark), span_merge(start_span, prev_span(p)))
+}
+
+@inline
+priv fn assign_op_of_tag(tag: u8) -> Option<naga_ir_core.BinaryOperator> {
+    if tag < TOK_PLUS_EQUAL || tag > TOK_SHIFT_RIGHT_EQUAL { return .None }
+    match tag {
+        TOK_PLUS_EQUAL => .Some(.Add)
+        TOK_MINUS_EQUAL => .Some(.Subtract)
+        TOK_STAR_EQUAL => .Some(.Multiply)
+        TOK_SLASH_EQUAL => .Some(.Divide)
+        TOK_PERCENT_EQUAL => .Some(.Modulo)
+        TOK_AMP_EQUAL => .Some(.And)
+        TOK_PIPE_EQUAL => .Some(.InclusiveOr)
+        TOK_CARET_EQUAL => .Some(.ExclusiveOr)
+        TOK_SHIFT_LEFT_EQUAL => .Some(.ShiftLeft)
+        TOK_SHIFT_RIGHT_EQUAL => .Some(.ShiftRight)
+        _ => .None
+    }
+}
+
+priv fn parse_call_or_update_stmt(source: str, mut p: ParserState) fails { WgslError } {
+    let tok = peek_tok(p)
+    let sp = token_span(tok)
+    if tok.tag == TOK_IDENT && (p.syms.entries[tok.aux.to_u64()].flags & SYM_FLAG_UNDERSCORE) != 0 {
+        advance(mut p)
+        let _ = expect_tag(mut p, TOK_EQUAL, "'='")?
+        let val = parse_expr(source, mut p)?
+        p.scratch_u32.push(push_stmt(mut p, .Phony { value: val }, span_merge(sp, p.exprs[val.to_u64()].span)))
+        return
+    }
+    if tok.tag == TOK_IDENT && p.syms.entries[tok.aux.to_u64()].flags == 0 {
+        let next1 = peek_tag_at(p, 1)
+        if next1 == TOK_LPAREN || next1 == TOK_TEMPLATE_START {
+            let saved_pos = p.pos
+            advance(mut p)
+            let ident = parse_template_ident_from(source, mut p, tok.aux, sp)?
+            if peek_tag(p) == TOK_LPAREN {
+                let fn_idx = push_ty_ident(mut p, ident)
+                let args = parse_arguments(source, mut p)?
+                p.scratch_u32.push(push_stmt(mut p, .Call { fn_idx, args: args.0 }, span_merge(sp, args.1)))
+                return
+            }
+            rewind(mut p, saved_pos)
+        }
+    }
+
+    let target = parse_lhs_expr(source, mut p)?
+    let target_span = p.exprs[target.to_u64()].span
+    let op_tok = next_tok(mut p)
+    let op_sp = token_span(op_tok)
+    if op_tok.tag == TOK_EQUAL {
+        let val = parse_expr(source, mut p)?
+        p.scratch_u32.push(push_stmt(mut p, .Assign { target, has_op: false, op: .Add, value: val }, span_merge(target_span, p.exprs[val.to_u64()].span)))
+    } else if op_tok.tag == TOK_PLUS_PLUS {
+        p.scratch_u32.push(push_stmt(mut p, .Increment { target }, span_merge(target_span, op_sp)))
+    } else if op_tok.tag == TOK_MINUS_MINUS {
+        p.scratch_u32.push(push_stmt(mut p, .Decrement { target }, span_merge(target_span, op_sp)))
+    } else if assign_op_of_tag(op_tok.tag) is .Some(bop) {
+        let val = parse_expr(source, mut p)?
+        p.scratch_u32.push(push_stmt(mut p, .Assign { target, has_op: true, op: bop, value: val }, span_merge(target_span, p.exprs[val.to_u64()].span)))
+    } else {
+        fail wgsl_error(.UnexpectedToken, op_sp, "expected assignment operator, '++', or '--'")
+    }
+}
+
+priv fn parse_decl_or_update_stmt(source: str, mut p: ParserState) fails { WgslError } {
+    let tok = peek_tok(p)
+    let sp = token_span(tok)
+    let tag = tok.tag
+    if tag == TOK_KW_LET {
+        advance(mut p)
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_EQUAL, "'='")?
+        let init = parse_expr(source, mut p)?
+        let lid = declare_local(source, mut p, id_ty.0, id_ty.1)?
+        p.scratch_u32.push(push_stmt(
+            mut p,
+            .LocalDecl { kind: .Let, sym: id_ty.0, local_id: lid, ty_idx: id_ty.2, init },
+            span_merge(sp, p.exprs[init.to_u64()].span),
+        ))
+        return
+    }
+    if tag == TOK_KW_CONST {
+        advance(mut p)
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_EQUAL, "'='")?
+        let init = parse_expr(source, mut p)?
+        let lid = declare_local(source, mut p, id_ty.0, id_ty.1)?
+        p.scratch_u32.push(push_stmt(
+            mut p,
+            .LocalDecl { kind: .Const, sym: id_ty.0, local_id: lid, ty_idx: id_ty.2, init },
+            span_merge(sp, p.exprs[init.to_u64()].span),
+        ))
+        return
+    }
+    if tag == TOK_KW_VAR {
+        advance(mut p)
+        if eat_tag(mut p, TOK_TEMPLATE_START) {
+            let space = next_raw_ident(source, mut p)?
+            if sym_text(source, p.syms, space.0) != "function" {
+                fail wgsl_error(.InvalidLocalAddressSpace, space.1, "local var address space must be 'function'")
+            }
+            let _ = expect_tag(mut p, TOK_TEMPLATE_END, "'>'")?
+        }
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let init: u32 = if eat_tag(mut p, TOK_EQUAL) { parse_expr(source, mut p)? } else { NONE_U32 }
+        let lid = declare_local(source, mut p, id_ty.0, id_ty.1)?
+        p.scratch_u32.push(push_stmt(
+            mut p,
+            .LocalDecl { kind: .Var, sym: id_ty.0, local_id: lid, ty_idx: id_ty.2, init },
+            span_merge(sp, prev_span(p)),
+        ))
+        return
+    }
+    parse_call_or_update_stmt(source, mut p)?
+}
+
+priv fn parse_loop_stmt(source: str, mut p: ParserState, brace_depth: u32) -> StmtKind fails { WgslError } {
+    let brace_span = expect_tag(mut p, TOK_LBRACE, "'{'")?
+    let next_depth = brace_depth + 1
+    if next_depth > MAX_BRACE_NESTING { fail wgsl_error(.ExceededBraceNestingLimit, brace_span, "brace nesting limit (127) exceeded") }
+    push_scope(mut p)
+    let body_mark = p.scratch_u32.len()
+    let cont_range = EMPTY_RANGE
+    let break_if: u32 = NONE_U32
+
+    while true {
+        if eat_tag(mut p, TOK_KW_CONTINUING) {
+            let cbrace = expect_tag(mut p, TOK_LBRACE, "'{'")?
+            let cont_depth = next_depth + 1
+            if cont_depth > MAX_BRACE_NESTING { pop_scope(mut p); fail wgsl_error(.ExceededBraceNestingLimit, cbrace, "brace nesting limit (127) exceeded") }
+            push_scope(mut p)
+            let cont_mark = p.scratch_u32.len()
+            while true {
+                if eat_tag(mut p, TOK_KW_BREAK) {
+                    let _ = expect_tag(mut p, TOK_KW_IF, "'if'")?
+                    break_if = parse_expr(source, mut p)?
+                    let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+                    let _ = expect_tag(mut p, TOK_RBRACE, "'}'")?
+                    break
+                } else if eat_tag(mut p, TOK_RBRACE) {
+                    break
+                } else if peek_tag(p) == TOK_EOF {
+                    pop_scope(mut p); pop_scope(mut p)
+                    fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed continuing block")
+                } else {
+                    parse_statement_push(source, mut p, cont_depth)?
+                }
+            }
+            cont_range = commit_u32_slice(mut p, cont_mark)
+            pop_scope(mut p)
+            let _ = expect_tag(mut p, TOK_RBRACE, "'}'")?
+            break
+        }
+        if eat_tag(mut p, TOK_RBRACE) { break }
+        if peek_tag(p) == TOK_EOF { pop_scope(mut p); fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed loop block") }
+        parse_statement_push(source, mut p, next_depth)?
+    }
+
+    let body_range = commit_u32_slice(mut p, body_mark)
+    pop_scope(mut p)
+    .Loop { body: body_range, continuing: cont_range, break_if }
+}
+
+@overflow(wrap)
+priv fn parse_statement_push(source: str, mut p: ParserState, brace_depth: u32) fails { WgslError } {
+    let tok = peek_tok(p)
+    let sp = token_span(tok)
+    let tag = tok.tag
+
+    if tag == TOK_SEMICOLON { advance(mut p); return }
+
+    enter_recursion(mut p, sp)?
+
+    let stmt_diags: Vec<DiagnosticFilter> = []
+    if tag == TOK_AT {
+        while eat_tag(mut p, TOK_AT) {
+            let attr = next_attr_name(mut p)?
+            if attr.0 == TOK_KW_DIAGNOSTIC {
+                let filter = parse_diagnostic_filter(source, mut p, attr.2)?
+                add_diagnostic_filter(mut stmt_diags, filter, true)?
+            } else {
+                leave_recursion(mut p)
+                fail wgsl_error(.UnknownAttribute, attr.2, "unexpected attribute on statement")
+            }
+        }
+        tok = peek_tok(p)
+        sp = token_span(tok)
+        tag = tok.tag
+        if tag != TOK_LBRACE && tag != TOK_KW_IF && tag != TOK_KW_SWITCH && tag != TOK_KW_LOOP && tag != TOK_KW_WHILE && tag != TOK_KW_FOR {
+            leave_recursion(mut p)
+            fail wgsl_error(.DiagnosticOnUnsupportedSite, stmt_diags[0].span, "@diagnostic attribute is not allowed on this statement")
+        }
+    }
+
+    match tag {
+        TOK_LBRACE => {
+            let blk = parse_compound_block(source, mut p, brace_depth)?
+            p.scratch_u32.push(push_stmt(mut p, .Block { stmts: blk.0 }, blk.1))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_RETURN => {
+            advance(mut p)
+            let val: u32 = if peek_tag(p) != TOK_SEMICOLON { parse_expr(source, mut p)? } else { NONE_U32 }
+            let end_s = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            p.scratch_u32.push(push_stmt(mut p, .Return { value: val }, span_merge(sp, end_s)))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_IF => {
+            advance(mut p)
+            let cond = parse_expr(source, mut p)?
+            let accept = parse_compound_block(source, mut p, brace_depth)?
+            let branches: Vec<ElseIfBranch> = []
+            let reject = EMPTY_RANGE
+            while eat_tag(mut p, TOK_KW_ELSE) {
+                let else_start = prev_span(p)
+                if eat_tag(mut p, TOK_KW_IF) {
+                    let c = parse_expr(source, mut p)?
+                    let b = parse_compound_block(source, mut p, brace_depth)?
+                    branches.push(ElseIfBranch { start_span: else_start, cond: c, body: b.0, end_span: b.1 })
+                } else {
+                    let rb = parse_compound_block(source, mut p, brace_depth)?
+                    reject = rb.0
+                    break
+                }
+            }
+            let bi = branches.len()
+            while bi > 0 {
+                bi -= 1
+                let br = branches[bi]
+                let sub_id = push_stmt(mut p, .If { condition: br.cond, accept: br.body, reject }, span_merge(br.start_span, br.end_span))
+                reject = push_single_u32(mut p, sub_id)
+            }
+            p.scratch_u32.push(push_stmt(mut p, .If { condition: cond, accept: accept.0, reject }, span_merge(sp, prev_span(p))))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_SWITCH => {
+            advance(mut p)
+            let selector = parse_expr(source, mut p)?
+            let brace_span = expect_tag(mut p, TOK_LBRACE, "'{'")?
+            let next_depth = brace_depth + 1
+            if next_depth > MAX_BRACE_NESTING { leave_recursion(mut p); fail wgsl_error(.ExceededBraceNestingLimit, brace_span, "brace nesting limit (127) exceeded") }
+            let case_mark = p.scratch_case.len()
+            while !eat_tag(mut p, TOK_RBRACE) {
+                if eat_tag(mut p, TOK_KW_CASE) {
+                    let sel_mark = p.scratch_sel.len()
+                    while true {
+                        if eat_tag(mut p, TOK_KW_DEFAULT) {
+                            p.scratch_sel.push(SwitchSelector { is_default: true, expr: NONE_U32 })
+                        } else {
+                            let e = parse_expr(source, mut p)?
+                            p.scratch_sel.push(SwitchSelector { is_default: false, expr: e })
+                        }
+                        if eat_tag(mut p, TOK_COMMA) {
+                            let pk = peek_tag(p)
+                            if pk == TOK_COLON || pk == TOK_LBRACE || pk == TOK_AT { break }
+                        } else { break }
+                    }
+                    let _ = eat_tag(mut p, TOK_COLON)
+                    let blk = parse_compound_block(source, mut p, next_depth)?
+                    let sels = commit_sel_slice(mut p, sel_mark)
+                    p.scratch_case.push(SwitchCase { selectors: sels, body: blk.0 })
+                } else if eat_tag(mut p, TOK_KW_DEFAULT) {
+                    let _ = eat_tag(mut p, TOK_COLON)
+                    let blk = parse_compound_block(source, mut p, next_depth)?
+                    let sel_mark = p.scratch_sel.len()
+                    p.scratch_sel.push(SwitchSelector { is_default: true, expr: NONE_U32 })
+                    let sels = commit_sel_slice(mut p, sel_mark)
+                    p.scratch_case.push(SwitchCase { selectors: sels, body: blk.0 })
+                } else {
+                    leave_recursion(mut p)
+                    fail wgsl_error(.UnexpectedToken, token_span(peek_tok(p)), "expected 'case', 'default', or '}'")
+                }
+            }
+            let cases = commit_case_slice(mut p, case_mark)
+            p.scratch_u32.push(push_stmt(mut p, .Switch { selector, cases }, span_merge(sp, prev_span(p))))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_LOOP => {
+            advance(mut p)
+            let lk = parse_loop_stmt(source, mut p, brace_depth)?
+            p.scratch_u32.push(push_stmt(mut p, lk, span_merge(sp, prev_span(p))))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_WHILE => {
+            advance(mut p)
+            let cond = parse_expr(source, mut p)?
+            let cond_span = p.exprs[cond.to_u64()].span
+            let blk = parse_compound_block(source, mut p, brace_depth)?
+            let brk_id = push_stmt(mut p, .Break, cond_span)
+            let rej = push_single_u32(mut p, brk_id)
+            let guard_id = push_stmt(mut p, .If { condition: cond, accept: EMPTY_RANGE, reject: rej }, cond_span)
+            let body_blk_id = push_stmt(mut p, .Block { stmts: blk.0 }, blk.1)
+            let lmark = p.scratch_u32.len()
+            p.scratch_u32.push(guard_id)
+            p.scratch_u32.push(body_blk_id)
+            let lbody = commit_u32_slice(mut p, lmark)
+            p.scratch_u32.push(push_stmt(mut p, .Loop { body: lbody, continuing: EMPTY_RANGE, break_if: NONE_U32 }, span_merge(sp, blk.1)))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_FOR => {
+            advance(mut p)
+            let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+            push_scope(mut p)
+            let wrap_mark = p.scratch_u32.len()
+            if !eat_tag(mut p, TOK_SEMICOLON) {
+                parse_decl_or_update_stmt(source, mut p)?
+                let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            }
+            let guard_id: u32 = NONE_U32
+            if !eat_tag(mut p, TOK_SEMICOLON) {
+                let cond = parse_expr(source, mut p)?
+                let cond_span = p.exprs[cond.to_u64()].span
+                let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+                let brk_id = push_stmt(mut p, .Break, cond_span)
+                let rej = push_single_u32(mut p, brk_id)
+                guard_id = push_stmt(mut p, .If { condition: cond, accept: EMPTY_RANGE, reject: rej }, cond_span)
+            }
+            let cont_mark = p.scratch_u32.len()
+            if !eat_tag(mut p, TOK_RPAREN) {
+                parse_call_or_update_stmt(source, mut p)?
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            let cont_range = commit_u32_slice(mut p, cont_mark)
+            let blk = parse_compound_block(source, mut p, brace_depth)?
+            pop_scope(mut p)
+            let body_blk_id = push_stmt(mut p, .Block { stmts: blk.0 }, blk.1)
+            let lmark = p.scratch_u32.len()
+            if guard_id != NONE_U32 { p.scratch_u32.push(guard_id) }
+            p.scratch_u32.push(body_blk_id)
+            let lbody = commit_u32_slice(mut p, lmark)
+            let full_span = span_merge(sp, blk.1)
+            let loop_id = push_stmt(mut p, .Loop { body: lbody, continuing: cont_range, break_if: NONE_U32 }, full_span)
+            p.scratch_u32.push(loop_id)
+            let wrap_range = commit_u32_slice(mut p, wrap_mark)
+            p.scratch_u32.push(push_stmt(mut p, .Block { stmts: wrap_range }, full_span))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_BREAK => {
+            advance(mut p)
+            if peek_tag(p) == TOK_KW_IF {
+                let if_span = token_span(peek_tok(p))
+                leave_recursion(mut p)
+                fail wgsl_error(.InvalidBreakIf, span_merge(sp, if_span), "'break if' is only allowed as the last statement of a 'continuing' block")
+            }
+            let end_s = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            p.scratch_u32.push(push_stmt(mut p, .Break, span_merge(sp, end_s)))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_CONTINUE => {
+            advance(mut p)
+            let end_s = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            p.scratch_u32.push(push_stmt(mut p, .Continue, span_merge(sp, end_s)))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_DISCARD => {
+            advance(mut p)
+            let end_s = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            p.scratch_u32.push(push_stmt(mut p, .Discard, span_merge(sp, end_s)))
+            leave_recursion(mut p)
+            return
+        }
+        TOK_KW_CONST_ASSERT => {
+            advance(mut p)
+            let has_paren = eat_tag(mut p, TOK_LPAREN)
+            let cond = parse_expr(source, mut p)?
+            if has_paren { let _ = expect_tag(mut p, TOK_RPAREN, "')'")? }
+            let end_s = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            p.scratch_u32.push(push_stmt(mut p, .ConstAssert { condition: cond }, span_merge(sp, end_s)))
+            leave_recursion(mut p)
+            return
+        }
+        _ => {}
+    }
+
+    parse_decl_or_update_stmt(source, mut p)?
+    let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+    leave_recursion(mut p)
+}
+
+@inline(never)
+priv fn parse_struct_members(source: str, mut p: ParserState) -> SliceRange fails { WgslError } {
+    let _ = expect_tag(mut p, TOK_LBRACE, "'{'")?
+    p.struct_seq += 1
+    let seq = p.struct_seq
+    let start = p.members_pool.len().to_u32()
+    let count: u32 = 0
+    let ready = true
+
+    while !eat_tag(mut p, TOK_RBRACE) {
+        if peek_tag(p) == TOK_EOF { fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed struct body") }
+        if !ready { fail wgsl_error(.UnexpectedToken, token_span(peek_tok(p)), "expected ',' or '}' after struct member") }
+        let attr_start = token_span(peek_tok(p))
+        let builder = binding_builder_new(attr_start)
+        let size_attr: Option<u32> = .None
+        let align_attr: Option<u32> = .None
+
+        while eat_tag(mut p, TOK_AT) {
+            let attr = next_raw_ident(source, mut p)?
+            let aw: view str = sym_text(source, p.syms, attr.0)
+            if aw == "size" {
+                if size_attr.is_some() { fail wgsl_error(.RepeatedAttribute, attr.1, "repeated @size attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                let expr = parse_expr(source, mut p)?
+                let _ = eat_tag(mut p, TOK_COMMA)
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+                size_attr = .Some(expr)
+            } else if aw == "align" {
+                if align_attr.is_some() { fail wgsl_error(.RepeatedAttribute, attr.1, "repeated @align attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                let expr = parse_expr(source, mut p)?
+                let _ = eat_tag(mut p, TOK_COMMA)
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+                align_attr = .Some(expr)
+            } else {
+                parse_binding_attr_item(source, mut p, mut builder, attr.0, attr.1)?
+            }
+        }
+        let binding = finish_binding_attr(builder, span_merge(attr_start, prev_span(p)))?
+        let name = next_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_COLON, "':'")?
+        let ty_idx = parse_type_specifier_idx(source, mut p)?
+        ready = eat_tag(mut p, TOK_COMMA)
+
+        let midx = name.0.to_u64()
+        let sl = p.sym_slots[midx]
+        if sl.member_stamp == seq {
+            let mw: view str = sym_text(source, p.syms, name.0)
+            fail wgsl_error(.Redefinition, name.1, "duplicate struct member '$mw'")
+        }
+        p.sym_slots[midx] = SymParseSlot { member_stamp: seq, ..sl }
+
+        p.members_pool.push(StructMemberDecl {
+            sym: name.0,
+            name_span: name.1,
+            ty_idx,
+            binding,
+            align: align_attr,
+            size: size_attr,
+        })
+        count += 1
+    }
+
+    SliceRange { start, len: count }
+}
+
+@inline(never)
+priv fn parse_function_decl(
+    source: str,
+    mut p: ParserState,
+    entry_point: Option<EntryPointAttr>,
+    must_use: Option<Span>,
+) -> FunctionDecl fails { WgslError } {
+    let fn_name = next_ident(source, mut p)?
+    p.scope_depth = 0
+    p.next_local_id = 0
+    push_scope(mut p)
+    p.lookup_suppressed = true
+
+    let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+    let p_start = p.params_pool.len().to_u32()
+    let p_count: u32 = 0
+    let ready = true
+    while !eat_tag(mut p, TOK_RPAREN) {
+        if peek_tag(p) == TOK_EOF { pop_scope(mut p); fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed parameter list") }
+        if !ready { pop_scope(mut p); fail wgsl_error(.UnexpectedToken, token_span(peek_tok(p)), "expected ',' or ')' in parameter list") }
+        let binding = parse_varying_binding(source, mut p)?
+        let pname = next_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_COLON, "':'")?
+        let ty_idx = parse_type_specifier_idx(source, mut p)?
+        let lid = declare_local(source, mut p, pname.0, pname.1)?
+        p.params_pool.push(ParamDecl { sym: pname.0, name_span: pname.1, ty_idx, binding, local_id: lid })
+        p_count += 1
+        ready = eat_tag(mut p, TOK_COMMA)
+    }
+
+    let result: Option<ReturnDecl> = if eat_tag(mut p, TOK_ARROW) {
+        let binding = parse_varying_binding(source, mut p)?
+        let ty_idx = parse_type_specifier_idx(source, mut p)?
+        .Some(ReturnDecl { ty_idx, binding, must_use: must_use.is_some() })
+    } else if must_use is .Some(mu_span) {
+        pop_scope(mut p)
+        fail wgsl_error(.MustUseOnVoidFunction, mu_span, "@must_use cannot be applied to a function returning void")
+    } else { .None }
+
+    p.lookup_suppressed = false
+
+    let _ = expect_tag(mut p, TOK_LBRACE, "'{'")?
+    let expr_start = p.exprs.len().to_u32()
+    let body_mark = p.scratch_u32.len()
+    while !eat_tag(mut p, TOK_RBRACE) {
+        if peek_tag(p) == TOK_EOF { pop_scope(mut p); fail wgsl_error(.UnexpectedEof, token_span(peek_tok(p)), "unclosed function body") }
+        parse_statement_push(source, mut p, 1)?
+    }
+    let body = commit_u32_slice(mut p, body_mark)
+    let expr_count = p.exprs.len().to_u32() - expr_start
+    let local_count = p.next_local_id
+    pop_scope(mut p)
+
+    FunctionDecl {
+        sym: fn_name.0,
+        name_span: fn_name.1,
+        entry_point,
+        params: SliceRange { start: p_start, len: p_count },
+        result,
+        body,
+        local_count,
+        expr_count,
+    }
+}
+
+priv fn parse_directives(source: str, mut p: ParserState) fails { WgslError } {
+    while true {
+        let tag = peek_tag(p)
+        if tag == TOK_KW_ENABLE {
+            advance(mut p)
+            while true {
+                let id = next_raw_ident(source, mut p)?
+                p.enable_extensions = p.enable_extensions | map_enable_extension(sym_text(source, p.syms, id.0), id.1)?
+                if eat_tag(mut p, TOK_COMMA) {
+                    if peek_tag(p) == TOK_SEMICOLON { advance(mut p); break }
+                    continue
+                }
+                let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+                break
+            }
+        } else if tag == TOK_KW_REQUIRES {
+            advance(mut p)
+            while true {
+                let id = next_raw_ident(source, mut p)?
+                let w: view str = sym_text(source, p.syms, id.0)
+                if !is_known_language_extension(w) { fail wgsl_error(.UnknownLanguageExtension, id.1, "unknown language extension '$w'") }
+                p.language_ext_count += 1
+                if eat_tag(mut p, TOK_COMMA) {
+                    if peek_tag(p) == TOK_SEMICOLON { advance(mut p); break }
+                    continue
+                }
+                let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+                break
+            }
+        } else if tag == TOK_KW_DIAGNOSTIC {
+            let sp = token_span(next_tok(mut p))
+            let filter = parse_diagnostic_filter(source, mut p, sp)?
+            let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+            add_diagnostic_filter(mut p.diagnostic_filters, filter, false)?
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_global_decl(source: str, mut p: ParserState) fails { WgslError } {
+    p.decl_seq += 1
+    let dep_start = p.deps_pool.len().to_u32()
+
+    let attr_start = token_span(peek_tok(p))
+    let stage: Option<naga_ir_core.ShaderStage> = .None
+    let stage_span = attr_start
+    let wg_x: Option<u32> = .None
+    let wg_y: Option<u32> = .None
+    let wg_z: Option<u32> = .None
+    let has_wg_size = false
+    let early_depth: u8 = 0
+    let bind_group: Option<u32> = .None
+    let bind_index: Option<u32> = .None
+    let override_id: Option<u32> = .None
+    let must_use: Option<Span> = .None
+    let coherent = false
+    let volatile_mem = false
+    let fn_diag_filters: Vec<DiagnosticFilter> = []
+
+    while eat_tag(mut p, TOK_AT) {
+        let attr = next_attr_name(mut p)?
+        if attr.0 == TOK_KW_DIAGNOSTIC {
+            let filter = parse_diagnostic_filter(source, mut p, attr.2)?
+            add_diagnostic_filter(mut fn_diag_filters, filter, true)?
+            continue
+        }
+        let aw: view str = sym_text(source, p.syms, attr.1)
+        let asp = attr.2
+        match aw {
+            "group" => {
+                if bind_group.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated @group attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                bind_group = .Some(parse_expr(source, mut p)?)
+                let _ = eat_tag(mut p, TOK_COMMA)
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            "binding" => {
+                if bind_index.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated @binding attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                bind_index = .Some(parse_expr(source, mut p)?)
+                let _ = eat_tag(mut p, TOK_COMMA)
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            "id" => {
+                if override_id.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated @id attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                override_id = .Some(parse_expr(source, mut p)?)
+                let _ = eat_tag(mut p, TOK_COMMA)
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            "vertex" => {
+                if stage.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated shader stage attribute") }
+                stage = .Some(.Vertex); stage_span = asp
+            }
+            "fragment" => {
+                if stage.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated shader stage attribute") }
+                stage = .Some(.Fragment); stage_span = asp
+            }
+            "compute" => {
+                if stage.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated shader stage attribute") }
+                stage = .Some(.Compute); stage_span = asp
+            }
+            "workgroup_size" => {
+                if has_wg_size { fail wgsl_error(.RepeatedAttribute, asp, "repeated @workgroup_size attribute") }
+                has_wg_size = true
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                wg_x = .Some(parse_expr(source, mut p)?)
+                if eat_tag(mut p, TOK_COMMA) && peek_tag(p) != TOK_RPAREN {
+                    wg_y = .Some(parse_expr(source, mut p)?)
+                    if eat_tag(mut p, TOK_COMMA) && peek_tag(p) != TOK_RPAREN {
+                        wg_z = .Some(parse_expr(source, mut p)?)
+                        let _ = eat_tag(mut p, TOK_COMMA)
+                    }
+                }
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            "early_depth_test" => {
+                if early_depth != 0 { fail wgsl_error(.RepeatedAttribute, asp, "repeated @early_depth_test attribute") }
+                let _ = expect_tag(mut p, TOK_LPAREN, "'('")?
+                let mode = next_raw_ident(source, mut p)?
+                let mw: view str = sym_text(source, p.syms, mode.0)
+                early_depth = match mw {
+                    "force" => 1
+                    "greater_equal" => 2
+                    "less_equal" => 3
+                    "unchanged" => 4
+                    _ => fail wgsl_error(.UnknownConservativeDepth, mode.1, "unknown conservative depth '$mw'")
+                }
+                let _ = expect_tag(mut p, TOK_RPAREN, "')'")?
+            }
+            "must_use" => {
+                if must_use.is_some() { fail wgsl_error(.RepeatedAttribute, asp, "repeated @must_use attribute") }
+                must_use = .Some(asp)
+            }
+            "coherent" => { coherent = true }
+            "volatile" => { volatile_mem = true }
+            _ => fail wgsl_error(.UnknownAttribute, asp, "unknown attribute '@$aw'")
+        }
+    }
+
+    let attr_span = span_merge(attr_start, prev_span(p))
+    let res_binding: Option<ResourceBindingAttr> = match (bind_group, bind_index) {
+        (.Some(g), .Some(b)) => .Some(ResourceBindingAttr { group: g, binding: b })
+        (.Some(_), .None) => fail wgsl_error(.MissingAttribute, attr_span, "missing @binding attribute")
+        (.None, .Some(_)) => fail wgsl_error(.MissingAttribute, attr_span, "missing @group attribute")
+        (.None, .None) => .None
+    }
+
+    let tok = next_tok(mut p)
+    let sp = token_span(tok)
+    let tag = tok.tag
+
+    if tag == TOK_SEMICOLON {
+        if fn_diag_filters.len() > 0 { fail wgsl_error(.DiagnosticOnUnsupportedSite, fn_diag_filters[0].span, "@diagnostic attribute is not supported on semicolons") }
+        return
+    }
+    if tag == TOK_EOF { return }
+    if tag == TOK_UNTERM_COMMENT { fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment") }
+    if tag == TOK_KW_ENABLE || tag == TOK_KW_REQUIRES || tag == TOK_KW_DIAGNOSTIC {
+        let w: view str = token_text(source, sp)
+        fail wgsl_error(.DirectiveAfterGlobalDecl, sp, "directive '$w' must appear before global declarations")
+    }
+    if tag != TOK_KW_FN {
+        if must_use is .Some(mu_s) { fail wgsl_error(.MustUseOnNonFunction, mu_s, "@must_use is only valid on functions") }
+        if fn_diag_filters.len() > 0 { fail wgsl_error(.DiagnosticOnUnsupportedSite, fn_diag_filters[0].span, "@diagnostic attribute is only supported on functions") }
+    }
+
+    let kind: GlobalDeclKind = if tag == TOK_KW_STRUCT {
+        let sname = next_ident(source, mut p)?
+        let members = parse_struct_members(source, mut p)?
+        .Struct { decl: StructDecl { sym: sname.0, name_span: sname.1, members } }
+    } else if tag == TOK_KW_ALIAS {
+        let aname = next_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_EQUAL, "'='")?
+        let ty_idx = parse_type_specifier_idx(source, mut p)?
+        let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+        .Alias { decl: AliasDecl { sym: aname.0, name_span: aname.1, ty_idx } }
+    } else if tag == TOK_KW_CONST {
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let _ = expect_tag(mut p, TOK_EQUAL, "'='")?
+        let init = parse_expr(source, mut p)?
+        let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+        .Const { decl: ConstDecl { sym: id_ty.0, name_span: id_ty.1, ty_idx: id_ty.2, init } }
+    } else if tag == TOK_KW_OVERRIDE {
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let init: u32 = if eat_tag(mut p, TOK_EQUAL) { parse_expr(source, mut p)? } else { NONE_U32 }
+        let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+        .Override { decl: OverrideDecl { sym: id_ty.0, name_span: id_ty.1, id: override_id, ty_idx: id_ty.2, init } }
+    } else if tag == TOK_KW_VAR {
+        let tl = parse_template_list(source, mut p)?
+        let id_ty = parse_optionally_typed_ident(source, mut p)?
+        let init: u32 = if eat_tag(mut p, TOK_EQUAL) { parse_expr(source, mut p)? } else { NONE_U32 }
+        let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+        .Var {
+            decl: GlobalVarDecl {
+                sym: id_ty.0,
+                name_span: id_ty.1,
+                template_args: tl.0,
+                binding: res_binding,
+                ty_idx: id_ty.2,
+                init,
+                coherent,
+                volatile_mem,
+            },
+        }
+    } else if tag == TOK_KW_FN {
+        let ep: Option<EntryPointAttr> = if stage is .Some(st) {
+            if st is .Compute && !has_wg_size { fail wgsl_error(.MissingWorkgroupSize, stage_span, "@compute entry point requires @workgroup_size") }
+            .Some(EntryPointAttr { stage: st, workgroup_size_x: wg_x, workgroup_size_y: wg_y, workgroup_size_z: wg_z, early_depth_test: early_depth })
+        } else { .None }
+        let fdecl = parse_function_decl(source, mut p, ep, must_use)?
+        .Fn { decl: fdecl }
+    } else if tag == TOK_KW_CONST_ASSERT {
+        let has_paren = eat_tag(mut p, TOK_LPAREN)
+        let cond = parse_expr(source, mut p)?
+        if has_paren { let _ = expect_tag(mut p, TOK_RPAREN, "')'")? }
+        let _ = expect_tag(mut p, TOK_SEMICOLON, "';'")?
+        .ConstAssert { condition: cond }
+    } else {
+        fail wgsl_error(.UnexpectedToken, sp, "expected global declaration")
+    }
+
+    let dep_len = p.deps_pool.len().to_u32() - dep_start
+    p.decls.push(GlobalDecl {
+        kind,
+        span: span_merge(sp, prev_span(p)),
+        dependencies: SliceRange { start: dep_start, len: dep_len },
+    })
+}
+
+/// Zero-allocation reusable parse into an existing `ParserState` workspace.
+pub fn parse_into_workspace(source: str, mut p: ParserState) fails { WgslError } {
+    // Unwind any lingering local bindings from a previously failed parse
+    while p.local_undo.len() > 0 {
+        let last = p.local_undo.len() - 1
+        let u = p.local_undo[last]
+        let idx = u.sym.to_u64()
+        if idx < p.sym_slots.len() {
+            let sl = p.sym_slots[idx]
+            p.sym_slots[idx] = SymParseSlot { local_id: u.prev_local_id, local_depth: u.prev_depth, local_span: u.prev_span, ..sl }
+        }
+        p.local_undo.truncate(last)
+    }
+
+    lex_into(source, mut p.tokens, mut p.numbers, mut p.syms, mut p.pending)
+    let eof_tok = p.tokens[p.tokens.len() - 1]
+    p.tokens.push(eof_tok)
+    p.pos = 0
+    p.cur = p.tokens[0]
+    p.enable_extensions = 0
+    p.language_ext_count = 0
+    p.diagnostic_filters.clear()
+    p.decls.clear()
+    p.exprs.clear()
+    p.stmts.clear()
+    p.ty_pool.clear()
+    p.u32_pool.clear()
+    p.members_pool.clear()
+    p.params_pool.clear()
+    p.switch_selectors.clear()
+    p.switch_cases.clear()
+    p.deps_pool.clear()
+    p.scratch_u32.clear()
+    p.scratch_sel.clear()
+    p.scratch_case.clear()
+    p.scratch_unary.clear()
+    p.scope_depth = 0
+    p.next_local_id = 0
+    p.lookup_suppressed = false
+    p.recursion_depth = 0
+
+    // Grow sym_slots only if needed (decl_seq/struct_seq stamps never need zeroing!)
+    let n_syms = p.syms.entries.len()
+    if p.decl_seq >= 0xFFFFFF00u32 || p.struct_seq >= 0xFFFFFF00u32 {
+        p.decl_seq = 0
+        p.struct_seq = 0
+        let z: u64 = 0
+        while z < p.sym_slots.len() { p.sym_slots[z] = EMPTY_SYM_SLOT; z += 1 }
+    }
+    if n_syms > p.sym_slots.len() {
+        p.sym_slots.reserve(n_syms - p.sym_slots.len())
+        while p.sym_slots.len() < n_syms {
+            p.sym_slots.push(EMPTY_SYM_SLOT)
+        }
+    }
+
+    parse_directives(source, mut p)?
+    while peek_tag(p) != TOK_EOF {
+        parse_global_decl(source, mut p)?
+    }
+}
+
+/// Internal zero-clone parser (`source` is NOT copied into `TranslationUnit.source`).
+pub fn parse_ast_borrowed(source: str) -> TranslationUnit fails { WgslError } {
+    let lex = lex_program(source)
+    let p = parser_new(source.len(), move lex)
+    parse_directives(source, mut p)?
+    while peek_tag(p) != TOK_EOF {
+        parse_global_decl(source, mut p)?
+    }
+    TranslationUnit {
+        source: "",
+        syms: p.syms,
+        numbers: p.numbers,
+        enable_extensions: p.enable_extensions,
+        language_ext_count: p.language_ext_count,
+        diagnostic_filters: p.diagnostic_filters,
+        decls: p.decls,
+        exprs: p.exprs,
+        stmts: p.stmts,
+        ty_pool: p.ty_pool,
+        u32_pool: p.u32_pool,
+        members_pool: p.members_pool,
+        params_pool: p.params_pool,
+        switch_selectors: p.switch_selectors,
+        switch_cases: p.switch_cases,
+        deps_pool: p.deps_pool,
+    }
+}
+
+/// Parse a WGSL source string into a standalone `TranslationUnit` AST.
+pub fn parse_ast(source: str) -> TranslationUnit fails { WgslError } {
+    let tu = parse_ast_borrowed(source)?
+    TranslationUnit { source: source.clone(), ..tu }
+}

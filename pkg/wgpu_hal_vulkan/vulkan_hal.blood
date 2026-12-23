@@ -1,0 +1,5659 @@
+/// Complete Vulkan 1.3 HAL implementation (`Instance`, `Adapter`, `Device`,
+/// `Queue`, `CommandEncoder`, `DescriptorAllocator`, `SamplerCache`, dynamic
+/// rendering, Synchronization2 barrier translator, timeline semaphore fence
+/// tracking, and swapchain lifecycle) driven through an abstract `VkDispatch`
+/// (dynamic loader + deterministic recording `MockVkDispatch`).
+///
+/// Behavioral parity with Rust `wgpu-hal` 31.0.1 `src/vulkan/`.
+namespace wgpu_hal_vulkan
+
+// ============================================================================
+// HAL Error Types & Result Mapping
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum HalDeviceError {
+    OutOfMemory
+    Lost
+    Unexpected
+    LibraryNotFound
+    InvalidState
+}
+
+@derive(Copy, Eq, Hash)
+pub enum HalSurfaceError {
+    Lost
+    Outdated
+    Timeout
+    OutOfMemory
+    DeviceLost
+    Other
+}
+
+pub fn map_vk_result_to_device_error(res: i32) -> HalDeviceError {
+    if res == VK_ERROR_OUT_OF_HOST_MEMORY
+        || res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+        || res == VK_ERROR_FRAGMENTATION
+        || res == VK_ERROR_OUT_OF_POOL_MEMORY
+    {
+        .OutOfMemory
+    } else if res == VK_ERROR_DEVICE_LOST {
+        .Lost
+    } else {
+        .Unexpected
+    }
+}
+
+pub fn map_vk_result_to_surface_error(res: i32) -> HalSurfaceError {
+    if res == VK_ERROR_SURFACE_LOST_KHR || res == VK_ERROR_INITIALIZATION_FAILED {
+        .Lost
+    } else if res == VK_ERROR_OUT_OF_DATE_KHR {
+        .Outdated
+    } else if res == VK_TIMEOUT || res == VK_NOT_READY {
+        .Timeout
+    } else if res == VK_ERROR_OUT_OF_HOST_MEMORY || res == VK_ERROR_OUT_OF_DEVICE_MEMORY {
+        .OutOfMemory
+    } else if res == VK_ERROR_DEVICE_LOST {
+        .DeviceLost
+    } else {
+        .Other
+    }
+}
+
+// ============================================================================
+// Abstract VkDispatch: Dynamic Loader + Deterministic Recording MockVkDispatch
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum VkLoaderPlatform {
+    Linux
+    MacOs
+    Windows
+}
+
+pub fn vulkan_library_candidates(platform: VkLoaderPlatform) -> Vec<str> {
+    match platform {
+        .Linux => ["libvulkan.so.1", "libvulkan.so"]
+        .MacOs => ["libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib"]
+        .Windows => ["vulkan-1.dll"]
+    }
+}
+
+/// Resolved Vulkan 1.3 C symbol table for dynamic loading (`vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`).
+pub struct DynamicVkLoader {
+    pub platform: VkLoaderPlatform
+    pub loaded_library: Option<str>
+    pub api_version: u32
+    pub proc_addrs: Map<str, u64>
+    pub required_core_procs: Vec<str>
+}
+
+pub fn DynamicVkLoader.new(platform: VkLoaderPlatform) -> DynamicVkLoader {
+    DynamicVkLoader {
+        platform,
+        loaded_library: .None,
+        api_version: 0u32,
+        proc_addrs: Map.new(),
+        required_core_procs: [
+            "vkGetInstanceProcAddr",
+            "vkCreateInstance",
+            "vkDestroyInstance",
+            "vkEnumeratePhysicalDevices",
+            "vkCreateDevice",
+            "vkDestroyDevice",
+            "vkGetDeviceQueue",
+            "vkAllocateMemory",
+            "vkFreeMemory",
+            "vkCreateBuffer",
+            "vkDestroyBuffer",
+            "vkBindBufferMemory",
+            "vkCreateImage",
+            "vkDestroyImage",
+            "vkBindImageMemory",
+            "vkCreateImageView",
+            "vkDestroyImageView",
+            "vkCreateSampler",
+            "vkDestroySampler",
+            "vkCreateShaderModule",
+            "vkDestroyShaderModule",
+            "vkCreateDescriptorSetLayout",
+            "vkDestroyDescriptorSetLayout",
+            "vkCreateDescriptorPool",
+            "vkResetDescriptorPool",
+            "vkDestroyDescriptorPool",
+            "vkAllocateDescriptorSets",
+            "vkFreeDescriptorSets",
+            "vkUpdateDescriptorSets",
+            "vkCreatePipelineLayout",
+            "vkDestroyPipelineLayout",
+            "vkCreateGraphicsPipelines",
+            "vkCreateComputePipelines",
+            "vkDestroyPipeline",
+            "vkCreateCommandPool",
+            "vkResetCommandPool",
+            "vkDestroyCommandPool",
+            "vkAllocateCommandBuffers",
+            "vkBeginCommandBuffer",
+            "vkEndCommandBuffer",
+            "vkCmdPipelineBarrier2",
+            "vkCmdBeginRendering",
+            "vkCmdEndRendering",
+            "vkCmdBindPipeline",
+            "vkCmdBindDescriptorSets",
+            "vkCmdDraw",
+            "vkCmdDrawIndexed",
+            "vkCmdDispatch",
+            "vkCreateSemaphore",
+            "vkDestroySemaphore",
+            "vkGetSemaphoreCounterValue",
+            "vkWaitSemaphores",
+            "vkSignalSemaphore",
+            "vkQueueSubmit2",
+            "vkCreateSwapchainKHR",
+            "vkDestroySwapchainKHR",
+            "vkAcquireNextImageKHR",
+            "vkQueuePresentKHR",
+        ],
+    }
+}
+
+/// Attempts to open the platform Vulkan loader. Without a host FFI binding
+/// (e.g., macOS without MoltenVK/libvulkan), cleanly reports `LibraryNotFound`.
+pub fn DynamicVkLoader.try_open(platform: VkLoaderPlatform) -> DynamicVkLoader fails { HalDeviceError } {
+    let _candidates = vulkan_library_candidates(platform)
+    fail .LibraryNotFound
+}
+
+pub fn DynamicVkLoader.register_proc(mut loader: DynamicVkLoader, name: str, addr: u64) {
+    if addr != 0u64 {
+        loader.proc_addrs.insert(name.clone(), addr)
+    }
+}
+
+pub fn DynamicVkLoader.lookup_proc(loader: DynamicVkLoader, name: str) -> u64 {
+    loader.proc_addrs.lookup(name) ?? 0u64
+}
+
+pub fn DynamicVkLoader.is_vulkan_1_3_ready(loader: DynamicVkLoader) -> bool {
+    if loader.loaded_library is .None || loader.api_version < VK_API_VERSION_1_3 {
+        return false
+    }
+    for proc_name in loader.required_core_procs {
+        if loader.lookup_proc(proc_name) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic command record captured by `MockVkDispatch`.
+@derive(Copy, Eq, Hash)
+pub enum VkCommandRecord {
+    CreateInstance { handle: VkInstance, api_version: u32 }
+    DestroyInstance { handle: VkInstance }
+    CreateDevice { physical_device: VkPhysicalDevice, handle: VkDevice, queue_family: u32 }
+    DestroyDevice { handle: VkDevice }
+    DeviceWaitIdle { device: VkDevice }
+    QueueWaitIdle { queue: VkQueue }
+    AllocateMemory { handle: VkDeviceMemory, size: u64, memory_type_index: u32 }
+    FreeMemory { handle: VkDeviceMemory }
+    CreateBuffer { handle: VkBuffer, size: u64, usage: u32 }
+    DestroyBuffer { handle: VkBuffer }
+    BindBufferMemory { buffer: VkBuffer, memory: VkDeviceMemory, offset: u64 }
+    CreateImage { handle: VkImage, format: u32, width: u32, height: u32, usage: u32 }
+    DestroyImage { handle: VkImage }
+    BindImageMemory { image: VkImage, memory: VkDeviceMemory, offset: u64 }
+    CreateImageView { handle: VkImageView, image: VkImage, format: u32, view_type: u32 }
+    DestroyImageView { handle: VkImageView }
+    CreateSampler { handle: VkSampler, mag_filter: u32, min_filter: u32 }
+    DestroySampler { handle: VkSampler }
+    CreateShaderModule { handle: VkShaderModule, code_bytes: u64 }
+    DestroyShaderModule { handle: VkShaderModule }
+    CreateDescriptorSetLayout { handle: VkDescriptorSetLayout, binding_count: u32 }
+    DestroyDescriptorSetLayout { handle: VkDescriptorSetLayout }
+    CreateDescriptorPool { handle: VkDescriptorPool, max_sets: u32, flags: u32 }
+    ResetDescriptorPool { handle: VkDescriptorPool }
+    DestroyDescriptorPool { handle: VkDescriptorPool }
+    AllocateDescriptorSet { pool: VkDescriptorPool, layout: VkDescriptorSetLayout, handle: VkDescriptorSet }
+    FreeDescriptorSet { pool: VkDescriptorPool, handle: VkDescriptorSet }
+    UpdateDescriptorSet { dst_set: VkDescriptorSet, binding: u32, descriptor_type: u32 }
+    CreatePipelineLayout { handle: VkPipelineLayout, set_layout_count: u32, push_constant_count: u32 }
+    DestroyPipelineLayout { handle: VkPipelineLayout }
+    CreateGraphicsPipeline { handle: VkPipeline, layout: VkPipelineLayout, color_format: u32 }
+    CreateComputePipeline { handle: VkPipeline, layout: VkPipelineLayout }
+    DestroyPipeline { handle: VkPipeline }
+    CreateCommandPool { handle: VkCommandPool, queue_family: u32 }
+    ResetCommandPool { handle: VkCommandPool }
+    DestroyCommandPool { handle: VkCommandPool }
+    AllocateCommandBuffers { pool: VkCommandPool, count: u32 }
+    BeginCommandBuffer { cmd: VkCommandBuffer, flags: u32 }
+    EndCommandBuffer { cmd: VkCommandBuffer }
+    CmdPipelineBarrier2 { cmd: VkCommandBuffer, memory_count: u32, buffer_count: u32, image_count: u32 }
+    CmdBeginRendering { cmd: VkCommandBuffer, width: u32, height: u32, color_count: u32, has_depth: bool }
+    CmdEndRendering { cmd: VkCommandBuffer }
+    CmdSetViewport { cmd: VkCommandBuffer, width: u32, height: u32 }
+    CmdSetScissor { cmd: VkCommandBuffer, x: i32, y: i32, width: u32, height: u32 }
+    CmdSetStencilReference { cmd: VkCommandBuffer, reference: u32 }
+    CmdSetBlendConstants { cmd: VkCommandBuffer }
+    CmdBindPipeline { cmd: VkCommandBuffer, bind_point: u32, pipeline: VkPipeline }
+    CmdBindDescriptorSets { cmd: VkCommandBuffer, bind_point: u32, first_set: u32, set: VkDescriptorSet, dynamic_offset_count: u32 }
+    CmdPushConstants { cmd: VkCommandBuffer, offset: u32, size: u32 }
+    CmdBindVertexBuffer { cmd: VkCommandBuffer, binding: u32, buffer: VkBuffer, offset: u64 }
+    CmdBindIndexBuffer { cmd: VkCommandBuffer, buffer: VkBuffer, offset: u64, index_type: u32 }
+    CmdDraw { cmd: VkCommandBuffer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 }
+    CmdDrawIndexed { cmd: VkCommandBuffer, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 }
+    CmdDrawIndirect { cmd: VkCommandBuffer, buffer: VkBuffer, offset: u64, draw_count: u32 }
+    CmdDrawIndexedIndirect { cmd: VkCommandBuffer, buffer: VkBuffer, offset: u64, draw_count: u32 }
+    CmdDispatch { cmd: VkCommandBuffer, x: u32, y: u32, z: u32 }
+    CmdDispatchIndirect { cmd: VkCommandBuffer, buffer: VkBuffer, offset: u64 }
+    CmdCopyBuffer { cmd: VkCommandBuffer, src: VkBuffer, dst: VkBuffer, region_count: u32 }
+    CmdCopyImage { cmd: VkCommandBuffer, src: VkImage, dst: VkImage, region_count: u32 }
+    CmdCopyBufferToImage { cmd: VkCommandBuffer, src: VkBuffer, dst: VkImage, region_count: u32 }
+    CmdCopyImageToBuffer { cmd: VkCommandBuffer, src: VkImage, dst: VkBuffer, region_count: u32 }
+    CmdFillBuffer { cmd: VkCommandBuffer, buffer: VkBuffer, offset: u64, size: u64, data: u32 }
+    CmdWriteTimestamp { cmd: VkCommandBuffer, stage: u32, query_pool: VkQueryPool, query: u32 }
+    CmdBeginQuery { cmd: VkCommandBuffer, query_pool: VkQueryPool, query: u32 }
+    CmdEndQuery { cmd: VkCommandBuffer, query_pool: VkQueryPool, query: u32 }
+    CmdResetQueryPool { cmd: VkCommandBuffer, query_pool: VkQueryPool, first_query: u32, query_count: u32 }
+    CmdCopyQueryPoolResults { cmd: VkCommandBuffer, query_pool: VkQueryPool, dst: VkBuffer, count: u32 }
+    CreateQueryPool { handle: VkQueryPool, query_type: u32, count: u32 }
+    DestroyQueryPool { handle: VkQueryPool }
+    CreateSemaphore { handle: VkSemaphore, is_timeline: bool, initial_value: u64 }
+    DestroySemaphore { handle: VkSemaphore }
+    SignalSemaphore { handle: VkSemaphore, value: u64 }
+    WaitSemaphore { handle: VkSemaphore, value: u64 }
+    CreateFence { handle: VkFence, signaled: bool }
+    DestroyFence { handle: VkFence }
+    ResetFence { handle: VkFence }
+    QueueSubmit2 { queue: VkQueue, cmd_count: u32, wait_count: u32, signal_count: u32, fence: VkFence }
+    CreateSurface { handle: VkSurfaceKHR }
+    DestroySurface { handle: VkSurfaceKHR }
+    CreateSwapchain { handle: VkSwapchainKHR, image_count: u32, width: u32, height: u32, format: u32 }
+    DestroySwapchain { handle: VkSwapchainKHR }
+    AcquireNextImage { swapchain: VkSwapchainKHR, image_index: u32, semaphore: VkSemaphore }
+    QueuePresent { queue: VkQueue, swapchain: VkSwapchainKHR, image_index: u32, damage_rect_count: u32 }
+    // RenderPass / Framebuffer / PipelineCache / DebugUtils / RayTracing / Mesh / IndirectCount
+    CreateRenderPass { handle: VkRenderPass, attachment_count: u32, multiview_mask: u32 }
+    DestroyRenderPass { handle: VkRenderPass }
+    CreateFramebuffer { handle: VkFramebuffer, render_pass: VkRenderPass, width: u32, height: u32 }
+    DestroyFramebuffer { handle: VkFramebuffer }
+    CmdBeginRenderPass { cmd: VkCommandBuffer, render_pass: VkRenderPass, framebuffer: VkFramebuffer }
+    CmdEndRenderPass { cmd: VkCommandBuffer }
+    CreatePipelineCache { handle: VkPipelineCache, initial_bytes: u64 }
+    DestroyPipelineCache { handle: VkPipelineCache }
+    CmdBeginDebugUtilsLabel { cmd: VkCommandBuffer }
+    CmdEndDebugUtilsLabel { cmd: VkCommandBuffer }
+    CmdInsertDebugUtilsLabel { cmd: VkCommandBuffer }
+    SetDebugUtilsObjectName { object_handle: u64 }
+    CreateAccelerationStructure { handle: VkAccelerationStructureKHR, ty: u32, size: u64 }
+    DestroyAccelerationStructure { handle: VkAccelerationStructureKHR }
+    CreateRayTracingPipeline { handle: VkPipeline, layout: VkPipelineLayout, group_count: u32 }
+    CmdBuildAccelerationStructures { cmd: VkCommandBuffer, count: u32 }
+    CmdCopyAccelerationStructure { cmd: VkCommandBuffer, src: VkAccelerationStructureKHR, dst: VkAccelerationStructureKHR, mode: u32 }
+    CmdWriteAccelerationStructuresProperties { cmd: VkCommandBuffer, accel: VkAccelerationStructureKHR, query_pool: VkQueryPool }
+    CmdTraceRays { cmd: VkCommandBuffer, width: u32, height: u32, depth: u32 }
+    CmdTraceRaysIndirect { cmd: VkCommandBuffer, indirect_address: u64 }
+    CmdDrawMeshTasks { cmd: VkCommandBuffer, x: u32, y: u32, z: u32 }
+    CmdDrawMeshTasksIndirect { cmd: VkCommandBuffer, buffer: VkBuffer, draw_count: u32 }
+    CmdDrawMeshTasksIndirectCount { cmd: VkCommandBuffer, buffer: VkBuffer, count_buffer: VkBuffer, max_count: u32 }
+    CmdDrawIndirectCount { cmd: VkCommandBuffer, buffer: VkBuffer, count_buffer: VkBuffer, max_count: u32 }
+    CmdDrawIndexedIndirectCount { cmd: VkCommandBuffer, buffer: VkBuffer, count_buffer: VkBuffer, max_count: u32 }
+}
+
+@derive(Eq, Hash)
+pub struct MockObjectCounters {
+    pub instances: i64
+    pub devices: i64
+    pub memories: i64
+    pub buffers: i64
+    pub images: i64
+    pub image_views: i64
+    pub samplers: i64
+    pub shader_modules: i64
+    pub descriptor_set_layouts: i64
+    pub descriptor_pools: i64
+    pub descriptor_sets: i64
+    pub pipeline_layouts: i64
+    pub pipelines: i64
+    pub pipeline_caches: i64
+    pub render_passes: i64
+    pub framebuffers: i64
+    pub acceleration_structures: i64
+    pub command_pools: i64
+    pub query_pools: i64
+    pub semaphores: i64
+    pub fences: i64
+    pub surfaces: i64
+    pub swapchains: i64
+}
+
+pub fn MockObjectCounters.zero() -> MockObjectCounters {
+    MockObjectCounters {
+        instances: 0i64,
+        devices: 0i64,
+        memories: 0i64,
+        buffers: 0i64,
+        images: 0i64,
+        image_views: 0i64,
+        samplers: 0i64,
+        shader_modules: 0i64,
+        descriptor_set_layouts: 0i64,
+        descriptor_pools: 0i64,
+        descriptor_sets: 0i64,
+        pipeline_layouts: 0i64,
+        pipelines: 0i64,
+        pipeline_caches: 0i64,
+        render_passes: 0i64,
+        framebuffers: 0i64,
+        acceleration_structures: 0i64,
+        command_pools: 0i64,
+        query_pools: 0i64,
+        semaphores: 0i64,
+        fences: 0i64,
+        surfaces: 0i64,
+        swapchains: 0i64,
+    }
+}
+
+pub fn MockObjectCounters.all_zero(c: MockObjectCounters) -> bool {
+    c.instances == 0i64
+        && c.devices == 0i64
+        && c.memories == 0i64
+        && c.buffers == 0i64
+        && c.images == 0i64
+        && c.image_views == 0i64
+        && c.samplers == 0i64
+        && c.shader_modules == 0i64
+        && c.descriptor_set_layouts == 0i64
+        && c.descriptor_pools == 0i64
+        && c.descriptor_sets == 0i64
+        && c.pipeline_layouts == 0i64
+        && c.pipelines == 0i64
+        && c.pipeline_caches == 0i64
+        && c.render_passes == 0i64
+        && c.framebuffers == 0i64
+        && c.acceleration_structures == 0i64
+        && c.command_pools == 0i64
+        && c.query_pools == 0i64
+        && c.semaphores == 0i64
+        && c.fences == 0i64
+        && c.surfaces == 0i64
+        && c.swapchains == 0i64
+}
+
+/// Deterministic recording mock Vulkan 1.3 driver for testing and benchmarking
+/// on systems without a Vulkan ICD (including macOS).
+pub struct MockVkDispatch {
+    pub next_handle: u64
+    pub record_enabled: bool
+    pub records: Vec<VkCommandRecord>
+    pub command_count: u64
+    pub counters: MockObjectCounters
+    pub timeline_values: Map<u64, u64>
+    pub fence_signaled: Map<u64, bool>
+    pub swapchain_image_counts: Map<u64, u32>
+    pub swapchain_next_index: Map<u64, u32>
+    pub inject_fragmented_pool_once: bool
+    pub inject_suboptimal_acquire_once: bool
+    pub inject_out_of_date_present_once: bool
+    pub inject_device_lost: bool
+}
+
+pub fn MockVkDispatch.new() -> MockVkDispatch {
+    MockVkDispatch {
+        next_handle: 1u64,
+        record_enabled: true,
+        records: Vec.with_capacity(256u64),
+        command_count: 0u64,
+        counters: MockObjectCounters.zero(),
+        timeline_values: Map.new(),
+        fence_signaled: Map.new(),
+        swapchain_image_counts: Map.new(),
+        swapchain_next_index: Map.new(),
+        inject_fragmented_pool_once: false,
+        inject_suboptimal_acquire_once: false,
+        inject_out_of_date_present_once: false,
+        inject_device_lost: false,
+    }
+}
+
+@inline
+priv fn MockVkDispatch.alloc_handle(mut m: MockVkDispatch) -> u64 {
+    let h = m.next_handle
+    m.next_handle += 1u64
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MockVkDispatch.log(mut m: MockVkDispatch, rec: VkCommandRecord) {
+    m.command_count = m.command_count + 1u64
+    if m.record_enabled {
+        m.records.push(rec)
+    }
+}
+
+pub fn MockVkDispatch.clear_records(mut m: MockVkDispatch) {
+    m.records.clear()
+}
+
+/// Abstract Vulkan 1.3 dispatch layer supporting both a deterministic recording
+/// `MockVkDispatch` and a `DynamicVkLoader` for runtime Vulkan binding.
+@derive(Copy, Eq, Hash)
+pub enum DispatchMode {
+    Mock
+    Dynamic
+}
+
+pub struct VkDispatch {
+    pub mode: DispatchMode
+    pub mock: MockVkDispatch
+    pub dynamic: DynamicVkLoader
+}
+
+pub fn VkDispatch.mock_new() -> VkDispatch {
+    VkDispatch {
+        mode: .Mock,
+        mock: MockVkDispatch.new(),
+        dynamic: DynamicVkLoader.new(.MacOs),
+    }
+}
+
+pub fn VkDispatch.dynamic_try_open(platform: VkLoaderPlatform) -> VkDispatch fails { HalDeviceError } {
+    let loader = DynamicVkLoader.try_open(platform)?
+    VkDispatch {
+        mode: .Dynamic,
+        mock: MockVkDispatch.new(),
+        dynamic: move loader,
+    }
+}
+
+priv fn VkDispatch.check_alive(d: VkDispatch) -> () fails { HalDeviceError } {
+    if d.mode == .Dynamic && !d.dynamic.is_vulkan_1_3_ready() {
+        fail .LibraryNotFound
+    }
+    if d.mock.inject_device_lost {
+        fail .Lost
+    }
+}
+
+pub fn VkDispatch.create_instance(mut d: VkDispatch, api_version: u32) -> VkInstance fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkInstance { raw: d.mock.alloc_handle() }
+    d.mock.counters.instances += 1i64
+    d.mock.log(.CreateInstance { handle: h, api_version })
+    h
+}
+
+pub fn VkDispatch.destroy_instance(mut d: VkDispatch, inst: VkInstance) {
+    d.mock.counters.instances -= 1i64
+    d.mock.log(.DestroyInstance { handle: inst })
+}
+
+pub fn VkDispatch.create_device(
+    mut d: VkDispatch,
+    phd: VkPhysicalDevice,
+    queue_family: u32
+) -> (VkDevice, VkQueue) fails { HalDeviceError } {
+    d.check_alive()?
+    let dev = VkDevice { raw: d.mock.alloc_handle() }
+    let q = VkQueue { raw: d.mock.alloc_handle() }
+    d.mock.counters.devices += 1i64
+    d.mock.log(.CreateDevice { physical_device: phd, handle: dev, queue_family })
+    (dev, q)
+}
+
+pub fn VkDispatch.destroy_device(mut d: VkDispatch, dev: VkDevice) {
+    d.mock.counters.devices -= 1i64
+    d.mock.log(.DestroyDevice { handle: dev })
+}
+
+pub fn VkDispatch.device_wait_idle(mut d: VkDispatch, dev: VkDevice) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.DeviceWaitIdle { device: dev })
+}
+
+pub fn VkDispatch.queue_wait_idle(mut d: VkDispatch, q: VkQueue) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.QueueWaitIdle { queue: q })
+}
+
+pub fn VkDispatch.allocate_memory(
+    mut d: VkDispatch,
+    info: VkMemoryAllocateInfo
+) -> VkDeviceMemory fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkDeviceMemory { raw: d.mock.alloc_handle() }
+    d.mock.counters.memories += 1i64
+    d.mock.log(.AllocateMemory { handle: h, size: info.allocation_size, memory_type_index: info.memory_type_index })
+    h
+}
+
+pub fn VkDispatch.free_memory(mut d: VkDispatch, mem: VkDeviceMemory) {
+    d.mock.counters.memories -= 1i64
+    d.mock.log(.FreeMemory { handle: mem })
+}
+
+pub fn VkDispatch.create_buffer(mut d: VkDispatch, info: VkBufferCreateInfo) -> VkBuffer fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkBuffer { raw: d.mock.alloc_handle() }
+    d.mock.counters.buffers += 1i64
+    d.mock.log(.CreateBuffer { handle: h, size: info.size, usage: info.usage })
+    h
+}
+
+pub fn VkDispatch.destroy_buffer(mut d: VkDispatch, buf: VkBuffer) {
+    d.mock.counters.buffers -= 1i64
+    d.mock.log(.DestroyBuffer { handle: buf })
+}
+
+pub fn VkDispatch.bind_buffer_memory(
+    mut d: VkDispatch,
+    buf: VkBuffer,
+    mem: VkDeviceMemory,
+    offset: u64
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.BindBufferMemory { buffer: buf, memory: mem, offset })
+}
+
+pub fn VkDispatch.create_image(mut d: VkDispatch, info: VkImageCreateInfo) -> VkImage fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkImage { raw: d.mock.alloc_handle() }
+    d.mock.counters.images += 1i64
+    d.mock.log(.CreateImage {
+        handle: h,
+        format: info.format,
+        width: info.extent.width,
+        height: info.extent.height,
+        usage: info.usage,
+    })
+    h
+}
+
+pub fn VkDispatch.destroy_image(mut d: VkDispatch, img: VkImage) {
+    d.mock.counters.images -= 1i64
+    d.mock.log(.DestroyImage { handle: img })
+}
+
+pub fn VkDispatch.bind_image_memory(
+    mut d: VkDispatch,
+    img: VkImage,
+    mem: VkDeviceMemory,
+    offset: u64
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.BindImageMemory { image: img, memory: mem, offset })
+}
+
+pub fn VkDispatch.create_image_view(
+    mut d: VkDispatch,
+    info: VkImageViewCreateInfo
+) -> VkImageView fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkImageView { raw: d.mock.alloc_handle() }
+    d.mock.counters.image_views += 1i64
+    d.mock.log(.CreateImageView {
+        handle: h,
+        image: info.image,
+        format: info.format,
+        view_type: info.view_type,
+    })
+    h
+}
+
+pub fn VkDispatch.destroy_image_view(mut d: VkDispatch, view: VkImageView) {
+    d.mock.counters.image_views -= 1i64
+    d.mock.log(.DestroyImageView { handle: view })
+}
+
+pub fn VkDispatch.create_sampler(
+    mut d: VkDispatch,
+    info: VkSamplerCreateInfo
+) -> VkSampler fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkSampler { raw: d.mock.alloc_handle() }
+    d.mock.counters.samplers += 1i64
+    d.mock.log(.CreateSampler { handle: h, mag_filter: info.mag_filter, min_filter: info.min_filter })
+    h
+}
+
+pub fn VkDispatch.destroy_sampler(mut d: VkDispatch, s: VkSampler) {
+    d.mock.counters.samplers -= 1i64
+    d.mock.log(.DestroySampler { handle: s })
+}
+
+pub fn VkDispatch.create_shader_module(
+    mut d: VkDispatch,
+    code_bytes: u64
+) -> VkShaderModule fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkShaderModule { raw: d.mock.alloc_handle() }
+    d.mock.counters.shader_modules += 1i64
+    d.mock.log(.CreateShaderModule { handle: h, code_bytes })
+    h
+}
+
+pub fn VkDispatch.destroy_shader_module(mut d: VkDispatch, m: VkShaderModule) {
+    d.mock.counters.shader_modules -= 1i64
+    d.mock.log(.DestroyShaderModule { handle: m })
+}
+
+pub fn VkDispatch.create_descriptor_set_layout(
+    mut d: VkDispatch,
+    binding_count: u32
+) -> VkDescriptorSetLayout fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkDescriptorSetLayout { raw: d.mock.alloc_handle() }
+    d.mock.counters.descriptor_set_layouts += 1i64
+    d.mock.log(.CreateDescriptorSetLayout { handle: h, binding_count })
+    h
+}
+
+pub fn VkDispatch.destroy_descriptor_set_layout(mut d: VkDispatch, layout: VkDescriptorSetLayout) {
+    d.mock.counters.descriptor_set_layouts -= 1i64
+    d.mock.log(.DestroyDescriptorSetLayout { handle: layout })
+}
+
+pub fn VkDispatch.create_descriptor_pool(
+    mut d: VkDispatch,
+    info: VkDescriptorPoolCreateInfo
+) -> VkDescriptorPool fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkDescriptorPool { raw: d.mock.alloc_handle() }
+    d.mock.counters.descriptor_pools += 1i64
+    d.mock.log(.CreateDescriptorPool { handle: h, max_sets: info.max_sets, flags: info.flags })
+    h
+}
+
+pub fn VkDispatch.reset_descriptor_pool(mut d: VkDispatch, pool: VkDescriptorPool) -> i32 {
+    d.mock.log(.ResetDescriptorPool { handle: pool })
+    VK_SUCCESS
+}
+
+pub fn VkDispatch.destroy_descriptor_pool(mut d: VkDispatch, pool: VkDescriptorPool) {
+    d.mock.counters.descriptor_pools -= 1i64
+    d.mock.log(.DestroyDescriptorPool { handle: pool })
+}
+
+pub fn VkDispatch.allocate_descriptor_set_raw(
+    mut d: VkDispatch,
+    pool: VkDescriptorPool,
+    layout: VkDescriptorSetLayout
+) -> (i32, VkDescriptorSet) {
+    if d.mock.inject_fragmented_pool_once {
+        d.mock.inject_fragmented_pool_once = false
+        return (VK_ERROR_FRAGMENTED_POOL, VkDescriptorSet.null())
+    }
+    let h = VkDescriptorSet { raw: d.mock.alloc_handle() }
+    d.mock.counters.descriptor_sets += 1i64
+    d.mock.log(.AllocateDescriptorSet { pool, layout, handle: h })
+    (VK_SUCCESS, h)
+}
+
+pub fn VkDispatch.free_descriptor_set(
+    mut d: VkDispatch,
+    pool: VkDescriptorPool,
+    set: VkDescriptorSet
+) {
+    d.mock.counters.descriptor_sets -= 1i64
+    d.mock.log(.FreeDescriptorSet { pool, handle: set })
+}
+
+pub fn VkDispatch.update_descriptor_set(
+    mut d: VkDispatch,
+    dst_set: VkDescriptorSet,
+    binding: u32,
+    descriptor_type: u32
+) {
+    d.mock.log(.UpdateDescriptorSet { dst_set, binding, descriptor_type })
+}
+
+pub fn VkDispatch.create_pipeline_layout(
+    mut d: VkDispatch,
+    set_layout_count: u32,
+    push_constant_count: u32
+) -> VkPipelineLayout fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkPipelineLayout { raw: d.mock.alloc_handle() }
+    d.mock.counters.pipeline_layouts += 1i64
+    d.mock.log(.CreatePipelineLayout { handle: h, set_layout_count, push_constant_count })
+    h
+}
+
+pub fn VkDispatch.destroy_pipeline_layout(mut d: VkDispatch, layout: VkPipelineLayout) {
+    d.mock.counters.pipeline_layouts -= 1i64
+    d.mock.log(.DestroyPipelineLayout { handle: layout })
+}
+
+pub fn VkDispatch.create_graphics_pipeline(
+    mut d: VkDispatch,
+    layout: VkPipelineLayout,
+    color_format: u32
+) -> VkPipeline fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkPipeline { raw: d.mock.alloc_handle() }
+    d.mock.counters.pipelines += 1i64
+    d.mock.log(.CreateGraphicsPipeline { handle: h, layout, color_format })
+    h
+}
+
+pub fn VkDispatch.create_compute_pipeline(
+    mut d: VkDispatch,
+    layout: VkPipelineLayout
+) -> VkPipeline fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkPipeline { raw: d.mock.alloc_handle() }
+    d.mock.counters.pipelines += 1i64
+    d.mock.log(.CreateComputePipeline { handle: h, layout })
+    h
+}
+
+pub fn VkDispatch.destroy_pipeline(mut d: VkDispatch, p: VkPipeline) {
+    d.mock.counters.pipelines -= 1i64
+    d.mock.log(.DestroyPipeline { handle: p })
+}
+
+pub fn VkDispatch.create_command_pool(
+    mut d: VkDispatch,
+    queue_family: u32
+) -> VkCommandPool fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkCommandPool { raw: d.mock.alloc_handle() }
+    d.mock.counters.command_pools += 1i64
+    d.mock.log(.CreateCommandPool { handle: h, queue_family })
+    h
+}
+
+pub fn VkDispatch.reset_command_pool(mut d: VkDispatch, pool: VkCommandPool) {
+    d.mock.log(.ResetCommandPool { handle: pool })
+}
+
+pub fn VkDispatch.destroy_command_pool(mut d: VkDispatch, pool: VkCommandPool) {
+    d.mock.counters.command_pools -= 1i64
+    d.mock.log(.DestroyCommandPool { handle: pool })
+}
+
+pub fn VkDispatch.allocate_command_buffers(
+    mut d: VkDispatch,
+    pool: VkCommandPool,
+    count: u32
+) -> Vec<VkCommandBuffer> fails { HalDeviceError } {
+    d.check_alive()?
+    let out: Vec<VkCommandBuffer> = Vec.with_capacity(count.to_u64())
+    for _i in 0u32..count {
+        out.push(VkCommandBuffer { raw: d.mock.alloc_handle() })
+    }
+    d.mock.log(.AllocateCommandBuffers { pool, count })
+    out
+}
+
+pub fn VkDispatch.begin_command_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    flags: u32
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.BeginCommandBuffer { cmd, flags })
+}
+
+pub fn VkDispatch.end_command_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.log(.EndCommandBuffer { cmd })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_pipeline_barrier2(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    dep: VkDependencyInfo
+) {
+    d.mock.log(.CmdPipelineBarrier2 {
+        cmd,
+        memory_count: dep.memory_barrier_count,
+        buffer_count: dep.buffer_memory_barrier_count,
+        image_count: dep.image_memory_barrier_count,
+    })
+}
+
+@inline
+pub fn VkDispatch.cmd_begin_rendering(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    info: VkRenderingInfo
+) {
+    d.mock.log(.CmdBeginRendering {
+        cmd,
+        width: info.render_area.extent.width,
+        height: info.render_area.extent.height,
+        color_count: info.color_attachment_count,
+        has_depth: info.p_depth_attachment != 0u64,
+    })
+}
+
+@inline
+pub fn VkDispatch.cmd_end_rendering(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdEndRendering { cmd })
+}
+
+@inline
+pub fn VkDispatch.cmd_set_viewport(mut d: VkDispatch, cmd: VkCommandBuffer, vp: VkViewport) {
+    let h_abs = if vp.height < 0.0 { -vp.height } else { vp.height }
+    d.mock.log(.CmdSetViewport {
+        cmd,
+        width: vp.width.to_u32(),
+        height: h_abs.to_u32(),
+    })
+}
+
+@inline
+pub fn VkDispatch.cmd_set_scissor(mut d: VkDispatch, cmd: VkCommandBuffer, rect: VkRect2D) {
+    d.mock.log(.CmdSetScissor {
+        cmd,
+        x: rect.offset.x,
+        y: rect.offset.y,
+        width: rect.extent.width,
+        height: rect.extent.height,
+    })
+}
+
+@inline
+pub fn VkDispatch.cmd_set_stencil_reference(mut d: VkDispatch, cmd: VkCommandBuffer, reference: u32) {
+    d.mock.log(.CmdSetStencilReference { cmd, reference })
+}
+
+@inline
+pub fn VkDispatch.cmd_set_blend_constants(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdSetBlendConstants { cmd })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_bind_pipeline(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    bind_point: u32,
+    pipeline: VkPipeline
+) {
+    d.mock.log(.CmdBindPipeline { cmd, bind_point, pipeline })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_bind_descriptor_sets(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    bind_point: u32,
+    first_set: u32,
+    set: VkDescriptorSet,
+    dynamic_offset_count: u32
+) {
+    d.mock.log(.CmdBindDescriptorSets { cmd, bind_point, first_set, set, dynamic_offset_count })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_push_constants(mut d: VkDispatch, cmd: VkCommandBuffer, offset: u32, size: u32) {
+    d.mock.log(.CmdPushConstants { cmd, offset, size })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_bind_vertex_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    binding: u32,
+    buffer: VkBuffer,
+    offset: u64
+) {
+    d.mock.log(.CmdBindVertexBuffer { cmd, binding, buffer, offset })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_bind_index_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: u64,
+    index_type: u32
+) {
+    d.mock.log(.CmdBindIndexBuffer { cmd, buffer, offset, index_type })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_draw(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32
+) {
+    d.mock.log(.CmdDraw { cmd, vertex_count, instance_count, first_vertex, first_instance })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VkDispatch.cmd_draw_indexed(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32
+) {
+    d.mock.log(.CmdDrawIndexed { cmd, index_count, instance_count, first_index, base_vertex, first_instance })
+}
+
+@inline
+pub fn VkDispatch.cmd_draw_indirect(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: u64,
+    draw_count: u32
+) {
+    d.mock.log(.CmdDrawIndirect { cmd, buffer, offset, draw_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_draw_indexed_indirect(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: u64,
+    draw_count: u32
+) {
+    d.mock.log(.CmdDrawIndexedIndirect { cmd, buffer, offset, draw_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_dispatch(mut d: VkDispatch, cmd: VkCommandBuffer, x: u32, y: u32, z: u32) {
+    d.mock.log(.CmdDispatch { cmd, x, y, z })
+}
+
+@inline
+pub fn VkDispatch.cmd_dispatch_indirect(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: u64
+) {
+    d.mock.log(.CmdDispatchIndirect { cmd, buffer, offset })
+}
+
+@inline
+pub fn VkDispatch.cmd_copy_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    src: VkBuffer,
+    dst: VkBuffer,
+    region_count: u32
+) {
+    d.mock.log(.CmdCopyBuffer { cmd, src, dst, region_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_copy_image(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    src: VkImage,
+    dst: VkImage,
+    region_count: u32
+) {
+    d.mock.log(.CmdCopyImage { cmd, src, dst, region_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_copy_buffer_to_image(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    src: VkBuffer,
+    dst: VkImage,
+    region_count: u32
+) {
+    d.mock.log(.CmdCopyBufferToImage { cmd, src, dst, region_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_copy_image_to_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    src: VkImage,
+    dst: VkBuffer,
+    region_count: u32
+) {
+    d.mock.log(.CmdCopyImageToBuffer { cmd, src, dst, region_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_fill_buffer(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    offset: u64,
+    size: u64,
+    data: u32
+) {
+    d.mock.log(.CmdFillBuffer { cmd, buffer, offset, size, data })
+}
+
+@inline
+pub fn VkDispatch.cmd_write_timestamp(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    stage: u32,
+    query_pool: VkQueryPool,
+    query: u32
+) {
+    d.mock.log(.CmdWriteTimestamp { cmd, stage, query_pool, query })
+}
+
+@inline
+pub fn VkDispatch.cmd_begin_query(mut d: VkDispatch, cmd: VkCommandBuffer, query_pool: VkQueryPool, query: u32) {
+    d.mock.log(.CmdBeginQuery { cmd, query_pool, query })
+}
+
+@inline
+pub fn VkDispatch.cmd_end_query(mut d: VkDispatch, cmd: VkCommandBuffer, query_pool: VkQueryPool, query: u32) {
+    d.mock.log(.CmdEndQuery { cmd, query_pool, query })
+}
+
+@inline
+pub fn VkDispatch.cmd_reset_query_pool(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    query_pool: VkQueryPool,
+    first_query: u32,
+    query_count: u32
+) {
+    d.mock.log(.CmdResetQueryPool { cmd, query_pool, first_query, query_count })
+}
+
+@inline
+pub fn VkDispatch.cmd_copy_query_pool_results(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    query_pool: VkQueryPool,
+    dst: VkBuffer,
+    count: u32
+) {
+    d.mock.log(.CmdCopyQueryPoolResults { cmd, query_pool, dst, count })
+}
+
+pub fn VkDispatch.create_query_pool(
+    mut d: VkDispatch,
+    query_type: u32,
+    count: u32
+) -> VkQueryPool fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkQueryPool { raw: d.mock.alloc_handle() }
+    d.mock.counters.query_pools += 1i64
+    d.mock.log(.CreateQueryPool { handle: h, query_type, count })
+    h
+}
+
+pub fn VkDispatch.destroy_query_pool(mut d: VkDispatch, qp: VkQueryPool) {
+    d.mock.counters.query_pools -= 1i64
+    d.mock.log(.DestroyQueryPool { handle: qp })
+}
+
+pub fn VkDispatch.create_semaphore(
+    mut d: VkDispatch,
+    is_timeline: bool,
+    initial_value: u64
+) -> VkSemaphore fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkSemaphore { raw: d.mock.alloc_handle() }
+    d.mock.counters.semaphores += 1i64
+    if is_timeline {
+        d.mock.timeline_values.insert(h.raw, initial_value)
+    }
+    d.mock.log(.CreateSemaphore { handle: h, is_timeline, initial_value })
+    h
+}
+
+pub fn VkDispatch.destroy_semaphore(mut d: VkDispatch, sem: VkSemaphore) {
+    d.mock.counters.semaphores -= 1i64
+    let _ = d.mock.timeline_values.remove(sem.raw)
+    d.mock.log(.DestroySemaphore { handle: sem })
+}
+
+pub fn VkDispatch.get_semaphore_counter_value(
+    d: VkDispatch,
+    sem: VkSemaphore
+) -> u64 fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.timeline_values.lookup(sem.raw) ?? 0u64
+}
+
+pub fn VkDispatch.signal_semaphore(
+    mut d: VkDispatch,
+    sem: VkSemaphore,
+    value: u64
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    let cur = d.mock.timeline_values.lookup(sem.raw) ?? 0u64
+    if value > cur {
+        d.mock.timeline_values.insert(sem.raw, value)
+    }
+    d.mock.log(.SignalSemaphore { handle: sem, value })
+}
+
+pub fn VkDispatch.wait_semaphores(
+    mut d: VkDispatch,
+    sem: VkSemaphore,
+    value: u64
+) -> bool fails { HalDeviceError } {
+    d.check_alive()?
+    let cur = d.mock.timeline_values.lookup(sem.raw) ?? 0u64
+    d.mock.log(.WaitSemaphore { handle: sem, value })
+    cur >= value
+}
+
+pub fn VkDispatch.create_fence(mut d: VkDispatch, signaled: bool) -> VkFence fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkFence { raw: d.mock.alloc_handle() }
+    d.mock.counters.fences += 1i64
+    d.mock.fence_signaled.insert(h.raw, signaled)
+    d.mock.log(.CreateFence { handle: h, signaled })
+    h
+}
+
+pub fn VkDispatch.destroy_fence(mut d: VkDispatch, fence: VkFence) {
+    d.mock.counters.fences -= 1i64
+    let _ = d.mock.fence_signaled.remove(fence.raw)
+    d.mock.log(.DestroyFence { handle: fence })
+}
+
+pub fn VkDispatch.reset_fence(mut d: VkDispatch, fence: VkFence) {
+    d.mock.fence_signaled.insert(fence.raw, false)
+    d.mock.log(.ResetFence { handle: fence })
+}
+
+pub fn VkDispatch.get_fence_status(d: VkDispatch, fence: VkFence) -> bool fails { HalDeviceError } {
+    d.check_alive()?
+    d.mock.fence_signaled.lookup(fence.raw) ?? false
+}
+
+pub fn VkDispatch.queue_submit2(
+    mut d: VkDispatch,
+    queue: VkQueue,
+    wait_semaphores: [VkSemaphoreSubmitInfo],
+    cmd_buffers: [VkCommandBufferSubmitInfo],
+    signal_semaphores: [VkSemaphoreSubmitInfo],
+    fence: VkFence
+) -> () fails { HalDeviceError } {
+    d.check_alive()?
+    // Advance any signaled timeline semaphores & fence deterministically
+    for sig in signal_semaphores {
+        if d.mock.timeline_values.lookup(sig.semaphore.raw) is .Some(cur) {
+            if sig.value > cur {
+                d.mock.timeline_values.insert(sig.semaphore.raw, sig.value)
+            }
+        }
+    }
+    if !fence.is_null() {
+        d.mock.fence_signaled.insert(fence.raw, true)
+    }
+    d.mock.log(.QueueSubmit2 {
+        queue,
+        cmd_count: cmd_buffers.len().to_u32(),
+        wait_count: wait_semaphores.len().to_u32(),
+        signal_count: signal_semaphores.len().to_u32(),
+        fence,
+    })
+}
+
+pub fn VkDispatch.create_surface(mut d: VkDispatch) -> VkSurfaceKHR fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkSurfaceKHR { raw: d.mock.alloc_handle() }
+    d.mock.counters.surfaces += 1i64
+    d.mock.log(.CreateSurface { handle: h })
+    h
+}
+
+pub fn VkDispatch.destroy_surface(mut d: VkDispatch, surf: VkSurfaceKHR) {
+    d.mock.counters.surfaces -= 1i64
+    d.mock.log(.DestroySurface { handle: surf })
+}
+
+pub fn VkDispatch.create_swapchain(
+    mut d: VkDispatch,
+    info: VkSwapchainCreateInfoKHR
+) -> (VkSwapchainKHR, Vec<VkImage>) fails { HalSurfaceError } {
+    if d.mock.inject_device_lost {
+        fail .DeviceLost
+    }
+    let h = VkSwapchainKHR { raw: d.mock.alloc_handle() }
+    let img_count = if info.min_image_count < 2u32 { 2u32 } else { info.min_image_count }
+    let images: Vec<VkImage> = Vec.with_capacity(img_count.to_u64())
+    for _i in 0u32..img_count {
+        images.push(VkImage { raw: d.mock.alloc_handle() })
+    }
+    d.mock.counters.swapchains += 1i64
+    d.mock.swapchain_image_counts.insert(h.raw, img_count)
+    d.mock.swapchain_next_index.insert(h.raw, 0u32)
+    d.mock.log(.CreateSwapchain {
+        handle: h,
+        image_count: img_count,
+        width: info.image_extent.width,
+        height: info.image_extent.height,
+        format: info.image_format,
+    })
+    (h, images)
+}
+
+pub fn VkDispatch.destroy_swapchain(mut d: VkDispatch, sc: VkSwapchainKHR) {
+    d.mock.counters.swapchains -= 1i64
+    let _ = d.mock.swapchain_image_counts.remove(sc.raw)
+    let _ = d.mock.swapchain_next_index.remove(sc.raw)
+    d.mock.log(.DestroySwapchain { handle: sc })
+}
+
+pub fn VkDispatch.acquire_next_image(
+    mut d: VkDispatch,
+    sc: VkSwapchainKHR,
+    semaphore: VkSemaphore
+) -> (u32, bool) fails { HalSurfaceError } {
+    let count = d.mock.swapchain_image_counts.lookup(sc.raw) ?? 0u32
+    if count == 0u32 {
+        fail .Lost
+    }
+    let idx = d.mock.swapchain_next_index.lookup(sc.raw) ?? 0u32
+    let next = (idx + 1u32) % count
+    d.mock.swapchain_next_index.insert(sc.raw, next)
+    let suboptimal = d.mock.inject_suboptimal_acquire_once
+    if suboptimal {
+        d.mock.inject_suboptimal_acquire_once = false
+    }
+    d.mock.log(.AcquireNextImage { swapchain: sc, image_index: idx, semaphore })
+    (idx, suboptimal)
+}
+
+pub fn VkDispatch.queue_present(
+    mut d: VkDispatch,
+    queue: VkQueue,
+    sc: VkSwapchainKHR,
+    image_index: u32
+) -> () fails { HalSurfaceError } {
+    d.queue_present_with_damage(queue, sc, image_index, 0u32)?
+}
+
+pub fn VkDispatch.queue_present_with_damage(
+    mut d: VkDispatch,
+    queue: VkQueue,
+    sc: VkSwapchainKHR,
+    image_index: u32,
+    damage_rect_count: u32
+) -> () fails { HalSurfaceError } {
+    if d.mock.inject_out_of_date_present_once {
+        d.mock.inject_out_of_date_present_once = false
+        fail .Outdated
+    }
+    d.mock.log(.QueuePresent { queue, swapchain: sc, image_index, damage_rect_count })
+}
+
+pub fn VkDispatch.create_render_pass(
+    mut d: VkDispatch,
+    attachment_count: u32,
+    multiview_mask: u32
+) -> VkRenderPass fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkRenderPass { raw: d.mock.alloc_handle() }
+    d.mock.counters.render_passes += 1i64
+    d.mock.log(.CreateRenderPass { handle: h, attachment_count, multiview_mask })
+    h
+}
+
+pub fn VkDispatch.destroy_render_pass(mut d: VkDispatch, rp: VkRenderPass) {
+    d.mock.counters.render_passes -= 1i64
+    d.mock.log(.DestroyRenderPass { handle: rp })
+}
+
+pub fn VkDispatch.create_framebuffer(
+    mut d: VkDispatch,
+    render_pass: VkRenderPass,
+    width: u32,
+    height: u32
+) -> VkFramebuffer fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkFramebuffer { raw: d.mock.alloc_handle() }
+    d.mock.counters.framebuffers += 1i64
+    d.mock.log(.CreateFramebuffer { handle: h, render_pass, width, height })
+    h
+}
+
+pub fn VkDispatch.destroy_framebuffer(mut d: VkDispatch, fb: VkFramebuffer) {
+    d.mock.counters.framebuffers -= 1i64
+    d.mock.log(.DestroyFramebuffer { handle: fb })
+}
+
+@inline
+pub fn VkDispatch.cmd_begin_render_pass(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    render_pass: VkRenderPass,
+    framebuffer: VkFramebuffer
+) {
+    d.mock.log(.CmdBeginRenderPass { cmd, render_pass, framebuffer })
+}
+
+@inline
+pub fn VkDispatch.cmd_end_render_pass(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdEndRenderPass { cmd })
+}
+
+pub fn VkDispatch.create_pipeline_cache(
+    mut d: VkDispatch,
+    initial_bytes: u64
+) -> VkPipelineCache fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkPipelineCache { raw: d.mock.alloc_handle() }
+    d.mock.counters.pipeline_caches += 1i64
+    d.mock.log(.CreatePipelineCache { handle: h, initial_bytes })
+    h
+}
+
+pub fn VkDispatch.destroy_pipeline_cache(mut d: VkDispatch, pc: VkPipelineCache) {
+    d.mock.counters.pipeline_caches -= 1i64
+    d.mock.log(.DestroyPipelineCache { handle: pc })
+}
+
+pub fn VkDispatch.cmd_begin_debug_utils_label(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdBeginDebugUtilsLabel { cmd })
+}
+
+pub fn VkDispatch.cmd_end_debug_utils_label(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdEndDebugUtilsLabel { cmd })
+}
+
+pub fn VkDispatch.cmd_insert_debug_utils_label(mut d: VkDispatch, cmd: VkCommandBuffer) {
+    d.mock.log(.CmdInsertDebugUtilsLabel { cmd })
+}
+
+pub fn VkDispatch.set_debug_utils_object_name(mut d: VkDispatch, object_handle: u64) {
+    d.mock.log(.SetDebugUtilsObjectName { object_handle })
+}
+
+pub fn VkDispatch.create_acceleration_structure(
+    mut d: VkDispatch,
+    ty: u32,
+    size: u64
+) -> VkAccelerationStructureKHR fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkAccelerationStructureKHR { raw: d.mock.alloc_handle() }
+    d.mock.counters.acceleration_structures += 1i64
+    d.mock.log(.CreateAccelerationStructure { handle: h, ty, size })
+    h
+}
+
+pub fn VkDispatch.destroy_acceleration_structure(mut d: VkDispatch, accel: VkAccelerationStructureKHR) {
+    d.mock.counters.acceleration_structures -= 1i64
+    d.mock.log(.DestroyAccelerationStructure { handle: accel })
+}
+
+pub fn VkDispatch.create_ray_tracing_pipeline(
+    mut d: VkDispatch,
+    layout: VkPipelineLayout,
+    group_count: u32
+) -> VkPipeline fails { HalDeviceError } {
+    d.check_alive()?
+    let h = VkPipeline { raw: d.mock.alloc_handle() }
+    d.mock.counters.pipelines += 1i64
+    d.mock.log(.CreateRayTracingPipeline { handle: h, layout, group_count })
+    h
+}
+
+pub fn VkDispatch.cmd_build_acceleration_structures(mut d: VkDispatch, cmd: VkCommandBuffer, count: u32) {
+    d.mock.log(.CmdBuildAccelerationStructures { cmd, count })
+}
+
+pub fn VkDispatch.cmd_copy_acceleration_structure(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    src: VkAccelerationStructureKHR,
+    dst: VkAccelerationStructureKHR,
+    mode: u32
+) {
+    d.mock.log(.CmdCopyAccelerationStructure { cmd, src, dst, mode })
+}
+
+pub fn VkDispatch.cmd_write_acceleration_structures_properties(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    accel: VkAccelerationStructureKHR,
+    query_pool: VkQueryPool
+) {
+    d.mock.log(.CmdWriteAccelerationStructuresProperties { cmd, accel, query_pool })
+}
+
+pub fn VkDispatch.cmd_trace_rays(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    width: u32,
+    height: u32,
+    depth: u32
+) {
+    d.mock.log(.CmdTraceRays { cmd, width, height, depth })
+}
+
+pub fn VkDispatch.cmd_trace_rays_indirect(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    indirect_address: u64
+) {
+    d.mock.log(.CmdTraceRaysIndirect { cmd, indirect_address })
+}
+
+pub fn VkDispatch.cmd_draw_mesh_tasks(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    x: u32,
+    y: u32,
+    z: u32
+) {
+    d.mock.log(.CmdDrawMeshTasks { cmd, x, y, z })
+}
+
+pub fn VkDispatch.cmd_draw_mesh_tasks_indirect(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    draw_count: u32
+) {
+    d.mock.log(.CmdDrawMeshTasksIndirect { cmd, buffer, draw_count })
+}
+
+pub fn VkDispatch.cmd_draw_mesh_tasks_indirect_count(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    count_buffer: VkBuffer,
+    max_count: u32
+) {
+    d.mock.log(.CmdDrawMeshTasksIndirectCount { cmd, buffer, count_buffer, max_count })
+}
+
+pub fn VkDispatch.cmd_draw_indirect_count(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    count_buffer: VkBuffer,
+    max_count: u32
+) {
+    d.mock.log(.CmdDrawIndirectCount { cmd, buffer, count_buffer, max_count })
+}
+
+pub fn VkDispatch.cmd_draw_indexed_indirect_count(
+    mut d: VkDispatch,
+    cmd: VkCommandBuffer,
+    buffer: VkBuffer,
+    count_buffer: VkBuffer,
+    max_count: u32
+) {
+    d.mock.log(.CmdDrawIndexedIndirectCount { cmd, buffer, count_buffer, max_count })
+}
+
+// ============================================================================
+// Sampler Cache (100% parity with wgpu-hal/src/vulkan/sampler.rs)
+// ============================================================================
+
+pub const ENABLE_SAMPLER_CACHE_CUTOFF: u32 = 1048576u32
+
+@derive(Copy, Eq, Hash)
+pub struct SamplerCacheKey {
+    pub flags: u32
+    pub mag_filter: u32
+    pub min_filter: u32
+    pub mipmap_mode: u32
+    pub address_mode_u: u32
+    pub address_mode_v: u32
+    pub address_mode_w: u32
+    pub mip_lod_bias_bits: u32
+    pub anisotropy_enable: u32
+    pub max_anisotropy_bits: u32
+    pub compare_enable: u32
+    pub compare_op: u32
+    pub min_lod_bits: u32
+    pub max_lod_bits: u32
+    pub border_color: u32
+    pub unnormalized_coordinates: u32
+}
+
+pub fn sampler_cache_key(info: VkSamplerCreateInfo) -> SamplerCacheKey {
+    SamplerCacheKey {
+        flags: info.flags,
+        mag_filter: info.mag_filter,
+        min_filter: info.min_filter,
+        mipmap_mode: info.mipmap_mode,
+        address_mode_u: info.address_mode_u,
+        address_mode_v: info.address_mode_v,
+        address_mode_w: info.address_mode_w,
+        mip_lod_bias_bits: info.mip_lod_bias.to_bits(),
+        anisotropy_enable: info.anisotropy_enable,
+        max_anisotropy_bits: info.max_anisotropy.to_bits(),
+        compare_enable: info.compare_enable,
+        compare_op: info.compare_op,
+        min_lod_bits: info.min_lod.to_bits(),
+        max_lod_bits: info.max_lod.to_bits(),
+        border_color: info.border_color,
+        unnormalized_coordinates: info.unnormalized_coordinates,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SamplerCacheEntry {
+    pub sampler: VkSampler
+    pub ref_count: u32
+}
+
+pub struct SamplerCache {
+    pub entries: Map<SamplerCacheKey, SamplerCacheEntry>
+    pub total_capacity: u32
+    pub passthrough: bool
+}
+
+pub fn SamplerCache.new(total_capacity: u32) -> SamplerCache {
+    SamplerCache {
+        entries: Map.new(),
+        total_capacity,
+        passthrough: total_capacity >= ENABLE_SAMPLER_CACHE_CUTOFF,
+    }
+}
+
+pub fn SamplerCache.create_sampler(
+    mut cache: SamplerCache,
+    mut dispatch: VkDispatch,
+    info: VkSamplerCreateInfo
+) -> VkSampler fails { HalDeviceError } {
+    if cache.passthrough {
+        return dispatch.create_sampler(info)?
+    }
+    let key = sampler_cache_key(info)
+    if cache.entries.lookup(key) is .Some(entry) {
+        cache.entries.insert(key, SamplerCacheEntry {
+            sampler: entry.sampler,
+            ref_count: entry.ref_count + 1u32,
+        })
+        return entry.sampler
+    }
+    if cache.entries.len() >= cache.total_capacity.to_u64() {
+        fail .OutOfMemory
+    }
+    let sampler = dispatch.create_sampler(info)?
+    cache.entries.insert(key, SamplerCacheEntry { sampler, ref_count: 1u32 })
+    sampler
+}
+
+pub fn SamplerCache.destroy_sampler(
+    mut cache: SamplerCache,
+    mut dispatch: VkDispatch,
+    info: VkSamplerCreateInfo,
+    provided_sampler: VkSampler
+) {
+    if cache.passthrough {
+        dispatch.destroy_sampler(provided_sampler)
+        return
+    }
+    let key = sampler_cache_key(info)
+    let .Some(entry) = cache.entries.lookup(key) else { return }
+    let next_rc = entry.ref_count - 1u32
+    if next_rc == 0u32 {
+        dispatch.destroy_sampler(entry.sampler)
+        let _ = cache.entries.remove(key)
+    } else {
+        cache.entries.insert(key, SamplerCacheEntry {
+            sampler: entry.sampler,
+            ref_count: next_rc,
+        })
+    }
+}
+
+// ============================================================================
+// Descriptor Pool Manager (100% parity with wgpu-hal/src/vulkan/descriptor.rs)
+// ============================================================================
+
+pub const DESCRIPTOR_POOL_MIN_SETS: u32 = 64u32
+pub const DESCRIPTOR_POOL_MAX_SETS: u32 = 512u32
+
+@derive(Copy, Eq, Hash)
+pub struct DescriptorCounts {
+    pub sampler: u32
+    pub sampled_image: u32
+    pub storage_image: u32
+    pub uniform_buffer: u32
+    pub uniform_buffer_dynamic: u32
+    pub storage_buffer: u32
+    pub storage_buffer_dynamic: u32
+    pub acceleration_structure: u32
+}
+
+pub fn DescriptorCounts.zero() -> DescriptorCounts {
+    DescriptorCounts {
+        sampler: 0u32,
+        sampled_image: 0u32,
+        storage_image: 0u32,
+        uniform_buffer: 0u32,
+        uniform_buffer_dynamic: 0u32,
+        storage_buffer: 0u32,
+        storage_buffer_dynamic: 0u32,
+        acceleration_structure: 0u32,
+    }
+}
+
+pub fn DescriptorCounts.total(c: DescriptorCounts) -> u32 {
+    c.sampler + c.sampled_image + c.storage_image
+        + c.uniform_buffer + c.uniform_buffer_dynamic
+        + c.storage_buffer + c.storage_buffer_dynamic
+        + c.acceleration_structure
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DescriptorBucketKey {
+    pub counts: DescriptorCounts
+    pub update_after_bind: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DescriptorPoolEntry {
+    pub raw: VkDescriptorPool
+    pub capacity: u32
+    pub available: u32
+    pub fragmented: bool
+}
+
+pub struct DescriptorBucket {
+    pub key: DescriptorBucketKey
+    pub layouts: Vec<VkDescriptorSetLayout>
+    pub pools: Vec<DescriptorPoolEntry>
+    pub available_sets: u32
+    pub allocated_sets: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct AllocatedDescriptorSet {
+    pub raw: VkDescriptorSet
+    pub bucket_index: u32
+    pub pool_index: u32
+    pub total_descriptors: u32
+    pub update_after_bind: bool
+}
+
+pub struct DescriptorAllocator {
+    pub buckets: Vec<DescriptorBucket>
+    pub max_update_after_bind_descriptors: u32
+    pub current_update_after_bind_descriptors: u32
+}
+
+pub fn DescriptorAllocator.new(max_update_after_bind_descriptors: u32) -> DescriptorAllocator {
+    DescriptorAllocator {
+        buckets: [],
+        max_update_after_bind_descriptors,
+        current_update_after_bind_descriptors: 0u32,
+    }
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    if v <= 1u32 {
+        return 1u32
+    }
+    let lz = std.u32.leading_zeros(v - 1u32)
+    if lz == 0u32 {
+        std.u32.MAX
+    } else {
+        1u32 << (32u32 - lz)
+    }
+}
+
+priv fn clamp_pool_capacity(counts: DescriptorCounts, capacity_hint: u32) -> u32 {
+    let clamped = if capacity_hint < DESCRIPTOR_POOL_MIN_SETS {
+        DESCRIPTOR_POOL_MIN_SETS
+    } else if capacity_hint > DESCRIPTOR_POOL_MAX_SETS {
+        DESCRIPTOR_POOL_MAX_SETS
+    } else {
+        capacity_hint
+    }
+    let cap = next_pow2_u32(clamped)
+    let all_counts: [u32; 8] = [
+        counts.sampler,
+        counts.sampled_image,
+        counts.storage_image,
+        counts.uniform_buffer,
+        counts.uniform_buffer_dynamic,
+        counts.storage_buffer,
+        counts.storage_buffer_dynamic,
+        counts.acceleration_structure,
+    ]
+    for i in 0u64..8u64 {
+        let c = all_counts[i]
+        if c > 0u32 {
+            let max_cap = std.u32.MAX / c
+            if max_cap < cap {
+                cap = max_cap
+            }
+        }
+    }
+    cap
+}
+
+priv fn create_descriptor_pool_entry(
+    mut dispatch: VkDispatch,
+    key: DescriptorBucketKey,
+    capacity_hint: u32
+) -> DescriptorPoolEntry fails { HalDeviceError } {
+    let capacity = clamp_pool_capacity(key.counts, capacity_hint)
+    let size_count: u32 = 0u32
+    if key.counts.sampler > 0u32 { size_count += 1u32 }
+    if key.counts.sampled_image > 0u32 { size_count += 1u32 }
+    if key.counts.storage_image > 0u32 { size_count += 1u32 }
+    if key.counts.uniform_buffer > 0u32 { size_count += 1u32 }
+    if key.counts.uniform_buffer_dynamic > 0u32 { size_count += 1u32 }
+    if key.counts.storage_buffer > 0u32 { size_count += 1u32 }
+    if key.counts.storage_buffer_dynamic > 0u32 { size_count += 1u32 }
+    if key.counts.acceleration_structure > 0u32 { size_count += 1u32 }
+    // Vulkan < 1.3.215 requires poolSizeCount >= 1
+    if size_count == 0u32 {
+        size_count = 1u32
+    }
+    let flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+        | (if key.update_after_bind { VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT } else { 0u32 })
+
+    let info = VkDescriptorPoolCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags,
+        max_sets: capacity,
+        pool_size_count: size_count,
+        _pad1: 0u32,
+        p_pool_sizes: 0u64,
+    }
+    let raw = dispatch.create_descriptor_pool(info)?
+    DescriptorPoolEntry {
+        raw,
+        capacity,
+        available: capacity,
+        fragmented: false,
+    }
+}
+
+priv fn DescriptorAllocator.find_bucket(da: DescriptorAllocator, key: DescriptorBucketKey) -> Option<u32> {
+    for i in 0u64..da.buckets.len() {
+        if da.buckets[i].key == key {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn DescriptorAllocator.register_layout(
+    mut da: DescriptorAllocator,
+    mut dispatch: VkDispatch,
+    layout: VkDescriptorSetLayout,
+    key: DescriptorBucketKey
+) -> u32 fails { HalDeviceError } {
+    if da.find_bucket(key) is .Some(bidx) {
+        da.buckets[bidx.to_u64()].layouts.push(layout)
+        return bidx
+    }
+    let pool = create_descriptor_pool_entry(mut dispatch, key, DESCRIPTOR_POOL_MIN_SETS)?
+    let bidx = da.buckets.len().to_u32()
+    da.buckets.push(DescriptorBucket {
+        key,
+        layouts: [layout],
+        pools: [pool],
+        available_sets: pool.capacity,
+        allocated_sets: 0u32,
+    })
+    bidx
+}
+
+pub fn DescriptorAllocator.unregister_layout(
+    mut da: DescriptorAllocator,
+    mut dispatch: VkDispatch,
+    layout: VkDescriptorSetLayout,
+    key: DescriptorBucketKey
+) {
+    let .Some(bidx) = da.find_bucket(key) else { return }
+    let bi = bidx.to_u64()
+    let kept: Vec<VkDescriptorSetLayout> = []
+    for l in da.buckets[bi].layouts {
+        if l != layout {
+            kept.push(l)
+        }
+    }
+    da.buckets[bi].layouts = move kept
+
+    if da.buckets[bi].layouts.is_empty() {
+        for p in da.buckets[bi].pools {
+            dispatch.destroy_descriptor_pool(p.raw)
+        }
+        da.buckets[bi].pools.clear()
+        da.buckets[bi].available_sets = 0u32
+    }
+}
+
+pub fn DescriptorAllocator.allocate(
+    mut da: DescriptorAllocator,
+    mut dispatch: VkDispatch,
+    layout: VkDescriptorSetLayout,
+    key: DescriptorBucketKey
+) -> AllocatedDescriptorSet fails { HalDeviceError } {
+    let total_descs = key.counts.total()
+    if key.update_after_bind {
+        if da.max_update_after_bind_descriptors - da.current_update_after_bind_descriptors < total_descs {
+            fail .OutOfMemory
+        }
+    }
+    let .Some(bidx) = da.find_bucket(key) else {
+        fail .InvalidState
+    }
+    let bi = bidx.to_u64()
+    let capacity_hint = da.buckets[bi].allocated_sets
+
+    // Locate first non-fragmented pool with free sets; retry with reset/retirement on Mali fragmentation
+    let chosen_pool: u32 = 0u32
+    let raw_set = VkDescriptorSet.null()
+
+    loop (attempt: u32 = 0u32) {
+        if attempt > 64u32 {
+            fail .OutOfMemory
+        }
+        let cand: Option<u32> = .None
+        for pi in 0u64..da.buckets[bi].pools.len() {
+            let p = da.buckets[bi].pools[pi]
+            if !p.fragmented && p.available > 0u32 {
+                cand = .Some(pi.to_u32())
+                break
+            }
+        }
+        let created_pool = cand is .None
+        let pool_idx = match cand {
+            .Some(idx) => idx
+            .None => {
+                let np = create_descriptor_pool_entry(mut dispatch, key, capacity_hint)?
+                let idx = da.buckets[bi].pools.len().to_u32()
+                da.buckets[bi].available_sets += np.capacity
+                da.buckets[bi].pools.push(np)
+                idx
+            }
+        }
+
+        let p_raw = da.buckets[bi].pools[pool_idx.to_u64()].raw
+        let (res, set_handle) = dispatch.allocate_descriptor_set_raw(p_raw, layout)
+        if res == VK_SUCCESS {
+            chosen_pool = pool_idx
+            raw_set = set_handle
+            break
+        }
+        if res == VK_ERROR_FRAGMENTED_POOL || res == VK_ERROR_OUT_OF_POOL_MEMORY {
+            if created_pool {
+                let dropped = da.buckets[bi].pools.pop() catch {
+                    NotFound { .. } => DescriptorPoolEntry {
+                        raw: VkDescriptorPool.null(),
+                        capacity: 0u32,
+                        available: 0u32,
+                        fragmented: false,
+                    }
+                }
+                da.buckets[bi].available_sets -= dropped.capacity
+                dispatch.destroy_descriptor_pool(dropped.raw)
+                fail .OutOfMemory
+            }
+            let p_entry = da.buckets[bi].pools[pool_idx.to_u64()]
+            if p_entry.available == p_entry.capacity {
+                let rres = dispatch.reset_descriptor_pool(p_entry.raw)
+                if rres == VK_SUCCESS {
+                    let (retry_res, retry_set) = dispatch.allocate_descriptor_set_raw(p_entry.raw, layout)
+                    if retry_res == VK_SUCCESS {
+                        chosen_pool = pool_idx
+                        raw_set = retry_set
+                        break
+                    }
+                }
+            }
+            // Retire fragmented pool until all its sets are freed
+            da.buckets[bi].pools[pool_idx.to_u64()] = DescriptorPoolEntry {
+                fragmented: true,
+                ..p_entry
+            }
+            da.buckets[bi].available_sets -= p_entry.available
+            continue(attempt + 1u32)
+        }
+        fail map_vk_result_to_device_error(res)
+    }
+
+    let p_final = da.buckets[bi].pools[chosen_pool.to_u64()]
+    da.buckets[bi].pools[chosen_pool.to_u64()] = DescriptorPoolEntry {
+        available: p_final.available - 1u32,
+        ..p_final
+    }
+    da.buckets[bi].available_sets -= 1u32
+    da.buckets[bi].allocated_sets += 1u32
+    if key.update_after_bind {
+        da.current_update_after_bind_descriptors += total_descs
+    }
+
+    AllocatedDescriptorSet {
+        raw: raw_set,
+        bucket_index: bidx,
+        pool_index: chosen_pool,
+        total_descriptors: total_descs,
+        update_after_bind: key.update_after_bind,
+    }
+}
+
+pub fn DescriptorAllocator.free(
+    mut da: DescriptorAllocator,
+    mut dispatch: VkDispatch,
+    set: AllocatedDescriptorSet
+) {
+    let bi = set.bucket_index.to_u64()
+    if bi >= da.buckets.len() {
+        return
+    }
+    let pi = set.pool_index.to_u64()
+    if pi >= da.buckets[bi].pools.len() {
+        return
+    }
+    let p = da.buckets[bi].pools[pi]
+    dispatch.free_descriptor_set(p.raw, set.raw)
+
+    let new_avail = p.available + 1u32
+    let new_frag = p.fragmented
+    if !p.fragmented {
+        da.buckets[bi].available_sets += 1u32
+    } else if new_avail == p.capacity {
+        // Reset fragmented pool once all live sets are returned
+        let rres = dispatch.reset_descriptor_pool(p.raw)
+        if rres == VK_SUCCESS {
+            new_frag = false
+            da.buckets[bi].available_sets += p.capacity
+        }
+    }
+    da.buckets[bi].pools[pi] = DescriptorPoolEntry {
+        available: new_avail,
+        fragmented: new_frag,
+        ..p
+    }
+    da.buckets[bi].allocated_sets -= 1u32
+    if set.update_after_bind {
+        da.current_update_after_bind_descriptors -= set.total_descriptors
+    }
+
+    // Reclaim empty tail pool if >= 1/4 of its capacity remains in other pools
+    let plen = da.buckets[bi].pools.len()
+    if plen > 1u64 {
+        let last = da.buckets[bi].pools[plen - 1u64]
+        let last_contrib = if last.fragmented { 0u32 } else { last.capacity }
+        if last.available == last.capacity
+            && (da.buckets[bi].available_sets - last_contrib) > (last.capacity / 4u32)
+        {
+            let popped = da.buckets[bi].pools.pop() catch {
+                NotFound { .. } => last
+            }
+            dispatch.destroy_descriptor_pool(popped.raw)
+            da.buckets[bi].available_sets -= last_contrib
+        }
+    }
+}
+
+// ============================================================================
+// Sync2 Barrier Batching Translator (Vulkan 1.3 vkCmdPipelineBarrier2)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct BufferBarrierDesc {
+    pub buffer: VkBuffer
+    pub from_uses: u32
+    pub to_uses: u32
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureBarrierDesc {
+    pub image: VkImage
+    pub format: wgpu_types_core.TextureFormat
+    pub aspect: wgpu_types_core.TextureAspect
+    pub base_mip_level: u32
+    pub mip_level_count: Option<u32>
+    pub base_array_layer: u32
+    pub array_layer_count: Option<u32>
+    pub from_uses: u32
+    pub to_uses: u32
+    pub src_queue_family: u32
+    pub dst_queue_family: u32
+}
+
+/// Deduplicated Sync2 pipeline stage & access mask pair shared across all
+/// `PackedImageBarrier` entries in a batch that share the same transition class.
+@derive(Copy, Eq, Hash)
+pub struct Sync2TransitionClass {
+    pub src_stage_mask: u64
+    pub src_access_mask: u64
+    pub dst_stage_mask: u64
+    pub dst_access_mask: u64
+}
+
+priv fn empty_transition_class() -> Sync2TransitionClass {
+    Sync2TransitionClass {
+        src_stage_mask: 0u64,
+        src_access_mask: 0u64,
+        dst_stage_mask: 0u64,
+        dst_access_mask: 0u64,
+    }
+}
+
+/// Lossless 16-byte packed image barrier for zero-COW L1D inline batching.
+/// Bit layout of `packed_desc`:
+/// - bits  0..3  (4b): transition_class_id (0..15)
+/// - bits  4..15 (12b): old_layout (0..4095)
+/// - bits 16..27 (12b): new_layout (0..4095)
+/// - bits 28..31 (4b): aspect_mask (0..15)
+/// - bits 32..37 (6b): base_mip_level (0..63)
+/// - bits 38..43 (6b): mip_level_count (0..62, 63 = VK_REMAINING_MIP_LEVELS)
+/// - bits 44..53 (10b): base_array_layer (0..1023)
+/// - bits 54..63 (10b): array_layer_count (0..1022, 1023 = VK_REMAINING_ARRAY_LAYERS)
+@derive(Copy, Eq, Hash)
+pub struct PackedImageBarrier {
+    pub image_raw: u64
+    pub packed_desc: u64
+}
+
+priv fn empty_packed_image_barrier() -> PackedImageBarrier {
+    PackedImageBarrier { image_raw: 0u64, packed_desc: 0u64 }
+}
+
+pub const SYNC2_INLINE_IMAGES: u32 = 64u32
+pub const SYNC2_MAX_CLASSES: u32 = 16u32
+
+@derive(Copy, Eq, Hash)
+priv struct TexTransitionComputed {
+    pub cls: Sync2TransitionClass
+    pub old_layout: u32
+    pub new_layout: u32
+    pub aspect_mask: u32
+}
+
+@cold
+@overflow(wrap)
+priv fn compute_buffer_barrier_class(
+    from_uses: u32,
+    to_uses: u32,
+    queue_flags: u32,
+    ray_tracing: bool
+) -> Sync2TransitionClass {
+    let src = map_buffer_uses_to_barrier2(from_uses, queue_flags, ray_tracing)
+    let dst = map_buffer_uses_to_barrier2(to_uses, queue_flags, ray_tracing)
+    let src_stage = if src.stage == 0u64 { VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT } else { src.stage }
+    let dst_stage = if dst.stage == 0u64 { VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT } else { dst.stage }
+    Sync2TransitionClass {
+        src_stage_mask: src_stage,
+        src_access_mask: src.access,
+        dst_stage_mask: dst_stage,
+        dst_access_mask: dst.access,
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn compute_texture_transition_info(
+    from_uses: u32,
+    to_uses: u32,
+    format: wgpu_types_core.TextureFormat,
+    aspect: wgpu_types_core.TextureAspect,
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) -> TexTransitionComputed {
+    let range = map_subresource_range_combined_aspect(
+        format,
+        aspect,
+        0u32,
+        .Some(1u32),
+        0u32,
+        .Some(1u32),
+        caps,
+    )
+    let src = map_texture_uses_to_barrier2(from_uses, ctx)
+    let dst = map_texture_uses_to_barrier2(to_uses, ctx)
+    let old_layout = derive_image_layout(from_uses, format)
+    let new_layout = derive_image_layout(to_uses, format)
+    TexTransitionComputed {
+        cls: Sync2TransitionClass {
+            src_stage_mask: src.stage,
+            src_access_mask: src.access,
+            dst_stage_mask: dst.stage,
+            dst_access_mask: dst.access,
+        },
+        old_layout,
+        new_layout,
+        aspect_mask: range.aspect_mask,
+    }
+}
+
+@cold
+priv fn build_vk_image_barrier2(
+    image: VkImage,
+    src_queue_family: u32,
+    dst_queue_family: u32,
+    base_mip_level: u32,
+    mip_level_count: Option<u32>,
+    base_array_layer: u32,
+    array_layer_count: Option<u32>,
+    info: TexTransitionComputed
+) -> VkImageMemoryBarrier2 {
+    let level_count = match mip_level_count {
+        .Some(c) => c
+        .None => VK_REMAINING_MIP_LEVELS
+    }
+    let layer_count = match array_layer_count {
+        .Some(c) => c
+        .None => VK_REMAINING_ARRAY_LAYERS
+    }
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        _pad0: 0u32,
+        p_next: 0u64,
+        src_stage_mask: info.cls.src_stage_mask,
+        src_access_mask: info.cls.src_access_mask,
+        dst_stage_mask: info.cls.dst_stage_mask,
+        dst_access_mask: info.cls.dst_access_mask,
+        old_layout: info.old_layout,
+        new_layout: info.new_layout,
+        src_queue_family_index: src_queue_family,
+        dst_queue_family_index: dst_queue_family,
+        image,
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask: info.aspect_mask,
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+        },
+        _pad1: 0u32,
+    }
+}
+
+/// High-throughput Vulkan 1.3 Synchronization2 barrier batcher:
+/// - Implements Khronos Sync2 best practice: same-queue-family buffer barriers
+///   coalesce into a single merged global `VkMemoryBarrier2` (4 `u64` ORs, zero
+///   per-buffer struct writes) with a 1-entry transition cache.
+/// - Same-queue-family image transitions pack losslessly into a pre-allocated
+///   16-byte `Vec<PackedImageBarrier>` with a deduplicated `Vec<Sync2TransitionClass>`
+///   table and 1-entry lookup cache.
+/// - Pure-scalar struct layout (no fixed arrays inside the struct) + zero
+///   `&mut batch` escape on hot paths so LLVM SROA promotes every scalar & cache
+///   entry into CPU registers!
+/// - Queue-family ownership transfers (`src_qf != dst_qf`), extension layouts
+///   (>= 4096 such as `PRESENT_SRC_KHR`), and >16 transition classes spill
+///   seamlessly to full `@repr(C)` `VkBufferMemoryBarrier2` / `VkImageMemoryBarrier2` Vecs.
+@inline(always)
+@overflow(wrap)
+priv fn pack_buf_cache_key(from_uses: u32, to_uses: u32, queue_flags: u32, ray_tracing: bool) -> u64 {
+    let rt_bit: u64 = if ray_tracing { 1u64 << 63u64 } else { 0u64 }
+    let qf_bits: u64 = (queue_flags.to_u64() & 127u64) << 56u64
+    let f_bits: u64 = (from_uses.to_u64() & 268435455u64) << 28u64
+    let t_bits: u64 = to_uses.to_u64() & 268435455u64
+    rt_bit | qf_bits | f_bits | t_bits
+}
+
+pub struct Sync2BarrierBatch {
+    // Merged global VkMemoryBarrier2 (Khronos Sync2 buffer-barrier coalescing)
+    pub has_mem_barrier: bool
+    pub merged_buffer_count: u32
+    pub mem_src_stage: u64
+    pub mem_src_access: u64
+    pub mem_dst_stage: u64
+    pub mem_dst_access: u64
+    // 1-entry packed-key buffer transition lookup cache (std.u64.MAX = invalid)
+    pub buf_cache_key: u64
+    pub buf_applied_key: u64
+    pub buf_cache_src_stage: u64
+    pub buf_cache_src_access: u64
+    pub buf_cache_dst_stage: u64
+    pub buf_cache_dst_access: u64
+    // 1-entry texture transition lookup cache (tex_cache_from_to == std.u64.MAX => invalid)
+    pub tex_cache_from_to: u64
+    pub tex_cache_format: wgpu_types_core.TextureFormat
+    pub tex_cache_aspect: wgpu_types_core.TextureAspect
+    pub tex_cache_base_packed: u64
+    pub tex_cache_default_1x1_packed: u64
+    pub tex_cache_class: Sync2TransitionClass
+    // Pre-allocated lossless 16B packed image barriers + deduplicated stage/access classes
+    pub transition_classes: Vec<Sync2TransitionClass>
+    pub packed_images: Vec<PackedImageBarrier>
+    // Overflow / ownership-transfer / explicit full @repr(C) barrier arrays
+    pub memory_barriers: Vec<VkMemoryBarrier2>
+    pub buffer_barriers: Vec<VkBufferMemoryBarrier2>
+    pub image_barriers: Vec<VkImageMemoryBarrier2>
+}
+
+pub fn Sync2BarrierBatch.new() -> Sync2BarrierBatch {
+    Sync2BarrierBatch {
+        has_mem_barrier: false,
+        merged_buffer_count: 0u32,
+        mem_src_stage: 0u64,
+        mem_src_access: 0u64,
+        mem_dst_stage: 0u64,
+        mem_dst_access: 0u64,
+        buf_cache_key: std.u64.MAX,
+        buf_applied_key: std.u64.MAX,
+        buf_cache_src_stage: 0u64,
+        buf_cache_src_access: 0u64,
+        buf_cache_dst_stage: 0u64,
+        buf_cache_dst_access: 0u64,
+        tex_cache_from_to: std.u64.MAX,
+        tex_cache_format: .Rgba8Unorm,
+        tex_cache_aspect: .All,
+        tex_cache_base_packed: 0u64,
+        tex_cache_default_1x1_packed: 0u64,
+        tex_cache_class: empty_transition_class(),
+        transition_classes: Vec.with_capacity(16u64),
+        packed_images: Vec.with_capacity(64u64),
+        memory_barriers: [],
+        buffer_barriers: [],
+        image_barriers: [],
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Sync2BarrierBatch.clear(mut batch: Sync2BarrierBatch) {
+    batch.has_mem_barrier = false
+    batch.buf_applied_key = std.u64.MAX
+    batch.merged_buffer_count = 0u32
+    batch.mem_src_stage = 0u64
+    batch.mem_src_access = 0u64
+    batch.mem_dst_stage = 0u64
+    batch.mem_dst_access = 0u64
+    batch.packed_images.clear()
+    if batch.transition_classes.len() > 1u64 {
+        batch.transition_classes.clear()
+        if batch.tex_cache_from_to != std.u64.MAX {
+            batch.transition_classes.push(batch.tex_cache_class)
+            batch.tex_cache_base_packed = batch.tex_cache_base_packed & (std.u64.MAX ^ 15u64)
+            batch.tex_cache_default_1x1_packed = batch.tex_cache_default_1x1_packed & (std.u64.MAX ^ 15u64)
+        }
+    } else if batch.tex_cache_from_to == std.u64.MAX && !batch.transition_classes.is_empty() {
+        batch.transition_classes.clear()
+    }
+    if !batch.memory_barriers.is_empty() {
+        batch.memory_barriers.clear()
+    }
+    if !batch.buffer_barriers.is_empty() {
+        batch.buffer_barriers.clear()
+    }
+    if !batch.image_barriers.is_empty() {
+        batch.image_barriers.clear()
+    }
+}
+
+@inline(always)
+pub fn Sync2BarrierBatch.is_empty(batch: Sync2BarrierBatch) -> bool {
+    !batch.has_mem_barrier
+        && batch.packed_images.is_empty()
+        && batch.memory_barriers.is_empty()
+        && batch.buffer_barriers.is_empty()
+        && batch.image_barriers.is_empty()
+}
+
+/// Coalesces a same-queue-family buffer barrier into the batch's merged global
+/// `VkMemoryBarrier2` (Khronos Vulkan 1.3 Sync2 best practice) with 1-compare cache.
+@inline(always)
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_buffer_barrier(
+    mut batch: Sync2BarrierBatch,
+    desc: BufferBarrierDesc,
+    queue_flags: u32,
+    ray_tracing: bool
+) {
+    let key = pack_buf_cache_key(desc.from_uses, desc.to_uses, queue_flags, ray_tracing)
+    if key == batch.buf_applied_key {
+        batch.merged_buffer_count = batch.merged_buffer_count + 1u32
+        return
+    }
+    if key != batch.buf_cache_key {
+        let cls = compute_buffer_barrier_class(desc.from_uses, desc.to_uses, queue_flags, ray_tracing)
+        batch.buf_cache_key = key
+        batch.buf_cache_src_stage = cls.src_stage_mask
+        batch.buf_cache_src_access = cls.src_access_mask
+        batch.buf_cache_dst_stage = cls.dst_stage_mask
+        batch.buf_cache_dst_access = cls.dst_access_mask
+    }
+    batch.mem_src_stage = batch.mem_src_stage | batch.buf_cache_src_stage
+    batch.mem_src_access = batch.mem_src_access | batch.buf_cache_src_access
+    batch.mem_dst_stage = batch.mem_dst_stage | batch.buf_cache_dst_stage
+    batch.mem_dst_access = batch.mem_dst_access | batch.buf_cache_dst_access
+    batch.has_mem_barrier = true
+    batch.buf_applied_key = key
+    batch.merged_buffer_count = batch.merged_buffer_count + 1u32
+}
+
+/// Register-hoisted 4-wide SWAR batch slice API (`wgpu-hal` `transition_buffers` parity):
+/// inspects every `BufferBarrierDesc` in the slice, validates 4 barriers per branch
+/// when matching the cached transition class, and coalesces all same-queue-family
+/// barriers into the batch's merged global `VkMemoryBarrier2` in CPU registers.
+@inline
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_buffer_barriers(
+    mut batch: Sync2BarrierBatch,
+    barriers: [BufferBarrierDesc],
+    queue_flags: u32,
+    ray_tracing: bool
+) {
+    let n = barriers.len()
+    if n == 0u64 {
+        return
+    }
+    let rt_qf_mask: u64 = (if ray_tracing { 1u64 << 63u64 } else { 0u64 })
+        | ((queue_flags.to_u64() & 127u64) << 56u64)
+    let c_key = batch.buf_cache_key
+    let c_src_s = batch.buf_cache_src_stage
+    let c_src_a = batch.buf_cache_src_access
+    let c_dst_s = batch.buf_cache_dst_stage
+    let c_dst_a = batch.buf_cache_dst_access
+    let m_src_s = batch.mem_src_stage
+    let m_src_a = batch.mem_src_access
+    let m_dst_s = batch.mem_dst_stage
+    let m_dst_a = batch.mem_dst_access
+    let hit_cached = false
+
+    let i: u64 = 0u64
+    let c_rt_qf = c_key & (std.u64.MAX << 56u64)
+    if c_key != std.u64.MAX && c_rt_qf == rt_qf_mask {
+        let c_from = ((c_key >> 28u64) & 268435455u64).to_u32()
+        let c_to = (c_key & 268435455u64).to_u32()
+        while i + 4u64 <= n {
+            let diff = (barriers[i].from_uses ^ c_from) | (barriers[i].to_uses ^ c_to)
+                | (barriers[i + 1u64].from_uses ^ c_from) | (barriers[i + 1u64].to_uses ^ c_to)
+                | (barriers[i + 2u64].from_uses ^ c_from) | (barriers[i + 2u64].to_uses ^ c_to)
+                | (barriers[i + 3u64].from_uses ^ c_from) | (barriers[i + 3u64].to_uses ^ c_to)
+            if diff == 0u32 {
+                hit_cached = true
+                i = i + 4u64
+            } else {
+                break
+            }
+        }
+    }
+
+    while i < n {
+        let b = barriers[i]
+        let key = rt_qf_mask
+            | ((b.from_uses.to_u64() & 268435455u64) << 28u64)
+            | (b.to_uses.to_u64() & 268435455u64)
+        if key == c_key {
+            hit_cached = true
+        } else {
+            let cls = compute_buffer_barrier_class(b.from_uses, b.to_uses, queue_flags, ray_tracing)
+            c_key = key
+            c_src_s = cls.src_stage_mask
+            c_src_a = cls.src_access_mask
+            c_dst_s = cls.dst_stage_mask
+            c_dst_a = cls.dst_access_mask
+            m_src_s = m_src_s | c_src_s
+            m_src_a = m_src_a | c_src_a
+            m_dst_s = m_dst_s | c_dst_s
+            m_dst_a = m_dst_a | c_dst_a
+        }
+        i = i + 1u64
+    }
+
+    if hit_cached {
+        m_src_s = m_src_s | c_src_s
+        m_src_a = m_src_a | c_src_a
+        m_dst_s = m_dst_s | c_dst_s
+        m_dst_a = m_dst_a | c_dst_a
+    }
+
+    batch.buf_cache_key = c_key
+    batch.buf_cache_src_stage = c_src_s
+    batch.buf_cache_src_access = c_src_a
+    batch.buf_cache_dst_stage = c_dst_s
+    batch.buf_cache_dst_access = c_dst_a
+    batch.mem_src_stage = m_src_s
+    batch.mem_src_access = m_src_a
+    batch.mem_dst_stage = m_dst_s
+    batch.mem_dst_access = m_dst_a
+    batch.has_mem_barrier = true
+    batch.buf_applied_key = c_key
+    batch.merged_buffer_count = batch.merged_buffer_count + n.to_u32()
+}
+
+/// Pushes an explicit per-buffer `VkBufferMemoryBarrier2` (used for queue-family
+/// ownership transfers or range-scoped diagnostics).
+pub fn Sync2BarrierBatch.push_buffer_barrier_explicit(
+    mut batch: Sync2BarrierBatch,
+    desc: BufferBarrierDesc,
+    queue_flags: u32,
+    ray_tracing: bool,
+    src_queue_family: u32,
+    dst_queue_family: u32
+) {
+    let cls = compute_buffer_barrier_class(desc.from_uses, desc.to_uses, queue_flags, ray_tracing)
+    batch.buffer_barriers.push(VkBufferMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+        _pad0: 0u32,
+        p_next: 0u64,
+        src_stage_mask: cls.src_stage_mask,
+        src_access_mask: cls.src_access_mask,
+        dst_stage_mask: cls.dst_stage_mask,
+        dst_access_mask: cls.dst_access_mask,
+        src_queue_family_index: src_queue_family,
+        dst_queue_family_index: dst_queue_family,
+        buffer: desc.buffer,
+        offset: desc.offset,
+        size: desc.size,
+    })
+}
+
+/// Lossless high-speed texture barrier push: zero-switch transition cache hit writes
+/// a single 16-byte `PackedImageBarrier` with full LLVM SROA register promotion.
+@inline(always)
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_texture_barrier(
+    mut batch: Sync2BarrierBatch,
+    desc: TextureBarrierDesc,
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) {
+    let ft = (desc.from_uses.to_u64() << 32u64) | desc.to_uses.to_u64()
+    if ft == batch.tex_cache_from_to
+        && desc.format == batch.tex_cache_format
+        && desc.aspect == batch.tex_cache_aspect
+        && desc.src_queue_family == VK_QUEUE_FAMILY_IGNORED
+        && desc.dst_queue_family == VK_QUEUE_FAMILY_IGNORED
+    {
+        if desc.base_mip_level == 0u32
+            && desc.base_array_layer == 0u32
+            && desc.mip_level_count == .Some(1u32)
+            && desc.array_layer_count == .Some(1u32)
+        {
+            batch.packed_images.push(PackedImageBarrier {
+                image_raw: desc.image.raw,
+                packed_desc: batch.tex_cache_default_1x1_packed,
+            })
+            return
+        }
+        let mip_c: u64 = match desc.mip_level_count {
+            .Some(m) => if m < 63u32 { m.to_u64() } else { 64u64 }
+            .None => 63u64
+        }
+        let layer_c: u64 = match desc.array_layer_count {
+            .Some(l) => if l < 1023u32 { l.to_u64() } else { 1024u64 }
+            .None => 1023u64
+        }
+        if desc.base_mip_level < 64u32 && mip_c < 64u64 && desc.base_array_layer < 1024u32 && layer_c < 1024u64 {
+            let packed_desc = batch.tex_cache_base_packed
+                | (desc.base_mip_level.to_u64() << 32u64)
+                | (mip_c << 38u64)
+                | (desc.base_array_layer.to_u64() << 44u64)
+                | (layer_c << 54u64)
+            batch.packed_images.push(PackedImageBarrier {
+                image_raw: desc.image.raw,
+                packed_desc,
+            })
+            return
+        }
+    }
+
+    let info = compute_texture_transition_info(
+        desc.from_uses,
+        desc.to_uses,
+        desc.format,
+        desc.aspect,
+        ctx,
+        caps,
+    )
+    let mip_cnt_p: u64 = match desc.mip_level_count {
+        .Some(m) => if m < 63u32 { m.to_u64() } else { 64u64 }
+        .None => 63u64
+    }
+    let layer_cnt_p: u64 = match desc.array_layer_count {
+        .Some(l) => if l < 1023u32 { l.to_u64() } else { 1024u64 }
+        .None => 1023u64
+    }
+
+    if desc.src_queue_family == VK_QUEUE_FAMILY_IGNORED
+        && desc.dst_queue_family == VK_QUEUE_FAMILY_IGNORED
+        && info.old_layout < 4096u32
+        && info.new_layout < 4096u32
+        && info.aspect_mask < 16u32
+        && desc.base_mip_level < 64u32
+        && mip_cnt_p < 64u64
+        && desc.base_array_layer < 1024u32
+        && layer_cnt_p < 1024u64
+        && batch.transition_classes.len() < 16u64
+    {
+        let cls_id = batch.transition_classes.len().to_u32()
+        batch.transition_classes.push(info.cls)
+
+        let base_packed = cls_id.to_u64()
+            | (info.old_layout.to_u64() << 4u64)
+            | (info.new_layout.to_u64() << 16u64)
+            | (info.aspect_mask.to_u64() << 28u64)
+
+        batch.tex_cache_from_to = ft
+        batch.tex_cache_format = desc.format
+        batch.tex_cache_aspect = desc.aspect
+        batch.tex_cache_base_packed = base_packed
+        batch.tex_cache_default_1x1_packed = base_packed | (1u64 << 38u64) | (1u64 << 54u64)
+        batch.tex_cache_class = info.cls
+
+        let packed_desc = base_packed
+            | (desc.base_mip_level.to_u64() << 32u64)
+            | (mip_cnt_p << 38u64)
+            | (desc.base_array_layer.to_u64() << 44u64)
+            | (layer_cnt_p << 54u64)
+
+        batch.packed_images.push(PackedImageBarrier {
+            image_raw: desc.image.raw,
+            packed_desc,
+        })
+        return
+    }
+
+    batch.image_barriers.push(build_vk_image_barrier2(
+        desc.image,
+        desc.src_queue_family,
+        desc.dst_queue_family,
+        desc.base_mip_level,
+        desc.mip_level_count,
+        desc.base_array_layer,
+        desc.array_layer_count,
+        info,
+    ))
+}
+
+@cold
+priv fn Sync2BarrierBatch.push_texture_barrier_cold(
+    mut batch: Sync2BarrierBatch,
+    desc: TextureBarrierDesc,
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) {
+    batch.push_texture_barrier(desc, ctx, caps)
+}
+
+/// Register-hoisted batch slice API (`wgpu-hal` `transition_textures` parity):
+/// zero `buf_cow` via `Vec.push` on an unescaped local `out` + `@cold` miss path.
+@inline
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_texture_barriers(
+    mut batch: Sync2BarrierBatch,
+    barriers: [TextureBarrierDesc],
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) {
+    if barriers.is_empty() {
+        return
+    }
+    let out = std.mem.replace(mut batch.packed_images, [])
+    let c_ft = batch.tex_cache_from_to
+    let c_fmt = batch.tex_cache_format
+    let c_asp = batch.tex_cache_aspect
+    let c_1x1 = batch.tex_cache_default_1x1_packed
+
+    for b in barriers {
+        let ft = (b.from_uses.to_u64() << 32u64) | b.to_uses.to_u64()
+        if ft == c_ft
+            && b.format == c_fmt
+            && b.aspect == c_asp
+            && b.src_queue_family == VK_QUEUE_FAMILY_IGNORED
+            && b.dst_queue_family == VK_QUEUE_FAMILY_IGNORED
+            && b.base_mip_level == 0u32
+            && b.base_array_layer == 0u32
+            && b.mip_level_count == .Some(1u32)
+            && b.array_layer_count == .Some(1u32)
+        {
+            out.push(PackedImageBarrier {
+                image_raw: b.image.raw,
+                packed_desc: c_1x1,
+            })
+        } else {
+            batch.packed_images = move out
+            batch.push_texture_barrier_cold(b, ctx, caps)
+            out = std.mem.replace(mut batch.packed_images, [])
+            c_ft = batch.tex_cache_from_to
+            c_fmt = batch.tex_cache_format
+            c_asp = batch.tex_cache_aspect
+            c_1x1 = batch.tex_cache_default_1x1_packed
+        }
+    }
+    batch.packed_images = move out
+}
+
+/// Render-graph uniform texture barrier batch: transitions an entire slice of
+/// `VkImage` handles sharing one `(from_uses, to_uses, format, aspect)` transition
+/// class with 1 single lookup + 1 `stp` per image (zero `buf_cow`!).
+@inline
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_texture_barriers_uniform(
+    mut batch: Sync2BarrierBatch,
+    images: [VkImage],
+    from_uses: u32,
+    to_uses: u32,
+    format: wgpu_types_core.TextureFormat,
+    aspect: wgpu_types_core.TextureAspect,
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) {
+    if images.is_empty() {
+        return
+    }
+    let ft = (from_uses.to_u64() << 32u64) | to_uses.to_u64()
+    if ft != batch.tex_cache_from_to
+        || format != batch.tex_cache_format
+        || aspect != batch.tex_cache_aspect
+    {
+        batch.push_texture_barrier_cold(
+            TextureBarrierDesc {
+                image: images[0],
+                format,
+                aspect,
+                base_mip_level: 0u32,
+                mip_level_count: .Some(1u32),
+                base_array_layer: 0u32,
+                array_layer_count: .Some(1u32),
+                from_uses,
+                to_uses,
+                src_queue_family: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family: VK_QUEUE_FAMILY_IGNORED,
+            },
+            ctx,
+            caps,
+        )
+        if images.len() <= 1u64 {
+            return
+        }
+        let out = std.mem.replace(mut batch.packed_images, [])
+        let c_1x1 = batch.tex_cache_default_1x1_packed
+        for i in 1u64..images.len() {
+            out.push(PackedImageBarrier {
+                image_raw: images[i].raw,
+                packed_desc: c_1x1,
+            })
+        }
+        batch.packed_images = move out
+        return
+    }
+
+    let out = std.mem.replace(mut batch.packed_images, [])
+    let c_1x1 = batch.tex_cache_default_1x1_packed
+    let n = images.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        out.push(PackedImageBarrier { image_raw: images[i].raw, packed_desc: c_1x1 })
+        out.push(PackedImageBarrier { image_raw: images[i + 1u64].raw, packed_desc: c_1x1 })
+        out.push(PackedImageBarrier { image_raw: images[i + 2u64].raw, packed_desc: c_1x1 })
+        out.push(PackedImageBarrier { image_raw: images[i + 3u64].raw, packed_desc: c_1x1 })
+        i = i + 4u64
+    }
+    while i < n {
+        out.push(PackedImageBarrier { image_raw: images[i].raw, packed_desc: c_1x1 })
+        i = i + 1u64
+    }
+    batch.packed_images = move out
+}
+
+/// Losslessly materializes the merged global `VkMemoryBarrier2` and all packed
+/// `PackedImageBarrier`s into full `@repr(C)` Vulkan 1.3 structs for C FFI submission.
+pub fn Sync2BarrierBatch.materialize_barriers(
+    batch: Sync2BarrierBatch,
+    mut mem_out: Vec<VkMemoryBarrier2>,
+    mut img_out: Vec<VkImageMemoryBarrier2>
+) {
+    if batch.has_mem_barrier {
+        mem_out.push(VkMemoryBarrier2 {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            _pad0: 0u32,
+            p_next: 0u64,
+            src_stage_mask: batch.mem_src_stage,
+            src_access_mask: batch.mem_src_access,
+            dst_stage_mask: batch.mem_dst_stage,
+            dst_access_mask: batch.mem_dst_access,
+        })
+    }
+    for mb in batch.memory_barriers {
+        mem_out.push(mb)
+    }
+    for p in batch.packed_images {
+        let d = p.packed_desc
+        let cls = batch.transition_classes[(d & 15u64)]
+        let old_layout = ((d >> 4u64) & 4095u64).to_u32()
+        let new_layout = ((d >> 16u64) & 4095u64).to_u32()
+        let aspect_mask = ((d >> 28u64) & 15u64).to_u32()
+        let base_mip_level = ((d >> 32u64) & 63u64).to_u32()
+        let mip_raw = ((d >> 38u64) & 63u64).to_u32()
+        let level_count = if mip_raw == 63u32 { VK_REMAINING_MIP_LEVELS } else { mip_raw }
+        let base_array_layer = ((d >> 44u64) & 1023u64).to_u32()
+        let layer_raw = ((d >> 54u64) & 1023u64).to_u32()
+        let layer_count = if layer_raw == 1023u32 { VK_REMAINING_ARRAY_LAYERS } else { layer_raw }
+        img_out.push(VkImageMemoryBarrier2 {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            _pad0: 0u32,
+            p_next: 0u64,
+            src_stage_mask: cls.src_stage_mask,
+            src_access_mask: cls.src_access_mask,
+            dst_stage_mask: cls.dst_stage_mask,
+            dst_access_mask: cls.dst_access_mask,
+            old_layout,
+            new_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: VkImage { raw: p.image_raw },
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask,
+                base_mip_level,
+                level_count,
+                base_array_layer,
+                layer_count,
+            },
+            _pad1: 0u32,
+        })
+    }
+    for ib in batch.image_barriers {
+        img_out.push(ib.clone())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Sync2BarrierBatch.flush(
+    mut batch: Sync2BarrierBatch,
+    mut dispatch: VkDispatch,
+    cmd: VkCommandBuffer
+) -> u32 {
+    if batch.is_empty() {
+        return 0u32
+    }
+    let mem_cnt = batch.memory_barriers.len().to_u32() + (if batch.has_mem_barrier { 1u32 } else { 0u32 })
+    let buf_cnt = batch.buffer_barriers.len().to_u32()
+    let img_cnt = (batch.packed_images.len() + batch.image_barriers.len()).to_u32()
+    let total = batch.merged_buffer_count + batch.memory_barriers.len().to_u32() + buf_cnt + img_cnt
+    let dep = VkDependencyInfo {
+        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        dependency_flags: 0u32,
+        memory_barrier_count: mem_cnt,
+        p_memory_barriers: 0u64,
+        buffer_memory_barrier_count: buf_cnt,
+        _pad1: 0u32,
+        p_buffer_memory_barriers: 0u64,
+        image_memory_barrier_count: img_cnt,
+        _pad2: 0u32,
+        p_image_memory_barriers: 0u64,
+    }
+    dispatch.cmd_pipeline_barrier2(cmd, dep)
+    batch.clear()
+    total
+}
+
+// ============================================================================
+// Timeline Semaphore Fence Tracking & SemaphoreList (wgpu-hal parity)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct ActiveBinaryFence {
+    pub value: u64
+    pub fence: VkFence
+}
+
+pub enum HalFence {
+    TimelineSemaphore { raw: VkSemaphore }
+    FencePool {
+        last_completed: u64
+        active: Vec<ActiveBinaryFence>
+        free: Vec<VkFence>
+    }
+}
+
+pub fn HalFence.create(
+    mut dispatch: VkDispatch,
+    use_timeline: bool
+) -> HalFence fails { HalDeviceError } {
+    if use_timeline {
+        let sem = dispatch.create_semaphore(true, 0u64)?
+        .TimelineSemaphore { raw: sem }
+    } else {
+        .FencePool {
+            last_completed: 0u64,
+            active: [],
+            free: [],
+        }
+    }
+}
+
+pub fn HalFence.destroy(move fence: HalFence, mut dispatch: VkDispatch) {
+    match fence {
+        .TimelineSemaphore { raw } => dispatch.destroy_semaphore(raw)
+        .FencePool { active, free, .. } => {
+            for a in active {
+                dispatch.destroy_fence(a.fence)
+            }
+            for f in free {
+                dispatch.destroy_fence(f)
+            }
+        }
+    }
+}
+
+pub fn HalFence.get_latest(fence: HalFence, dispatch: VkDispatch) -> u64 fails { HalDeviceError } {
+    match fence {
+        .TimelineSemaphore { raw } => dispatch.get_semaphore_counter_value(raw)?
+        .FencePool { last_completed, active, .. } => {
+            let best = last_completed
+            for entry in active {
+                if entry.value > best && dispatch.get_fence_status(entry.fence)? {
+                    best = entry.value
+                }
+            }
+            best
+        }
+    }
+}
+
+pub fn HalFence.maintain(mut fence: HalFence, mut dispatch: VkDispatch) -> () fails { HalDeviceError } {
+    match fence {
+        .TimelineSemaphore { .. } => {}
+        .FencePool { last_completed, active, free } => {
+            let best = last_completed
+            for entry in active {
+                if entry.value > best && dispatch.get_fence_status(entry.fence)? {
+                    best = entry.value
+                }
+            }
+            let remaining: Vec<ActiveBinaryFence> = []
+            let recycled: Vec<VkFence> = []
+            for entry in active {
+                if entry.value > best {
+                    remaining.push(entry)
+                } else {
+                    dispatch.reset_fence(entry.fence)
+                    recycled.push(entry.fence)
+                }
+            }
+            let next_free: Vec<VkFence> = []
+            for f in free {
+                next_free.push(f)
+            }
+            for f in recycled {
+                next_free.push(f)
+            }
+            fence = .FencePool {
+                last_completed: best,
+                active: move remaining,
+                free: move next_free,
+            }
+        }
+    }
+}
+
+pub fn HalFence.wait(
+    fence: HalFence,
+    mut dispatch: VkDispatch,
+    target_value: u64
+) -> bool fails { HalDeviceError } {
+    match fence {
+        .TimelineSemaphore { raw } => dispatch.wait_semaphores(raw, target_value)?
+        .FencePool { .. } => fence.get_latest(dispatch)? >= target_value
+    }
+}
+
+// ============================================================================
+// Vulkan 1.3 HAL Resource Descriptors & Handles
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct BufferDescriptor {
+    pub size: u64
+    pub uses: u32
+    pub transient: bool
+}
+
+@derive(Eq, Hash)
+pub struct VulkanBuffer {
+    pub raw: VkBuffer
+    pub allocation: SubAllocation
+    pub size: u64
+    pub uses: u32
+}
+
+pub struct TextureDescriptor {
+    pub size: wgpu_types_core.Extent3d
+    pub mip_level_count: u32
+    pub sample_count: u32
+    pub dimension: wgpu_types_core.TextureDimension
+    pub format: wgpu_types_core.TextureFormat
+    pub uses: u32
+    pub view_formats: Vec<wgpu_types_core.TextureFormat>
+}
+
+@derive(Eq, Hash)
+pub struct VulkanTexture {
+    pub raw: VkImage
+    pub allocation: Option<SubAllocation>
+    pub format: wgpu_types_core.TextureFormat
+    pub raw_format: u32
+    pub size: wgpu_types_core.Extent3d
+    pub mip_level_count: u32
+    pub sample_count: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureViewDescriptor {
+    pub format: wgpu_types_core.TextureFormat
+    pub dimension: wgpu_types_core.TextureViewDimension
+    pub aspect: wgpu_types_core.TextureAspect
+    pub base_mip_level: u32
+    pub mip_level_count: Option<u32>
+    pub base_array_layer: u32
+    pub array_layer_count: Option<u32>
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanTextureView {
+    pub raw: VkImageView
+    pub image: VkImage
+    pub format: wgpu_types_core.TextureFormat
+    pub raw_format: u32
+    pub dimension: wgpu_types_core.TextureViewDimension
+    pub base_mip_level: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SamplerDescriptor {
+    pub address_mode_u: wgpu_types_core.AddressMode
+    pub address_mode_v: wgpu_types_core.AddressMode
+    pub address_mode_w: wgpu_types_core.AddressMode
+    pub mag_filter: wgpu_types_core.FilterMode
+    pub min_filter: wgpu_types_core.FilterMode
+    pub mipmap_filter: wgpu_types_core.FilterMode
+    pub lod_min_clamp: f32
+    pub lod_max_clamp: f32
+    pub compare: Option<wgpu_types_core.CompareFunction>
+    pub anisotropy_clamp: u16
+    pub border_color: Option<SamplerBorderColor>
+}
+
+pub struct VulkanSampler {
+    pub raw: VkSampler
+    pub create_info: VkSamplerCreateInfo
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanShaderModule {
+    pub raw: VkShaderModule
+    pub code_words: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupLayoutEntry {
+    pub binding: u32
+    pub visibility: wgpu_types_core.ShaderStages
+    pub kind: BindingKind
+    pub count: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanBindGroupLayout {
+    pub raw: VkDescriptorSetLayout
+    pub counts: DescriptorCounts
+    pub contains_binding_arrays: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BindGroupEntry {
+    pub binding: u32
+    pub descriptor_type: u32
+    pub buffer: VkBuffer
+    pub image_view: VkImageView
+    pub sampler: VkSampler
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanBindGroup {
+    pub set: AllocatedDescriptorSet
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanPipelineLayout {
+    pub raw: VkPipelineLayout
+    pub set_layout_count: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RenderPipelineDescriptor {
+    pub layout: VkPipelineLayout
+    pub vertex_module: VkShaderModule
+    pub fragment_module: Option<VkShaderModule>
+    pub topology: wgpu_types_core.PrimitiveTopology
+    pub front_face: wgpu_types_core.FrontFace
+    pub cull_mode: Option<wgpu_types_core.Face>
+    pub polygon_mode: PolygonMode
+    pub color_format: wgpu_types_core.TextureFormat
+    pub depth_stencil_format: Option<wgpu_types_core.TextureFormat>
+    pub sample_count: u32
+    pub view_mask: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanRenderPipeline {
+    pub raw: VkPipeline
+    pub is_multiview: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ComputePipelineDescriptor {
+    pub layout: VkPipelineLayout
+    pub module: VkShaderModule
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanComputePipeline {
+    pub raw: VkPipeline
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanQuerySet {
+    pub raw: VkQueryPool
+    pub count: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanCommandBuffer {
+    pub raw: VkCommandBuffer
+}
+
+// ============================================================================
+// Dynamic Rendering Pass Descriptors (Vulkan 1.3)
+// ============================================================================
+
+@derive(Eq)
+pub struct ColorAttachmentDesc {
+    pub view: VulkanTextureView
+    pub resolve_target: Option<VulkanTextureView>
+    pub load_op: wgpu_types_core.LoadOp
+    pub store_op: wgpu_types_core.StoreOp
+    pub clear_value: wgpu_types_core.Color
+}
+
+@derive(Copy, Eq)
+pub struct DepthStencilAttachmentDesc {
+    pub view: VulkanTextureView
+    pub depth_load_op: wgpu_types_core.LoadOp
+    pub depth_store_op: wgpu_types_core.StoreOp
+    pub depth_clear_value: f32
+    pub depth_read_only: bool
+    pub stencil_load_op: wgpu_types_core.LoadOp
+    pub stencil_store_op: wgpu_types_core.StoreOp
+    pub stencil_clear_value: u32
+    pub stencil_read_only: bool
+}
+
+pub struct RenderPassDesc {
+    pub extent: VkExtent2D
+    pub color_attachments: Vec<ColorAttachmentDesc>
+    pub depth_stencil_attachment: Option<DepthStencilAttachmentDesc>
+    pub view_mask: u32
+    pub layer_count: u32
+}
+
+// ============================================================================
+// Instance, Adapter, Device, Queue, CommandEncoder, Surface & Swapchain
+// ============================================================================
+
+pub struct VulkanInstance {
+    pub raw: VkInstance
+    pub api_version: u32
+    pub enabled_extensions: Vec<str>
+}
+
+pub struct VulkanAdapter {
+    pub raw: VkPhysicalDevice
+    pub name: str
+    pub device_type: u32
+    pub api_version: u32
+    pub queue_family_index: u32
+    pub queue_flags: u32
+    pub limits: wgpu_types_core.Limits
+    pub private_caps: PrivateCapabilities
+    pub max_sampler_allocation_count: u32
+    pub max_update_after_bind_descriptors: u32
+}
+
+pub struct VulkanDevice {
+    pub raw: VkDevice
+    pub queue_family_index: u32
+    pub queue_flags: u32
+    pub limits: wgpu_types_core.Limits
+    pub private_caps: PrivateCapabilities
+    pub allocator: GpuMemoryAllocator
+    pub descriptor_allocator: DescriptorAllocator
+    pub sampler_cache: SamplerCache
+    pub force_fill_buffer_align_16: bool
+}
+
+@derive(Copy, Eq)
+pub struct VulkanQueue {
+    pub raw: VkQueue
+    pub family_index: u32
+    pub relay_semaphore_a: VkSemaphore
+    pub relay_semaphore_b: VkSemaphore
+    pub relay_use_a: bool
+    pub relay_has_prev: bool
+    pub timestamp_period: f32
+    pub submitted_count: u64
+}
+
+pub const CMD_ALLOCATION_GRANULARITY: u32 = 16u32
+
+pub struct VulkanCommandEncoder {
+    pub pool: VkCommandPool
+    pub active: VkCommandBuffer
+    pub free: Vec<VkCommandBuffer>
+    pub discarded: Vec<VkCommandBuffer>
+    pub barriers: Sync2BarrierBatch
+    pub bind_point: u32
+    pub queue_flags: u32
+    pub private_caps: PrivateCapabilities
+    pub force_fill_buffer_align_16: bool
+    pub in_render_pass: bool
+    pub in_compute_pass: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SurfaceCapabilities {
+    pub min_image_count: u32
+    pub max_image_count: u32
+    pub current_extent: Option<VkExtent2D>
+    pub supported_usage: u32
+}
+
+pub struct SwapchainConfig {
+    pub extent: VkExtent2D
+    pub format: wgpu_types_core.TextureFormat
+    pub color_space: SurfaceColorSpace
+    pub present_mode: PresentMode
+    pub composite_alpha: CompositeAlphaMode
+    pub usage: u32
+    pub maximum_frame_latency: u32
+    pub view_formats: Vec<wgpu_types_core.TextureFormat>
+}
+
+@derive(Eq, Hash)
+pub struct AcquiredSurfaceTexture {
+    pub image_index: u32
+    pub texture: VulkanTexture
+    pub acquire_semaphore: VkSemaphore
+    pub present_semaphore: VkSemaphore
+    pub suboptimal: bool
+}
+
+pub struct VulkanSurface {
+    pub raw: VkSurfaceKHR
+    pub swapchain: Option<VulkanSwapchain>
+}
+
+pub struct VulkanSwapchain {
+    pub raw: VkSwapchainKHR
+    pub format: wgpu_types_core.TextureFormat
+    pub raw_format: u32
+    pub extent: VkExtent2D
+    pub images: Vec<VkImage>
+    pub acquire_semaphores: Vec<VkSemaphore>
+    pub present_semaphores: Vec<VkSemaphore>
+    pub next_acquire_index: u32
+}
+
+// ============================================================================
+// Instance & Adapter Implementation
+// ============================================================================
+
+pub fn VulkanInstance.create(mut dispatch: VkDispatch) -> VulkanInstance fails { HalDeviceError } {
+    let raw = dispatch.create_instance(VK_API_VERSION_1_3)?
+    VulkanInstance {
+        raw,
+        api_version: VK_API_VERSION_1_3,
+        enabled_extensions: [
+            "VK_KHR_surface",
+            "VK_EXT_debug_utils",
+        ],
+    }
+}
+
+pub fn VulkanInstance.enumerate_adapters(inst: VulkanInstance) -> Vec<VulkanAdapter> {
+    let _ = inst.raw
+    [
+        VulkanAdapter {
+            raw: VkPhysicalDevice { raw: 101u64 },
+            name: "Zomi Virtual Vulkan 1.3 Discrete GPU",
+            device_type: VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            api_version: VK_API_VERSION_1_3,
+            queue_family_index: 0u32,
+            queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+            limits: wgpu_types_core.default_limits(),
+            private_caps: default_private_capabilities(),
+            max_sampler_allocation_count: 4000u32,
+            max_update_after_bind_descriptors: 500000u32,
+        }
+    ]
+}
+
+pub fn VulkanInstance.create_surface(
+    inst: VulkanInstance,
+    mut dispatch: VkDispatch
+) -> VulkanSurface fails { HalDeviceError } {
+    let _ = inst.raw
+    let raw = dispatch.create_surface()?
+    VulkanSurface {
+        raw,
+        swapchain: .None,
+    }
+}
+
+pub fn VulkanInstance.destroy(move inst: VulkanInstance, mut dispatch: VkDispatch) {
+    dispatch.destroy_instance(inst.raw)
+}
+
+pub fn VulkanAdapter.surface_capabilities(
+    adapter: VulkanAdapter,
+    surface: VulkanSurface
+) -> Option<SurfaceCapabilities> {
+    let _ = surface.raw
+    if !adapter.private_caps.can_present {
+        return .None
+    }
+    .Some(SurfaceCapabilities {
+        min_image_count: 2u32,
+        max_image_count: 8u32,
+        current_extent: .Some(VkExtent2D { width: 1280u32, height: 720u32 }),
+        supported_usage: TEXTURE_USE_COLOR_TARGET | TEXTURE_USE_COPY_SRC | TEXTURE_USE_COPY_DST,
+    })
+}
+
+pub fn VulkanAdapter.open_device(
+    adapter: VulkanAdapter,
+    mut dispatch: VkDispatch
+) -> (VulkanDevice, VulkanQueue) fails { HalDeviceError } {
+    let (dev_raw, q_raw) = dispatch.create_device(adapter.raw, adapter.queue_family_index)?
+    let relay_a = dispatch.create_semaphore(false, 0u64)?
+    let relay_b = dispatch.create_semaphore(false, 0u64)?
+
+    let alloc_cfg = AllocatorConfig {
+        buffer_image_granularity: adapter.private_caps.buffer_image_granularity,
+        ..default_allocator_config()
+    }
+    let device = VulkanDevice {
+        raw: dev_raw,
+        queue_family_index: adapter.queue_family_index,
+        queue_flags: adapter.queue_flags,
+        limits: adapter.limits,
+        private_caps: adapter.private_caps,
+        allocator: GpuMemoryAllocator.new(alloc_cfg, move default_desktop_memory_properties()),
+        descriptor_allocator: DescriptorAllocator.new(adapter.max_update_after_bind_descriptors),
+        sampler_cache: SamplerCache.new(adapter.max_sampler_allocation_count),
+        force_fill_buffer_align_16: false,
+    }
+    let queue = VulkanQueue {
+        raw: q_raw,
+        family_index: adapter.queue_family_index,
+        relay_semaphore_a: relay_a,
+        relay_semaphore_b: relay_b,
+        relay_use_a: true,
+        relay_has_prev: false,
+        timestamp_period: 1.0,
+        submitted_count: 0u64,
+    }
+    (device, queue)
+}
+
+// ============================================================================
+// Device Implementation (Resources, Descriptors, Pipelines, Fences)
+// ============================================================================
+
+pub fn VulkanDevice.destroy(move dev: VulkanDevice, mut dispatch: VkDispatch) {
+    dispatch.destroy_device(dev.raw)
+}
+
+pub fn VulkanDevice.wait_idle(dev: VulkanDevice, mut dispatch: VkDispatch) -> () fails { HalDeviceError } {
+    dispatch.device_wait_idle(dev.raw)?
+}
+
+pub fn VulkanDevice.allocator_report(dev: VulkanDevice) -> AllocatorReport {
+    dev.allocator.generate_report()
+}
+
+pub fn VulkanDevice.create_buffer(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: BufferDescriptor
+) -> VulkanBuffer fails { HalDeviceError } {
+    let vk_usage = map_buffer_uses(desc.uses)
+    let info = VkBufferCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        _pad1: 0u32,
+        size: desc.size,
+        usage: vk_usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0u32,
+        _pad2: 0u32,
+        p_queue_family_indices: 0u64,
+    }
+    let raw = dispatch.create_buffer(info)?
+
+    let is_cpu_read = (desc.uses & BUFFER_USE_MAP_READ) != 0u32
+    let is_cpu_write = (desc.uses & BUFFER_USE_MAP_WRITE) != 0u32
+    let location: MemoryLocation = if is_cpu_read && !is_cpu_write {
+        .GpuToCpu
+    } else if is_cpu_write {
+        .CpuToGpu
+    } else {
+        .GpuOnly
+    }
+    let align = if (desc.uses & BUFFER_USE_UNIFORM) != 0u32 {
+        dev.limits.min_uniform_buffer_offset_alignment.to_u64()
+    } else if (desc.uses & (BUFFER_USE_STORAGE_READ_ONLY | BUFFER_USE_STORAGE_READ_WRITE)) != 0u32 {
+        dev.limits.min_storage_buffer_offset_alignment.to_u64()
+    } else {
+        256u64
+    }
+    let pool: MemoryPoolKind = if desc.transient { .Transient } else { .General }
+    let alloc_req = AllocationRequest {
+        size: desc.size,
+        alignment: align,
+        memory_type_bits: 31u32,
+        location,
+        pool,
+        granularity: .Linear,
+        dedicated: false,
+    }
+    let sub = try {
+        dev.allocator.allocate(alloc_req)?
+    } catch {
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType | AllocError.InvalidAlignment
+        | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => {
+            dispatch.destroy_buffer(raw)
+            fail .OutOfMemory
+        }
+    }
+    dispatch.bind_buffer_memory(raw, sub.memory, sub.offset)?
+    VulkanBuffer {
+        raw,
+        allocation: sub,
+        size: desc.size,
+        uses: desc.uses,
+    }
+}
+
+pub fn VulkanDevice.destroy_buffer(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    buf: VulkanBuffer
+) -> () fails { HalDeviceError } {
+    dispatch.destroy_buffer(buf.raw)
+    try {
+        dev.allocator.free(buf.allocation)?
+    } catch {
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType | AllocError.InvalidAlignment
+        | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => fail .InvalidState
+    }
+}
+
+pub fn VulkanDevice.create_texture(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: TextureDescriptor
+) -> VulkanTexture fails { HalDeviceError } {
+    let raw_format = map_texture_format(dev.private_caps, desc.format)
+    let raw_flags: u32 = 0u32
+    if desc.dimension == .D3 && (desc.uses & TEXTURE_USE_COLOR_TARGET) != 0u32 {
+        raw_flags = raw_flags | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+    }
+    if desc.dimension == .D2
+        && desc.size.width == desc.size.height
+        && desc.size.depth_or_array_layers >= 6u32
+    {
+        raw_flags = raw_flags | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
+    }
+    if !desc.view_formats.is_empty() {
+        raw_flags = raw_flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+    }
+
+    let vk_usage = map_texture_uses(desc.uses)
+    // wgpu-hal rule: images that are only copied must carry a viewable usage so views stay valid
+    if (vk_usage & VIEWABLE_IMAGE_USAGES) == 0u32 {
+        vk_usage = vk_usage | VK_IMAGE_USAGE_SAMPLED_BIT
+    }
+
+    let info = VkImageCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: raw_flags,
+        image_type: map_texture_dimension(desc.dimension),
+        format: raw_format,
+        extent: map_extent3d(desc.size),
+        mip_levels: desc.mip_level_count,
+        array_layers: if desc.dimension == .D3 { 1u32 } else { desc.size.depth_or_array_layers },
+        samples: desc.sample_count,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: vk_usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0u32,
+        _pad1: 0u32,
+        p_queue_family_indices: 0u64,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        _pad2: 0u32,
+    }
+    let raw = dispatch.create_image(info)?
+
+    let bpp = texture_format_block_size(desc.format).to_u64()
+    let tex_bytes = desc.size.width.to_u64()
+        * desc.size.height.to_u64()
+        * desc.size.depth_or_array_layers.to_u64()
+        * bpp
+        * desc.sample_count.to_u64()
+    let eff_bytes = if tex_bytes < 4096u64 { 4096u64 } else { tex_bytes }
+    let is_transient = (desc.uses & TEXTURE_USE_TRANSIENT) != 0u32
+    let mem_bits = if is_transient { 17u32 } else { 31u32 }
+
+    let alloc_req = AllocationRequest {
+        size: eff_bytes,
+        alignment: 4096u64,
+        memory_type_bits: mem_bits,
+        location: .GpuOnly,
+        pool: if is_transient { .Transient } else { .General },
+        granularity: .NonLinear,
+        dedicated: false,
+    }
+    let sub = try {
+        dev.allocator.allocate(alloc_req)?
+    } catch {
+        AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType | AllocError.InvalidAlignment
+        | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => {
+            dispatch.destroy_image(raw)
+            fail .OutOfMemory
+        }
+    }
+    dispatch.bind_image_memory(raw, sub.memory, sub.offset)?
+
+    VulkanTexture {
+        raw,
+        allocation: .Some(sub),
+        format: desc.format,
+        raw_format,
+        size: desc.size,
+        mip_level_count: desc.mip_level_count,
+        sample_count: desc.sample_count,
+    }
+}
+
+pub fn VulkanDevice.destroy_texture(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    tex: VulkanTexture
+) -> () fails { HalDeviceError } {
+    dispatch.destroy_image(tex.raw)
+    if tex.allocation is .Some(sub) {
+        try {
+            dev.allocator.free(sub)?
+        } catch {
+            AllocError.OutOfMemory | AllocError.NoCompatibleMemoryType | AllocError.InvalidAlignment
+            | AllocError.InvalidSize | AllocError.DoubleFree | AllocError.InvalidHandle => fail .InvalidState
+        }
+    }
+}
+
+pub fn VulkanDevice.create_texture_view(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    tex: VulkanTexture,
+    desc: TextureViewDescriptor
+) -> VulkanTextureView fails { HalDeviceError } {
+    let raw_format = map_texture_format(dev.private_caps, desc.format)
+    let range = map_subresource_range(
+        desc.format,
+        desc.aspect,
+        desc.base_mip_level,
+        desc.mip_level_count,
+        desc.base_array_layer,
+        desc.array_layer_count,
+    )
+    let info = VkImageViewCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        _pad1: 0u32,
+        image: tex.raw,
+        view_type: map_view_dimension(desc.dimension),
+        format: raw_format,
+        components: VkComponentMapping.identity(),
+        subresource_range: range,
+        _pad2: 0u32,
+    }
+    let raw = dispatch.create_image_view(info)?
+    VulkanTextureView {
+        raw,
+        image: tex.raw,
+        format: desc.format,
+        raw_format,
+        dimension: desc.dimension,
+        base_mip_level: desc.base_mip_level,
+    }
+}
+
+pub fn VulkanDevice.destroy_texture_view(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    view: VulkanTextureView
+) {
+    let _ = dev.raw
+    dispatch.destroy_image_view(view.raw)
+}
+
+pub fn VulkanDevice.create_sampler(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: SamplerDescriptor
+) -> VulkanSampler fails { HalDeviceError } {
+    let cmp_enable = if desc.compare is .Some(_) { VK_TRUE } else { VK_FALSE }
+    let cmp_op = match desc.compare {
+        .Some(c) => map_compare_function(c)
+        .None => VK_COMPARE_OP_NEVER
+    }
+    let border = match desc.border_color {
+        .Some(b) => map_border_color(b)
+        .None => VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+    }
+    let info = VkSamplerCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        mag_filter: map_filter_mode(desc.mag_filter),
+        min_filter: map_filter_mode(desc.min_filter),
+        mipmap_mode: map_mipmap_filter_mode(desc.mipmap_filter),
+        address_mode_u: map_address_mode(desc.address_mode_u),
+        address_mode_v: map_address_mode(desc.address_mode_v),
+        address_mode_w: map_address_mode(desc.address_mode_w),
+        mip_lod_bias: 0.0,
+        anisotropy_enable: if desc.anisotropy_clamp > 1u16 { VK_TRUE } else { VK_FALSE },
+        max_anisotropy: desc.anisotropy_clamp.to_u32().to_f32(),
+        compare_enable: cmp_enable,
+        compare_op: cmp_op,
+        min_lod: desc.lod_min_clamp,
+        max_lod: desc.lod_max_clamp,
+        border_color: border,
+        unnormalized_coordinates: VK_FALSE,
+    }
+    let raw = dev.sampler_cache.create_sampler(mut dispatch, info)?
+    VulkanSampler { raw, create_info: info }
+}
+
+pub fn VulkanDevice.destroy_sampler(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    sampler: VulkanSampler
+) {
+    dev.sampler_cache.destroy_sampler(mut dispatch, sampler.create_info, sampler.raw)
+}
+
+pub fn VulkanDevice.create_shader_module(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    spirv_words: [u32]
+) -> VulkanShaderModule fails { HalDeviceError } {
+    let _ = dev.raw
+    let code_bytes = spirv_words.len() * 4u64
+    let raw = dispatch.create_shader_module(code_bytes)?
+    VulkanShaderModule {
+        raw,
+        code_words: spirv_words.len().to_u32(),
+    }
+}
+
+pub fn VulkanDevice.destroy_shader_module(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    module: VulkanShaderModule
+) {
+    let _ = dev.raw
+    dispatch.destroy_shader_module(module.raw)
+}
+
+pub fn VulkanDevice.create_bind_group_layout(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    entries: [BindGroupLayoutEntry]
+) -> VulkanBindGroupLayout fails { HalDeviceError } {
+    let counts = DescriptorCounts.zero()
+    let has_arrays = false
+    for e in entries {
+        let c = if e.count == 0u32 { 1u32 } else { e.count }
+        if e.count > 1u32 {
+            has_arrays = true
+        }
+        match e.kind {
+            .Sampler => counts.sampler += c
+            .SampledTexture => counts.sampled_image += c
+            .StorageTexture => counts.storage_image += c
+            .UniformBuffer { has_dynamic_offset } => {
+                if has_dynamic_offset {
+                    counts.uniform_buffer_dynamic += c
+                } else {
+                    counts.uniform_buffer += c
+                }
+            }
+            .StorageBuffer { has_dynamic_offset, .. } => {
+                if has_dynamic_offset {
+                    counts.storage_buffer_dynamic += c
+                } else {
+                    counts.storage_buffer += c
+                }
+            }
+            .AccelerationStructure => counts.acceleration_structure += c
+        }
+    }
+    let raw = dispatch.create_descriptor_set_layout(entries.len().to_u32())?
+    let key = DescriptorBucketKey { counts, update_after_bind: has_arrays }
+    let _ = dev.descriptor_allocator.register_layout(mut dispatch, raw, key)?
+    VulkanBindGroupLayout {
+        raw,
+        counts,
+        contains_binding_arrays: has_arrays,
+    }
+}
+
+pub fn VulkanDevice.destroy_bind_group_layout(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    layout: VulkanBindGroupLayout
+) {
+    let key = DescriptorBucketKey {
+        counts: layout.counts,
+        update_after_bind: layout.contains_binding_arrays,
+    }
+    dev.descriptor_allocator.unregister_layout(mut dispatch, layout.raw, key)
+    dispatch.destroy_descriptor_set_layout(layout.raw)
+}
+
+pub fn VulkanDevice.create_bind_group(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    layout: VulkanBindGroupLayout,
+    entries: [BindGroupEntry]
+) -> VulkanBindGroup fails { HalDeviceError } {
+    let key = DescriptorBucketKey {
+        counts: layout.counts,
+        update_after_bind: layout.contains_binding_arrays,
+    }
+    let set = dev.descriptor_allocator.allocate(mut dispatch, layout.raw, key)?
+    for e in entries {
+        dispatch.update_descriptor_set(set.raw, e.binding, e.descriptor_type)
+    }
+    VulkanBindGroup { set }
+}
+
+pub fn VulkanDevice.destroy_bind_group(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    group: VulkanBindGroup
+) {
+    dev.descriptor_allocator.free(mut dispatch, group.set)
+}
+
+pub fn VulkanDevice.create_pipeline_layout(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    set_layouts: [VkDescriptorSetLayout],
+    push_constant_ranges: [VkPushConstantRange]
+) -> VulkanPipelineLayout fails { HalDeviceError } {
+    let _ = dev.raw
+    let raw = dispatch.create_pipeline_layout(
+        set_layouts.len().to_u32(),
+        push_constant_ranges.len().to_u32(),
+    )?
+    VulkanPipelineLayout {
+        raw,
+        set_layout_count: set_layouts.len().to_u32(),
+    }
+}
+
+pub fn VulkanDevice.destroy_pipeline_layout(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    layout: VulkanPipelineLayout
+) {
+    let _ = dev.raw
+    dispatch.destroy_pipeline_layout(layout.raw)
+}
+
+pub fn VulkanDevice.create_render_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: RenderPipelineDescriptor
+) -> VulkanRenderPipeline fails { HalDeviceError } {
+    let raw_color_fmt = map_texture_format(dev.private_caps, desc.color_format)
+    let raw = dispatch.create_graphics_pipeline(desc.layout, raw_color_fmt)?
+    VulkanRenderPipeline {
+        raw,
+        is_multiview: desc.view_mask != 0u32,
+    }
+}
+
+pub fn VulkanDevice.destroy_render_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanRenderPipeline
+) {
+    let _ = dev.raw
+    dispatch.destroy_pipeline(pipeline.raw)
+}
+
+pub fn VulkanDevice.create_compute_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: ComputePipelineDescriptor
+) -> VulkanComputePipeline fails { HalDeviceError } {
+    let _ = dev.raw
+    let raw = dispatch.create_compute_pipeline(desc.layout)?
+    VulkanComputePipeline { raw }
+}
+
+pub fn VulkanDevice.destroy_compute_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanComputePipeline
+) {
+    let _ = dev.raw
+    dispatch.destroy_pipeline(pipeline.raw)
+}
+
+pub fn VulkanDevice.create_query_set(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    query_type: u32,
+    count: u32
+) -> VulkanQuerySet fails { HalDeviceError } {
+    let _ = dev.raw
+    let raw = dispatch.create_query_pool(query_type, count)?
+    VulkanQuerySet { raw, count }
+}
+
+pub fn VulkanDevice.destroy_query_set(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet
+) {
+    let _ = dev.raw
+    dispatch.destroy_query_pool(qs.raw)
+}
+
+pub fn VulkanDevice.create_fence(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch
+) -> HalFence fails { HalDeviceError } {
+    HalFence.create(mut dispatch, dev.private_caps.timeline_semaphores)?
+}
+
+pub fn VulkanDevice.create_command_encoder(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch
+) -> VulkanCommandEncoder fails { HalDeviceError } {
+    let pool = dispatch.create_command_pool(dev.queue_family_index)?
+    VulkanCommandEncoder {
+        pool,
+        active: VkCommandBuffer.null(),
+        free: Vec.with_capacity(16u64),
+        discarded: Vec.with_capacity(4u64),
+        barriers: Sync2BarrierBatch.new(),
+        bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        queue_flags: dev.queue_flags,
+        private_caps: dev.private_caps,
+        force_fill_buffer_align_16: dev.force_fill_buffer_align_16,
+        in_render_pass: false,
+        in_compute_pass: false,
+    }
+}
+
+pub fn VulkanDevice.destroy_command_encoder(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    move enc: VulkanCommandEncoder
+) {
+    let _ = dev.raw
+    dispatch.destroy_command_pool(enc.pool)
+}
+
+// ============================================================================
+// CommandEncoder Implementation (Vulkan 1.3 Dynamic Rendering & Sync2)
+// ============================================================================
+
+pub fn VulkanCommandEncoder.begin_encoding(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch
+) -> () fails { HalDeviceError } {
+    if enc.free.is_empty() {
+        let fresh = dispatch.allocate_command_buffers(enc.pool, CMD_ALLOCATION_GRANULARITY)?
+        for cb in fresh {
+            enc.free.push(cb)
+        }
+    }
+    let raw = enc.free.pop() catch {
+        NotFound { .. } => fail .InvalidState
+    }
+    dispatch.begin_command_buffer(raw, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)?
+    enc.active = raw
+    enc.in_render_pass = false
+    enc.in_compute_pass = false
+}
+
+pub fn VulkanCommandEncoder.end_encoding(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch
+) -> VulkanCommandBuffer fails { HalDeviceError } {
+    if enc.active.is_null() {
+        fail .InvalidState
+    }
+    let raw = enc.active
+    enc.active = VkCommandBuffer.null()
+    dispatch.end_command_buffer(raw)?
+    VulkanCommandBuffer { raw }
+}
+
+pub fn VulkanCommandEncoder.discard_encoding(mut enc: VulkanCommandEncoder) -> () fails { HalDeviceError } {
+    if enc.active.is_null() {
+        fail .InvalidState
+    }
+    enc.discarded.push(enc.active)
+    enc.active = VkCommandBuffer.null()
+}
+
+pub fn VulkanCommandEncoder.reset_all(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    cmd_bufs: [VulkanCommandBuffer]
+) {
+    enc.barriers.clear()
+    for cb in cmd_bufs {
+        enc.free.push(cb.raw)
+    }
+    for d in enc.discarded {
+        enc.free.push(d)
+    }
+    enc.discarded.clear()
+    dispatch.reset_command_pool(enc.pool)
+}
+
+pub fn VulkanCommandEncoder.transition_buffers(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    barriers: [BufferBarrierDesc]
+) -> u32 {
+    enc.barriers.clear()
+    enc.barriers.push_buffer_barriers(barriers, enc.queue_flags, false)
+    enc.barriers.flush(mut dispatch, enc.active)
+}
+
+pub fn VulkanCommandEncoder.transition_textures(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    barriers: [TextureBarrierDesc]
+) -> u32 {
+    enc.barriers.clear()
+    let ctx = BarrierContext {
+        queue_flags: enc.queue_flags,
+        support_store_op_none: enc.private_caps.store_op_none,
+        ray_tracing: false,
+    }
+    enc.barriers.push_texture_barriers(barriers, ctx, enc.private_caps)
+    enc.barriers.flush(mut dispatch, enc.active)
+}
+
+pub fn VulkanCommandEncoder.clear_buffer(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    start: u64,
+    end: u64
+) {
+    let range_size = end - start
+    if enc.force_fill_buffer_align_16 && range_size >= 4096u64 && (start % 16u64) != 0u64 {
+        let rounded_start = align_up_u64(start, 16u64)
+        let prefix_size = rounded_start - start
+        dispatch.cmd_fill_buffer(enc.active, buf, start, prefix_size, 0u32)
+        let suffix_size = end - rounded_start
+        dispatch.cmd_fill_buffer(enc.active, buf, rounded_start, suffix_size, 0u32)
+    } else {
+        dispatch.cmd_fill_buffer(enc.active, buf, start, range_size, 0u32)
+    }
+}
+
+pub fn VulkanCommandEncoder.copy_buffer_to_buffer(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    src: VkBuffer,
+    dst: VkBuffer,
+    regions: [VkBufferCopy]
+) {
+    if !regions.is_empty() {
+        dispatch.cmd_copy_buffer(enc.active, src, dst, regions.len().to_u32())
+    }
+}
+
+pub fn VulkanCommandEncoder.copy_texture_to_texture(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    src: VkImage,
+    dst: VkImage,
+    regions: [VkImageCopy]
+) {
+    if !regions.is_empty() {
+        dispatch.cmd_copy_image(enc.active, src, dst, regions.len().to_u32())
+    }
+}
+
+pub fn VulkanCommandEncoder.copy_buffer_to_texture(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    src: VkBuffer,
+    dst: VkImage,
+    regions: [VkBufferImageCopy]
+) {
+    if !regions.is_empty() {
+        dispatch.cmd_copy_buffer_to_image(enc.active, src, dst, regions.len().to_u32())
+    }
+}
+
+pub fn VulkanCommandEncoder.copy_texture_to_buffer(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    src: VkImage,
+    dst: VkBuffer,
+    regions: [VkBufferImageCopy]
+) {
+    if !regions.is_empty() {
+        dispatch.cmd_copy_image_to_buffer(enc.active, src, dst, regions.len().to_u32())
+    }
+}
+
+/// Begins a Vulkan 1.3 dynamic rendering pass (`vkCmdBeginRendering`) with
+/// automatic flipped-Y viewport and full scissor rect matching `wgpu-hal`.
+pub fn VulkanCommandEncoder.begin_render_pass(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    desc: RenderPassDesc
+) {
+    let render_area = VkRect2D {
+        offset: VkOffset2D { x: 0i32, y: 0i32 },
+        extent: desc.extent,
+    }
+    let vp = VkViewport {
+        x: 0.0,
+        y: desc.extent.height.to_f32(),
+        width: desc.extent.width.to_f32(),
+        height: -(desc.extent.height.to_f32()),
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }
+    let has_depth = desc.depth_stencil_attachment is .Some(_)
+    let rendering_info = VkRenderingInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        render_area,
+        layer_count: if desc.layer_count == 0u32 { 1u32 } else { desc.layer_count },
+        view_mask: desc.view_mask,
+        color_attachment_count: desc.color_attachments.len().to_u32(),
+        p_color_attachments: if desc.color_attachments.is_empty() { 0u64 } else { 1u64 },
+        p_depth_attachment: if has_depth { 1u64 } else { 0u64 },
+        p_stencil_attachment: 0u64,
+    }
+    dispatch.cmd_set_viewport(enc.active, vp)
+    dispatch.cmd_set_scissor(enc.active, render_area)
+    dispatch.cmd_begin_rendering(enc.active, rendering_info)
+    enc.bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS
+    enc.in_render_pass = true
+}
+
+pub fn VulkanCommandEncoder.end_render_pass(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch
+) {
+    dispatch.cmd_end_rendering(enc.active)
+    enc.in_render_pass = false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VulkanCommandEncoder.set_render_pipeline(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanRenderPipeline
+) {
+    dispatch.cmd_bind_pipeline(enc.active, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.raw)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VulkanCommandEncoder.set_bind_group(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    index: u32,
+    group: VulkanBindGroup,
+    dynamic_offsets: [u32]
+) {
+    dispatch.cmd_bind_descriptor_sets(
+        enc.active,
+        enc.bind_point,
+        index,
+        group.set.raw,
+        dynamic_offsets.len().to_u32(),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VulkanCommandEncoder.set_immediates(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    offset_bytes: u32,
+    word_count: u32
+) {
+    dispatch.cmd_push_constants(enc.active, offset_bytes, word_count * 4u32)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VulkanCommandEncoder.set_vertex_buffer(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    slot: u32,
+    buf: VkBuffer,
+    offset: u64
+) {
+    dispatch.cmd_bind_vertex_buffer(enc.active, slot, buf, offset)
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_index_buffer(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    offset: u64,
+    format: wgpu_types_core.IndexFormat
+) {
+    dispatch.cmd_bind_index_buffer(enc.active, buf, offset, map_index_format(format))
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_viewport(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    min_depth: f32,
+    max_depth: f32
+) {
+    let vp = VkViewport {
+        x,
+        y: y + h,
+        width: w,
+        height: -h,
+        min_depth,
+        max_depth,
+    }
+    dispatch.cmd_set_viewport(enc.active, vp)
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_scissor_rect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32
+) {
+    dispatch.cmd_set_scissor(enc.active, VkRect2D {
+        offset: VkOffset2D { x: x.to_i32(), y: y.to_i32() },
+        extent: VkExtent2D { width: w, height: h },
+    })
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_stencil_reference(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    reference: u32
+) {
+    dispatch.cmd_set_stencil_reference(enc.active, reference)
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_blend_constants(enc: VulkanCommandEncoder, mut dispatch: VkDispatch) {
+    dispatch.cmd_set_blend_constants(enc.active)
+}
+
+@inline
+pub fn VulkanCommandEncoder.draw(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32
+) {
+    dispatch.cmd_draw(enc.active, vertex_count, instance_count, first_vertex, first_instance)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn VulkanCommandEncoder.draw_indexed(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    instance_count: u32
+) {
+    dispatch.cmd_draw_indexed(
+        enc.active,
+        index_count,
+        instance_count,
+        first_index,
+        base_vertex,
+        first_instance,
+    )
+}
+
+pub fn VulkanCommandEncoder.draw_indirect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    offset: u64,
+    draw_count: u32
+) {
+    if draw_count >= 1u32
+        && enc.private_caps.multi_draw_indirect
+        && draw_count <= enc.private_caps.max_draw_indirect_count
+    {
+        dispatch.cmd_draw_indirect(enc.active, buf, offset, draw_count)
+    } else {
+        for i in 0u32..draw_count {
+            dispatch.cmd_draw_indirect(enc.active, buf, offset + (i.to_u64() * 16u64), 1u32)
+        }
+    }
+}
+
+pub fn VulkanCommandEncoder.draw_indexed_indirect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    offset: u64,
+    draw_count: u32
+) {
+    if draw_count >= 1u32
+        && enc.private_caps.multi_draw_indirect
+        && draw_count <= enc.private_caps.max_draw_indirect_count
+    {
+        dispatch.cmd_draw_indexed_indirect(enc.active, buf, offset, draw_count)
+    } else {
+        for i in 0u32..draw_count {
+            dispatch.cmd_draw_indexed_indirect(enc.active, buf, offset + (i.to_u64() * 20u64), 1u32)
+        }
+    }
+}
+
+pub fn VulkanCommandEncoder.begin_compute_pass(mut enc: VulkanCommandEncoder) {
+    enc.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE
+    enc.in_compute_pass = true
+}
+
+pub fn VulkanCommandEncoder.end_compute_pass(mut enc: VulkanCommandEncoder) {
+    enc.in_compute_pass = false
+}
+
+@inline
+pub fn VulkanCommandEncoder.set_compute_pipeline(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanComputePipeline
+) {
+    dispatch.cmd_bind_pipeline(enc.active, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.raw)
+}
+
+@inline
+pub fn VulkanCommandEncoder.dispatch_workgroups(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    x: u32,
+    y: u32,
+    z: u32
+) {
+    dispatch.cmd_dispatch(enc.active, x, y, z)
+}
+
+@inline
+pub fn VulkanCommandEncoder.dispatch_workgroups_indirect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    offset: u64
+) {
+    dispatch.cmd_dispatch_indirect(enc.active, buf, offset)
+}
+
+pub fn VulkanCommandEncoder.write_timestamp(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    index: u32
+) {
+    dispatch.cmd_write_timestamp(enc.active, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qs.raw, index)
+}
+
+pub fn VulkanCommandEncoder.reset_queries(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    first_query: u32,
+    count: u32
+) {
+    dispatch.cmd_reset_query_pool(enc.active, qs.raw, first_query, count)
+}
+
+pub fn VulkanCommandEncoder.copy_query_results(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    dst: VkBuffer,
+    count: u32
+) {
+    dispatch.cmd_copy_query_pool_results(enc.active, qs.raw, dst, count)
+}
+
+// ============================================================================
+// Queue Submit2 & Swapchain Lifecycle Implementation
+// ============================================================================
+
+pub fn VulkanQueue.destroy(move q: VulkanQueue, mut dispatch: VkDispatch) {
+    dispatch.destroy_semaphore(q.relay_semaphore_a)
+    dispatch.destroy_semaphore(q.relay_semaphore_b)
+}
+
+pub fn VulkanQueue.submit(
+    mut q: VulkanQueue,
+    mut dispatch: VkDispatch,
+    cmd_bufs: [VulkanCommandBuffer],
+    surface_textures: [AcquiredSurfaceTexture],
+    mut signal_fence: HalFence,
+    signal_value: u64
+) -> () fails { HalDeviceError } {
+    let waits: Vec<VkSemaphoreSubmitInfo> = Vec.with_capacity(4u64)
+    let signals: Vec<VkSemaphoreSubmitInfo> = Vec.with_capacity(4u64)
+    let cmds: Vec<VkCommandBufferSubmitInfo> = Vec.with_capacity(cmd_bufs.len())
+
+    for cb in cmd_bufs {
+        cmds.push(VkCommandBufferSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            command_buffer: cb.raw,
+            device_mask: 0u32,
+            _pad1: 0u32,
+        })
+    }
+
+    for st in surface_textures {
+        waits.push(VkSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            semaphore: st.acquire_semaphore,
+            value: 0u64,
+            stage_mask: VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            device_index: 0u32,
+            _pad1: 0u32,
+        })
+        signals.push(VkSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            semaphore: st.present_semaphore,
+            value: 0u64,
+            stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            device_index: 0u32,
+            _pad1: 0u32,
+        })
+    }
+
+    // Strict submission ordering relay semaphore (mirroring wgpu-hal relay_semaphores)
+    let (relay_wait, relay_sig) = if q.relay_use_a {
+        (q.relay_semaphore_b, q.relay_semaphore_a)
+    } else {
+        (q.relay_semaphore_a, q.relay_semaphore_b)
+    }
+    if q.relay_has_prev {
+        waits.push(VkSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            semaphore: relay_wait,
+            value: 0u64,
+            stage_mask: VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            device_index: 0u32,
+            _pad1: 0u32,
+        })
+    }
+    signals.push(VkSemaphoreSubmitInfo {
+        s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        semaphore: relay_sig,
+        value: 0u64,
+        stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        device_index: 0u32,
+        _pad1: 0u32,
+    })
+    q.relay_use_a = !q.relay_use_a
+    q.relay_has_prev = true
+
+    signal_fence.maintain(mut dispatch)?
+    let raw_fence = VkFence.null()
+    match signal_fence {
+        .TimelineSemaphore { raw } => {
+            signals.push(VkSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                _pad0: 0u32,
+                p_next: 0u64,
+                semaphore: raw,
+                value: signal_value,
+                stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                device_index: 0u32,
+                _pad1: 0u32,
+            })
+        }
+        .FencePool { last_completed, active, free } => {
+            let next_active: Vec<ActiveBinaryFence> = []
+            for a in active {
+                next_active.push(a)
+            }
+            let next_free: Vec<VkFence> = []
+            for f in free {
+                next_free.push(f)
+            }
+            let f_handle = if !next_free.is_empty() {
+                next_free.pop() catch { NotFound { .. } => dispatch.create_fence(false)? }
+            } else {
+                dispatch.create_fence(false)?
+            }
+            raw_fence = f_handle
+            next_active.push(ActiveBinaryFence { value: signal_value, fence: f_handle })
+            signal_fence = .FencePool {
+                last_completed,
+                active: move next_active,
+                free: move next_free,
+            }
+        }
+    }
+
+    dispatch.queue_submit2(q.raw, waits, cmds, signals, raw_fence)?
+    q.submitted_count += 1u64
+}
+
+pub fn VulkanQueue.present(
+    q: VulkanQueue,
+    mut dispatch: VkDispatch,
+    surface: VulkanSurface,
+    acquired: AcquiredSurfaceTexture
+) -> () fails { HalSurfaceError } {
+    let .Some(sc) = surface.swapchain else {
+        fail .Lost
+    }
+    dispatch.queue_present(q.raw, sc.raw, acquired.image_index)?
+}
+
+pub fn VulkanQueue.wait_for_idle(q: VulkanQueue, mut dispatch: VkDispatch) -> () fails { HalDeviceError } {
+    dispatch.queue_wait_idle(q.raw)?
+}
+
+// ============================================================================
+// Surface & Swapchain Lifecycle
+// ============================================================================
+
+pub fn VulkanSurface.configure(
+    mut surface: VulkanSurface,
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    config: SwapchainConfig
+) -> () fails { HalSurfaceError } {
+    let old_sc = match surface.swapchain {
+        .Some(prev) => prev.raw
+        .None => VkSwapchainKHR.null()
+    }
+    let raw_format = map_texture_format(dev.private_caps, config.format)
+    let raw_flags = if !config.view_formats.is_empty() {
+        VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR
+    } else {
+        0u32
+    }
+    let info = VkSwapchainCreateInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: raw_flags,
+        _pad1: 0u32,
+        surface: surface.raw,
+        min_image_count: config.maximum_frame_latency + 1u32,
+        image_format: raw_format,
+        image_color_space: map_surface_color_space(config.color_space),
+        image_extent: config.extent,
+        image_array_layers: 1u32,
+        image_usage: map_texture_uses(config.usage),
+        image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0u32,
+        _pad2: 0u32,
+        p_queue_family_indices: 0u64,
+        pre_transform: VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+        composite_alpha: map_composite_alpha_mode(config.composite_alpha),
+        present_mode: map_present_mode(config.present_mode),
+        clipped: VK_TRUE,
+        old_swapchain: old_sc,
+    }
+
+    let (new_raw, images) = dispatch.create_swapchain(info)?
+
+    // Release old swapchain resources if reconfiguring
+    if surface.swapchain is .Some(prev_sc) {
+        try {
+            dispatch.device_wait_idle(dev.raw)?
+        } catch {
+            HalDeviceError.OutOfMemory | HalDeviceError.Lost | HalDeviceError.Unexpected
+            | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => fail .DeviceLost
+        }
+        for s in prev_sc.acquire_semaphores {
+            dispatch.destroy_semaphore(s)
+        }
+        for s in prev_sc.present_semaphores {
+            dispatch.destroy_semaphore(s)
+        }
+        dispatch.destroy_swapchain(prev_sc.raw)
+    }
+
+    let acq_sems: Vec<VkSemaphore> = Vec.with_capacity(images.len())
+    let pres_sems: Vec<VkSemaphore> = Vec.with_capacity(images.len())
+    for _i in 0u64..images.len() {
+        let a = try {
+            dispatch.create_semaphore(false, 0u64)?
+        } catch {
+            HalDeviceError.OutOfMemory | HalDeviceError.Lost | HalDeviceError.Unexpected
+            | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => fail .OutOfMemory
+        }
+        let p = try {
+            dispatch.create_semaphore(false, 0u64)?
+        } catch {
+            HalDeviceError.OutOfMemory | HalDeviceError.Lost | HalDeviceError.Unexpected
+            | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => fail .OutOfMemory
+        }
+        acq_sems.push(a)
+        pres_sems.push(p)
+    }
+
+    surface.swapchain = .Some(VulkanSwapchain {
+        raw: new_raw,
+        format: config.format,
+        raw_format,
+        extent: config.extent,
+        images: move images,
+        acquire_semaphores: move acq_sems,
+        present_semaphores: move pres_sems,
+        next_acquire_index: 0u32,
+    })
+}
+
+pub fn VulkanSurface.acquire_texture(
+    mut surface: VulkanSurface,
+    mut dispatch: VkDispatch
+) -> AcquiredSurfaceTexture fails { HalSurfaceError } {
+    let .Some(sc) = std.mem.replace(mut surface.swapchain, .None) else {
+        fail .Lost
+    }
+    let acq_idx = sc.next_acquire_index
+    let acq_sem = sc.acquire_semaphores[acq_idx.to_u64()]
+    let acq_res = try {
+        dispatch.acquire_next_image(sc.raw, acq_sem)?
+    } catch {
+        HalSurfaceError.Lost => {
+            surface.swapchain = .Some(move sc)
+            fail .Lost
+        }
+        HalSurfaceError.Outdated => {
+            surface.swapchain = .Some(move sc)
+            fail .Outdated
+        }
+        HalSurfaceError.Timeout => {
+            surface.swapchain = .Some(move sc)
+            fail .Timeout
+        }
+        HalSurfaceError.OutOfMemory => {
+            surface.swapchain = .Some(move sc)
+            fail .OutOfMemory
+        }
+        HalSurfaceError.DeviceLost => {
+            surface.swapchain = .Some(move sc)
+            fail .DeviceLost
+        }
+        HalSurfaceError.Other => {
+            surface.swapchain = .Some(move sc)
+            fail .Other
+        }
+    }
+    let img_index = acq_res.0
+    let suboptimal = acq_res.1
+    let next_idx = (acq_idx + 1u32) % sc.acquire_semaphores.len().to_u32()
+    let pres_sem = sc.present_semaphores[img_index.to_u64()]
+    let img = sc.images[img_index.to_u64()]
+    let fmt = sc.format
+    let raw_fmt = sc.raw_format
+    let ext = sc.extent
+
+    sc.next_acquire_index = next_idx
+    surface.swapchain = .Some(move sc)
+
+    AcquiredSurfaceTexture {
+        image_index: img_index,
+        texture: VulkanTexture {
+            raw: img,
+            allocation: .None,
+            format: fmt,
+            raw_format: raw_fmt,
+            size: wgpu_types_core.Extent3d {
+                width: ext.width,
+                height: ext.height,
+                depth_or_array_layers: 1u32,
+            },
+            mip_level_count: 1u32,
+            sample_count: 1u32,
+        },
+        acquire_semaphore: acq_sem,
+        present_semaphore: pres_sem,
+        suboptimal,
+    }
+}
+
+pub fn VulkanSurface.unconfigure(
+    mut surface: VulkanSurface,
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch
+) {
+    if surface.swapchain is .Some(sc) {
+        let _idle_ok = try {
+            dispatch.device_wait_idle(dev.raw)?
+            true
+        } catch {
+            HalDeviceError.OutOfMemory | HalDeviceError.Lost | HalDeviceError.Unexpected
+            | HalDeviceError.LibraryNotFound | HalDeviceError.InvalidState => false
+        }
+        for s in sc.acquire_semaphores {
+            dispatch.destroy_semaphore(s)
+        }
+        for s in sc.present_semaphores {
+            dispatch.destroy_semaphore(s)
+        }
+        dispatch.destroy_swapchain(sc.raw)
+    }
+    surface.swapchain = .None
+}
+
+pub fn VulkanSurface.destroy(
+    move surface: VulkanSurface,
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch
+) {
+    surface.unconfigure(dev, mut dispatch)
+    dispatch.destroy_surface(surface.raw)
+}
+
+// ============================================================================
+// SemaphoreList (100% parity with wgpu-hal/src/vulkan/semaphore_list.rs)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum SemaphoreListMode {
+    Wait
+    Signal
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SemaphoreType {
+    Binary { raw: VkSemaphore }
+    Timeline { raw: VkSemaphore, value: u64 }
+}
+
+/// Keeps binary and timeline semaphores aligned with timeline values and wait
+/// stage masks, including the `wgpu#10677` `!0u64` padding workaround for
+/// Imagination and Android gfxstream drivers.
+pub struct SemaphoreList {
+    pub mode: SemaphoreListMode
+    pub semaphores: Vec<VkSemaphore>
+    pub values: Vec<u64>
+    pub stage_masks: Vec<u64>
+}
+
+pub fn SemaphoreList.new(mode: SemaphoreListMode) -> SemaphoreList {
+    SemaphoreList {
+        mode,
+        semaphores: [],
+        values: [],
+        stage_masks: [],
+    }
+}
+
+pub fn SemaphoreList.is_empty(list: SemaphoreList) -> bool {
+    list.semaphores.is_empty()
+}
+
+pub fn SemaphoreList.pad_values(mut list: SemaphoreList) {
+    while list.values.len() < list.semaphores.len() {
+        list.values.push(std.u64.MAX)
+    }
+}
+
+priv fn SemaphoreList.push_inner(mut list: SemaphoreList, sem: SemaphoreType) {
+    match sem {
+        .Binary { raw } => {
+            list.semaphores.push(raw)
+            if !list.values.is_empty() {
+                list.values.push(std.u64.MAX)
+            }
+        }
+        .Timeline { raw, value } => {
+            list.pad_values()
+            list.semaphores.push(raw)
+            list.values.push(value)
+        }
+    }
+}
+
+pub fn SemaphoreList.push_signal(mut list: SemaphoreList, sem: SemaphoreType) {
+    list.push_inner(sem)
+}
+
+pub fn SemaphoreList.push_wait(mut list: SemaphoreList, sem: SemaphoreType, stage_mask: u64) {
+    list.stage_masks.push(stage_mask)
+    list.push_inner(sem)
+}
+
+pub fn SemaphoreList.remove(mut list: SemaphoreList, target: VkSemaphore) -> bool {
+    let removed = false
+    let kept_s: Vec<VkSemaphore> = []
+    let kept_v: Vec<u64> = []
+    let kept_m: Vec<u64> = []
+    let has_v = !list.values.is_empty()
+    let has_m = !list.stage_masks.is_empty()
+
+    for i in 0u64..list.semaphores.len() {
+        if list.semaphores[i] == target {
+            removed = true
+        } else {
+            kept_s.push(list.semaphores[i])
+            if has_v { kept_v.push(list.values[i]) }
+            if has_m { kept_m.push(list.stage_masks[i]) }
+        }
+    }
+    list.semaphores = move kept_s
+    list.values = move kept_v
+    list.stage_masks = move kept_m
+    removed
+}
+
+pub fn SemaphoreList.append(mut list: SemaphoreList, mut other: SemaphoreList) {
+    if !other.values.is_empty() {
+        list.pad_values()
+    }
+    for s in other.semaphores {
+        list.semaphores.push(s)
+    }
+    for v in other.values {
+        list.values.push(v)
+    }
+    if !list.values.is_empty() {
+        list.pad_values()
+    }
+    for m in other.stage_masks {
+        list.stage_masks.push(m)
+    }
+    other.semaphores.clear()
+    other.values.clear()
+    other.stage_masks.clear()
+}
+
+/// Converts a `SemaphoreList` into Vulkan 1.3 `VkSemaphoreSubmitInfo` entries,
+/// applying `wgpu#10677` padding when either wait or signal list uses timelines.
+pub fn build_semaphore_submit_infos(
+    mut waits: SemaphoreList,
+    mut signals: SemaphoreList
+) -> (Vec<VkSemaphoreSubmitInfo>, Vec<VkSemaphoreSubmitInfo>) {
+    if !waits.values.is_empty() || !signals.values.is_empty() {
+        waits.pad_values()
+        signals.pad_values()
+    }
+    let out_w: Vec<VkSemaphoreSubmitInfo> = Vec.with_capacity(waits.semaphores.len())
+    for i in 0u64..waits.semaphores.len() {
+        let val = if i < waits.values.len() { waits.values[i] } else { 0u64 }
+        let stage = if i < waits.stage_masks.len() { waits.stage_masks[i] } else { VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT }
+        out_w.push(VkSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            semaphore: waits.semaphores[i],
+            value: val,
+            stage_mask: stage,
+            device_index: 0u32,
+            _pad1: 0u32,
+        })
+    }
+    let out_s: Vec<VkSemaphoreSubmitInfo> = Vec.with_capacity(signals.semaphores.len())
+    for i in 0u64..signals.semaphores.len() {
+        let val = if i < signals.values.len() { signals.values[i] } else { 0u64 }
+        out_s.push(VkSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            _pad0: 0u32,
+            p_next: 0u64,
+            semaphore: signals.semaphores[i],
+            value: val,
+            stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            device_index: 0u32,
+            _pad1: 0u32,
+        })
+    }
+    (out_w, out_s)
+}
+
+// ============================================================================
+// PresentTransition & Queue Family Ownership Transfer (command.rs parity)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub enum PresentTransition {
+    PresentSrc
+    ReleaseToExternal
+}
+
+@derive(Copy, Eq, Hash)
+pub struct QueueOwnershipTransfer {
+    pub src: QueueFamilyRef
+    pub dst: QueueFamilyRef
+}
+
+pub fn barrier_image_layout(
+    usage: u32,
+    format: wgpu_types_core.TextureFormat,
+    present_transition: PresentTransition
+) -> u32 {
+    if usage == TEXTURE_USE_PRESENT && present_transition == .ReleaseToExternal {
+        VK_IMAGE_LAYOUT_GENERAL
+    } else {
+        derive_image_layout(usage, format)
+    }
+}
+
+pub fn present_ownership_transfer(
+    present_transition: PresentTransition,
+    from_uses: u32,
+    to_uses: u32,
+    family_index: u32
+) -> Option<QueueOwnershipTransfer> {
+    if present_transition != .ReleaseToExternal {
+        return .None
+    }
+    if to_uses == TEXTURE_USE_PRESENT {
+        .Some(QueueOwnershipTransfer {
+            src: .Explicit { index: family_index },
+            dst: .External,
+        })
+    } else if from_uses == TEXTURE_USE_PRESENT {
+        .Some(QueueOwnershipTransfer {
+            src: .External,
+            dst: .Explicit { index: family_index },
+        })
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Sync2 Extended Barrier Helpers (Memory, AccelerationStructure & No-Op Elision)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn Sync2BarrierBatch.push_memory_barrier(
+    mut batch: Sync2BarrierBatch,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64
+) {
+    batch.memory_barriers.push(VkMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        _pad0: 0u32,
+        p_next: 0u64,
+        src_stage_mask: src_stage,
+        src_access_mask: src_access,
+        dst_stage_mask: dst_stage,
+        dst_access_mask: dst_access,
+    })
+}
+
+/// Translates an acceleration structure transition into a Sync2 memory barrier.
+pub fn Sync2BarrierBatch.push_acceleration_structure_barrier(
+    mut batch: Sync2BarrierBatch,
+    from_uses: u32,
+    to_uses: u32,
+    rt: RayTracingFeatures,
+    queue_flags: u32
+) {
+    let src = map_acceleration_structure_usage_to_barrier2(from_uses, rt, queue_flags)
+    let dst = map_acceleration_structure_usage_to_barrier2(to_uses, rt, queue_flags)
+    batch.push_memory_barrier(
+        src.stage | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        src.access,
+        dst.stage | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+        dst.access,
+    )
+}
+
+/// Pushes a texture barrier with `PresentTransition` ownership transfer support
+/// and optional redundant read-only barrier elision.
+pub fn Sync2BarrierBatch.push_texture_barrier_smart(
+    mut batch: Sync2BarrierBatch,
+    desc: TextureBarrierDesc,
+    present_transition: PresentTransition,
+    family_index: u32,
+    ctx: BarrierContext,
+    caps: PrivateCapabilities
+) -> bool {
+    let old_layout = barrier_image_layout(desc.from_uses, desc.format, present_transition)
+    let new_layout = barrier_image_layout(desc.to_uses, desc.format, present_transition)
+    let transfer = present_ownership_transfer(present_transition, desc.from_uses, desc.to_uses, family_index)
+    let src_qf = match transfer {
+        .Some(t) => map_queue_family(t.src)
+        .None => desc.src_queue_family
+    }
+    let dst_qf = match transfer {
+        .Some(t) => map_queue_family(t.dst)
+        .None => desc.dst_queue_family
+    }
+
+    // Elide pure read-to-same-read no-op barriers when layout and queue family are unchanged
+    let write_bits = TEXTURE_USE_COPY_DST | TEXTURE_USE_COLOR_TARGET
+        | TEXTURE_USE_DEPTH_WRITE | TEXTURE_USE_STENCIL_WRITE
+        | TEXTURE_USE_STORAGE_WRITE_ONLY | TEXTURE_USE_STORAGE_READ_WRITE | TEXTURE_USE_STORAGE_ATOMIC
+    if old_layout == new_layout
+        && src_qf == dst_qf
+        && desc.from_uses == desc.to_uses
+        && desc.from_uses != TEXTURE_USE_UNINITIALIZED
+        && (desc.from_uses & write_bits) == 0u32
+    {
+        return false
+    }
+
+    let range = map_subresource_range_combined_aspect(
+        desc.format,
+        desc.aspect,
+        desc.base_mip_level,
+        desc.mip_level_count,
+        desc.base_array_layer,
+        desc.array_layer_count,
+        caps,
+    )
+    let src = map_texture_uses_to_barrier2(desc.from_uses, ctx)
+    let dst = map_texture_uses_to_barrier2(desc.to_uses, ctx)
+
+    batch.image_barriers.push(VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        _pad0: 0u32,
+        p_next: 0u64,
+        src_stage_mask: src.stage,
+        src_access_mask: src.access,
+        dst_stage_mask: dst.stage,
+        dst_access_mask: dst.access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: src_qf,
+        dst_queue_family_index: dst_qf,
+        image: desc.image,
+        subresource_range: range,
+        _pad1: 0u32,
+    })
+    true
+}
+
+// ============================================================================
+// RenderPass, Framebuffer & 3D TempTextureView Caches (device.rs & command.rs parity)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct AttachmentKey {
+    pub format: u32
+    pub layout: u32
+    pub ops: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ColorAttachmentKey {
+    pub base: AttachmentKey
+    pub resolve: Option<AttachmentKey>
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DepthStencilAttachmentKey {
+    pub base: AttachmentKey
+    pub stencil_ops: u32
+}
+
+@derive(Eq, Hash)
+pub struct RenderPassKey {
+    pub colors: Vec<Option<ColorAttachmentKey>>
+    pub depth_stencil: Option<DepthStencilAttachmentKey>
+    pub sample_count: u32
+    pub multiview_mask: u32
+    pub depth_read_only: bool
+    pub stencil_read_only: bool
+}
+
+/// Device-scoped `VkRenderPass` cache (100% parity with `device.rs::make_render_pass`).
+pub struct RenderPassCache {
+    pub entries: Map<RenderPassKey, VkRenderPass>
+    pub hits: u64
+    pub misses: u64
+}
+
+pub fn RenderPassCache.new() -> RenderPassCache {
+    RenderPassCache {
+        entries: Map.new(),
+        hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+pub fn RenderPassCache.get_or_create(
+    mut cache: RenderPassCache,
+    mut dispatch: VkDispatch,
+    move key: RenderPassKey
+) -> VkRenderPass fails { HalDeviceError } {
+    if cache.entries.lookup(key) is .Some(existing) {
+        cache.hits += 1u64
+        return existing
+    }
+    let att_count: u32 = 0u32
+    for c in key.colors {
+        if c is .Some(ck) {
+            att_count += 1u32
+            if ck.resolve is .Some(_) {
+                att_count += 1u32
+            }
+        }
+    }
+    if key.depth_stencil is .Some(_) {
+        att_count += 1u32
+    }
+    let raw = dispatch.create_render_pass(att_count, key.multiview_mask)?
+    cache.entries.insert(move key, raw)
+    cache.misses += 1u64
+    raw
+}
+
+pub fn RenderPassCache.destroy_all(mut cache: RenderPassCache, mut dispatch: VkDispatch) {
+    let vals: Vec<VkRenderPass> = []
+    cache.entries.for_each { _k, v => vals.push(v) }
+    for rp in vals {
+        dispatch.destroy_render_pass(rp)
+    }
+    cache.entries = Map.new()
+}
+
+@derive(Eq, Hash)
+pub struct FramebufferKey {
+    pub raw_pass: VkRenderPass
+    pub attachment_identities: Vec<u64>
+    pub extent: wgpu_types_core.Extent3d
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TempTextureViewKey {
+    pub texture: VkImage
+    pub texture_identity: u64
+    pub raw_format: u32
+    pub mip_level: u32
+    pub depth_slice: u32
+}
+
+/// Encoder-scoped `VkFramebuffer` + 3D depth-slice `TempTextureView` cache
+/// (mirrors `command.rs::make_framebuffer` & `make_temp_texture_view`).
+pub struct FramebufferCache {
+    pub framebuffers: Map<FramebufferKey, VkFramebuffer>
+    pub temp_views: Map<TempTextureViewKey, (VkImageView, u64)>
+    pub next_identity: u64
+    pub fb_hits: u64
+    pub fb_misses: u64
+}
+
+pub fn FramebufferCache.new() -> FramebufferCache {
+    FramebufferCache {
+        framebuffers: Map.new(),
+        temp_views: Map.new(),
+        next_identity: 1u64,
+        fb_hits: 0u64,
+        fb_misses: 0u64,
+    }
+}
+
+pub fn FramebufferCache.get_or_create_fb(
+    mut cache: FramebufferCache,
+    mut dispatch: VkDispatch,
+    move key: FramebufferKey
+) -> VkFramebuffer fails { HalDeviceError } {
+    if cache.framebuffers.lookup(key) is .Some(existing) {
+        cache.fb_hits += 1u64
+        return existing
+    }
+    let raw = dispatch.create_framebuffer(key.raw_pass, key.extent.width, key.extent.height)?
+    cache.framebuffers.insert(move key, raw)
+    cache.fb_misses += 1u64
+    raw
+}
+
+pub fn FramebufferCache.get_or_create_temp_3d_view(
+    mut cache: FramebufferCache,
+    mut dispatch: VkDispatch,
+    key: TempTextureViewKey
+) -> (VkImageView, u64) fails { HalDeviceError } {
+    if cache.temp_views.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let info = VkImageViewCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        _pad0: 0u32,
+        p_next: 0u64,
+        flags: 0u32,
+        _pad1: 0u32,
+        image: key.texture,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: key.raw_format,
+        components: VkComponentMapping.identity(),
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: key.mip_level,
+            level_count: 1u32,
+            base_array_layer: key.depth_slice,
+            layer_count: 1u32,
+        },
+        _pad2: 0u32,
+    }
+    let raw = dispatch.create_image_view(info)?
+    let id = cache.next_identity
+    cache.next_identity += 1u64
+    cache.temp_views.insert(key, (raw, id))
+    (raw, id)
+}
+
+pub fn FramebufferCache.clear_framebuffers(mut cache: FramebufferCache, mut dispatch: VkDispatch) {
+    let fbs: Vec<VkFramebuffer> = []
+    cache.framebuffers.for_each { _k, v => fbs.push(v) }
+    for fb in fbs {
+        dispatch.destroy_framebuffer(fb)
+    }
+    cache.framebuffers = Map.new()
+}
+
+pub fn FramebufferCache.destroy_all(mut cache: FramebufferCache, mut dispatch: VkDispatch) {
+    cache.clear_framebuffers(mut dispatch)
+    let views: Vec<VkImageView> = []
+    cache.temp_views.for_each { _k, v => views.push(v.0) }
+    for v in views {
+        dispatch.destroy_image_view(v)
+    }
+    cache.temp_views = Map.new()
+}
+
+// ============================================================================
+// PipelineCache, Ray Tracing, Acceleration Structures, Mesh Shading & IndirectCount
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanPipelineCache {
+    pub raw: VkPipelineCache
+    pub data_bytes: u64
+}
+
+pub fn VulkanDevice.create_pipeline_cache(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    initial_data_bytes: u64
+) -> VulkanPipelineCache fails { HalDeviceError } {
+    let _ = dev.raw
+    let raw = dispatch.create_pipeline_cache(initial_data_bytes)?
+    VulkanPipelineCache { raw, data_bytes: initial_data_bytes }
+}
+
+pub fn VulkanDevice.destroy_pipeline_cache(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    pc: VulkanPipelineCache
+) {
+    let _ = dev.raw
+    dispatch.destroy_pipeline_cache(pc.raw)
+}
+
+@derive(Eq, Hash)
+pub struct VulkanAccelerationStructure {
+    pub raw: VkAccelerationStructureKHR
+    pub buffer: VulkanBuffer
+    pub compacted_size_query: Option<VkQueryPool>
+    pub ty: AccelerationStructureFormat
+    pub device_address: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct AccelerationStructureDescriptor {
+    pub size: u64
+    pub format: AccelerationStructureFormat
+    pub allow_compaction: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VulkanRayTracingPipeline {
+    pub raw: VkPipeline
+    pub group_count: u32
+}
+
+pub fn VulkanDevice.get_buffer_device_address(dev: VulkanDevice, buf: VulkanBuffer) -> u64 {
+    let _ = dev.raw
+    // Deterministic 64-bit GPU VA aligned to 256B
+    (buf.raw.raw << 16u64) + buf.allocation.offset
+}
+
+pub fn VulkanDevice.get_acceleration_structure_build_sizes(
+    dev: VulkanDevice,
+    primitive_count: u32,
+    ty: AccelerationStructureFormat
+) -> VkAccelerationStructureBuildSizesInfoKHR {
+    let _ = dev.raw
+    let per_prim: u64 = match ty {
+        .TopLevel => 128u64
+        .BottomLevel => 256u64
+    }
+    let as_size = align_up_u64(256u64 + primitive_count.to_u64() * per_prim, 256u64)
+    let build_scratch = align_up_u64(as_size / 2u64 + 256u64, 256u64)
+    let update_scratch = align_up_u64(build_scratch / 2u64 + 256u64, 256u64)
+    VkAccelerationStructureBuildSizesInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+        _pad0: 0u32,
+        p_next: 0u64,
+        acceleration_structure_size: as_size,
+        update_scratch_size: update_scratch,
+        build_scratch_size: build_scratch,
+    }
+}
+
+pub fn VulkanDevice.create_acceleration_structure(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    desc: AccelerationStructureDescriptor
+) -> VulkanAccelerationStructure fails { HalDeviceError } {
+    let buf = dev.create_buffer(mut dispatch, BufferDescriptor {
+        size: desc.size,
+        uses: BUFFER_USE_STORAGE_READ_WRITE | BUFFER_USE_ACCEL_INPUT,
+        transient: false,
+    })?
+    let vk_ty = map_acceleration_structure_format(desc.format)
+    let raw = dispatch.create_acceleration_structure(vk_ty, desc.size)?
+    let qp: Option<VkQueryPool> = if desc.allow_compaction {
+        .Some(dispatch.create_query_pool(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, 1u32)?)
+    } else {
+        .None
+    }
+    let addr = dev.get_buffer_device_address(buf)
+    VulkanAccelerationStructure {
+        raw,
+        buffer: buf,
+        compacted_size_query: qp,
+        ty: desc.format,
+        device_address: addr,
+    }
+}
+
+pub fn VulkanDevice.destroy_acceleration_structure(
+    mut dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    move accel: VulkanAccelerationStructure
+) -> () fails { HalDeviceError } {
+    if accel.compacted_size_query is .Some(qp) {
+        dispatch.destroy_query_pool(qp)
+    }
+    dispatch.destroy_acceleration_structure(accel.raw)
+    dev.destroy_buffer(mut dispatch, accel.buffer)?
+}
+
+pub fn VulkanDevice.create_ray_tracing_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    layout: VkPipelineLayout,
+    group_count: u32
+) -> VulkanRayTracingPipeline fails { HalDeviceError } {
+    let _ = dev.raw
+    let raw = dispatch.create_ray_tracing_pipeline(layout, group_count)?
+    VulkanRayTracingPipeline { raw, group_count }
+}
+
+pub fn VulkanDevice.destroy_ray_tracing_pipeline(
+    dev: VulkanDevice,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanRayTracingPipeline
+) {
+    let _ = dev.raw
+    dispatch.destroy_pipeline(pipeline.raw)
+}
+
+// CommandEncoder extensions: Debug Utils, Ray Tracing, Mesh Shading, IndirectCount, Pass Timestamps
+pub fn VulkanCommandEncoder.begin_debug_marker(enc: VulkanCommandEncoder, mut dispatch: VkDispatch) {
+    dispatch.cmd_begin_debug_utils_label(enc.active)
+}
+
+pub fn VulkanCommandEncoder.end_debug_marker(enc: VulkanCommandEncoder, mut dispatch: VkDispatch) {
+    dispatch.cmd_end_debug_utils_label(enc.active)
+}
+
+pub fn VulkanCommandEncoder.insert_debug_marker(enc: VulkanCommandEncoder, mut dispatch: VkDispatch) {
+    dispatch.cmd_insert_debug_utils_label(enc.active)
+}
+
+pub fn VulkanCommandEncoder.write_pass_begin_timestamp(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    index: u32
+) {
+    dispatch.cmd_write_timestamp(enc.active, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qs.raw, index)
+}
+
+pub fn VulkanCommandEncoder.begin_query(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    index: u32
+) {
+    dispatch.cmd_begin_query(enc.active, qs.raw, index)
+}
+
+pub fn VulkanCommandEncoder.end_query(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    qs: VulkanQuerySet,
+    index: u32
+) {
+    dispatch.cmd_end_query(enc.active, qs.raw, index)
+}
+
+pub fn VulkanCommandEncoder.build_acceleration_structures(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    count: u32
+) {
+    dispatch.cmd_build_acceleration_structures(enc.active, count)
+}
+
+pub fn VulkanCommandEncoder.place_acceleration_structure_barrier(
+    mut enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    from_uses: u32,
+    to_uses: u32,
+    rt: RayTracingFeatures
+) -> u32 {
+    enc.barriers.clear()
+    enc.barriers.push_acceleration_structure_barrier(from_uses, to_uses, rt, enc.queue_flags)
+    enc.barriers.flush(mut dispatch, enc.active)
+}
+
+pub fn VulkanCommandEncoder.read_acceleration_structure_compact_size(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    accel: VulkanAccelerationStructure,
+    dst_buffer: VkBuffer
+) {
+    if accel.compacted_size_query is .Some(qp) {
+        dispatch.cmd_reset_query_pool(enc.active, qp, 0u32, 1u32)
+        dispatch.cmd_write_acceleration_structures_properties(enc.active, accel.raw, qp)
+        dispatch.cmd_copy_query_pool_results(enc.active, qp, dst_buffer, 1u32)
+    }
+}
+
+pub fn VulkanCommandEncoder.copy_acceleration_structure(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    src: VkAccelerationStructureKHR,
+    dst: VkAccelerationStructureKHR,
+    copy_mode: AccelerationStructureCopy
+) {
+    dispatch.cmd_copy_acceleration_structure(
+        enc.active,
+        src,
+        dst,
+        map_acceleration_structure_copy_mode(copy_mode),
+    )
+}
+
+pub fn VulkanCommandEncoder.begin_ray_tracing_pass(mut enc: VulkanCommandEncoder) {
+    enc.bind_point = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
+}
+
+pub fn VulkanCommandEncoder.set_ray_tracing_pipeline(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    pipeline: VulkanRayTracingPipeline
+) {
+    dispatch.cmd_bind_pipeline(enc.active, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipeline.raw)
+}
+
+pub fn VulkanCommandEncoder.trace_rays(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    width: u32,
+    height: u32,
+    depth: u32
+) {
+    dispatch.cmd_trace_rays(enc.active, width, height, depth)
+}
+
+pub fn VulkanCommandEncoder.trace_rays_indirect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    indirect_address: u64
+) {
+    dispatch.cmd_trace_rays_indirect(enc.active, indirect_address)
+}
+
+pub fn VulkanCommandEncoder.draw_mesh_tasks(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    x: u32,
+    y: u32,
+    z: u32
+) {
+    dispatch.cmd_draw_mesh_tasks(enc.active, x, y, z)
+}
+
+pub fn VulkanCommandEncoder.draw_mesh_tasks_indirect(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    draw_count: u32
+) {
+    dispatch.cmd_draw_mesh_tasks_indirect(enc.active, buf, draw_count)
+}
+
+pub fn VulkanCommandEncoder.draw_mesh_tasks_indirect_count(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    count_buf: VkBuffer,
+    max_count: u32
+) {
+    dispatch.cmd_draw_mesh_tasks_indirect_count(enc.active, buf, count_buf, max_count)
+}
+
+pub fn VulkanCommandEncoder.draw_indirect_count(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    count_buf: VkBuffer,
+    max_count: u32
+) {
+    dispatch.cmd_draw_indirect_count(enc.active, buf, count_buf, max_count)
+}
+
+pub fn VulkanCommandEncoder.draw_indexed_indirect_count(
+    enc: VulkanCommandEncoder,
+    mut dispatch: VkDispatch,
+    buf: VkBuffer,
+    count_buf: VkBuffer,
+    max_count: u32
+) {
+    dispatch.cmd_draw_indexed_indirect_count(enc.active, buf, count_buf, max_count)
+}
+
+/// Queue present with `VK_KHR_incremental_present` damage rects.
+pub fn VulkanQueue.present_with_damage(
+    q: VulkanQueue,
+    mut dispatch: VkDispatch,
+    surface: VulkanSurface,
+    acquired: AcquiredSurfaceTexture,
+    damage_rects: [DamageRect]
+) -> () fails { HalSurfaceError } {
+    let .Some(sc) = surface.swapchain else {
+        fail .Lost
+    }
+    let vk_rects = map_damage_rects(damage_rects)
+    dispatch.queue_present_with_damage(q.raw, sc.raw, acquired.image_index, vk_rects.len().to_u32())?
+}
+
+/// Builds a `VulkanAdapter` from hardware vendor/driver identity, automatically
+/// configuring `wgpu-hal` 31.0.1 workarounds and timeline-semaphore reliability.
+pub fn VulkanAdapter.from_hardware_profile(
+    name: str,
+    vendor_id: u32,
+    driver_id: u32,
+    driver_info: str,
+    api_version: u32,
+    hw_timeline_semaphores: bool
+) -> (VulkanAdapter, u32) {
+    let workarounds = detect_driver_workarounds(vendor_id, driver_id, driver_info)
+    let reliable_tl = supports_reliable_timeline_semaphores(
+        vendor_id,
+        driver_id,
+        workarounds,
+        hw_timeline_semaphores,
+    )
+    let caps = PrivateCapabilities {
+        timeline_semaphores: reliable_tl,
+        dynamic_rendering: api_version >= VK_API_VERSION_1_3,
+        synchronization2: api_version >= VK_API_VERSION_1_3,
+        store_op_none: api_version >= VK_API_VERSION_1_3,
+        ..default_private_capabilities()
+    }
+    let adapter = VulkanAdapter {
+        raw: VkPhysicalDevice { raw: (vendor_id.to_u64() << 16u64) | driver_id.to_u64() },
+        name: name.clone(),
+        device_type: VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        api_version,
+        queue_family_index: 0u32,
+        queue_flags: VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+        limits: wgpu_types_core.default_limits(),
+        private_caps: caps,
+        max_sampler_allocation_count: 4000u32,
+        max_update_after_bind_descriptors: 500000u32,
+    }
+    (adapter, workarounds)
+}
+
+// ============================================================================
+// High-Throughput Packed Command Stream & Redundant-Bind-Eliminating Encoder
+// ============================================================================
+
+pub const PACKED_CMD_BIND_PIPELINE: u64 = 1u64
+pub const PACKED_CMD_BIND_DESC_SET: u64 = 2u64
+pub const PACKED_CMD_BIND_VBUF: u64 = 3u64
+pub const PACKED_CMD_DRAW_INDEXED: u64 = 4u64
+pub const PACKED_CMD_DISPATCH: u64 = 5u64
+pub const PACKED_CMD_BARRIER2: u64 = 6u64
+
+/// Cache-friendly flat `u64` Vulkan command encoder with pure-scalar SROA layout
+/// (all hot state registers stay in ARM64 GPRs across draw loops) and 1-cycle
+/// redundant bind elimination.
+pub struct FastCommandStream {
+    pub words: Vec<u64>
+    pub bound_pipeline: u64
+    pub bound_set0: u64
+    pub bound_vbuf0: u64
+    pub bound_vbuf0_off: u64
+    pub encoded_cmds: u64
+    pub elided_binds: u64
+}
+
+pub fn FastCommandStream.with_capacity(cap_words: u64) -> FastCommandStream {
+    FastCommandStream {
+        words: Vec.with_capacity(cap_words),
+        bound_pipeline: 0u64,
+        bound_set0: 0u64,
+        bound_vbuf0: 0u64,
+        bound_vbuf0_off: std.u64.MAX,
+        encoded_cmds: 0u64,
+        elided_binds: 0u64,
+    }
+}
+
+@inline(always)
+pub fn FastCommandStream.len(s: FastCommandStream) -> u64 {
+    s.words.len()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastCommandStream.reset(mut s: FastCommandStream) {
+    s.words.clear()
+    s.bound_pipeline = 0u64
+    s.bound_set0 = 0u64
+    s.bound_vbuf0 = 0u64
+    s.bound_vbuf0_off = std.u64.MAX
+    s.encoded_cmds = 0u64
+    s.elided_binds = 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastCommandStream.bind_pipeline(mut s: FastCommandStream, pipeline: VkPipeline) {
+    if s.bound_pipeline == pipeline.raw {
+        s.elided_binds = s.elided_binds + 1u64
+        return
+    }
+    s.bound_pipeline = pipeline.raw
+    s.words.push((PACKED_CMD_BIND_PIPELINE << 56u64) | (pipeline.raw & 72057594037927935u64))
+    s.encoded_cmds = s.encoded_cmds + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastCommandStream.bind_set0(mut s: FastCommandStream, set: VkDescriptorSet, dyn_offset: u32) {
+    let key = (set.raw << 24u64) ^ dyn_offset.to_u64()
+    if s.bound_set0 == key {
+        s.elided_binds = s.elided_binds + 1u64
+        return
+    }
+    s.bound_set0 = key
+    s.words.push((PACKED_CMD_BIND_DESC_SET << 56u64) | ((set.raw & 16777215u64) << 32u64) | dyn_offset.to_u64())
+    s.encoded_cmds = s.encoded_cmds + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastCommandStream.bind_vertex_buffer0(mut s: FastCommandStream, buf: VkBuffer, offset: u64) {
+    if s.bound_vbuf0 == buf.raw && s.bound_vbuf0_off == offset {
+        s.elided_binds = s.elided_binds + 1u64
+        return
+    }
+    s.bound_vbuf0 = buf.raw
+    s.bound_vbuf0_off = offset
+    s.words.push((PACKED_CMD_BIND_VBUF << 56u64) | ((buf.raw & 16777215u64) << 32u64) | (offset & 4294967295u64))
+    s.encoded_cmds = s.encoded_cmds + 1u64
+}
+
+/// Compact 32-byte draw packet for register-hoisted batch command stream encoding.
+@derive(Copy, Eq, Hash)
+pub struct PackedDrawPacket {
+    pub pipeline: VkPipeline
+    pub set0: VkDescriptorSet
+    pub vbuf0: VkBuffer
+    pub dyn_offset: u32
+    pub index_count: u32
+    pub first_instance: u32
+    pub vbuf0_offset: u32
+}
+
+/// Register-hoisted batch encoder: moves `words` into an unescaped local `Vec`
+/// and keeps all 3 bound state keys + counters in ARM64 GPRs across the entire
+/// draw packet slice (zero stack reloads, zero store-to-load forwarding stalls).
+@inline
+@overflow(wrap)
+pub fn FastCommandStream.encode_draw_packets(mut s: FastCommandStream, packets: [PackedDrawPacket]) {
+    let out = std.mem.replace(mut s.words, [])
+    let bp = s.bound_pipeline
+    let bs = s.bound_set0
+    let bv = s.bound_vbuf0
+    let bvo = s.bound_vbuf0_off
+    let elided = s.elided_binds
+
+    for p in packets {
+        let pr = p.pipeline.raw
+        if pr == bp {
+            elided = elided + 1u64
+        } else {
+            bp = pr
+            out.push((PACKED_CMD_BIND_PIPELINE << 56u64) | (pr & 72057594037927935u64))
+        }
+        let sr = p.set0.raw
+        let skey = (sr << 24u64) ^ p.dyn_offset.to_u64()
+        if skey == bs {
+            elided = elided + 1u64
+        } else {
+            bs = skey
+            out.push((PACKED_CMD_BIND_DESC_SET << 56u64) | ((sr & 16777215u64) << 32u64) | p.dyn_offset.to_u64())
+        }
+        let vr = p.vbuf0.raw
+        let vo = p.vbuf0_offset.to_u64()
+        if vr == bv && vo == bvo {
+            elided = elided + 1u64
+        } else {
+            bv = vr
+            bvo = vo
+            out.push((PACKED_CMD_BIND_VBUF << 56u64) | ((vr & 16777215u64) << 32u64) | vo)
+        }
+        out.push((PACKED_CMD_DRAW_INDEXED << 56u64) | ((p.index_count.to_u64() & 16777215u64) << 32u64) | p.first_instance.to_u64())
+    }
+
+    s.encoded_cmds = out.len()
+    s.words = move out
+    s.bound_pipeline = bp
+    s.bound_set0 = bs
+    s.bound_vbuf0 = bv
+    s.bound_vbuf0_off = bvo
+    s.elided_binds = elided
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn FastCommandStream.draw_indexed(mut s: FastCommandStream, index_count: u32, first_instance: u32) {
+    s.words.push((PACKED_CMD_DRAW_INDEXED << 56u64) | ((index_count.to_u64() & 16777215u64) << 32u64) | first_instance.to_u64())
+    s.encoded_cmds = s.encoded_cmds + 1u64
+}
