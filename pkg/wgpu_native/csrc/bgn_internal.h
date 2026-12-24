@@ -426,6 +426,7 @@ struct WGPUShaderModuleImpl {
 };
 
 typedef struct { uint8_t group, entry; } BgnSizeRef;
+#define BGN_SIZE_OF_VERTEX_BUFFER 0xff /* as group; the entry is the vertex buffer's index */
 typedef struct {
     BgnSizeRef sizes[BGN_BUFFER_SLOTS]; uint32_t nsizes;
     uint32_t tg_sizes[8]; uint32_t ntg;
@@ -504,6 +505,7 @@ typedef struct {                      /* bind groups and immediates as the API s
     uint32_t dirty;                   /* DIRTY_* */
     uint8_t imm[BGN_MAX_IMMEDIATES];
 } BgnBindings;
+typedef struct { WGPUBuffer b; uint64_t offset, size; } BgnVertexBinding;
 #define DIRTY_GROUPS 0xffu
 enum { DIRTY_IMM = 1 << 8, DIRTY_PIPE = 1 << 9, DIRTY_VB = 1 << 10, DIRTY_IB = 1 << 11 };
 /* Lists a bind group's resources in the recording. */
@@ -545,7 +547,7 @@ struct WGPURenderPassEncoderImpl {    /* also the validation state of a bundle e
     bool depth_ro, stencil_ro;
     uint32_t width, height;
     WGPURenderPipeline pipe;
-    struct { WGPUBuffer b; uint64_t offset, size; } vb[BGN_MAX_VBUFS];
+    BgnVertexBinding vb[BGN_MAX_VBUFS];
     WGPUBuffer ib; uint64_t ib_offset, ib_size; WGPUIndexFormat ib_format;
     uint64_t vertex_limit, instance_limit, index_limit;
     uint32_t vertex_slot, instance_slot;

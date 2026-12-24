@@ -335,11 +335,31 @@ static uint32_t slot_of(WGPUPipelineLayout l, const BgnGlobal *g, uint32_t k, ui
     return n;
 }
 
-static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, BgnStageInfo *info, char **why, WGPUErrorType *type) {
+/* Adds the vertex buffers to a translation request. The shader reads them itself, as with the official library: a
+ * vertex index outside the buffer gives zeros, and values are converted by the same arithmetic. */
+static uint32_t put_vertex_buffers(uint32_t *req, const WGPUVertexState *v, const WGPURenderPipeline p) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p->nvb; i++) {
+        const WGPUVertexBufferLayout *b = &v->buffers[i];
+        if (!b->attributeCount) continue;
+        req[n++] = 30 - i;
+        req[n++] = (uint32_t)(b->arrayStride ? b->arrayStride : p->vb[i].last_end);
+        req[n++] = !b->arrayStride ? 0 : p->vb[i].instance ? 2 : 1;
+        req[n++] = (uint32_t)b->attributeCount;
+        for (size_t k = 0; k < b->attributeCount; k++) {
+            req[n++] = b->attributes[k].shaderLocation;
+            req[n++] = (uint32_t)b->attributes[k].offset;
+            req[n++] = b->attributes[k].format;
+        }
+    }
+    return n;
+}
+
+static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, const WGPUVertexState *v, const WGPURenderPipeline p, BgnStageInfo *info, char **why, WGPUErrorType *type) {
     WGPUShaderModule m = s->m;
     size_t text = 0;
     for (size_t i = 0; i < s->nconst; i++) text += bgn_sv_len(s->consts[i].key);
-    uint32_t *req = bgn_calloc(7 + (size_t)s->e->use_count * 7 + s->nconst * 4, 4);
+    uint32_t *req = bgn_calloc(7 + (size_t)s->e->use_count * 7 + s->nconst * 4 + BGN_MAX_VBUFS * 4 + BGN_MAX_ATTRS * 3, 4);
     char *strings = bgn_calloc(text + 1, 1);
     uint32_t n = 7, bindings = 0;
     for (uint32_t u = 0; u < s->e->use_count; u++) {
@@ -370,6 +390,10 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         req[n + 2] = (uint32_t)bits;
         req[n + 3] = (uint32_t)(bits >> 32);
         at += len;
+    }
+    if (p && p->vb_used) {
+        flags |= BGN_TRANSLATE_VERTEX_PULLING;
+        n += put_vertex_buffers(req + n, v, p);
     }
     uint32_t sizes = l->sizes_slot[s->stage];
     req[0] = s->stage;
@@ -405,6 +429,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         info->nsizes = z;
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
+            if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_SIZE_OF_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
             info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};
@@ -481,7 +506,7 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
     if (!why && p->layout->obj.error) return p; /* already reported */
     if (!why) why = match_layout(d, &s, p->layout, &p->late, &p->nlate);
     if (!why) @autoreleasepool {
-        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, &p->cs, &why, &type);
+        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &why, &type);
         const WGPULimits *l = &d->limits;
         uint32_t *w = p->cs.wg;
         uint64_t total = (uint64_t)w[0] * w[1] * w[2];
@@ -519,26 +544,26 @@ void bgn_compute_pipeline_free(WGPUComputePipeline p) {
 }
 
 /* ---- Render pipelines --------------------------------------------------------------------------------------------- */
-typedef struct { MTLVertexFormat f; uint8_t size, scalar; } VertexFormat; /* scalar as in BgnIo */
+typedef struct { uint8_t size, scalar; } VertexFormat; /* scalar as in BgnIo */
 static const VertexFormat vertex_formats[] = {
-#define V(n, m, s, k) [WGPUVertexFormat_##n] = {MTLVertexFormat##m, s, k}
-    V(Uint8, UChar, 1, 2), V(Uint8x2, UChar2, 2, 2), V(Uint8x4, UChar4, 4, 2),
-    V(Sint8, Char, 1, 1), V(Sint8x2, Char2, 2, 1), V(Sint8x4, Char4, 4, 1),
-    V(Unorm8, UCharNormalized, 1, 3), V(Unorm8x2, UChar2Normalized, 2, 3), V(Unorm8x4, UChar4Normalized, 4, 3),
-    V(Snorm8, CharNormalized, 1, 3), V(Snorm8x2, Char2Normalized, 2, 3), V(Snorm8x4, Char4Normalized, 4, 3),
-    V(Uint16, UShort, 2, 2), V(Uint16x2, UShort2, 4, 2), V(Uint16x4, UShort4, 8, 2),
-    V(Sint16, Short, 2, 1), V(Sint16x2, Short2, 4, 1), V(Sint16x4, Short4, 8, 1),
-    V(Unorm16, UShortNormalized, 2, 3), V(Unorm16x2, UShort2Normalized, 4, 3), V(Unorm16x4, UShort4Normalized, 8, 3),
-    V(Snorm16, ShortNormalized, 2, 3), V(Snorm16x2, Short2Normalized, 4, 3), V(Snorm16x4, Short4Normalized, 8, 3),
-    V(Float16, Half, 2, 3), V(Float16x2, Half2, 4, 3), V(Float16x4, Half4, 8, 3),
-    V(Float32, Float, 4, 3), V(Float32x2, Float2, 8, 3), V(Float32x3, Float3, 12, 3), V(Float32x4, Float4, 16, 3),
-    V(Uint32, UInt, 4, 2), V(Uint32x2, UInt2, 8, 2), V(Uint32x3, UInt3, 12, 2), V(Uint32x4, UInt4, 16, 2),
-    V(Sint32, Int, 4, 1), V(Sint32x2, Int2, 8, 1), V(Sint32x3, Int3, 12, 1), V(Sint32x4, Int4, 16, 1),
-    V(Unorm10_10_10_2, UInt1010102Normalized, 4, 3), V(Unorm8x4BGRA, UChar4Normalized_BGRA, 4, 3),
+#define V(n, s, k) [WGPUVertexFormat_##n] = {s, k}
+    V(Uint8, 1, 2), V(Uint8x2, 2, 2), V(Uint8x4, 4, 2),
+    V(Sint8, 1, 1), V(Sint8x2, 2, 1), V(Sint8x4, 4, 1),
+    V(Unorm8, 1, 3), V(Unorm8x2, 2, 3), V(Unorm8x4, 4, 3),
+    V(Snorm8, 1, 3), V(Snorm8x2, 2, 3), V(Snorm8x4, 4, 3),
+    V(Uint16, 2, 2), V(Uint16x2, 4, 2), V(Uint16x4, 8, 2),
+    V(Sint16, 2, 1), V(Sint16x2, 4, 1), V(Sint16x4, 8, 1),
+    V(Unorm16, 2, 3), V(Unorm16x2, 4, 3), V(Unorm16x4, 8, 3),
+    V(Snorm16, 2, 3), V(Snorm16x2, 4, 3), V(Snorm16x4, 8, 3),
+    V(Float16, 2, 3), V(Float16x2, 4, 3), V(Float16x4, 8, 3),
+    V(Float32, 4, 3), V(Float32x2, 8, 3), V(Float32x3, 12, 3), V(Float32x4, 16, 3),
+    V(Uint32, 4, 2), V(Uint32x2, 8, 2), V(Uint32x3, 12, 2), V(Uint32x4, 16, 2),
+    V(Sint32, 4, 1), V(Sint32x2, 8, 1), V(Sint32x3, 12, 1), V(Sint32x4, 16, 1),
+    V(Unorm10_10_10_2, 4, 3), V(Unorm8x4BGRA, 4, 3),
 #undef V
 };
 
-static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipeline p, MTLVertexDescriptor *m, uint8_t *scalars) {
+static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipeline p, uint8_t *scalars) {
     const WGPULimits *l = &d->limits;
     uint32_t attrs = 0;
     if (v->bufferCount > l->maxVertexBuffers || v->bufferCount > BGN_MAX_VBUFS) return bgn_format_text("The number of vertex buffers %zu exceeds the limit %u", v->bufferCount, l->maxVertexBuffers);
@@ -559,19 +584,10 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
             if (a->shaderLocation >= l->maxVertexAttributes || a->shaderLocation >= BGN_MAX_ATTRS) return bgn_format_text("Shader location %u is out of range for a vertex attribute, the limit is %u", a->shaderLocation, l->maxVertexAttributes);
             if (scalars[a->shaderLocation]) return bgn_format_text("Two or more vertex attributes were assigned to the same location in the shader: %u", a->shaderLocation);
             scalars[a->shaderLocation] = f->scalar;
-            MTLVertexAttributeDescriptor *x = m.attributes[a->shaderLocation];
-            x.format = f->f;
-            x.bufferIndex = 30 - i;
-            x.offset = a->offset;
             end = MAX2(end, a->offset + f->size);
         }
         attrs += (uint32_t)b->attributeCount;
-        bool instance = b->stepMode == WGPUVertexStepMode_Instance;
-        MTLVertexBufferLayoutDescriptor *y = m.layouts[30 - i];
-        y.stride = b->arrayStride ? b->arrayStride : ALIGN_UP(end, 4);
-        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-        y.stepRate = b->arrayStride ? 1 : 0;
-        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, instance};
+        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, b->stepMode == WGPUVertexStepMode_Instance};
     }
     if (attrs > l->maxVertexAttributes) return bgn_format_text("The total number of vertex attributes %u exceeds the limit %u", attrs, l->maxVertexAttributes);
     return NULL;
@@ -795,10 +811,9 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     bool any = false, dual = false;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *m = [MTLRenderPipelineDescriptor new];
-        MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
         uint32_t count = p->samples = desc->multisample.count;
         char *why = count == 0 || count > 32 || count & (count - 1) || ![d->mtl supportsTextureSampleCount:count] ? bgn_format_text("Sample count %u is not supported", count) : NULL;
-        if (!why) why = vertex_state(d, v, p, vd, scalars);
+        if (!why) why = vertex_state(d, v, p, scalars);
         if (!why) why = primitive_state(d, &desc->primitive, p, m);
         if (!why && f) why = color_targets(d, f, count, p, m, &any, &dual);
         p->ds = d->no_depth;
@@ -813,11 +828,10 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             why = bgn_format_text("Error matching FRAGMENT shader requirements against the pipeline: Fragment shader writes depth, but pipeline does not have a depth attachment");
         uint32_t room = BGN_BUFFER_SLOTS - p->nvb;
         if (!why && p->layout->sizes_slot[0] > room) why = bgn_format_text("The vertex stage uses %u buffers and %u vertex buffers; Metal has room for %u in total", p->layout->sizes_slot[0], p->nvb, BGN_BUFFER_SLOTS);
-        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, &p->vs, &why, &type);
-        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, &p->fs, &why, &type);
+        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, v, p, &p->vs, &why, &type);
+        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->fs, &why, &type);
         if (!why) {
             if (*label) m.label = [NSString stringWithUTF8String:label];
-            m.vertexDescriptor = vd;
             m.rasterSampleCount = count;
             m.alphaToCoverageEnabled = desc->multisample.alphaToCoverageEnabled != 0;
             uint32_t full = count >= 32 ? ~0u : (1u << count) - 1;

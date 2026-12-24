@@ -156,7 +156,7 @@ static bool prepare(WGPUComputePassEncoder p, BgnRec *r, const char *fn, WGPUBuf
         if (!same && g->has_arrays) use_arrays(p->enc, g);
         b->applied[i] = g;
     }
-    bgn_put_sizes(p->enc, BGN_STAGE_COMPUTE, &p->s, &p->pipe->cs, b);
+    bgn_put_sizes(p->enc, BGN_STAGE_COMPUTE, &p->s, &p->pipe->cs, b, NULL);
     if (b->dirty & DIRTY_IMM && l->immediates && p->pipe->cs.uses_immediates) bgn_put_bytes(p->enc, BGN_STAGE_COMPUTE, &p->s, 0, b->imm, l->immediates);
     b->dirty = 0;
     return true;
