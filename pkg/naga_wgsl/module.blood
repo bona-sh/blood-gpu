@@ -75,6 +75,10 @@ pub fn lower_module(move tu: TranslationUnit) -> naga_ir.Module fails { WgslErro
     for _ in 0..b.tu.syms.entries.len() { b.globals.push(.None) }
     for d in order { b.global_decl(d.to_u64())? }
     let module = move b.ev.module
+    // Like all abstract types these are gone once every constant expression has its value.
+    for kind in module.special_types.predeclared_types.keys() {
+        if kind.is_abstract() { let _ = module.special_types.predeclared_types.shift_remove(kind) }
+    }
     naga_ir.compact(mut module, .Yes)
     module
 }
@@ -220,6 +224,11 @@ fn ModuleBuilder.type_text(b: ModuleBuilder, ty: naga_ir.ResolvedType) -> str {
 /// Convert a value of an abstract type to `goal`.
 fn ModuleBuilder.convert_to(mut b: ModuleBuilder, e: naga_ir.Handle, goal: naga_ir.ResolvedType) -> naga_ir.Handle fails { WgslError } {
     let ty = b.type_of(e)?
+    if b.predeclared_struct(ty) is .Some(from) {
+        if from.is_abstract() && b.predeclared_struct(goal) is .Some(to) {
+            if from.converts_to(to) { return b.concrete_parts(e, to)? }
+        }
+    }
     if !ty.is_abstract(b.ev.module.types) || naga_ir.compare_resolved_types(ty, goal, b.ev.module.types) { return e }
     match ty.automatically_converts_to(goal, b.ev.module.types) {
         .Some((_, scalar)) => b.convert_leaf(e, scalar)?
@@ -265,6 +274,9 @@ fn ModuleBuilder.cast_all(mut b: ModuleBuilder, mut es: Vec<naga_ir.Handle>, goa
 /// Give an expression of an abstract type a concrete one.
 fn ModuleBuilder.concretize(mut b: ModuleBuilder, e: naga_ir.Handle) -> naga_ir.Handle fails { WgslError } {
     let ty = b.type_of(e)?
+    if b.predeclared_struct(ty) is .Some(kind) {
+        return if kind.is_abstract() { b.concrete_parts(e, kind.concretize())? } else { e }
+    }
     let .Some(scalar) = ty.leaf_scalar(b.ev.module.types) else { return e }
     let goals: Vec<naga_ir.Scalar> = match scalar.kind {
         .AbstractInt => [naga_ir.SCALAR_I32, naga_ir.SCALAR_U32, naga_ir.SCALAR_F32]
@@ -282,6 +294,28 @@ fn ModuleBuilder.concretize(mut b: ModuleBuilder, e: naga_ir.Handle) -> naga_ir.
         }
     }
     fail wgsl_error(.ConcretizationFailed, span, "failed to convert expression to a concrete type: $reason")
+}
+
+/// Which structure of the language `ty` is.
+fn ModuleBuilder.predeclared_struct(b: ModuleBuilder, ty: naga_ir.ResolvedType) -> Option<naga_ir.PredeclaredType> {
+    let .Handle { handle } = ty else { return .None }
+    for kind in b.ev.module.special_types.predeclared_types.keys() {
+        if b.ev.module.special_types.predeclared_types.lookup(kind) == .Some(handle) { return .Some(kind) }
+    }
+    .None
+}
+
+/// A constant result of `modf` or `frexp` as the structure `kind`.
+fn ModuleBuilder.concrete_parts(mut b: ModuleBuilder, e: naga_ir.Handle, kind: naga_ir.PredeclaredType) -> naga_ir.Handle fails { WgslError } {
+    let span = b.span_of(e)
+    let ty = b.ev.module.generate_predeclared_type(kind)
+    let parts: Vec<naga_ir.Handle> = []
+    for index in 0u32..2 {
+        let part = b.append(.AccessIndex { base: e, index }, span)?
+        let .Struct { members, .. } = b.ev.module.types.data[ty.index.to_u64()].inner else { return e }
+        parts.push(b.convert_to(part, .Handle { handle: members[index.to_u64()].ty })?)
+    }
+    b.append(.Compose { ty, components: move parts }, span)?
 }
 
 /// The scalar the components of all these expressions convert to, or the index of the first one that doesn't fit.
@@ -624,9 +658,9 @@ fn ModuleBuilder.function(mut b: ModuleBuilder, d: u64, span: Span) -> GlobalDef
     let size: [u32; 3] = [0, 0, 0]
     let overrides: [Option<naga_ir.Handle>; 3] = [.None, .None, .None]
     let any_override = false
-    if ep.stage is .Compute {
+    let given = [ep.workgroup_size_x, ep.workgroup_size_y, ep.workgroup_size_z]
+    if ep.stage is .Compute || given[0].is_some() {
         size = [1, 1, 1]
-        let given = [ep.workgroup_size_x, ep.workgroup_size_y, ep.workgroup_size_z]
         for i in 0u64..3 {
             if given[i] is .Some(e) {
                 let fixed = try b.const_u32(e)
@@ -752,7 +786,11 @@ fn ModuleBuilder.statement(mut b: ModuleBuilder, id: u32, in_loop: bool) fails {
             }
             let left = if has_op { b.load(to)? } else { to.expr }
             let right = b.value(value)?
-            if goal is .Some(s) { right = b.convert_leaf_to(right, s)? }
+            if goal is .Some(s) {
+                right = b.convert_leaf_to(right, s)?
+            } else if types is .Some(base) {
+                right = b.convert_to(right, base)?
+            }
             if has_op {
                 b.splat_operand(op, mut left, mut right)?
                 right = b.append(.Binary { op, left, right }, span)?
@@ -765,6 +803,7 @@ fn ModuleBuilder.statement(mut b: ModuleBuilder, id: u32, in_loop: bool) fails {
         .Phony { value } => {
             b.ev.emit_begin()
             let h = b.expression(value)?
+            if b.predeclared_struct(b.type_of(h)?) is .Some(_) { h = b.concretize(h)? }
             b.ev.emit_finish()
             b.names.insert(h, "phony")
         }
@@ -847,6 +886,10 @@ fn ModuleBuilder.local_decl(
             b.declare(local_id, Operand { expr: pointer, reference: true }, false)
             if init is .Some(value) {
                 if constant.is_none() { b.push(.Store { pointer, value }, span) }
+            } else if in_loop {
+                // Every iteration starts from zero again. naga leaves the value of the last one.
+                let value = b.interrupt(.ZeroValue { ty }, span)?
+                b.push(.Store { pointer, value }, span)
             }
         }
     }
@@ -891,7 +934,9 @@ fn ModuleBuilder.switch(mut b: ModuleBuilder, selector: u32, cases: SliceRange, 
     }
     let exprs: Vec<naga_ir.Handle> = []
     for id in ids {
+        if !exprs.is_empty() { b.ev.mode = .LocalConst }
         let h = b.value(id)?
+        b.ev.mode = .Runtime
         if !(b.shape(h)? is .Scalar { scalar } && (scalar == naga_ir.SCALAR_I32 || scalar == naga_ir.SCALAR_U32 || scalar == naga_ir.SCALAR_ABSTRACT_INT)) {
             fail wgsl_error(
                 .TypeMismatch,
