@@ -1,3 +1,4 @@
+use blood_gpu_oracle::backends::run_compile_backends_ndjson;
 use blood_gpu_oracle::core_validation::{
     bench_command_encoding, run_validation_matrix, EncodeBenchResult,
 };
@@ -43,6 +44,12 @@ fn main() {
     let cmd = positional.first().copied().unwrap_or("all");
 
     match cmd {
+        "compile-backends" => {
+            if let Err(e) = run_compile_backends_ndjson() {
+                eprintln!("compile-backends failed: {e}");
+                std::process::exit(1);
+            }
+        }
         "dump-golden" => {
             let out = serde_json::json!({
                 "oracle": "blood-gpu-oracle",
@@ -305,7 +312,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Unknown subcommand `{other}`. Use: bench | diff | e2e | dump-golden | all [--json]"
+                "Unknown subcommand `{other}`. Use: bench | diff | e2e | dump-golden | compile-backends | all [--json]"
             );
             std::process::exit(2);
         }
