@@ -9,6 +9,7 @@ struct BgnCmd {
 };
 
 WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURenderBundleEncoderDescriptor const *desc) {
+    NEED(d, "device");
     const char *fn = "wgpuDeviceCreateRenderBundleEncoder";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     static _Atomic uint64_t next = 1;
@@ -47,6 +48,7 @@ WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURe
 
 /* ---- Recording ----------------------------------------------------------------------------------------------- */
 static bool begin(WGPURenderBundleEncoder e, const char *fn) {
+    if (unlikely(!e)) bgn_panic("%s: invalid render bundle encoder (NULL)", fn);
     if (e->finished) bgn_error(e->obj.device, fn, bgn_label(e), "Render bundle encoder is already finished");
     return !e->finished && !e->obj.error && !e->rec.err;
 }
@@ -137,11 +139,12 @@ void wgpuRenderBundleEncoderDrawIndexedIndirect(WGPURenderBundleEncoder e, WGPUB
 }
 
 /* Markers in bundles are ignored, as in the official library. */
-void wgpuRenderBundleEncoderInsertDebugMarker(WGPURenderBundleEncoder e, WGPUStringView label) { (void)e, (void)label; }
-void wgpuRenderBundleEncoderPushDebugGroup(WGPURenderBundleEncoder e, WGPUStringView label) { (void)e, (void)label; }
-void wgpuRenderBundleEncoderPopDebugGroup(WGPURenderBundleEncoder e) { (void)e; }
+void wgpuRenderBundleEncoderInsertDebugMarker(WGPURenderBundleEncoder e, WGPUStringView label) { NEED(e, "render bundle encoder"); (void)e, (void)label; }
+void wgpuRenderBundleEncoderPushDebugGroup(WGPURenderBundleEncoder e, WGPUStringView label) { NEED(e, "render bundle encoder"); (void)e, (void)label; }
+void wgpuRenderBundleEncoderPopDebugGroup(WGPURenderBundleEncoder e) { NEED(e, "render bundle encoder"); (void)e; }
 
 WGPURenderBundle wgpuRenderBundleEncoderFinish(WGPURenderBundleEncoder e, WGPURenderBundleDescriptor const *desc) {
+    NEED(e, "render bundle encoder");
     const char *fn = "wgpuRenderBundleEncoderFinish";
     WGPUDevice d = e->obj.device;
     WGPURenderBundle b = bgn_new(sizeof *b, BGN_RENDER_BUNDLE, d, desc ? desc->label : (WGPUStringView){0});
@@ -212,6 +215,7 @@ static void reset(WGPURenderPassEncoder p) {
 }
 
 void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder p, size_t n, WGPURenderBundle const *list) {
+    NEED(p, "render pass encoder");
     const char *fn = "wgpuRenderPassEncoderExecuteBundles";
     BgnRec *r = p->rec;
     if (!r) {

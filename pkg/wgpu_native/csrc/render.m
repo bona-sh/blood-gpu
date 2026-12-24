@@ -204,6 +204,7 @@ static bool begin_pass(Begin *b, MTLRenderPassDescriptor *m, const WGPURenderPas
 }
 
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WGPURenderPassDescriptor const *desc) {
+    NEED(e, "command encoder");
     const char *fn = "wgpuCommandEncoderBeginRenderPass";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     WGPURenderPassEncoder p = bgn_new(sizeof *p, BGN_RENDER_PASS, e->obj.device, desc->label);
@@ -251,6 +252,7 @@ static void close_pass(WGPURenderPassEncoder p) {
 }
 
 void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
+    NEED(p, "render pass encoder");
     const char *fn = "wgpuRenderPassEncoderEnd";
     if (!p->rec) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The render pass has already ended");
@@ -275,6 +277,7 @@ void bgn_render_pass_free(WGPURenderPassEncoder p) {
 
 /* ---- State ----------------------------------------------------------------------------------------------------------- */
 static inline BgnRec *begin(WGPURenderPassEncoder p, const char *fn) {
+    if (unlikely(!p)) bgn_panic("%s: invalid render pass encoder (NULL)", fn);
     BgnRec *r = p->rec;
     if (unlikely(!r)) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The render pass has already ended");
@@ -300,6 +303,7 @@ static bool compatible(WGPURenderPassEncoder p, BgnRec *r, const char *fn, WGPUR
 void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipeline q) {
     const char *fn = "wgpuRenderPassEncoderSetPipeline";
     BgnRec *r = begin(p, fn);
+    NEED(q, "render pipeline");
     if (!r || p->pipe == q || !bgn_check(r, fn, q) || !compatible(p, r, fn, q)) return;
     bgn_rec_use(r, q);
     p->pipe = q;

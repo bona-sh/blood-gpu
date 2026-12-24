@@ -17,6 +17,7 @@ bool bgn_check_timestamps(BgnRec *r, const char *fn, WGPUDevice d, const WGPUPas
 }
 
 WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, WGPUComputePassDescriptor const *desc) {
+    NEED(e, "command encoder");
     const char *fn = "wgpuCommandEncoderBeginComputePass";
     WGPUDevice d = e->obj.device;
     WGPUComputePassEncoder p = bgn_new(sizeof *p, BGN_COMPUTE_PASS, d, desc ? desc->label : (WGPUStringView){0});
@@ -54,6 +55,7 @@ WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, 
 
 /* NULL when the call must be ignored. */
 static inline BgnRec *begin(WGPUComputePassEncoder p, const char *fn) {
+    if (unlikely(!p)) bgn_panic("%s: invalid compute pass encoder (NULL)", fn);
     BgnRec *r = p->rec;
     if (unlikely(!r)) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended");
@@ -75,6 +77,7 @@ static void close_pass(WGPUComputePassEncoder p) {
 }
 
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
+    NEED(p, "compute pass encoder");
     const char *fn = "wgpuComputePassEncoderEnd";
     if (!p->rec) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended");
@@ -97,6 +100,7 @@ void bgn_compute_pass_free(WGPUComputePassEncoder p) {
 void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipeline pipe) {
     const char *fn = "wgpuComputePassEncoderSetPipeline";
     BgnRec *r = begin(p, fn);
+    NEED(pipe, "compute pipeline");
     if (!r || p->pipe == pipe || !bgn_check(r, fn, pipe)) return;
     bgn_rec_use(r, pipe);
     [p->enc setComputePipelineState:pipe->pso];

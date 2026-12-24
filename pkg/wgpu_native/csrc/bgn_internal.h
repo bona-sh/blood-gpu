@@ -53,6 +53,7 @@ void *bgn_realloc(void *p, size_t size);
 /* ---- Text, logging, fatal errors (error.m) ------------------------------------------------- */
 /* What the official library does on API misuse it cannot report: message, then abort. */
 _Noreturn void bgn_panic(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define NEED(x, what) do { if (unlikely(!(x))) bgn_panic("%s: invalid %s (NULL)", __func__, what); } while (0)
 void bgn_log(WGPULogLevel level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static inline size_t bgn_sv_len(WGPUStringView s) {
     return !s.data ? 0 : s.length == WGPU_STRLEN ? strlen(s.data) : s.length;

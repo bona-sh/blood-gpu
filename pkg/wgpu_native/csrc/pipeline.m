@@ -109,16 +109,19 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice d, WGPUShaderModuleDescriptor const *desc) {
+    NEED(d, "device");
     return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS);
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice d, WGPUShaderModuleDescriptor const *desc, WGPUShaderRuntimeChecks checks) {
+    NEED(d, "device");
     uint32_t c = (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
     return module_new(d, "wgpuDeviceCreateShaderModuleTrusted", desc, c);
 }
 
 /* Unchecked SPIR-V passthrough only exists on Vulkan; the official library refuses it here too. */
 WGPUShaderModule wgpuDeviceCreateShaderModuleSpirV(WGPUDevice d, WGPUShaderModuleDescriptorSpirV const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateShaderModuleSpirV: invalid descriptor");
     WGPUShaderModule m = bgn_new(sizeof *m, BGN_SHADER_MODULE, d, desc->label);
     m->obj.error = true;
@@ -427,6 +430,7 @@ static WGPUPipelineLayout pick_layout(WGPUDevice d, const char *fn, WGPUPipeline
 }
 
 WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePipelineDescriptor const *desc) {
+    NEED(d, "device");
     const char *fn = "wgpuDeviceCreateComputePipeline";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     WGPUComputePipeline p = bgn_new(sizeof *p, BGN_COMPUTE_PIPELINE, d, desc->label);
@@ -736,6 +740,7 @@ static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURend
 }
 
 WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipelineDescriptor const *desc) {
+    NEED(d, "device");
     const char *fn = "wgpuDeviceCreateRenderPipeline";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     WGPURenderPipeline p = bgn_new(sizeof *p, BGN_RENDER_PIPELINE, d, desc->label);
@@ -818,5 +823,5 @@ static WGPUBindGroupLayout group_layout(WGPUDevice d, const char *fn, const BgnO
     else bgn_error(d, fn, bgn_label(p), "Bind group layout index %u is greater than the device's configured `max_bind_groups` limit %u", i, d->limits.maxBindGroups);
     return g;
 }
-WGPUBindGroupLayout wgpuRenderPipelineGetBindGroupLayout(WGPURenderPipeline p, uint32_t i) { return group_layout(p->obj.device, "wgpuRenderPipelineGetBindGroupLayout", &p->obj, p->layout, i); }
-WGPUBindGroupLayout wgpuComputePipelineGetBindGroupLayout(WGPUComputePipeline p, uint32_t i) { return group_layout(p->obj.device, "wgpuComputePipelineGetBindGroupLayout", &p->obj, p->layout, i); }
+WGPUBindGroupLayout wgpuRenderPipelineGetBindGroupLayout(WGPURenderPipeline p, uint32_t i) { NEED(p, "render pipeline"); return group_layout(p->obj.device, "wgpuRenderPipelineGetBindGroupLayout", &p->obj, p->layout, i); }
+WGPUBindGroupLayout wgpuComputePipelineGetBindGroupLayout(WGPUComputePipeline p, uint32_t i) { NEED(p, "compute pipeline"); return group_layout(p->obj.device, "wgpuComputePipelineGetBindGroupLayout", &p->obj, p->layout, i); }

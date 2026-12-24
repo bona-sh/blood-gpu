@@ -23,12 +23,14 @@ void wgpuInstanceAddRef(WGPUInstance i) { if (!i) bgn_panic("wgpuInstanceAddRef:
 void wgpuInstanceRelease(WGPUInstance i) { if (!i) bgn_panic("wgpuInstanceRelease: NULL object"); bgn_instance_unref(i); }
 
 WGPUStatus wgpuGetInstanceLimits(WGPUInstanceLimits *limits) {
+    NEED(limits, "return pointer \"limits\"");
     limits->timedWaitAnyMaxCount = 0;
     return WGPUStatus_Success;
 }
 uint32_t wgpuGetVersion(void) { return BGN_VERSION; }
 
 void wgpuInstanceProcessEvents(WGPUInstance i) {
+    NEED(i, "instance");
     enum { MAX = 64 };
     WGPUDevice list[MAX];
     uint32_t n = 0;
@@ -131,7 +133,8 @@ static const WGPUNativeLimits adapter_native = {.maxNonSamplerBindings = 4294967
 static const WGPUNativeLimits default_native = {.maxNonSamplerBindings = 1000000};
 
 /* Copies values only, so that the caller's chain pointers stay as they are. */
-static WGPUStatus get_limits(const WGPULimits *from, const WGPUNativeLimits *nat, WGPULimits *to) {
+static WGPUStatus get_limits(const char *fn, const WGPULimits *from, const WGPUNativeLimits *nat, WGPULimits *to) {
+    if (!to) bgn_panic("%s: invalid return pointer \"limits\" (NULL)", fn);
 #define X(f, a, b, s) to->f = from->f;
     LIMITS(X)
 #undef X
@@ -176,7 +179,8 @@ static void adapter_features(id<MTLDevice> m, BgnFeatures *f) {
     if ([m supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) { add(f, WGPUFeatureName_TimestampQuery); add(f, WGPUNativeFeature_TimestampQueryInsideEncoders); }
 }
 
-static void list_features(const BgnFeatures *f, WGPUSupportedFeatures *out) {
+static void list_features(const char *fn, const BgnFeatures *f, WGPUSupportedFeatures *out) {
+    if (!out) bgn_panic("%s: invalid return pointer \"features\" (NULL)", fn);
     size_t n = (size_t)(__builtin_popcountll(f->w[0]) + __builtin_popcountll(f->w[1])), k = 0;
     WGPUFeatureName *list = bgn_calloc(n, sizeof *list);
     for (uint32_t b = 0; b < 128; b++)
@@ -211,6 +215,7 @@ static NSArray<id<MTLDevice>> *usable_devices(void) {
 }
 
 WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance i, WGPURequestAdapterOptions const *o, WGPURequestAdapterCallbackInfo cb) {
+    NEED(i, "instance");
     if (!cb.callback) bgn_panic("wgpuInstanceRequestAdapter: invalid callback");
     const char *why = NULL;
     WGPUAdapter a = NULL;
@@ -230,6 +235,7 @@ WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance i, WGPURequestAdapterOptions 
 }
 
 size_t wgpuInstanceEnumerateAdapters(WGPUInstance i, WGPUInstanceEnumerateAdapterOptions const *o, WGPUAdapter *out) {
+    NEED(i, "instance");
     if (!i->metal || (o && o->backends != WGPUInstanceBackend_All && !(o->backends & WGPUInstanceBackend_Metal))) return 0;
     @autoreleasepool {
         NSArray<id<MTLDevice>> *all = usable_devices();
@@ -238,12 +244,14 @@ size_t wgpuInstanceEnumerateAdapters(WGPUInstance i, WGPUInstanceEnumerateAdapte
     }
 }
 
-void wgpuAdapterGetFeatures(WGPUAdapter a, WGPUSupportedFeatures *f) { list_features(&a->features, f); }
-WGPUBool wgpuAdapterHasFeature(WGPUAdapter a, WGPUFeatureName f) { return bgn_has(&a->features, f); }
-WGPUStatus wgpuAdapterGetLimits(WGPUAdapter a, WGPULimits *l) { return get_limits(&a->limits, &a->native, l); }
+void wgpuAdapterGetFeatures(WGPUAdapter a, WGPUSupportedFeatures *f) { NEED(a, "adapter"); list_features(__func__, &a->features, f); }
+WGPUBool wgpuAdapterHasFeature(WGPUAdapter a, WGPUFeatureName f) { NEED(a, "adapter"); return bgn_has(&a->features, f); }
+WGPUStatus wgpuAdapterGetLimits(WGPUAdapter a, WGPULimits *l) { NEED(a, "adapter"); return get_limits(__func__, &a->limits, &a->native, l); }
 
 static WGPUStringView owned(const char *s) { return (WGPUStringView){strdup(s), strlen(s)}; }
 WGPUStatus wgpuAdapterGetInfo(WGPUAdapter a, WGPUAdapterInfo *info) {
+    NEED(a, "adapter");
+    NEED(info, "return pointer \"info\"");
     @autoreleasepool {
         info->vendor = owned("");
         info->architecture = owned("");
@@ -344,6 +352,7 @@ static WGPUDevice device_new(WGPUAdapter a, const WGPUDeviceDescriptor *desc, ch
 }
 
 WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter a, WGPUDeviceDescriptor const *desc, WGPURequestDeviceCallbackInfo cb) {
+    NEED(a, "adapter");
     if (!cb.callback) bgn_panic("wgpuAdapterRequestDevice: invalid callback");
     char *why = NULL;
     WGPUDevice d = device_new(a, desc, &why);
@@ -392,14 +401,15 @@ void bgn_device_unref_inner(WGPUDevice d) {
 }
 
 /* As in the official library the lost callback is for failures only, not for this. */
-void wgpuDeviceDestroy(WGPUDevice d) { atomic_store(&d->lost, true); }
+void wgpuDeviceDestroy(WGPUDevice d) { NEED(d, "device"); atomic_store(&d->lost, true); }
 
-void wgpuDeviceGetFeatures(WGPUDevice d, WGPUSupportedFeatures *f) { list_features(&d->features, f); }
-WGPUBool wgpuDeviceHasFeature(WGPUDevice d, WGPUFeatureName f) { return bgn_has(&d->features, f); }
-WGPUStatus wgpuDeviceGetLimits(WGPUDevice d, WGPULimits *l) { return get_limits(&d->limits, &d->native, l); }
-void *wgpuDeviceGetNativeMetalDevice(WGPUDevice d) { return (__bridge void *)d->mtl; }
+void wgpuDeviceGetFeatures(WGPUDevice d, WGPUSupportedFeatures *f) { NEED(d, "device"); list_features(__func__, &d->features, f); }
+WGPUBool wgpuDeviceHasFeature(WGPUDevice d, WGPUFeatureName f) { NEED(d, "device"); return bgn_has(&d->features, f); }
+WGPUStatus wgpuDeviceGetLimits(WGPUDevice d, WGPULimits *l) { NEED(d, "device"); return get_limits(__func__, &d->limits, &d->native, l); }
+void *wgpuDeviceGetNativeMetalDevice(WGPUDevice d) { NEED(d, "device"); return (__bridge void *)d->mtl; }
 
 WGPUQueue wgpuDeviceGetQueue(WGPUDevice d) {
+    NEED(d, "device");
     wgpuQueueAddRef(&d->queue);
     return &d->queue;
 }
@@ -413,10 +423,11 @@ void wgpuQueueRelease(WGPUQueue q) {
     atomic_fetch_sub(&q->obj.refs, 1);
     bgn_device_unref_inner(q->obj.device);
 }
-void *wgpuQueueGetNativeMetalCommandQueue(WGPUQueue q) { return (__bridge void *)q->obj.device->mq; }
-float wgpuQueueGetTimestampPeriod(WGPUQueue q) { (void)q; return 1.0f; }
+void *wgpuQueueGetNativeMetalCommandQueue(WGPUQueue q) { NEED(q, "queue"); return (__bridge void *)q->obj.device->mq; }
+float wgpuQueueGetTimestampPeriod(WGPUQueue q) { NEED(q, "queue"); (void)q; return 1.0f; }
 
 WGPUBool wgpuDeviceStartGraphicsDebuggerCapture(WGPUDevice d) {
+    NEED(d, "device");
     @autoreleasepool {
         MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
         MTLCaptureDescriptor *c = [MTLCaptureDescriptor new];
@@ -428,6 +439,7 @@ WGPUBool wgpuDeviceStartGraphicsDebuggerCapture(WGPUDevice d) {
     }
 }
 void wgpuDeviceStopGraphicsDebuggerCapture(WGPUDevice d) {
+    NEED(d, "device");
     (void)d;
     @autoreleasepool { [[MTLCaptureManager sharedCaptureManager] stopCapture]; }
 }

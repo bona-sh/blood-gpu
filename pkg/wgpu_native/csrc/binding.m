@@ -149,6 +149,7 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
 }
 
 WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice d, WGPUBindGroupLayoutDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateBindGroupLayout: invalid descriptor");
     const char *fn = "wgpuDeviceCreateBindGroupLayout";
     uint32_t n = (uint32_t)desc->entryCount;
@@ -225,6 +226,7 @@ WGPUPipelineLayout bgn_pipeline_layout_make(WGPUDevice d, const char *fn, WGPUBi
 }
 
 WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice d, WGPUPipelineLayoutDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreatePipelineLayout: invalid descriptor");
     for (size_t i = 0; i < desc->bindGroupLayoutCount; i++) {
         WGPUBindGroupLayout g = desc->bindGroupLayouts[i];
@@ -298,6 +300,7 @@ static uint8_t texture_use(const BgnBinding *e) {
 typedef struct { const WGPUBindGroupEntry *in; const WGPUBindGroupEntryExtras *ex; uint32_t nview, nsmp; } Source;
 
 WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice d, WGPUBindGroupDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateBindGroup: invalid descriptor");
     if (!desc->layout) bgn_panic("wgpuDeviceCreateBindGroup: invalid bind group layout");
     const char *fn = "wgpuDeviceCreateBindGroup";

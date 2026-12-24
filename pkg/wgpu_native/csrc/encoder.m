@@ -17,6 +17,7 @@ void bgn_rec_error(BgnRec *r, const char *fn, const char *label, const char *fmt
 }
 
 BgnRec *bgn_encoder_rec(WGPUCommandEncoder e, const char *fn) {
+    if (unlikely(!e)) bgn_panic("%s: invalid command encoder (NULL)", fn);
     BgnRec *r = e->obj.error ? NULL : e->rec;
     if (unlikely(!r)) {
         if (!e->obj.error) bgn_error(e->obj.device, fn, bgn_label(e), "Command encoder is already finished");
@@ -31,13 +32,14 @@ BgnRec *bgn_encoder_rec(WGPUCommandEncoder e, const char *fn) {
 
 bool bgn_check(BgnRec *r, const char *fn, const void *obj) {
     const BgnObj *o = obj;
+    if (unlikely(!o)) bgn_panic("%s: an object it needs is NULL", fn);
     if (likely(!o->error && !atomic_load_explicit(&o->destroyed, memory_order_relaxed) && o->device == r->device)) return true;
     bgn_rec_error(r, fn, NULL, "%s with '%s' label %s", bgn_kind_name(o->kind), bgn_label(o), o->error ? "is invalid" : o->device != r->device ? "belongs to another device" : "has been destroyed");
     return false;
 }
 
 bool bgn_use_buffer(BgnRec *r, const char *fn, WGPUBuffer b, WGPUBufferUsage need, const char *need_name) {
-    if (unlikely(!b)) bgn_panic("%s: invalid buffer", fn);
+    if (unlikely(!b)) bgn_panic("%s: invalid buffer (NULL)", fn);
     if (!bgn_check(r, fn, b)) return false;
     if (unlikely(!(b->usage & need))) {
         bgn_rec_error(r, fn, NULL, "Usage flags 0x%llx of Buffer with '%s' label do not contain required usage flags %s", (unsigned long long)b->usage, bgn_label(b), need_name);
@@ -205,6 +207,7 @@ bool bgn_check_groups(BgnBindings *b, BgnRec *r, const char *fn, WGPUPipelineLay
 
 /* ---- Encoder objects ---------------------------------------------------------------------------------------- */
 WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncoderDescriptor const *desc) {
+    NEED(d, "device");
     WGPUCommandEncoder e = bgn_new(sizeof *e, BGN_COMMAND_ENCODER, d, desc ? desc->label : (WGPUStringView){0});
     if (!bgn_alive(d, "wgpuDeviceCreateCommandEncoder", bgn_label(e))) { e->obj.error = true; return e; }
     e->rec = bgn_rec_new(d);
@@ -222,6 +225,7 @@ void bgn_command_buffer_free(WGPUCommandBuffer c) {
 }
 
 WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBufferDescriptor const *desc) {
+    NEED(e, "command encoder");
     const char *fn = "wgpuCommandEncoderFinish";
     WGPUDevice d = e->obj.device;
     WGPUCommandBuffer c = bgn_new(sizeof *c, BGN_COMMAND_BUFFER, d, desc ? desc->label : (WGPUStringView){0});
@@ -392,14 +396,17 @@ static void buffer_texture_copy(WGPUCommandEncoder e, const char *fn, const WGPU
     }
 }
 void wgpuCommandEncoderCopyBufferToTexture(WGPUCommandEncoder e, WGPUTexelCopyBufferInfo const *src, WGPUTexelCopyTextureInfo const *dst, WGPUExtent3D const *size) {
+    NEED(src, "source"); NEED(dst, "destination"); NEED(size, "copy size");
     buffer_texture_copy(e, "wgpuCommandEncoderCopyBufferToTexture", src, dst, size, true);
 }
 void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder e, WGPUTexelCopyTextureInfo const *src, WGPUTexelCopyBufferInfo const *dst, WGPUExtent3D const *size) {
+    NEED(src, "source"); NEED(dst, "destination"); NEED(size, "copy size");
     buffer_texture_copy(e, "wgpuCommandEncoderCopyTextureToBuffer", dst, src, size, false);
 }
 
 void wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, WGPUTexelCopyTextureInfo const *src, WGPUTexelCopyTextureInfo const *dst, WGPUExtent3D const *size) {
     const char *fn = "wgpuCommandEncoderCopyTextureToTexture";
+    NEED(src, "source"); NEED(dst, "destination"); NEED(size, "copy size");
     BgnRec *r = bgn_encoder_rec(e, fn);
     if (!r) return;
     BgnCopyInfo a = {0}, b = {0};

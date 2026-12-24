@@ -158,6 +158,8 @@ static uint8_t *staging(WGPUDevice d, uint64_t size, __strong id<MTLBuffer> *buf
 }
 
 void wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t offset, void const *data, size_t size) {
+    NEED(q, "queue");
+    NEED(b, "buffer");
     const char *fn = "wgpuQueueWriteBuffer";
     WGPUDevice d = q->obj.device;
     char *why = NULL;
@@ -191,6 +193,8 @@ void wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t offset, void const
 }
 
 void wgpuQueueWriteTexture(WGPUQueue q, WGPUTexelCopyTextureInfo const *dst, void const *data, size_t dataSize, WGPUTexelCopyBufferLayout const *layout, WGPUExtent3D const *e) {
+    NEED(q, "queue");
+    NEED(dst, "destination"); NEED(layout, "data layout"); NEED(e, "write size");
     const char *fn = "wgpuQueueWriteTexture";
     WGPUDevice d = q->obj.device;
     WGPUTexture t = dst->texture;
@@ -253,6 +257,8 @@ static char *submit_problem(WGPUDevice d, size_t n, WGPUCommandBuffer const *lis
 }
 
 WGPUSubmissionIndex wgpuQueueSubmitForIndex(WGPUQueue q, size_t n, WGPUCommandBuffer const *list) {
+    NEED(q, "queue");
+    for (size_t i = 0; i < n; i++) NEED(list[i], "command buffer");
     const char *fn = "wgpuQueueSubmit";
     WGPUDevice d = q->obj.device;
     uint64_t index;
@@ -297,6 +303,7 @@ void wgpuQueueSubmit(WGPUQueue q, size_t n, WGPUCommandBuffer const *list) { wgp
 
 /* ---- Callbacks ---------------------------------------------------------------------------------------------- */
 WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue q, WGPUQueueWorkDoneCallbackInfo cb) {
+    NEED(q, "queue");
     if (!cb.callback) bgn_panic("wgpuQueueOnSubmittedWorkDone: invalid callback");
     WGPUDevice d = q->obj.device;
     pthread_mutex_lock(&d->qlock);
@@ -346,6 +353,7 @@ void bgn_deliver(WGPUDevice d) {
 }
 
 WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *index) {
+    NEED(d, "device");
     if (wait) {
         uint64_t last = atomic_load(&d->submitted);
         if (index && *index > last) {
