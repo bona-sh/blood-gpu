@@ -38,23 +38,27 @@ WGPUBindGroup cf_group(WGPUBindGroupLayout layout, const WGPUBindGroupEntry *e, 
     WGPUBindGroupDescriptor d = {.layout = layout, .entryCount = n, .entries = e};
     return wgpuDeviceCreateBindGroup(g.device, &d);
 }
-void cf_run(const char *wgsl, const WGPUBindGroupEntry *e, size_t n, uint32_t x, uint32_t y, uint32_t z) {
+bool cf_run(const char *wgsl, const WGPUBindGroupEntry *e, size_t n, uint32_t x, uint32_t y, uint32_t z) {
     WGPUShaderModule m = bt_shader(&g, "compute", wgsl);
     WGPUComputePipeline p = bt_compute(&g, "compute", m, "main", NULL);
     WGPUBindGroupLayout l = wgpuComputePipelineGetBindGroupLayout(p, 0);
     WGPUBindGroup bg = cf_group(l, e, n);
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.device, NULL);
-    WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(enc, NULL);
-    wgpuComputePassEncoderSetPipeline(c, p);
-    wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
-    wgpuComputePassEncoderDispatchWorkgroups(c, x, y, z);
-    wgpuComputePassEncoderEnd(c);
-    wgpuComputePassEncoderRelease(c);
-    bt_submit(&g, enc);
+    bool ok = !cf_pending_errors();     /* submitting work with invalid objects aborts in wgpu-native */
+    if (ok) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.device, NULL);
+        WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(enc, NULL);
+        wgpuComputePassEncoderSetPipeline(c, p);
+        wgpuComputePassEncoderSetBindGroup(c, 0, bg, 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(c, x, y, z);
+        wgpuComputePassEncoderEnd(c);
+        wgpuComputePassEncoderRelease(c);
+        bt_submit(&g, enc);
+    }
     wgpuBindGroupRelease(bg);
     wgpuBindGroupLayoutRelease(l);
     wgpuComputePipelineRelease(p);
     wgpuShaderModuleRelease(m);
+    return ok;
 }
 
 WGPURenderPipeline cf_pipe(CfPipe p) {

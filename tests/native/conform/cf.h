@@ -26,6 +26,7 @@ void cf_expect(const char *sub, const void *got, const void *want, size_t bytes)
 void cf_near(const char *sub, const float *got, const float *want, size_t n, float tolerance);
 /* Errors raised since the last call or line: "none", "validation", "out-of-memory"... */
 const char *cf_errors(void);
+bool cf_pending_errors(void);                  /* errors waiting to be reported */
 bool cf_failed(void);                          /* any error since the last call; clears them */
 
 /* ---- Objects ---- */
@@ -41,8 +42,8 @@ WGPUSampler cf_sampler(WGPUFilterMode f, WGPUAddressMode a, WGPUCompareFunction 
 #define CF_BIND_VIEW(N, V) {.binding = N, .textureView = V}
 #define CF_BIND_SAMPLER(N, S) {.binding = N, .sampler = S}
 WGPUBindGroup cf_group(WGPUBindGroupLayout layout, const WGPUBindGroupEntry *e, size_t n);
-/* Runs entry point "main" with bind group 0 = e[0..n]. */
-void cf_run(const char *wgsl, const WGPUBindGroupEntry *e, size_t n, uint32_t x, uint32_t y, uint32_t z);
+/* Runs entry point "main" with bind group 0 = e[0..n]. False, and nothing submitted, when something above raised an error. */
+bool cf_run(const char *wgsl, const WGPUBindGroupEntry *e, size_t n, uint32_t x, uint32_t y, uint32_t z);
 
 /* ---- Rendering ---- */
 typedef struct {
@@ -104,6 +105,6 @@ bool cf_decode(const CfFormat *f, const uint8_t *texel, float out[4]);
 float cf_half(uint16_t h);
 void cf_fill(uint8_t *p, size_t n, uint32_t seed);
 
-extern const CfGroup cf_info, cf_formats, cf_vertex, cf_raster, cf_depth, cf_sampling, cf_copy, cf_buffer, cf_binding,
+extern const CfGroup cf_info, cf_formats, cf_guaranteed, cf_vertex, cf_raster, cf_depth, cf_sampling, cf_copy, cf_buffer, cf_binding,
     cf_draw, cf_query, cf_life, cf_native, cf_surface, cf_negative;
 #endif

@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 extern char **environ;
-static const CfGroup *const GROUPS[] = {&cf_info, &cf_formats, &cf_vertex, &cf_raster, &cf_depth, &cf_sampling, &cf_copy, &cf_buffer,
+static const CfGroup *const GROUPS[] = {&cf_info, &cf_formats, &cf_guaranteed, &cf_vertex, &cf_raster, &cf_depth, &cf_sampling, &cf_copy, &cf_buffer,
                                         &cf_binding, &cf_draw, &cf_query, &cf_life, &cf_native, &cf_surface, &cf_negative};
 enum { NGROUPS = sizeof GROUPS / sizeof GROUPS[0], CHECK_SECONDS = 20 };
 
@@ -39,6 +39,7 @@ static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason r, WGPUStringView 
     fprintf(stderr, "[%s/%s] device lost %d: %.*s\n", g_group, g_name, (int)r, (int)m.length, m.data ? m.data : "");
 }
 const char *cf_errors(void) { const char *s = error_name(g_err_type); g_nerr = 0; g_err_type = 0; return s; }
+bool cf_pending_errors(void) { return g_nerr > 0; }
 bool cf_failed(void) { bool f = g_nerr > 0; g_nerr = 0; g_err_type = 0; return f; }
 
 /* ---- Output: one write per line, so lines survive a crash and don't mix between threads ---- */
@@ -120,7 +121,8 @@ WGPUDevice cf_open_device(bool all) {
     WGPUDevice d = NULL;
     WGPUDeviceDescriptor dd = {.label = bt_sv("conform"), .deviceLostCallbackInfo = {.mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_lost},
                                .uncapturedErrorCallbackInfo = {.callback = on_error}};
-    WGPULimits limits = {0};
+    WGPUNativeLimits native = WGPU_NATIVE_LIMITS_INIT;
+    WGPULimits limits = {.nextInChain = &native.chain};
     WGPUSupportedFeatures f = {0};
     WGPUFeatureName names[128];
     if (all) {

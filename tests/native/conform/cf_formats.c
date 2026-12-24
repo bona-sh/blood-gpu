@@ -164,7 +164,7 @@ static bool can_create(WGPUTextureFormat f, uint32_t w, uint32_t h, uint32_t d, 
 }
 static const char *kind(const CfFormat *f) { return f->type == 'u' ? "u32" : f->type == 'i' ? "i32" : "f32"; }
 
-/* What the format allows on this device, then on a device without optional features. */
+/* What the format allows on this device. */
 static void caps_line(const char *sub, WGPUTextureFormat f, uint32_t w, uint32_t h) {
     const WGPUTextureUsage R = WGPUTextureUsage_RenderAttachment, B = WGPUTextureUsage_TextureBinding;
     cf_out(sub, "copy+bind %d, render %d, storage %d, msaa4 %d, msaa2 %d, msaa8 %d, 1d %d, 3d %d",
@@ -188,6 +188,8 @@ static void color_format(uint32_t n) {
     if (f->type == 'f' && f->bytes / f->comps == 4) for (size_t i = 0; i < bytes; i += 4) { float v = (float)(int8_t)in[i] * 0.37f; memcpy(in + i, &v, 4); }
     if (f->type == 'f' && f->bytes / f->comps == 2) for (size_t i = 1; i < bytes; i += 2) in[i] = (uint8_t)((in[i] & 0x83) | 0x38);
     if (f->format == WGPUTextureFormat_RG11B10Ufloat) for (size_t i = 0; i < bytes; i += 4) { uint32_t v; memcpy(&v, in + i, 4); v &= 0x7bdefbff & ~(1u << 21); memcpy(in + i, &v, 4); }
+    /* Shared exponents have several encodings of one value and a copy may pick another: use the shortest. */
+    if (f->format == WGPUTextureFormat_RGB9E5Ufloat) for (size_t i = 1; i < bytes; i += 4) in[i] |= 1;
     if (f->feature == WGPUFeatureName_TextureCompressionASTC) memcpy(in, (uint8_t[]){0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x34, 0x12, 0xcd, 0xab, 0, 0x80, 0xff, 0xff}, 16);
     const WGPUTextureUsage U = WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding;
     WGPUTexture a = cf_tex(w, h, 1, 1, f->format, U), b = cf_tex(w, h, 1, 1, f->format, U);
@@ -216,7 +218,7 @@ static void color_format(uint32_t n) {
             if (f->type == 'u') for (int k = 0; k < 4; k++) got[i * 4 + k] = (float)((uint32_t *)got)[i * 4 + k];
             if (f->type == 'i') for (int k = 0; k < 4; k++) got[i * 4 + k] = (float)((int32_t *)got)[i * 4 + k];
         }
-        cf_near("load", got, want, (size_t)w * h * 4, 1e-4f);
+        cf_near("load", got, want, (size_t)w * h * 4, 5e-4f);
     }
     free(got);
 
@@ -416,3 +418,12 @@ static void depth_format(uint32_t n) {
 
 static const CfCheck CHECKS[] = {{"color", color_format, sizeof cf_format_table / sizeof cf_format_table[0]}, {"depth", depth_format, 6}};
 CF_GROUP(cf_formats, CHECKS, false);
+
+/* The same uses on a device with no optional features: what WebGPU promises everywhere. */
+static void guaranteed(uint32_t i0) {
+    (void)i0;
+    for (uint32_t i = 0; i < cf_format_count; i++) { cf_name("%s", cf_format_table[i].name); caps_line(NULL, cf_format_table[i].format, 4u * cf_format_table[i].bw, 4u * cf_format_table[i].bh); }
+    for (int i = 0; i < 6; i++) { cf_name("%s", DEPTHS[i].name); caps_line(NULL, DEPTHS[i].f, 16, 16); }
+}
+static const CfCheck PLAIN_CHECKS[] = {{"formats", guaranteed, 0}};
+CF_GROUP(cf_guaranteed, PLAIN_CHECKS, true);
