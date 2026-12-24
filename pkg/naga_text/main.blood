@@ -1,0 +1,132 @@
+/// Writes the MSL of every entry point of many shaders, to compare with what naga 29 writes for them; see
+/// `tests/native/naga_text`.
+///
+/// naga_text LIST OUT_DIR FIRST LAST: `LIST` has a WGSL path per line; line `k` in `FIRST..LAST` goes to `OUT_DIR/k.msl`.
+namespace naga_text
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch {
+            _ => {
+                std.sys.Stdio.eprintln("naga_text: cannot read or write a file")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+fn run() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 5 && args.len() != 4 { return }
+    let at = args.len() - 4
+    let paths = std.sys.Fs.read_text(args[at])?.split("\n")
+    let first = std.text.parse_u64(args[at + 2]) catch { _ => 0 }
+    let last = std.text.parse_u64(args[at + 3]) catch { _ => 0 }
+    for k in first..last {
+        if k >= paths.len() { break }
+        let source: Option<str> = try std.sys.Fs.read_text(paths[k])
+        let text = if source is .Some(s) { write_all(s) } else { "//ERR read\n" }
+        let bytes: [u8] = text
+        std.sys.Fs.write("${args[at + 1]}/$k.msl", bytes.to_vec())?
+    }
+}
+
+fn write_all(source: str) -> str {
+    let m = naga_wgsl.parse_module(source) catch { e => return "//ERR parse ${e.message}\n" }
+    let out = std.text.Builder.new()
+    for ep in m.entry_points {
+        let stage: (str, naga_ir_core.ShaderStage) = match ep.stage {
+            .Vertex => ("Vertex", .Vertex)
+            .Fragment => ("Fragment", .Fragment)
+            .Compute => ("Compute", .Compute)
+            _ => ("Other", .Compute)
+        }
+        out.push_str("//EP ${stage.0} ${ep.name}\n")
+        if stage.0 == "Other" {
+            out.push_str("//ERR stage\n")
+            continue
+        }
+        out.push_str(write_one(m, ep, stage.1))
+    }
+    out.finish()
+}
+
+fn write_one(m: naga_ir.Module, ep: naga_ir.EntryPoint, stage: naga_ir_core.ShaderStage) -> str {
+    let resolved = naga_ir.process_overrides(m, ep.stage, ep.name, []) catch { e => return "//ERR override ${e.message()}\n" }
+    let options = naga_msl.default_options()
+    options.lang_version = naga_msl.lang_version(3, 2)
+    options.fake_missing_bindings = false
+    options.bounds_check_policies = naga_msl.BoundsCheckPolicies {
+        index: .Restrict,
+        buffer: .Restrict,
+        image_load: .Restrict,
+        binding_array: .Unchecked,
+    }
+    options.per_entry_point_map.entries.insert(ep.name.clone(), slots(m))
+    let pipeline = naga_msl.default_pipeline_options()
+    pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage, name: ep.name.clone() })
+    let written = naga_msl.write_module(resolved, options, pipeline) catch { e => return "//ERR write ${explain(e)}\n" }
+    if written.info.entry_point_names.is_empty() { return "//ERR ep none\n" }
+    match written.info.entry_point_names[0] {
+        .Ok { name } => "//FN $name\n${written.source}"
+        .Err { .. } => "//ERR ep has a missing binding\n"
+    }
+}
+
+fn explain(e: naga_msl.MslError) -> str {
+    match e {
+        .FeatureNotImplemented { detail } => "not implemented: $detail"
+        .GenericValidation { detail } => "not valid: $detail"
+        .UnsupportedArrayOf { detail } => "no arrays of $detail"
+        .UnsupportedCall { name } | .UnsupportedFunction { name } => "no $name"
+        .Float64NotSupported => "f64"
+        _ => "other"
+    }
+}
+
+/// Consecutive slots in the order of the variables.
+fn slots(m: naga_ir.Module) -> naga_msl.EntryPointResources {
+    let r = naga_msl.default_entry_point_resources()
+    r.sizes_buffer = .Some(30)
+    r.immediates_buffer = .Some(29)
+    let buffers: u8 = 0
+    let textures: u8 = 0
+    let samplers: u8 = 0
+    for g in m.global_variables.data {
+        let .Some(b) = g.binding else { continue }
+        if naga_msl.binding_map_get(r.resources, naga_ir_core.ResourceBinding { group: b.group, binding: b.binding }).is_some() { continue }
+        let of: naga_ir.Handle = match m.types.data[g.ty.index.to_u64()].inner {
+            .BindingArray { base, .. } => base
+            _ => g.ty
+        }
+        let target: naga_msl.BindTarget = match m.types.data[of.index.to_u64()].inner {
+            .Image { class: .External, .. } => {
+                let t = naga_msl.default_bind_target()
+                t.external_texture = .Some(naga_msl.BindExternalTextureTarget {
+                    plane0: textures,
+                    plane1: textures + 1,
+                    plane2: textures + 2,
+                    params: buffers,
+                })
+                textures += 3
+                buffers += 1
+                t
+            }
+            .Image { .. } => {
+                textures += 1
+                naga_msl.bind_texture(textures - 1)
+            }
+            .Sampler { .. } => {
+                samplers += 1
+                naga_msl.bind_sampler(samplers - 1)
+            }
+            _ => {
+                buffers += 1
+                naga_msl.bind_buffer(buffers - 1)
+            }
+        }
+        naga_msl.binding_map_insert(mut r.resources, b.group, b.binding, target)
+    }
+    r
+}
