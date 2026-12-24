@@ -47,6 +47,7 @@ priv struct FnEntry {
     params_len: u32
     result_ty: Option<naga_ir_core.Handle>
     is_entry_point: bool
+    must_use: bool = false
 }
 
 @derive(Copy, Eq)
@@ -161,6 +162,7 @@ priv struct Lowerer {
     result_structs: Map<u32, u32> = Map.new<u32, u32>()
     // The call being lowered is a statement of its own.
     result_unused: bool = false
+    options: Options = Options {}
 }
 
 priv fn push_type_raw(mut lw: Lowerer, move name: Option<str>, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
@@ -454,6 +456,10 @@ priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) ->
         return naga_ir_core.Handle { index: lw.global_idx[sym.to_u64()] }
     }
 
+    if ident.local_id != NONE_U32 || lw.global_kind[sym.to_u64()] != GK_NONE {
+        let w: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnknownType, span, "'$w' is not a type here")
+    }
     let pt = lw.tu.syms.entries[sym.to_u64()].predecl_ty
     if pt == PT_NONE {
         let w: view str = sym_text(source, lw.tu.syms, sym)
@@ -825,11 +831,14 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
         let mname = sym_text(source, lw.tu.syms, m.sym).to_owned()
         ir_members.push(naga_ir_core.StructMember { name: .Some(mname), ty: mty, binding, offset })
         lw.struct_meta_pool.push(StructMemberMeta { sym: m.sym, ty: mty })
+        if offset.to_u64() + member_size.to_u64() > MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, m.name_span, "struct member is too large: the most a type can take is $MAX_TYPE_SIZE bytes") }
         offset += member_size
         i += 1
     }
 
     let struct_span = round_up(offset, max_align)
+    if struct_span.to_u64() > MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, decl.name_span, "type is too large: the maximum size is $MAX_TYPE_SIZE bytes") }
+    check_blend_src(lw, ir_members, decl.name_span)?
     let sname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
     let handle = push_type_raw(mut lw, .Some(sname), .Struct { members: ir_members, span: struct_span })
     lw.struct_meta_range[handle.index.to_u64()] = SliceRange { start: meta_start, len: m_len.to_u32() }
@@ -882,12 +891,12 @@ priv fn lower_override_decl(source: str, mut lw: Lowerer, decl: OverrideDecl) fa
     if has_def && (given.is_none() || declared.is_none()) {
         let (dv, open) = eval_override_expr(source, mut lw, decl.init)?
         if dv.lanes != 1 { fail wgsl_error(.TypeMismatch, decl.name_span, "override '$name' must have a scalar type") }
-        let goal = declared ?? scalar_concretize(dv.scalar)
+        let goal = declared ?? (if open { scalar_concretize(dv.scalar) } else { scalar_from_slot(lw.type_descs[concrete_type_of(mut lw, dv, decl.name_span)?.index.to_u64()].scalar) })
         // The stand-in for an expression that couldn't be evaluated yet has no type to compare.
         if !scalar_auto_converts_to(dv.scalar, goal) && !(open && dv.scalar == SCALAR_ABSTRACT_INT) {
             fail wgsl_error(.TypeMismatch, decl.name_span, "cannot assign ${scalar_name(dv.scalar)} to override of type ${scalar_name(goal)}")
         }
-        val = const_val_cast_scalar(dv, goal)
+        val = if open { const_val_cast_scalar(dv, goal) } else { cv_cast(dv, goal, decl.name_span)? }
         entry_state = if open { OVERRIDE_OPEN } else { OVERRIDE_SET }
     }
     let scalar = declared ?? (if has_def { val.scalar } else {
@@ -932,6 +941,12 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
         if t_len > 2 { fail wgsl_error(.UnusedTemplateArgs, decl.name_span, "var<...> accepts at most 2 template arguments") }
     }
 
+    if decl.coherent || decl.volatile_mem {
+        if !(space is .Storage { .. }) { fail wgsl_error(.InvalidLayoutAttribute, decl.name_span, "Memory decorations (`@coherent`, `@volatile`) are only valid for variables in the `storage` address space") }
+        if decl.coherent { need_decoration(lw, CAP_MEMORY_DECORATION_COHERENT, "coherent", "COHERENT", decl.name_span)? }
+        if decl.volatile_mem { need_decoration(lw, CAP_MEMORY_DECORATION_VOLATILE, "volatile", "VOLATILE", decl.name_span)? }
+    }
+
     let binding: Option<naga_ir_core.ResourceBinding> = if decl.binding is .Some(rb) {
         let g = const_val_as_u32(eval_const_expr(source, mut lw, rb.group)?, lw.tu.exprs[rb.group.to_u64()].span)?
         let b = const_val_as_u32(eval_const_expr(source, mut lw, rb.binding)?, lw.tu.exprs[rb.binding.to_u64()].span)?
@@ -944,16 +959,12 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     let ty = if decl.ty_idx != NONE_U32 {
         resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
     } else if has_init {
-        let init_ty = cv_type(mut lw, init_val)
-        concrete_type(mut lw, init_ty, decl.name_span)?
+        concrete_type_of(mut lw, init_val, decl.name_span)?
     } else {
         fail wgsl_error(.TypeNotInferable, decl.name_span, "global var requires either a type or an initializer")
     }
 
-    if !has_space {
-        let inner = lw.module.types[ty.index.to_u64()].inner
-        if !(inner is .Image || inner is .Sampler || inner is .BindingArray) { space = .Private }
-    }
+    if !has_space && has_init { fail wgsl_error(.TypeMismatch, decl.name_span, "a module variable with an initializer has to be `var<private>`") }
     if lw.module.types[ty.index.to_u64()].inner is .BindingArray { base, .. } {
         let elem = lw.module.types[base.index.to_u64()].inner
         if !(elem is .Image || elem is .Sampler) {
@@ -1064,7 +1075,7 @@ priv fn concretize_fn_expr(mut lw: Lowerer, mut f: FnOut, expr: naga_ir_core.Han
     let em = lw.f_expr_meta[expr.index.to_u64()]
     let d = lw.type_descs[em.ty.to_u64()]
     if em.const_idx == NONE_U32 || d.kind > TD_ARRAY || (d.kind <= TD_MAT && d.scalar < 10) { return expr }
-    let goal = concrete_type(mut lw, naga_ir_core.Handle { index: em.ty }, span)?
+    let goal = concrete_type_of(mut lw, lw.f_const_pool[em.const_idx.to_u64()], span)?
     try_auto_convert(mut lw, mut f, expr, goal, span)?
 }
 
@@ -1346,6 +1357,7 @@ priv fn lower_user_fn_call(
     mut stmts: Vec<naga_ir_core.Statement>,
     fn_ident: TemplateIdent,
     args_range: SliceRange,
+    result_unused: bool,
     span: Span,
 ) -> Option<naga_ir_core.Handle> fails { WgslError } {
     let sym = fn_ident.sym
@@ -1353,7 +1365,8 @@ priv fn lower_user_fn_call(
     let a_start = args_range.start.to_u64()
     if fn_ident.targs.len > 0 { fail wgsl_error(.UnusedTemplateArgs, fn_ident.template_span, "user functions do not accept template arguments") }
     let fe = lw.global_fns[lw.global_idx[sym.to_u64()].to_u64()]
-    if fe.is_entry_point { fail wgsl_error(.UnknownFunction, span, "an entry point can't be called") }
+    if fe.is_entry_point { fail wgsl_error(.UnknownFunction, span, "entry point cannot be called") }
+    if fe.must_use && result_unused { fail unused_result(source, fn_ident) }
     if argc != fe.params_len.to_u64() {
         let fn_w: view str = sym_text(source, lw.tu.syms, sym)
         fail wgsl_error(.WrongArgumentCount, span, "function '$fn_w' expects ${fe.params_len} arguments, got $argc")
@@ -1397,7 +1410,11 @@ priv fn lower_bitcast_call(
     let arg = lower_expr_val(source, mut lw, mut f, mut stmts, lw.tu.u32_pool[args_range.start.to_u64()])?
     let aci = lw.f_expr_meta[arg.index.to_u64()].const_idx
     if aci != NONE_U32 {
-        if const_bitcast(mut lw, target_ty, lw.f_const_pool[aci.to_u64()], span)? is .Some(v) { return .Some(emit_const_as_fn_expr(mut lw, mut f, v)) }
+        // WGSL refuses a cast to infinity or NaN; naga 29 leaves it to the GPU, and shaders use it.
+        let folded = const_bitcast(mut lw, target_ty, lw.f_const_pool[aci.to_u64()], span) catch {
+            e => { if lw.options.naga29 { .None } else { fail e } }
+        }
+        if folded is .Some(v) { return .Some(emit_const_as_fn_expr(mut lw, mut f, v)) }
     }
     let conc_arg = concretize_fn_expr(mut lw, mut f, arg, span)?
     let arg_ty = expr_ty(lw, conc_arg)
@@ -1478,14 +1495,19 @@ priv fn lower_call_phrase(
     let result_unused = lw.result_unused
     lw.result_unused = false
 
+    if fn_ident.local_id != NONE_U32 { fail wgsl_error(.UnknownFunction, fn_ident.name_span, "local declaration cannot be called") }
+
     // 1. User-defined functions
-    if fn_ident.local_id == NONE_U32 && lw.global_kind[sym.to_u64()] == GK_FN {
-        return lower_user_fn_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)?
+    let gk = lw.global_kind[sym.to_u64()]
+    if gk == GK_FN {
+        return lower_user_fn_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, result_unused, span)?
     }
+    if gk != GK_NONE && gk != GK_TYPE { fail wgsl_error(.UnknownFunction, fn_ident.name_span, "expected function name, found \"${sym_text(source, lw.tu.syms, sym)}\"") }
 
     // 2. Type constructors & casts (O(1) predecl/user-type check!)
     let se = lw.tu.syms.entries[sym.to_u64()]
-    if fn_ident.local_id == NONE_U32 && (lw.global_kind[sym.to_u64()] == GK_TYPE || se.predecl_ty != PT_NONE) {
+    if gk == GK_TYPE || se.predecl_ty != PT_NONE {
+        if result_unused { fail unused_result(source, fn_ident) }
         if lower_constructor(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? is .Some(ch) {
             return .Some(ch)
         }
@@ -1497,6 +1519,7 @@ priv fn lower_call_phrase(
         let fname: view str = sym_text(source, lw.tu.syms, sym)
         fail wgsl_error(.UnknownFunction, span, "unknown function '$fname'")
     }
+    if result_unused && !(bid >= BI_ATOMIC_LOAD && bid <= BI_BARRIER_SUBGROUP) && bid != BI_TEX_STORE && bid != BI_TEX_ATOMIC { fail unused_result(source, fn_ident) }
     if bid == BI_BITCAST { return lower_bitcast_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? }
     if bid == BI_SELECT { return lower_select_call(source, mut lw, mut f, mut stmts, fn_ident, args_range, span)? }
 
@@ -1524,6 +1547,18 @@ priv fn lower_call_phrase(
             else { all_const = false }
         }
         ai += 1
+    }
+
+    let name: view str = sym_text(source, lw.tu.syms, sym)
+    for j in 0..argc {
+        let goal = math_arg_scalar(bid, name, lw.type_descs, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], j, span)?
+        if goal is .Some(sc) {
+            let ah = convert_to_scalar(mut lw, mut f, lw.call_args_scratch[amark + j], sc, span)?
+            let aem = lw.f_expr_meta[ah.index.to_u64()]
+            lw.call_args_scratch[amark + j] = ah
+            lw.call_tys_scratch[tmark + j] = naga_ir_core.Handle { index: aem.ty }
+            if all_const { lw.call_consts_scratch[cmark + j] = lw.f_const_pool[aem.const_idx.to_u64()] }
+        }
     }
 
     let overload_opt = resolve_builtin_by_id(bid, lw.type_descs, lw.module.types, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], span)?
@@ -1571,6 +1606,7 @@ priv fn lower_call_phrase(
         j += 1
     }
     lw.call_args_scratch.truncate(amark)
+    check_builtin_call(lw, bid, name, final_args, result_unused, span)?
 
     let ret_ty: Option<naga_ir_core.Handle> = match overload.ret_kind {
         FBO_VOID => .None
@@ -2036,6 +2072,13 @@ priv fn lower_expr_raw(
             if !lw.f_expr_meta[inner.index.to_u64()].is_ptr {
                 fail wgsl_error(.InvalidAssignmentTarget, span, "cannot take address of non-reference expression")
             }
+            let part_of: Option<naga_ir_core.Handle> = match f.expressions[inner.index.to_u64()] {
+                .Access { base, .. } | .AccessIndex { base, .. } => .Some(base)
+                _ => .None
+            }
+            if part_of is .Some(base) && lw.type_descs[deref_type_fast(lw.type_descs, expr_ty(lw, base)).index.to_u64()].kind == TD_VEC {
+                fail wgsl_error(.InvalidAssignmentTarget, lw.tu.exprs[expr.to_u64()].span, "cannot take the address of a vector component")
+            }
             retag_pointer(mut lw, mut f, inner, false)
         }
         .Deref { expr } => {
@@ -2153,6 +2196,9 @@ priv fn lower_stmt(
                         let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ty_idx.to_u64()])?
                         try_auto_convert(mut lw, mut f, val, target_ty, span)?
                     } else { concretize_fn_expr(mut lw, mut f, val, span)? }
+                    if is_runtime_sized(lw, expr_ty(lw, final_val)) || lw.open_arrays.contains(expr_ty(lw, final_val).index) {
+                        fail wgsl_error(.TypeMismatch, span, "type `${type_label(lw, expr_ty(lw, final_val))}` is not constructible")
+                    }
                     // `let` names a value, not a constant: it can't size an array, and an index it
                     // holds is checked at run time.
                     let fm = lw.f_expr_meta[final_val.index.to_u64()]
@@ -2227,6 +2273,8 @@ priv fn lower_stmt(
             f.switch_continue_flag = flag_idx
             f.switch_continue_used = false
             let default_body: Vec<naga_ir_core.Statement> = []
+            let has_default_case = false
+            let seen: Vec<u64> = []
             let non_default: Vec<(naga_ir_core.Handle, Vec<naga_ir_core.Statement>)> = []
 
             let ci = cases.start.to_u64()
@@ -2240,10 +2288,17 @@ priv fn lower_stmt(
                 while si < send {
                     let s = lw.tu.switch_selectors[si]
                     if s.is_default {
+                        if has_default_case { fail wgsl_error(.InvalidSwitch, span, "Multiple `default` cases are present") }
+                        has_default_case = true
                         has_default = true
                     } else {
-                        let sval = eval_const_expr(source, mut lw, s.expr)?
-                        let s_expr = emit_const_as_fn_expr(mut lw, mut f, cv_convert(mut lw, sval, sel_ty, span)?)
+                        let sval = cv_convert(mut lw, eval_const_expr(source, mut lw, s.expr)?, sel_ty, span)?
+                        if seen.contains(sval.v0) {
+                            let shown = if sval.scalar == SCALAR_I32 { "I32(${sval.v0.to_u32().to_i32()})" } else { "U32(${sval.v0})" }
+                            fail wgsl_error(.InvalidSwitch, lw.tu.exprs[s.expr.to_u64()].span, "Multiple `switch` cases for $shown are present")
+                        }
+                        seen.push(sval.v0)
+                        let s_expr = emit_const_as_fn_expr(mut lw, mut f, sval)
                         let eq_h = append_fn_expr(mut lw, mut f, .Binary { op: .Equal, left: conc_sel, right: s_expr }, bool_ty, false, NONE_U32)
                         cond_opt = match cond_opt {
                             .None => .Some(eq_h)
@@ -2260,6 +2315,7 @@ priv fn lower_stmt(
                 else if cond_opt is .Some(ch) { non_default.push((ch, cbody)) }
                 ci += 1
             }
+            if !has_default_case { fail wgsl_error(.InvalidSwitch, span, "The `switch` is missing a `default` case") }
             flush_emit(mut f, mut out)
             let chain = default_body
             let k = non_default.len()
@@ -2480,12 +2536,19 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
     f.emit_start = f.expressions.len().to_u32()
 
     let body_stmts = Vec.with_capacity<naga_ir_core.Statement>(blen + ec / 5 + 4)
+    if expected_ret is .Some(rty) && falls_off_end(lw.tu, f_body) {
+        fail wgsl_error(.InvalidReturnType, lw.tu.decls[decl_idx].span, "The `return` expression None does not match the declared return type Some([${rty.index}])")
+    }
     if f_ep.is_some() { lower_private_inits(mut lw, mut f, mut body_stmts) }
     lower_stmt_range(source, mut lw, mut f, f_body, mut body_stmts)?
     flush_emit(mut f, mut body_stmts)
 
     let fname = sym_text(source, lw.tu.syms, f_sym).to_owned()
     if f_ep is .Some(ep) {
+        if ep.early_depth_test != 0 {
+            need_capability(lw, CAP_EARLY_DEPTH_TEST, "EARLY_DEPTH_TEST", lw.tu.decls[decl_idx].span)?
+            if !(ep.stage is .Fragment) { fail wgsl_error(.UnknownAttribute, lw.tu.decls[decl_idx].span, "Early depth test is not applicable") }
+        }
         let ir_fn = naga_ir_core.Function {
             name: .Some(fname.clone()),
             arguments: ir_args,
@@ -2522,7 +2585,7 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
         let fh = naga_ir_core.Handle { index: lw.module.functions.len().to_u32() }
         lw.module.functions.push(ir_fn)
         let fidx = lw.global_fns.len().to_u32()
-        lw.global_fns.push(FnEntry { handle: fh, params_start: param_pool_start, params_len: p_len.to_u32(), result_ty: expected_ret, is_entry_point: false })
+        lw.global_fns.push(FnEntry { handle: fh, params_start: param_pool_start, params_len: p_len.to_u32(), result_ty: expected_ret, is_entry_point: false, must_use: f_res is .Some(ret) && ret.must_use })
         lw.global_kind[f_sym.to_u64()] = GK_FN
         lw.global_idx[f_sym.to_u64()] = fidx
     }
@@ -2698,6 +2761,7 @@ pub fn lower_from_workspaces(
         call_args_scratch: cas,
         call_tys_scratch: cts,
         call_consts_scratch: ccs,
+        options: p.options,
     }
 
     let run_res: Result<(), WgslError> = match order_res {

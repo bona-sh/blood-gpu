@@ -1,0 +1,382 @@
+/// Built-in functions of the constant evaluator, after naga 29 `ConstantEvaluator::math`.
+namespace naga_ir
+
+/// Which scalars a component-wise function works on.
+@derive(Copy, Eq)
+priv enum MathGroup {
+    Numeric
+    Float
+    ConcreteInt
+    Signed
+}
+
+priv fn MathGroup.takes_literal(g: MathGroup, lit: Literal) -> bool {
+    match lit {
+        .AbstractFloat { .. } | .F32 { .. } | .F16 { .. } => g is .Numeric | .Float | .Signed
+        .AbstractInt { .. } => g is .Numeric | .Signed
+        .I32 { .. } => !(g is .Float)
+        .U32 { .. } => g is .Numeric | .ConcreteInt
+        .I64 { .. } | .U64 { .. } => g is .Numeric
+        _ => false
+    }
+}
+
+priv fn MathGroup.takes_kind(g: MathGroup, kind: ScalarKind) -> bool {
+    match kind {
+        .Float | .AbstractFloat => !(g is .ConcreteInt)
+        .Sint => !(g is .Float)
+        .Uint => g is .Numeric | .ConcreteInt
+        .AbstractInt => g is .Numeric | .Signed
+        .Bool => false
+    }
+}
+
+priv fn out_of_range(what: str) -> EvalError {
+    eval_error("$what built-in function argument is out of valid range")
+}
+
+priv fn int_less(unsigned: bool, x: i64, y: i64) -> bool {
+    if unsigned { x.to_u64() < y.to_u64() } else { x < y }
+}
+
+priv fn math_int(fun: MathFunction, like: Literal, a: [i64]) -> Literal fails { EvalError } {
+    let unsigned = like is .U32 { .. } | .U64 { .. }
+    let v = match fun {
+        .Abs => if unsigned || a[0] >= 0 { a[0] } else { 0i64.wrapping_sub(a[0]) }
+        .Min => if int_less(unsigned, a[1], a[0]) { a[1] } else { a[0] }
+        .Max => if int_less(unsigned, a[0], a[1]) { a[1] } else { a[0] }
+        .Clamp => {
+            if int_less(unsigned, a[2], a[1]) { fail eval_error("value of `low` is greater than `high` for clamp built-in function") }
+            if int_less(unsigned, a[0], a[1]) { a[1] } else if int_less(unsigned, a[2], a[0]) { a[2] } else { a[0] }
+        }
+        .Sign => if a[0] > 0 { 1 } else if a[0] < 0 { -1 } else { 0 }
+        _ => {
+            let bits = a[0].to_u32()
+            let signed_negative = !unsigned && a[0] < 0
+            match fun {
+                .CountTrailingZeros => bits.trailing_zeros().to_i64()
+                .CountLeadingZeros => bits.leading_zeros().to_i64()
+                .CountOneBits => bits.popcount().to_i64()
+                .ReverseBits => bits.reverse_bits().to_i64()
+                .FirstTrailingBit => if bits == 0 { -1 } else { bits.trailing_zeros().to_i64() }
+                .FirstLeadingBit => {
+                    let significant = if signed_negative { ~bits } else { bits }
+                    if significant == 0 { -1 } else { 31 - significant.leading_zeros().to_i64() }
+                }
+                _ => fail invalid_math_arg()
+            }
+        }
+    }
+    match like {
+        .I32 { .. } => .I32 { v: v.to_i32() }
+        .U32 { .. } => .U32 { v: v.to_u32() }
+        .I64 { .. } => .I64 { v }
+        .U64 { .. } => .U64 { v: v.to_u64() }
+        _ => .AbstractInt { v }
+    }
+}
+
+/// `v` rounded to the precision of `s`.
+priv fn narrow(s: Scalar, v: f64) -> f64 {
+    Literal.from_f64(s, v).float_value() ?? v
+}
+
+priv fn asinh(x: f64) -> f64 {
+    let m = x.abs()
+    if m < 1e-4 { return x - x * x * x / 6.0 }
+    let r = (m + (m * m + 1.0).sqrt()).ln()
+    if x < 0.0 { -r } else { r }
+}
+
+priv fn acosh(x: f64) -> f64 {
+    (x + (x * x - 1.0).sqrt()).ln()
+}
+
+priv fn atanh(x: f64) -> f64 {
+    if x.abs() < 1e-4 { return x + x * x * x / 3.0 }
+    0.5 * ((1.0 + x) / (1.0 - x)).ln()
+}
+
+/// `f32` and `f16` go through `f64`, so they come out correctly rounded.
+priv fn math_float(fun: MathFunction, s: Scalar, a: [f64]) -> f64 fails { EvalError } {
+    let x = a[0]
+    match fun {
+        .Abs => x.abs()
+        .Min => if a[1] < x { a[1] } else { x }
+        .Max => if a[1] > x { a[1] } else { x }
+        .Clamp => {
+            if a[1] > a[2] { fail eval_error("value of `low` is greater than `high` for clamp built-in function") }
+            if x < a[1] { a[1] } else if x > a[2] { a[2] } else { x }
+        }
+        .Saturate => if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+        .Cos => x.cos()
+        .Cosh => finite("cosh", s, x.cosh())?
+        .Sin => x.sin()
+        .Sinh => finite("sinh", s, x.sinh())?
+        .Tan => x.tan()
+        .Tanh => x.tanh()
+        .Acos => if x.abs() <= 1.0 { x.acos() } else { fail out_of_range("acos") }
+        .Asin => if x.abs() <= 1.0 { x.asin() } else { fail out_of_range("asin") }
+        .Atan => x.atan()
+        .Atan2 => x.atan2(a[1])
+        .Asinh => asinh(x)
+        .Acosh => acosh(x)
+        .Atanh => if x.abs() < 1.0 { atanh(x) } else { fail out_of_range("atanh") }
+        .Radians => {
+            let factor = if s.kind is .AbstractFloat { std.f64.PI / 180.0 } else { (std.f64.PI / 180.0).to_f32().to_f64() }
+            x * factor
+        }
+        .Degrees => {
+            let factor = if s.kind is .AbstractFloat { 180.0 / std.f64.PI } else { (180.0 / std.f64.PI).to_f32().to_f64() }
+            finite("degrees", s, x * factor)?
+        }
+        .Ceil => x.ceil()
+        .Floor => x.floor()
+        .Round => x.round_ties_even()
+        .Fract => x - x.floor()
+        .Trunc => x.trunc()
+        .Exp => finite("exp", s, x.exp())?
+        .Exp2 => finite("exp2", s, x.exp2())?
+        .Log => if x > 0.0 { x.ln() } else { fail out_of_range("log") }
+        .Log2 => if x > 0.0 { x.log2() } else { fail out_of_range("log2") }
+        .Pow => x.pow(a[1])
+        .Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+        .Fma => {
+            if s.width == 8 { return x.fma(a[1], a[2]) }
+            x.to_f32().fma(a[1].to_f32(), a[2].to_f32()).to_f64()
+        }
+        .Step => if x <= a[1] { 1.0 } else { 0.0 }
+        .Sqrt => if x >= 0.0 { x.sqrt() } else { fail out_of_range("sqrt") }
+        .InverseSqrt => {
+            let single = if s.width == 2 { SCALAR_F32 } else { s }
+            narrow(single, 1.0 / narrow(single, x.sqrt()))
+        }
+        _ => fail invalid_math_arg()
+    }
+}
+
+priv fn finite(what: str, s: Scalar, v: f64) -> f64 fails { EvalError } {
+    if !narrow(s, v).is_finite() { fail overflowed(what) }
+    v
+}
+
+priv fn math_literals(fun: MathFunction, args: [Literal]) -> Literal fails { EvalError } {
+    let first = args[0]
+    if first.float_value().is_some() {
+        let vals: Vec<f64> = []
+        for lit in args { vals.push(lit.float_value() ?? 0.0) }
+        return Literal.from_f64(first.scalar(), math_float(fun, first.scalar(), vals)?)
+    }
+    let vals: Vec<i64> = []
+    for lit in args { vals.push(lit.int_bits() ?? 0) }
+    math_int(fun, first, vals)?
+}
+
+priv fn Evaluator.component_wise(
+    mut ev: Evaluator,
+    fun: MathFunction,
+    group: MathGroup,
+    args: Vec<Handle>,
+) -> Handle fails { EvalError } {
+    let first = ev.expand(args[0])?
+    match ev.expr_owned(first) {
+        .Literal { value } => {
+            if !group.takes_literal(value) { fail invalid_math_arg() }
+            let lits: Vec<Literal> = [value]
+            for i in 1..args.len() {
+                let h = ev.expand(args[i])?
+                match ev.expr(h) {
+                    .Literal { value: v } if v.scalar() == value.scalar() => lits.push(v)
+                    _ => fail invalid_math_arg()
+                }
+            }
+            ev.register(.Literal { value: math_literals(fun, lits)? })?
+        }
+        .Compose { ty, components } => {
+            let size = match ev.inner(ty) {
+                .Vector { size, scalar } if group.takes_kind(scalar.kind) => size
+                _ => fail invalid_math_arg()
+            }
+            let groups: Vec<Vec<Handle>> = [ev.flatten(ty, components)]
+            for i in 1..args.len() {
+                let h = ev.expand(args[i])?
+                match ev.expr_owned(h) {
+                    .Compose { ty: t, components: parts } if ev.inner(t) == ev.inner(ty) => groups.push(ev.flatten(t, parts))
+                    _ => fail invalid_math_arg()
+                }
+            }
+            let out: Vec<Handle> = []
+            for c in 0..size.count().to_u64() {
+                let column: Vec<Handle> = []
+                for g in groups { column.push(g[c]) }
+                out.push(ev.component_wise(fun, group, column)?)
+            }
+            ev.register(.Compose { ty, components: move out })?
+        }
+        _ => fail invalid_math_arg()
+    }
+}
+
+/// Scalars of a constant vector, or of a scalar if `allow_single`.
+priv fn Evaluator.vector_literals(mut ev: Evaluator, h: Handle, allow_single: bool) -> (Vec<Literal>, Option<Handle>) fails { EvalError } {
+    let h = ev.expand(h)?
+    match ev.expr_owned(h) {
+        .Literal { value } if allow_single => ([value], .None)
+        .Compose { ty, components } => {
+            let out: Vec<Literal> = []
+            for c in ev.flatten(ty, components) {
+                match ev.expr(c) {
+                    .Literal { value } if out.is_empty() || out[0].scalar() == value.scalar() => out.push(value)
+                    _ => fail invalid_math_arg()
+                }
+            }
+            (move out, .Some(ty))
+        }
+        _ => fail invalid_math_arg()
+    }
+}
+
+priv fn floats(lits: Vec<Literal>) -> Vec<f64> fails { EvalError } {
+    let out: Vec<f64> = []
+    for l in lits {
+        match l.float_value() {
+            .Some(v) => out.push(v)
+            .None => fail invalid_math_arg()
+        }
+    }
+    out
+}
+
+/// Sum of `a[i] * b[i]`, each step rounded to `s`.
+priv fn dot_floats(s: Scalar, a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let acc = 0.0
+    for i in 0..a.len() { acc = narrow(s, acc + narrow(s, a[i] * b[i])) }
+    acc
+}
+
+priv fn Evaluator.dot(mut ev: Evaluator, arg: Handle, arg1: Handle) -> Handle fails { EvalError } {
+    let (a, _) = ev.vector_literals(arg, false)?
+    let (b, _) = ev.vector_literals(arg1, false)?
+    if a.len() != b.len() || a[0].scalar() != b[0].scalar() { fail invalid_math_arg() }
+    let s = a[0].scalar()
+    let value: Literal = match a[0] {
+        .AbstractInt { .. } => {
+            let acc: i64 = 0
+            for i in 0..a.len() {
+                let product = (a[i].int_bits() ?? 0).checked_mul(b[i].int_bits() ?? 0) ?? fail overflowed("in dot built-in")
+                acc = acc.checked_add(product) ?? fail overflowed("in dot built-in")
+            }
+            .AbstractInt { v: acc }
+        }
+        .I32 { .. } | .U32 { .. } => {
+            let acc: i64 = 0
+            for i in 0..a.len() { acc = acc.wrapping_add((a[i].int_bits() ?? 0).wrapping_mul(b[i].int_bits() ?? 0)) }
+            if s == SCALAR_I32 { .I32 { v: acc.to_i32() } } else { .U32 { v: acc.to_u32() } }
+        }
+        _ => {
+            let r = dot_floats(s, floats(a)?, floats(b)?)
+            if !r.is_finite() { fail overflowed("in dot built-in") }
+            Literal.from_f64(s, r)
+        }
+    }
+    ev.register(.Literal { value })?
+}
+
+priv fn packed_dot(a: u32, b: u32, signed: bool) -> i64 {
+    let acc: i64 = 0
+    for i in 0u32..4 {
+        let x = ((a >> (i * 8)) & 0xFF).to_i64()
+        let y = ((b >> (i * 8)) & 0xFF).to_i64()
+        if signed {
+            if x > 127 { x -= 256 }
+            if y > 127 { y -= 256 }
+        }
+        acc += x * y
+    }
+    acc
+}
+
+priv fn Evaluator.u32_literal(ev: Evaluator, h: Handle) -> u32 fails { EvalError } {
+    match ev.expr(h) {
+        .Literal { value: .U32 { v } } => v
+        _ => fail invalid_math_arg()
+    }
+}
+
+priv fn Evaluator.cross(mut ev: Evaluator, arg: Handle, arg1: Handle) -> Handle fails { EvalError } {
+    let (la, ty) = ev.vector_literals(arg, false)?
+    let (lb, _) = ev.vector_literals(arg1, false)?
+    if la.len() != 3 || lb.len() != 3 || la[0].scalar() != lb[0].scalar() { fail invalid_math_arg() }
+    let s = la[0].scalar()
+    let abstract_int = s.kind is .AbstractInt
+    let rs = if abstract_int { SCALAR_ABSTRACT_FLOAT } else { s }
+    let a: Vec<f64> = if abstract_int { la.map { l => (l.int_bits() ?? 0).to_f64() } } else { floats(la)? }
+    let b: Vec<f64> = if abstract_int { lb.map { l => (l.int_bits() ?? 0).to_f64() } } else { floats(lb)? }
+    let components: Vec<Handle> = []
+    for i in 0u64..3 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let value = Literal.from_f64(rs, narrow(rs, a[j] * b[k]) - narrow(rs, a[k] * b[j]))
+        components.push(ev.register(.Literal { value })?)
+    }
+    ev.register(.Compose { ty: ty ?? Handle.new(0), components: move components })?
+}
+
+pub fn Evaluator.math(
+    mut ev: Evaluator,
+    fun: MathFunction,
+    arg: Handle,
+    arg1: Option<Handle>,
+    arg2: Option<Handle>,
+    arg3: Option<Handle>,
+) -> Handle fails { EvalError } {
+    let args: Vec<Handle> = [arg]
+    if arg1 is .Some(h) { args.push(h) }
+    if arg2 is .Some(h) { args.push(h) }
+    if arg3 is .Some(h) { args.push(h) }
+    if args.len() != fun.argument_count().to_u64() {
+        fail eval_error("$fun built-in function expects ${fun.argument_count()} arguments but ${args.len()} were supplied")
+    }
+    match fun {
+        .Abs | .Min | .Max | .Clamp => ev.component_wise(fun, .Numeric, args)?
+        .Sign => ev.component_wise(fun, .Signed, args)?
+        .Saturate | .Cos | .Cosh | .Sin | .Sinh | .Tan | .Tanh | .Acos | .Asin | .Atan | .Atan2 | .Asinh | .Acosh
+            | .Atanh | .Radians | .Degrees | .Ceil | .Floor | .Round | .Fract | .Trunc | .Exp | .Exp2 | .Log | .Log2
+            | .Pow | .Fma | .Step | .Sqrt | .InverseSqrt => ev.component_wise(fun, .Float, args)?
+        .CountTrailingZeros | .CountLeadingZeros | .CountOneBits | .ReverseBits | .FirstTrailingBit
+            | .FirstLeadingBit => ev.component_wise(fun, .ConcreteInt, args)?
+        .Dot4I8Packed | .Dot4U8Packed => {
+            let signed = fun is .Dot4I8Packed
+            let v = packed_dot(ev.u32_literal(args[0])?, ev.u32_literal(args[1])?, signed)
+            ev.register(.Literal { value: if signed { Literal.I32 { v: v.to_i32() } } else { Literal.U32 { v: v.to_u32() } } })?
+        }
+        .Cross => ev.cross(args[0], args[1])?
+        .Dot => ev.dot(args[0], args[1])?
+        .Length | .Distance => {
+            let (la, _) = ev.vector_literals(args[0], true)?
+            let s = la[0].scalar()
+            let a = floats(la)?
+            if fun is .Distance {
+                let (lb, _) = ev.vector_literals(args[1], true)?
+                if lb.len() != la.len() || lb[0].scalar() != s { fail invalid_math_arg() }
+                let b = floats(lb)?
+                for i in 0..a.len() { a[i] = narrow(s, a[i] - b[i]) }
+            }
+            let len = if a.len() == 1 { a[0].abs() } else { dot_floats(s, a, a).sqrt() }
+            ev.register(.Literal { value: Literal.from_f64(s, len) })?
+        }
+        .Normalize => {
+            let (la, _) = ev.vector_literals(args[0], true)?
+            let s = la[0].scalar()
+            let a = floats(la)?
+            let len = narrow(s, dot_floats(s, a, a).sqrt())
+            if a.len() == 1 { return ev.register(.Literal { value: Literal.from_f64(s, a[0] / len) })? }
+            let size = VectorSize.from_u32(a.len().to_u32()) ?? .Quad
+            let ty = ev.insert_type(.Vector { size, scalar: s })
+            let out: Vec<Handle> = []
+            for v in a { out.push(ev.register(.Literal { value: Literal.from_f64(s, v / len) })?) }
+            ev.register(.Compose { ty, components: move out })?
+        }
+        _ => fail EvalError { unfoldable: true, message: "Not implemented as constant expression: $fun built-in function" }
+    }
+}
