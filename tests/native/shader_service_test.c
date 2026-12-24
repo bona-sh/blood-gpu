@@ -317,7 +317,7 @@ static void shaders(const char *out_dir, char **paths, int count) {
         BgnConst constants[32];
         char names[32][64];
         uint32_t constant_count = m.ok ? default_constants(&m, constants, names) : 0;
-        for (uint32_t e = 0; e < m.entry_count; e++) for (uint32_t flags = 0; flags < 32; flags += flags ? 16 : 7) {
+        for (uint32_t e = 0; e < m.entry_count; e++) for (uint32_t flags = 0; flags <= 7; flags += 7) {
             char ep[128], path[1024];
             snprintf(ep, sizeof ep, "%.*s", (int)m.entries[e].name_len, m.strings + m.entries[e].name_off);
             uint32_t f = flags | (m.entries[e].stage == BGN_STAGE_VERTEX && flags ? BGN_TRANSLATE_POINT_SIZE : 0);

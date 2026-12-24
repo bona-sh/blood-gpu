@@ -28,7 +28,8 @@ priv fn arg_is_signed(module: naga_ir_core.Module, fun: naga_ir_core.Function, i
 }
 
 /// Expand a body template: `%0`..`%6` name arguments, `%T` is the return type, and `%U` / `%F` are
-/// `uint` / `float` with the shape of argument 0. Any other `%` is literal.
+/// `uint` / `float` with the shape of argument 0. `%a` and `%b` are the members of the struct `%T`, and any
+/// other `%` is literal.
 priv fn put_template(
     mut out: std.bytes.Bytes,
     module: naga_ir_core.Module,
@@ -49,13 +50,22 @@ priv fn put_template(
             let .Some(res) = fun.result else { fail .GenericValidation { detail: "built-in has no result type" } }
             put_type_name(mut out, module, names, res.ty.index, 0, false)?
             i += 2
+        } else if d == 97 || d == 98 {
+            let .Some(res) = fun.result else { fail .GenericValidation { detail: "built-in has no result type" } }
+            push_member_ident(mut out, names, res.ty.index, (d - 97).to_u32())
+            i += 2
         } else if d == 85 || d == 70 {
             let kind: naga_ir_core.ScalarKind = if d == 85 { .Uint } else { .Float }
             let size: Option<naga_ir_core.VectorSize> = match arg_inner(module, fun, 0)? {
                 .Vector { size, .. } => .Some(size)
                 _ => .None
             }
-            put_vec_or_scalar_type(mut out, naga_ir_core.Scalar { kind, width: 4 }, size)?
+            let width = match arg_inner(module, fun, 0)? {
+                .Scalar { scalar } => scalar.width
+                .Vector { scalar, .. } => scalar.width
+                _ => 4
+            }
+            put_vec_or_scalar_type(mut out, naga_ir_core.Scalar { kind, width }, size)?
             i += 2
         } else {
             out.push_byte(c)
@@ -101,7 +111,8 @@ priv fn sample_template(module: naga_ir_core.Module, fun: naga_ir_core.Function,
         args.push(", metal::bias(%$next)")
         next += 1
     } else if name == "textureSampleLevel" {
-        args.push(", metal::level(float(%$next))")
+        // 1D textures have a single level, and Metal takes no level argument for them.
+        if !(cx.dim == .D1) { args.push(", metal::level(float(%$next))") }
         next += 1
     } else if name == "textureSampleGrad" {
         let g = match cx.dim {
@@ -200,6 +211,29 @@ priv fn store_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, 
     fail .UnsupportedFunction { name: name.clone() }
 }
 
+priv fn texture_atomic_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, name: str) -> str fails { MslError } {
+    let cx = image_cx(module, fun, 0)?
+    let wide = match cx.class {
+        .Storage { format, .. } => storage_format_to_scalar(format).width == 8
+        _ => false
+    }
+    let op = match name {
+        "textureAtomicAdd" => "add"
+        "textureAtomicMax" => "max"
+        "textureAtomicMin" => "min"
+        "textureAtomicAnd" => "and"
+        "textureAtomicOr" => "or"
+        "textureAtomicXor" => "xor"
+        _ => fail .UnsupportedFunction { name: name.clone() }
+    }
+    // Metal has just these two for 64 bits, and they return nothing.
+    if wide && !(op == "min" || op == "max") { fail .UnsupportedFunction { name: "$name on r64uint" } }
+    let method = if wide { "atomic_$op" } else { "atomic_fetch_$op" }
+    let layer = if cx.arrayed { ", uint(%2)" } else { "" }
+    let value: u32 = if cx.arrayed { 3 } else { 2 }
+    "%0.$method(${texel_coord(cx, 1)}$layer, %$value);"
+}
+
 priv fn dimensions_template(module: naga_ir_core.Module, fun: naga_ir_core.Function) -> str fails { MslError } {
     let cx = image_cx(module, fun, 0)?
     let lod = if fun.arguments.len() == 2 && !(cx.dim == .D1) { "uint(%1)" } else { "" }
@@ -239,14 +273,16 @@ priv fn numeric_template(inner: naga_ir_core.TypeInner, name: str) -> Option<str
             _ => .None
         }
     }
-    if scalar.width != 4 || !(scalar.kind == .Sint || scalar.kind == .Uint) { return .None }
+    if !(scalar.kind == .Sint || scalar.kind == .Uint) { return .None }
+    if scalar.width != 4 && (name == "extractBits" || name == "insertBits") { return .None }
+    let top = scalar.width.to_u32() * 8 - 1
     let signed = scalar.kind == .Sint
     match name {
         "min" | "max" => .Some("return metal::$name(%0, %1);")
         // Not `metal::clamp`, which is undefined when low > high.
         "clamp" => .Some("return metal::min(metal::max(%0, %1), %2);")
         // Negate as unsigned: negating INT_MIN is undefined in Metal.
-        "abs" => if signed { .Some("return metal::select(%0, %T(0u - %U(%0)), %0 < %T(0));") } else { .Some("return %0;") }
+        "abs" => if signed { .Some("return metal::select(%0, %T(%U(0) - %U(%0)), %0 < %T(0));") } else { .Some("return %0;") }
         "sign" => if signed { .Some("return metal::select(metal::select(%T(-1), %T(1), %0 > %T(0)), %T(0), %0 == %T(0));") } else { .Some("return metal::min(%0, %T(1));") }
         "dot" => if size is .Some(sz) { .Some(int_dot_template(sz)) } else { .None }
         "countOneBits" => .Some("return metal::popcount(%0);")
@@ -255,9 +291,9 @@ priv fn numeric_template(inner: naga_ir_core.TypeInner, name: str) -> Option<str
         "reverseBits" => .Some("return metal::reverse_bits(%0);")
         "firstTrailingBit" => .Some("return metal::select(metal::ctz(%0), %T(-1), %0 == %T(0));")
         "firstLeadingBit" => if signed {
-            .Some("%T v = metal::select(%0, ~%0, %0 < %T(0)); return metal::select(%T(31) - metal::clz(v), %T(-1), v == %T(0));")
+            .Some("%T v = metal::select(%0, ~%0, %0 < %T(0)); return metal::select(%T($top) - metal::clz(v), %T(-1), v == %T(0));")
         } else {
-            .Some("return metal::select(%T(31) - metal::clz(%0), %T(-1), %0 == %T(0));")
+            .Some("return metal::select(%T($top) - metal::clz(%0), %T(-1), %0 == %T(0));")
         }
         "extractBits" => .Some("uint o = metal::min(uint(%1), 32u); return metal::extract_bits(%0, o, metal::min(uint(%2), 32u - o));")
         "insertBits" => .Some("uint o = metal::min(uint(%2), 32u); return metal::insert_bits(%0, %1, o, metal::min(uint(%3), 32u - o));")
@@ -277,6 +313,8 @@ priv fn fixed_template(name: str) -> Option<str> {
         "ldexp" => .Some("return metal::ldexp(%0, %1);")
         "inverseSqrt" => .Some("return metal::rsqrt(%0);")
         "round" => .Some("return metal::rint(%0);")
+        "modf" => .Some("%T r; r.%a = metal::modf(%0, r.%b); return r;")
+        "frexp" => .Some("%T r; r.%a = metal::frexp(%0, r.%b); return r;")
         "degrees" => .Some("return %0 * 57.295779513082322865;")
         "radians" => .Some("return %0 * 0.017453292519943295474;")
         "dpdx" | "dpdxFine" | "dpdxCoarse" => .Some("return metal::dfdx(%0);")
@@ -309,6 +347,7 @@ priv fn fixed_template(name: str) -> Option<str> {
         "atomicAnd" => .Some("return metal::atomic_fetch_and_explicit(&%0, %1, metal::memory_order_relaxed);")
         "atomicOr" => .Some("return metal::atomic_fetch_or_explicit(&%0, %1, metal::memory_order_relaxed);")
         "atomicXor" => .Some("return metal::atomic_fetch_xor_explicit(&%0, %1, metal::memory_order_relaxed);")
+        "atomicCompareExchangeWeak" => .Some("%T r; r.%a = %1; r.%b = metal::atomic_compare_exchange_weak_explicit(&%0, &r.%a, %2, metal::memory_order_relaxed, metal::memory_order_relaxed); return r;")
         "workgroupUniformLoad" => .Some("metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); %T v = %0; metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); return v;")
         "textureNumLayers" => .Some("return %0.get_array_size();")
         "textureNumLevels" => .Some("return %0.get_num_mip_levels();")
@@ -331,8 +370,12 @@ priv fn fixed_template(name: str) -> Option<str> {
         "subgroupBroadcastFirst" => .Some("return metal::simd_broadcast_first(%0);")
         "subgroupBroadcast" => .Some("return metal::simd_broadcast(%0, ushort(%1));")
         "subgroupShuffle" => .Some("return metal::simd_shuffle(%0, ushort(%1));")
+        "subgroupShuffleXor" => .Some("return metal::simd_shuffle_xor(%0, ushort(%1));")
         "subgroupShuffleUp" => .Some("return metal::simd_shuffle_up(%0, ushort(%1));")
         "subgroupShuffleDown" => .Some("return metal::simd_shuffle_down(%0, ushort(%1));")
+        "quadSwapX" => .Some("return metal::quad_shuffle_xor(%0, 1u);")
+        "quadSwapY" => .Some("return metal::quad_shuffle_xor(%0, 2u);")
+        "quadSwapDiagonal" => .Some("return metal::quad_shuffle_xor(%0, 3u);")
         "quadBroadcast" => .Some("return metal::quad_broadcast(%0, ushort(%1));")
         _ => .None
     }
@@ -349,7 +392,9 @@ priv fn builtin_template(
     }
     if name.starts_with("textureSample") || name.starts_with("textureGather") { return sample_template(module, fun, name)? }
     if name == "textureLoad" { return load_template(module, fun, name, image_load)? }
+    if name.starts_with("textureAtomic") { return texture_atomic_template(module, fun, name)? }
     if name == "textureStore" { return store_template(module, fun, name)? }
+    if name == "subgroupBallot" && fun.arguments.len() == 0 { return "return metal::uint4(uint((metal::simd_vote::vote_t)metal::simd_ballot(true)), 0, 0, 0);" }
     if name == "textureDimensions" { return dimensions_template(module, fun)? }
     if fun.arguments.len() > 0 {
         let inner = arg_inner(module, fun, 0)?
@@ -361,8 +406,19 @@ priv fn builtin_template(
             return if inner is .Vector { size, .. } { "return %T(metal::half${vector_size_str(size)}(%0));" } else { "return %T(half(%0));" }
         }
         if inner is .Pointer { base, .. } && name.starts_with("atomic") {
-            let ok = module.types[base.index.to_u64()].inner is .Atomic { scalar } && scalar.width == 4
-            if !ok { fail .UnsupportedFunction { name: name.clone() } }
+            let .Atomic { scalar } = module.types[base.index.to_u64()].inner else { fail .UnsupportedFunction { name: name.clone() } }
+            if scalar.width == 8 {
+                if (name == "atomicMax" || name == "atomicMin") && fun.result.is_none() {
+                    let op = if name == "atomicMax" { "max" } else { "min" }
+                    return "metal::atomic_${op}_explicit(&%0, %1, metal::memory_order_relaxed);"
+                }
+                fail .UnsupportedFunction { name: "$name on a 64-bit atomic" }
+            }
+            let float_ok = name == "atomicLoad" || name == "atomicStore" || name == "atomicExchange" || name == "atomicAdd" || name == "atomicSub"
+            if scalar.width != 4 || (scalar.kind == .Float && !float_ok) { fail .UnsupportedFunction { name: "$name on atomic<f32>" } }
+        }
+        if inner is .Pointer { base, .. } && name == "workgroupUniformLoad" && module.types[base.index.to_u64()].inner is .Atomic { .. } {
+            return "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); %T v = metal::atomic_load_explicit(&%0, metal::memory_order_relaxed); metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); return v;"
         }
     }
     fixed_template(name) ?? fail .UnsupportedFunction { name: name.clone() }

@@ -1,9 +1,17 @@
 /* Runs translated shaders on the GPU: out-of-bounds accesses, overrides and zeroed workgroup memory.
  *   clang -fobjc-arc -framework Metal -framework Foundation tests/native/shader_service_gpu.m -o gpu_test
  *   ./gpu_test LIBRARY
- * Buffers sit between guard bytes, so a write that escapes its binding is seen. */
+ * Buffers sit between guard bytes, so a write that escapes its binding is seen.
+ *
+ * The same shaders and expected values run on upstream wgpu-native, which shows they are right:
+ *   clang -DWITH_WGPU -fobjc-arc -Ipkg/wgpu_native/include -framework Metal -framework Foundation \
+ *       tests/native/shader_service_gpu.m tests/native/common/bt.c libwgpu_native.dylib -o wgpu_test
+ *   ./wgpu_test */
 #import <Metal/Metal.h>
 #include "common/bgn.h"
+#ifdef WITH_WGPU
+#include "common/bt.h"
+#endif
 
 enum { GUARD = 4096, GUARD_BYTE = 0x5a };
 
@@ -20,6 +28,8 @@ static const char *current = "";
 /* A storage or uniform buffer at @group(0) @binding(binding). `data` is updated after the run. */
 typedef struct { uint32_t binding; void *data; uint32_t size; } Buf;
 typedef struct { uint32_t binding; id<MTLTexture> texture; } Tex;
+/* A binding array of textures or samplers. */
+typedef struct { uint32_t binding, count; NSArray *resources; } Arr;
 
 typedef struct {
     const char *entry;
@@ -27,9 +37,135 @@ typedef struct {
     const BgnConst *constants; uint32_t constant_count;
     Buf buffers[8]; uint32_t buffer_count;
     Tex textures[8]; uint32_t texture_count;
+    Arr arrays[4]; uint32_t array_count;
     uint32_t groups[3];
 } Run;
 
+#ifdef WITH_WGPU
+static Bt bt;
+
+static WGPUTextureFormat wgpu_format(id<MTLTexture> t) {
+    return t.pixelFormat == MTLPixelFormatR32Uint ? WGPUTextureFormat_R32Uint : WGPUTextureFormat_RGBA8Unorm;
+}
+
+/* A wgpu copy of a 4-byte-per-texel Metal texture. */
+static WGPUTexture copy_texture(id<MTLTexture> t) {
+    WGPUTextureUsage usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+    if (t.pixelFormat == MTLPixelFormatR32Uint && t.mipmapLevelCount == 1) usage |= WGPUTextureUsage_StorageBinding;
+    WGPUTexture out = bt_texture(&bt, "t", (uint32_t)t.width, (uint32_t)t.height, (uint32_t)t.arrayLength, (uint32_t)t.mipmapLevelCount, 1, wgpu_format(t), usage);
+    for (uint32_t l = 0; l < t.arrayLength; l++) for (uint32_t m = 0; m < t.mipmapLevelCount; m++) {
+        uint32_t texels[64], w = MAX((uint32_t)t.width >> m, 1u), h = MAX((uint32_t)t.height >> m, 1u);
+        [t getBytes:texels bytesPerRow:w * 4 bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:m slice:l];
+        WGPUTexelCopyTextureInfo to = {.texture = out, .mipLevel = m, .origin = {0, 0, l}};
+        WGPUTexelCopyBufferLayout layout = {.bytesPerRow = w * 4, .rowsPerImage = h};
+        WGPUExtent3D size = {w, h, 1};
+        wgpuQueueWriteTexture(bt.queue, &to, texels, w * h * 4, &layout, &size);
+    }
+    return out;
+}
+
+static void read_texture_back(WGPUTexture from, id<MTLTexture> t) {
+    for (uint32_t l = 0; l < t.arrayLength; l++) {
+        uint32_t w = (uint32_t)t.width, h = (uint32_t)t.height;
+        WGPUBuffer b = bt_buffer(&bt, "copy", 256 * h, WGPUBufferUsage_CopySrc, NULL);
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
+        WGPUTexelCopyTextureInfo src = {.texture = from, .origin = {0, 0, l}};
+        WGPUTexelCopyBufferInfo dst = {.buffer = b, .layout = {.bytesPerRow = 256, .rowsPerImage = h}};
+        WGPUExtent3D size = {w, h, 1};
+        wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &size);
+        bt_submit(&bt, enc);
+        void *p = bt_read_buffer(&bt, b, 0, 256 * h);
+        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 slice:l withBytes:p bytesPerRow:256 bytesPerImage:0];
+        free(p);
+    }
+}
+
+static WGPUTextureView view_of(WGPUTexture t, id<MTLTexture> metal) {
+    WGPUTextureViewDescriptor d = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    d.dimension = metal.textureType == MTLTextureType2DArray ? WGPUTextureViewDimension_2DArray : WGPUTextureViewDimension_2D;
+    return wgpuTextureCreateView(t, &d);
+}
+
+static bool run(const char *wgsl, Run r) {
+    WGPUConstantEntry constants[8];
+    for (uint32_t i = 0; i < r.constant_count; i++) constants[i] = (WGPUConstantEntry){.key = bt_sv(r.constants[i].key), .value = r.constants[i].value};
+    WGPUComputePipelineDescriptor d = {.compute = {.module = bt_shader(&bt, current, wgsl), .entryPoint = bt_sv(r.entry), .constantCount = r.constant_count, .constants = constants}};
+    WGPUComputePipeline pipeline = wgpuDeviceCreateComputePipeline(bt.device, &d);
+    WGPUBindGroupEntry entries[16];
+    WGPUBindGroupEntryExtras extras[4];
+    uint32_t n = 0;
+    WGPUBuffer buffers[8];
+    WGPUTexture textures[8];
+    for (uint32_t b = 0; b < r.buffer_count; b++) {
+        uint32_t whole = r.buffers[b].size + 2 * GUARD;
+        uint8_t *data = malloc(whole);
+        memset(data, GUARD_BYTE, whole);
+        memcpy(data + GUARD, r.buffers[b].data, r.buffers[b].size);
+        buffers[b] = bt_buffer(&bt, "b", whole, WGPUBufferUsage_Storage | WGPUBufferUsage_Uniform | WGPUBufferUsage_CopySrc, data);
+        free(data);
+        entries[n++] = (WGPUBindGroupEntry){.binding = r.buffers[b].binding, .buffer = buffers[b], .offset = GUARD, .size = r.buffers[b].size};
+    }
+    for (uint32_t t = 0; t < r.texture_count; t++) {
+        textures[t] = copy_texture(r.textures[t].texture);
+        entries[n++] = (WGPUBindGroupEntry){.binding = r.textures[t].binding, .textureView = view_of(textures[t], r.textures[t].texture)};
+    }
+    for (uint32_t a = 0; a < r.array_count; a++) {
+        WGPUTextureView *views = calloc(16, sizeof *views);
+        WGPUSampler *samplers = calloc(16, sizeof *samplers);
+        bool is_texture = [r.arrays[a].resources[0] conformsToProtocol:@protocol(MTLTexture)];
+        for (uint32_t i = 0; i < r.arrays[a].count; i++) {
+            if (is_texture) { id<MTLTexture> t = r.arrays[a].resources[i]; views[i] = view_of(copy_texture(t), t); continue; }
+            /* The only sampler array holds a clamping sampler, then a repeating one. */
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.addressModeU = sd.addressModeV = i ? WGPUAddressMode_Repeat : WGPUAddressMode_ClampToEdge;
+            samplers[i] = wgpuDeviceCreateSampler(bt.device, &sd);
+        }
+        extras[a] = (WGPUBindGroupEntryExtras){.chain = {.sType = (WGPUSType)WGPUSType_BindGroupEntryExtras}};
+        if (is_texture) { extras[a].textureViews = views; extras[a].textureViewCount = r.arrays[a].count; }
+        else { extras[a].samplers = samplers; extras[a].samplerCount = r.arrays[a].count; }
+        entries[n++] = (WGPUBindGroupEntry){.nextInChain = &extras[a].chain, .binding = r.arrays[a].binding};
+    }
+    WGPUBindGroupDescriptor bgd = {.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0), .entryCount = n, .entries = entries};
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(bt.device, &bgd);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, NULL);
+    wgpuComputePassEncoderSetPipeline(pass, pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, r.groups[0] ?: 1, r.groups[1] ?: 1, r.groups[2] ?: 1);
+    wgpuComputePassEncoderEnd(pass);
+    bt_submit(&bt, enc);
+    for (uint32_t b = 0; b < r.buffer_count; b++) {
+        void *p = bt_read_buffer(&bt, buffers[b], GUARD, r.buffers[b].size);
+        memcpy(r.buffers[b].data, p, r.buffers[b].size);
+        free(p);
+    }
+    for (uint32_t t = 0; t < r.texture_count; t++) if (r.textures[t].texture.mipmapLevelCount == 1) read_texture_back(textures[t], r.textures[t].texture);
+    return true;
+}
+
+static void on_wgpu_device(WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView m, void *out, void *u2) {
+    if (s != WGPURequestDeviceStatus_Success) { fprintf(stderr, "no device: %.*s\n", (int)m.length, m.data); exit(2); }
+    *(WGPUDevice *)out = d;
+}
+
+static void on_wgpu_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {
+    CHECK(false, "wgpu error: %.*s", (int)m.length, m.data);
+}
+
+static void open_wgpu(void) {
+    bt = bt_open();
+    WGPUFeatureName features[] = {WGPUFeatureName_ShaderF16, (WGPUFeatureName)WGPUNativeFeature_TextureBindingArray,
+        (WGPUFeatureName)WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing};
+    WGPULimits limits = {0};
+    wgpuAdapterGetLimits(bt.adapter, &limits);
+    limits.nextInChain = NULL;
+    WGPUDeviceDescriptor d = {.requiredFeatureCount = 3, .requiredFeatures = features, .requiredLimits = &limits, .uncapturedErrorCallbackInfo = {.callback = on_wgpu_error}};
+    bt.device = NULL;
+    wgpuAdapterRequestDevice(bt.adapter, &d, (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents, .callback = on_wgpu_device, .userdata1 = &bt.device});
+    while (!bt.device) wgpuInstanceProcessEvents(bt.instance);
+    bt.queue = wgpuDeviceGetQueue(bt.device);
+}
+#else
 static bool run(const char *wgsl, Run r) {
     BgnModule m = bgn_wgsl(wgsl);
     CHECK(m.ok, "module: %s", m.error);
@@ -57,7 +193,19 @@ static bool run(const char *wgsl, Run r) {
         if (ep->name_len != strlen(r.entry) || memcmp(m.strings + ep->name_off, r.entry, ep->name_len)) continue;
         for (uint32_t u = 0; u < ep->use_count; u++) {
             const BgnGlobal *g = &m.globals[m.uses[ep->first_use + u]];
-            if (g->kind <= BGN_KIND_STORAGE_READ_WRITE) {
+            if (g->array_count) {
+                for (uint32_t a = 0; a < r.array_count; a++) {
+                    if (r.arrays[a].binding != g->binding) continue;
+                    MTLResourceID ids[16];
+                    for (uint32_t i = 0; i < r.arrays[a].count; i++) {
+                        id resource = r.arrays[a].resources[i];
+                        ids[i] = [resource gpuResourceID];
+                        if ([resource conformsToProtocol:@protocol(MTLTexture)]) [enc useResource:resource usage:MTLResourceUsageRead];
+                    }
+                    [enc setBytes:ids length:r.arrays[a].count * sizeof ids[0] atIndex:next_buffer];
+                }
+                next_buffer++;
+            } else if (g->kind <= BGN_KIND_STORAGE_READ_WRITE) {
                 for (uint32_t b = 0; b < r.buffer_count; b++) {
                     if (r.buffers[b].binding != g->binding) continue;
                     bound[b] = [device newBufferWithLength:r.buffers[b].size + 2 * GUARD options:MTLResourceStorageModeShared];
@@ -96,6 +244,7 @@ static bool run(const char *wgsl, Run r) {
     bgn_module_free(&m);
     return true;
 }
+#endif
 
 static const uint32_t ALL = BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS | BGN_TRANSLATE_ZERO_WORKGROUP;
 
@@ -135,6 +284,26 @@ static void runtime_arrays(void) {
     check_words(out, (uint32_t[]){11, 13, 1002, 1003, 1004, 31, 8, 9, 10, 11, 11, 13, 1002, 1003, 1004, 0xffffffffu}, 16);
     check_words(data, (uint32_t[]){10, 1001, 12, 1005}, 4);
     check_words(tail, (uint32_t[]){1, 2, 3, 4, 20, 50, 54, 0, 3, 12, 9, 0}, 12);
+}
+
+static void array_length(void) {
+    current = "array_length";
+    const char *wgsl =
+        "struct Tail { head: vec3<u32>, items: array<vec3<f32>> }\n"
+        "@group(0) @binding(0) var<storage> tail: Tail;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "fn count() -> u32 { return arrayLength(&tail.items); }\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let p = &out;\n"
+        "  out[0] = count();\n"
+        "  if arrayLength(p) == 3u { out[1] = arrayLength(&(*p)) * 10u; }\n"
+        "  for (var i = 0u; i < arrayLength(&tail.items); i++) { out[2] += u32(tail.items[i].y); }\n"
+        "}\n";
+    float tail[20] = {0};                           /* 16 + 4 * 16 bytes */
+    for (uint32_t i = 0; i < 4; i++) tail[4 + 4 * i + 1] = i + 1;
+    uint32_t out[3] = {0};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 2, .buffers = {{0, tail, sizeof tail}, {1, out, sizeof out}}})) return;
+    check_words(out, (uint32_t[]){4, 30, 10}, 3);
 }
 
 static void nested_and_uniform(void) {
@@ -295,6 +464,79 @@ static void textures(void) {
     check_words(after, texels, 16);
 }
 
+static id<MTLSamplerState> sampler(MTLSamplerAddressMode address) {
+    MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+    d.sAddressMode = d.tAddressMode = address;
+    d.supportArgumentBuffers = YES;
+    return [device newSamplerStateWithDescriptor:d];
+}
+
+static void binding_arrays(void) {
+    current = "binding_arrays";
+    const char *wgsl =
+        "@group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 3>;\n"
+        "@group(0) @binding(1) var samplers: binding_array<sampler, 2>;\n"
+        "@group(0) @binding(2) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  for (var i = 0u; i < 3u; i++) {\n"
+        "    out[i] = pack4x8unorm(textureLoad(textures[i], vec2<u32>(i, 1u), 0));\n"
+        "    out[3u + i] = pack4x8unorm(textureSampleLevel(textures[i], samplers[i % 2u], vec2<f32>(1.125, 0.125), 0.0));\n"
+        "  }\n"
+        "}\n";
+    uint32_t texels[3][16], out[6] = {0};
+    for (uint32_t t = 0; t < 3; t++) for (uint32_t i = 0; i < 16; i++) texels[t][i] = 0x01000000u * (t + 1) + i;
+    NSArray *textures = @[texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[0]), texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[1]), texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[2])];
+    NSArray *samplers = @[sampler(MTLSamplerAddressModeClampToEdge), sampler(MTLSamplerAddressModeRepeat)];
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 1, .buffers = {{2, out, sizeof out}},
+            .array_count = 2, .arrays = {{0, 3, textures}, {1, 2, samplers}}})) return;
+    check_words(out, (uint32_t[]){0x01000004, 0x02000005, 0x03000006, 0x01000003, 0x02000000, 0x03000003}, 6);
+}
+
+static void compare_exchange(void) {
+    current = "compare_exchange";
+    const char *wgsl =
+        "@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "var<workgroup> w: atomic<i32>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let miss = atomicCompareExchangeWeak(&a[0], 9u, 1u);\n"
+        "  out[0] = miss.old_value; out[1] = u32(miss.exchanged);\n"
+        "  for (var n = 0; n < 1000; n++) {\n"          /* a weak exchange may fail now and then */
+        "    let old = atomicLoad(&a[out[2]]);\n"            /* 100: clamped to 1 */
+        "    let r = atomicCompareExchangeWeak(&a[out[2]], old, old * 3u);\n"
+        "    if r.exchanged { out[3] = r.old_value; break; }\n"
+        "  }\n"
+        "  for (var n = 0; n < 1000; n++) { if atomicCompareExchangeWeak(&w, 0, -4).exchanged { break; } }\n"
+        "  out[4] = u32(-atomicLoad(&w));\n"
+        "}\n";
+    uint32_t a[2] = {5, 7}, out[5] = {0, 9, 100};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 2, .buffers = {{0, a, sizeof a}, {1, out, sizeof out}}})) return;
+    check_words(a, (uint32_t[]){5, 21}, 2);
+    check_words(out, (uint32_t[]){5, 0, 100, 7, 4}, 5);
+}
+
+static void half_floats(void) {
+    current = "half_floats";
+    const char *wgsl =
+        "enable f16;\n"
+        "struct P { a: vec3<f16>, b: f16, m: mat2x2<f16> }\n"
+        "@group(0) @binding(0) var<storage, read_write> d: array<P>;\n"
+        "override k: f16 = 2.0h;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  var p = d[1];\n"
+        "  p.a = p.a * k + vec3<f16>(0.5h);\n"
+        "  p.b = f16(f32(p.b) + 0.25) + dot(p.a, vec3<f16>(1.0h));\n"
+        "  p.m = p.m * p.m;\n"
+        "  d[1] = p;\n"
+        "}\n";
+    __fp16 d[16] = {0}, want[16] = {0};
+    memcpy(d + 8, (__fp16[]){1, 2, 3, 4, 1, 2, 3, 4}, 16);
+    memcpy(want + 8, (__fp16[]){3.5, 6.5, 9.5, 23.75, 7, 10, 15, 22}, 16);
+    BgnConst k = {"k", 3};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .constants = &k, .constant_count = 1, .buffer_count = 1, .buffers = {{0, d, sizeof d}}})) return;
+    check_words((uint32_t *)d, (uint32_t *)want, 8);
+}
+
 static void overrides(void) {
     current = "overrides";
     const char *wgsl =
@@ -353,17 +595,25 @@ static void zeroed_workgroup_memory(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s LIBRARY\n", argv[0]); return 2; }
     @autoreleasepool {
+#ifdef WITH_WGPU
+        open_wgpu();
+#else
+        if (argc < 2) { fprintf(stderr, "usage: %s LIBRARY\n", argv[0]); return 2; }
         bgn_load(argv[1]);
+#endif
         device = MTLCreateSystemDefaultDevice();
         queue = [device newCommandQueue];
         if (!queue) { fprintf(stderr, "no Metal device\n"); return 2; }
         runtime_arrays();
+        array_length();
         nested_and_uniform();
         atomics();
         clamped_indexing();
         textures();
+        binding_arrays();
+        compare_exchange();
+        half_floats();
         overrides();
         zeroed_workgroup_memory();
         printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "ok", checks, failures);

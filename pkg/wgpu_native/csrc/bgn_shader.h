@@ -91,7 +91,8 @@ typedef struct {
  * [3] sizes buffer slot (0xffffffff none)   [4] immediates buffer slot (0xffffffff none)
  * [5] binding count B   [6] constant count C
  * then B * { group, binding, buffer_slot, texture_slot, sampler_slot, writable, array_count }
- *      (unused slots 0xffffffff),
+ *      (unused slots 0xffffffff; a binding array takes only a buffer slot, for an argument buffer
+ *      of array_count resource IDs),
  * then C * { key_off, key_len, value_lo, value_hi }   value is an f64 bit pattern; the key is an
  *      override's @id in decimal if it has one, otherwise its name. */
 enum {

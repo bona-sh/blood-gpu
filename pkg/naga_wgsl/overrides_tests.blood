@@ -1,0 +1,80 @@
+/// Overrides given values the way a pipeline does.
+namespace naga_wgsl
+
+priv const SHADER: str = "
+@id(3) override width: u32 = 2u;
+override scale: f32;
+override area = width * 8u;
+override half_scale = scale * 0.5;
+const fixed = 4u;
+@compute @workgroup_size(width, fixed) fn main() {
+    var cells: array<f32, 4>;
+    cells[0] = half_scale + f32(area);
+}
+@compute @workgroup_size(1) fn plain() {}
+"
+
+priv fn value(key: str, value: f64) -> OverrideValue {
+    OverrideValue { key: key.clone(), value }
+}
+
+/// The module entry point `entry` is translated from, or the error's message.
+priv fn resolve(source: str, entry: str, move values: Vec<OverrideValue>) -> Result<naga_ir_core.Module, str> {
+    let plan = override_plan(.Resolve)
+    plan.values = move values
+    plan.entry_name = entry.clone()
+    let fe = frontend_new()
+    let module = frontend_parse_with_overrides(mut fe, source, mut plan) catch { e => return .Err(e.message.clone()) }
+    .Ok(module)
+}
+
+priv fn message_of(source: str, entry: str, move values: Vec<OverrideValue>) -> str {
+    match move resolve(source, entry, move values) {
+        .Ok(_) => "no error"
+        .Err(m) => m
+    }
+}
+
+test "unknown mode lists the overrides" {
+    let plan = override_plan(.Unknown)
+    let fe = frontend_new()
+    let m = frontend_parse_with_overrides(mut fe, SHADER, mut plan)?
+    assert m.entry_points.len() == 2
+    assert plan.found.len() == 4
+    assert plan.found[0].name == "width"
+    assert plan.found[0].id == .Some(3)
+    assert plan.found[0].has_default
+    assert plan.found[0].scalar.kind == .Uint
+    assert plan.found[1].name == "scale"
+    assert plan.found[1].id == .None
+    assert !plan.found[1].has_default
+    // Only the first axis of `main` depends on an override.
+    assert plan.open_workgroup_axes[0] == 1
+    assert plan.open_workgroup_axes[1] == 0
+}
+
+test "resolved overrides reach the workgroup size and other overrides" {
+    let .Ok(m) = resolve(SHADER, "main", [value("3", 7.0), value("scale", 3.0)]) else { assert false; return }
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].workgroup_size_x == 7
+    assert m.entry_points[0].workgroup_size_y == 4
+    // `half_scale`, from the value of `scale`.
+    let half = for e in m.entry_points[0].function.expressions {
+        if e is .Literal { value: .F32 { v } } && std.f32.from_bits(v) == 1.5 { break true }
+    } else { false }
+    assert half
+}
+
+test "only the entry point's overrides need values" {
+    let .Ok(m) = resolve(SHADER, "plain", []) else { assert false; return }
+    assert m.entry_points.len() == 1
+    assert m.entry_points[0].name == "plain"
+}
+
+test "override value errors" {
+    assert message_of(SHADER, "main", []) == "Missing value for pipeline-overridable constant with identifier string: 'scale'"
+    assert message_of(SHADER, "main", [value("scale", 1.0), value("3", 4294967296.0)]) == "Source f64 value doesn't fit in destination"
+    assert message_of(SHADER, "main", [value("scale", 1.0), value("3", 0.0)]) == "workgroup_size override isn't strictly positive"
+    assert message_of(SHADER, "main", [value("scale", 1.0e40)]) == "Source f64 value doesn't fit in destination"
+    assert message_of(SHADER, "main", [value("scale", std.f64.INFINITY)]).starts_with("Source f64 value needs to be finite")
+}

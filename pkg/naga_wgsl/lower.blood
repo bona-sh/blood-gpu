@@ -159,6 +159,8 @@ priv struct Lowerer {
     module_consts: Map<u64, u32> = Map.new<u64, u32>()
     // Result structs of `modf`, `frexp` and `atomicCompareExchangeWeak`, by what they hold.
     result_structs: Map<u32, u32> = Map.new<u32, u32>()
+    // The call being lowered is a statement of its own.
+    result_unused: bool = false
 }
 
 priv fn push_type_raw(mut lw: Lowerer, move name: Option<str>, move inner: naga_ir_core.TypeInner) -> naga_ir_core.Handle {
@@ -434,7 +436,7 @@ priv fn predecl_type_for_tag(mut lw: Lowerer, pt: u8, span: Span) -> Option<naga
         PT_TEX_DEPTH_CUBE => .Some(intern_other_type(mut lw, .Image { dim: .Cube, arrayed: false, class: .Depth { multi: false } }))
         PT_TEX_DEPTH_CUBE_ARR => .Some(intern_other_type(mut lw, .Image { dim: .Cube, arrayed: true, class: .Depth { multi: false } }))
         PT_TEX_DEPTH_MS_2D => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: false, class: .Depth { multi: true } }))
-        PT_TEX_EXTERNAL => .Some(intern_other_type(mut lw, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } }))
+        PT_TEX_EXTERNAL => fail wgsl_error(.UnknownType, span, "texture_external isn't supported")
         _ => .None
     }
 }
@@ -555,7 +557,7 @@ priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) ->
         let elem_ty = resolve_type_expr(source, mut lw, t0)?
         match lw.module.types[elem_ty.index.to_u64()].inner {
             .Scalar { scalar } => {
-                if !(scalar == SCALAR_I32 || scalar == SCALAR_U32 || scalar == SCALAR_I64 || scalar == SCALAR_U64) {
+                if !(scalar == SCALAR_I32 || scalar == SCALAR_U32 || scalar == SCALAR_I64 || scalar == SCALAR_U64 || scalar == SCALAR_F32) {
                     fail wgsl_error(.UnknownScalarType, lw.tu.exprs[t0.to_u64()].span, "atomic<T> requires i32 or u32")
                 }
                 return intern_other_type(mut lw, .Atomic { scalar })
@@ -951,6 +953,12 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     if !has_space {
         let inner = lw.module.types[ty.index.to_u64()].inner
         if !(inner is .Image || inner is .Sampler || inner is .BindingArray) { space = .Private }
+    }
+    if lw.module.types[ty.index.to_u64()].inner is .BindingArray { base, .. } {
+        let elem = lw.module.types[base.index.to_u64()].inner
+        if !(elem is .Image || elem is .Sampler) {
+            fail wgsl_error(.InconsistentBinding, decl.name_span, "a binding_array can only hold textures and samplers, not buffers")
+        }
     }
     if !(space is .WorkGroup) { check_array_is_sized(lw, ty, decl.name_span)? }
 
@@ -1448,6 +1456,8 @@ priv fn lower_call_phrase(
     let sym = fn_ident.sym
     let argc = args_range.len.to_u64()
     let a_start = args_range.start.to_u64()
+    let result_unused = lw.result_unused
+    lw.result_unused = false
 
     // 1. User-defined functions
     if fn_ident.local_id == NONE_U32 && lw.global_kind[sym.to_u64()] == GK_FN {
@@ -1545,11 +1555,15 @@ priv fn lower_call_phrase(
 
     let ret_ty: Option<naga_ir_core.Handle> = match overload.ret_kind {
         FBO_VOID => .None
+        FBO_RESULT_STRUCT => .Some(result_struct_type(source, mut lw, bid, lw.call_tys_scratch[tmark], conc_cons))
         FBO_SCALAR => .Some(intern_scalar(mut lw, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
         FBO_VEC => .Some(intern_vector(mut lw, vector_size_from_len(overload.ret_cols.to_u32()) ?? .Quad, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
         FBO_MAT => .Some(intern_matrix(mut lw, vector_size_from_len(overload.ret_cols.to_u32()) ?? .Quad, vector_size_from_len(overload.ret_rows.to_u32()) ?? .Quad, scalar_concretize(scalar_from_slot(overload.ret_scalar))))
         _ => .Some(naga_ir_core.Handle { index: overload.ret_handle })
     }
+
+    // Metal's 64-bit atomics don't give the old value back.
+    if bid == BI_ATOMIC_RMW && result_unused && conc_cons.width == 8 { ret_ty = .None }
 
     let bfn = intern_builtin_fn(source, mut lw, sym, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], ret_ty)
     lw.call_tys_scratch.truncate(tmark)
@@ -1565,15 +1579,61 @@ priv fn lower_call_phrase(
     }
 }
 
+/// The struct `modf`, `frexp` or `atomicCompareExchangeWeak` returns.
+@inline(never)
+priv fn result_struct_type(source: str, mut lw: Lowerer, bid: u8, arg_ty: naga_ir_core.Handle, scalar: naga_ir_core.Scalar) -> naga_ir_core.Handle {
+    let cas = bid == BI_ATOMIC_CAS
+    let first = if cas { intern_scalar(mut lw, scalar) } else { arg_ty }
+    let key = first.index * 4 + (if cas { 0 } else if bid == BI_MODF { 1 } else { 2 })
+    if lw.result_structs.lookup(key) is .Some(h) { return naga_ir_core.Handle { index: h } }
+
+    let other = if cas { SCALAR_BOOL } else { SCALAR_I32 }
+    let (kind, first_name, second_name) = if cas { ("atomic_compare_exchange", "old_value", "exchanged") }
+        else if bid == BI_MODF { ("modf", "fract", "whole") }
+        else { ("frexp", "fract", "exp") }
+    let shape = ""
+    let second = if bid == BI_MODF { first } else {
+        match lw.module.types[first.index.to_u64()].inner {
+            .Vector { size, .. } => intern_vector(mut lw, size, other)
+            _ => intern_scalar(mut lw, other)
+        }
+    }
+    if lw.module.types[first.index.to_u64()].inner is .Vector { size, .. } { shape = "vec${vector_size_len(size)}_" }
+
+    let a = compute_type_layout(lw.module.types, first)
+    let b = compute_type_layout(lw.module.types, second)
+    let offset = round_up(a.size, b.align)
+    let span = round_up(offset + b.size, if a.align > b.align { a.align } else { b.align })
+    let meta_start = lw.struct_meta_pool.len().to_u32()
+    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, first_name), ty: first })
+    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, second_name), ty: second })
+    let members: Vec<naga_ir_core.StructMember> = [
+        naga_ir_core.StructMember { name: .Some(first_name), ty: first, binding: .None, offset: 0 },
+        naga_ir_core.StructMember { name: .Some(second_name), ty: second, binding: .None, offset },
+    ]
+    let h = push_type_raw(mut lw, .Some("__${kind}_result_$shape${scalar_name(scalar)}"), .Struct { members, span })
+    lw.struct_meta_range[h.index.to_u64()] = SliceRange { start: meta_start, len: 2 }
+    lw.result_structs.insert(key, h.index)
+    h
+}
+
+/// The symbol for `word`, or `NONE_U32` if the source never says it.
+priv fn find_sym(source: str, syms: SymTable, word: str) -> u32 {
+    for i in 0..syms.entries.len().to_u32() {
+        if sym_text(source, syms, i) == word { return i }
+    }
+    NONE_U32
+}
+
 /// The scalar type a texture built-in needs for argument `i`, if it isn't an integer the caller can
 /// choose. Arguments after the coordinates move along when the texture is an array.
 priv fn texture_arg_scalar(source: str, lw: Lowerer, bid: u8, sym: u32, arg_tys: [naga_ir_core.Handle], i: u64) -> Option<naga_ir_core.Scalar> {
-    if bid < BI_TEX_SAMPLE || bid > BI_TEX_GATHER || bid == BI_TEX_LOAD { return .None }
+    if (bid < BI_TEX_SAMPLE || bid > BI_TEX_GATHER || bid == BI_TEX_LOAD) && bid != BI_TEX_ATOMIC { return .None }
     // `textureGather` on a colour texture leads with the component index.
     let t: u64 = if lw.module.types[arg_tys[0].index.to_u64()].inner is .Image { .. } { 0 } else { 1 }
     if t >= arg_tys.len() { return .None }
     let .Image { arrayed, class, .. } = lw.module.types[arg_tys[t].index.to_u64()].inner else { return .None }
-    if bid == BI_TEX_STORE {
+    if bid == BI_TEX_STORE || bid == BI_TEX_ATOMIC {
         let .Storage { format, .. } = class else { return .None }
         return if i + 1 == arg_tys.len() { .Some(storage_format_scalar(format)) } else { .None }
     }
@@ -2250,7 +2310,7 @@ priv fn lower_stmt(
                 out.push(.Return { value: .None })
             }
         }
-        .Call { fn_idx, args } => { let _ = lower_call_phrase(source, mut lw, mut f, mut out, fn_idx, args, span)? }
+        .Call { fn_idx, args } => { lw.result_unused = true; let _ = lower_call_phrase(source, mut lw, mut f, mut out, fn_idx, args, span)? }
         .Assign { target, has_op, op, value } => {
             let ptr = lower_expr_raw(source, mut lw, mut f, mut out, target)?
             let pem = lw.f_expr_meta[ptr.index.to_u64()]
@@ -2579,9 +2639,12 @@ pub fn lower_from_workspaces(
     let cts = std.mem.take(mut ws.call_tys_scratch); cts.clear()
     let ccs = std.mem.take(mut ws.call_consts_scratch); ccs.clear()
 
+    let plan = std.mem.replace(mut ws.plan, override_plan(.Defaults))
+    plan.found.clear()
+    plan.open_workgroup_axes.clear()
     let lw = Lowerer {
         private_inits: [],
-        plan: std.mem.replace(mut ws.plan, override_plan(.Defaults)),
+        plan,
         override_ok: false,
         override_open: false,
         open_arrays: [],
