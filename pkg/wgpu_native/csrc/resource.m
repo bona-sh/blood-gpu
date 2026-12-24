@@ -75,6 +75,23 @@ static void abort_map(WGPUDevice d, WGPUBuffer b, const char *why) {
         }
 }
 
+void wgpuBufferAddRef(WGPUBuffer b) { if (!b) bgn_panic("wgpuBufferAddRef: NULL object"); bgn_ref(b); }
+void wgpuBufferRelease(WGPUBuffer b) {
+    if (!b) bgn_panic("wgpuBufferRelease: NULL object");
+    if (!(b->usage & (WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite))) { bgn_unref(b); return; }
+    WGPUDevice d = b->obj.device;
+    atomic_fetch_add(&d->inner, 1);
+    uint32_t refs = atomic_fetch_sub_explicit(&b->obj.refs, 1, memory_order_acq_rel);
+    if (refs == 1) bgn_retire(d, b);
+    else if (refs == 2) { /* the last one may belong to a pending map; `b` can be gone by now */
+        pthread_mutex_lock(&d->qlock);
+        abort_map(d, b, "The buffer was released before the mapping finished");
+        pthread_mutex_unlock(&d->qlock);
+        bgn_deliver(d);
+    }
+    bgn_device_unref_inner(d);
+}
+
 WGPUFuture wgpuBufferMapAsync(WGPUBuffer b, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo cb) {
     const char *fn = "wgpuBufferMapAsync";
     WGPUDevice d = b->obj.device;

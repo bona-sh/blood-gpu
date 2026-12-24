@@ -77,7 +77,7 @@ void bgn_unref(void *obj) {
 #define REF(T, t) \
     void wgpu##T##AddRef(WGPU##T t) { if (!t) bgn_panic("wgpu" #T "AddRef: NULL object"); bgn_ref(t); } \
     void wgpu##T##Release(WGPU##T t) { if (!t) bgn_panic("wgpu" #T "Release: NULL object"); bgn_unref(t); }
-REF(Adapter, o) REF(BindGroup, o) REF(BindGroupLayout, o) REF(Buffer, o) REF(CommandBuffer, o)
+REF(Adapter, o) REF(BindGroup, o) REF(BindGroupLayout, o) REF(CommandBuffer, o)
 REF(CommandEncoder, o) REF(ComputePassEncoder, o) REF(ComputePipeline, o) REF(PipelineLayout, o)
 REF(QuerySet, o) REF(RenderBundle, o) REF(RenderBundleEncoder, o) REF(RenderPassEncoder, o)
 REF(RenderPipeline, o) REF(Sampler, o) REF(ShaderModule, o) REF(Surface, o) REF(Texture, o) REF(TextureView, o)
