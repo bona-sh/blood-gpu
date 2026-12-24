@@ -1134,10 +1134,7 @@ priv fn mark_used_constants(fun: naga_ir_core.Function, mut used: Vec<bool>) {
 priv fn put_constant(mut w: Writer, module: naga_ir_core.Module, i: u64) fails { MslError } {
     match module.constants[i].init {
         naga_ir_core.Expression.Literal { value } => put_literal(mut w.out, value)?
-        naga_ir_core.Expression.ZeroValue { ty } => {
-            put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
-            w.out.push_str(" {}")
-        }
+        naga_ir_core.Expression.ZeroValue { ty } => put_zero_constant(mut w, module, ty.index)?
         naga_ir_core.Expression.Compose { ty, components } => {
             put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
             let inner = module.types[ty.index.to_u64()].inner
@@ -1147,11 +1144,78 @@ priv fn put_constant(mut w: Writer, module: naga_ir_core.Module, i: u64) fails {
             for k in 0..components.len() {
                 if k > 0 { w.out.push_str(", ") }
                 if is_struct && struct_member_is_padded(w, ty.index, k.to_u32()) { w.out.push_str("{}, ") }
+                if inner is naga_ir_core.TypeInner.Struct { members, span }
+                    && should_pack_struct_member(members, span, k, module) is .Some(sc)
+                    && module.constants[components[k].index.to_u64()].init is naga_ir_core.Expression.Compose { components: lanes, .. }
+                {
+                    w.out.push_str("metal::packed_${scalar_to_msl_name(sc)?}3(")
+                    for l in 0..lanes.len() {
+                        if l > 0 { w.out.push_str(", ") }
+                        put_constant(mut w, module, lanes[l].index.to_u64())?
+                    }
+                    w.out.push_byte(41)
+                    continue
+                }
                 put_constant(mut w, module, components[k].index.to_u64())?
             }
             w.out.push_str(if is_array { " } } }" } else if is_struct { " }" } else { ")" })
         }
         _ => fail MslError.GenericValidation { detail: "constant isn't a literal, a zero value or made of constants" }
+    }
+}
+
+/// Metal doesn't evaluate `float2x3 {}` or a conversion to `packed_float3` while compiling, and
+/// then refuses the constant when it links the library.
+priv fn zero_needs_spelling(module: naga_ir_core.Module, ty: u32) -> bool {
+    match module.types[ty.to_u64()].inner {
+        naga_ir_core.TypeInner.Matrix { .. } => true
+        naga_ir_core.TypeInner.Array { base, .. } => zero_needs_spelling(module, base.index)
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            for m in members { if zero_needs_spelling(module, m.ty.index) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn put_zero_constant(mut w: Writer, module: naga_ir_core.Module, ty: u32) fails { MslError } {
+    put_type_name(mut w.out, module, w.names, ty, 0, false)?
+    if !zero_needs_spelling(module, ty) || type_byte_size(module, ty) > 65536 {
+        w.out.push_str(" {}")
+        return
+    }
+    match module.types[ty.to_u64()].inner {
+        naga_ir_core.TypeInner.Matrix { columns, rows, scalar } => {
+            w.out.push_byte(40)
+            for c in 0..vector_size_count(columns) {
+                if c > 0 { w.out.push_str(", ") }
+                put_vec_or_scalar_type(mut w.out, scalar, .Some(rows))?
+                w.out.push_str("(0)")
+            }
+            w.out.push_byte(41)
+        }
+        naga_ir_core.TypeInner.Array { base, size, .. } => {
+            w.out.push_str(" { { { ")
+            for k in 0..size ?? 0 {
+                if k > 0 { w.out.push_str(", ") }
+                put_zero_constant(mut w, module, base.index)?
+            }
+            w.out.push_str(" } } }")
+        }
+        naga_ir_core.TypeInner.Struct { members, .. } => {
+            w.out.push_str(" { ")
+            for k in 0..members.len() {
+                if k > 0 { w.out.push_str(", ") }
+                if struct_member_is_padded(w, ty, k.to_u32()) { w.out.push_str("{}, ") }
+                if module.types[members[k].ty.index.to_u64()].inner is naga_ir_core.TypeInner.Vector { .. } {
+                    w.out.push_str("{}")
+                } else {
+                    put_zero_constant(mut w, module, members[k].ty.index)?
+                }
+            }
+            w.out.push_str(" }")
+        }
+        _ => {}
     }
 }
 
