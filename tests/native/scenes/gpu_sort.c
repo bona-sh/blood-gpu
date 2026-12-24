@@ -124,7 +124,7 @@ static void verify(uint32_t f, uint32_t mode, uint32_t seed, uint32_t n, uint32_
 
 int main(int argc, char **argv) {
     BtArgs a = bt_args(argc, argv, 1920, 1080, 4, 22);
-    if (a.samples < 12 || a.samples > 24) { fprintf(stderr, "--samples is log2 of the key count, 12 to 24\n"); return 2; }
+    if (a.samples < 12 || a.samples > 23) { fprintf(stderr, "--samples is log2 of the key count, 12 to 23\n"); return 2; }
     const uint32_t n = 1u << a.samples, n_bitonic = n < 1u << 20 ? n : 1u << 20, blocks = n / 1024, histogram = blocks * 16;
     bt = bt_open();
     WGPUShaderModule m = bt_shader_file(&bt, "gpu_sort.wgsl");
