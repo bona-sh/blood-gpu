@@ -37,6 +37,7 @@ WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *desc
     @autoreleasepool {
         /* Room behind the end: a zero-sized binding at offset == size must still be valid. */
         uint64_t length = MAX2(ALIGN_UP(desc->size, 4), 4) + (desc->usage & (WGPUBufferUsage_Vertex | WGPUBufferUsage_Index) ? 4 : 0);
+        length = MIN2(length, d->mtl.maxBufferLength);
         MTLResourceOptions opt = map ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         if (map == WGPUBufferUsage_MapWrite) opt |= MTLResourceCPUCacheModeWriteCombined;
         b->mtl = [d->mtl newBufferWithLength:length options:opt];
