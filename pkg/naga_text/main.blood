@@ -1,7 +1,8 @@
 /// Writes the MSL of every entry point of many shaders, to compare with what naga 29 writes for them; see
 /// `tests/native/naga_text`.
 ///
-/// naga_text LIST OUT_DIR FIRST LAST: `LIST` has a WGSL path per line; line `k` in `FIRST..LAST` goes to `OUT_DIR/k.msl`.
+/// naga_text [--pull] LIST OUT_DIR FIRST LAST: `LIST` has a WGSL path per line; line `k` in `FIRST..LAST` goes to
+/// `OUT_DIR/k.msl`. With `--pull` vertex shaders read their inputs from buffers themselves, in some format.
 namespace naga_text
 
 pub fn main() -> u8 {
@@ -18,7 +19,8 @@ pub fn main() -> u8 {
 
 fn run() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
-    if args.len() != 5 && args.len() != 4 { return }
+    if args.len() < 4 { return }
+    let pull = args.len() > 4 && args[args.len() - 5] == "--pull"
     let at = args.len() - 4
     let paths = std.sys.Fs.read_text(args[at])?.split("\n")
     let first = std.text.parse_u64(args[at + 2]) catch { _ => 0 }
@@ -26,13 +28,13 @@ fn run() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malforme
     for k in first..last {
         if k >= paths.len() { break }
         let source: Option<str> = try std.sys.Fs.read_text(paths[k])
-        let text = if source is .Some(s) { write_all(s, []) } else { "//ERR read\n" }
+        let text = if source is .Some(s) { write_all(s, [], if pull { .Some(k.to_u32()) } else { .None }) } else { "//ERR read\n" }
         let bytes: [u8] = text
         std.sys.Fs.write("${args[at + 1]}/$k.msl", bytes.to_vec())?
     }
 }
 
-fn write_all(source: str, values: [naga_ir.PipelineConstant]) -> str {
+fn write_all(source: str, values: [naga_ir.PipelineConstant], pull: Option<u32>) -> str {
     let m = naga_wgsl.parse_module(source) catch { e => return "//ERR parse ${e.message}\n" }
     let out = std.text.Builder.new()
     for ep in m.entry_points {
@@ -47,12 +49,12 @@ fn write_all(source: str, values: [naga_ir.PipelineConstant]) -> str {
             out.push_str("//ERR stage\n")
             continue
         }
-        out.push_str(write_one(m, ep, stage.1, values))
+        out.push_str(write_one(m, ep, stage.1, values, pull))
     }
     out.finish()
 }
 
-fn write_one(m: naga_ir.Module, ep: naga_ir.EntryPoint, stage: naga_ir_core.ShaderStage, values: [naga_ir.PipelineConstant]) -> str {
+fn write_one(m: naga_ir.Module, ep: naga_ir.EntryPoint, stage: naga_ir_core.ShaderStage, values: [naga_ir.PipelineConstant], pull: Option<u32>) -> str {
     let resolved = naga_ir.process_overrides(m, ep.stage, ep.name, values) catch { e => return "//ERR override ${e.message()}\n" }
     let options = naga_msl.default_options()
     options.lang_version = naga_msl.lang_version(3, 2)
@@ -66,6 +68,10 @@ fn write_one(m: naga_ir.Module, ep: naga_ir.EntryPoint, stage: naga_ir_core.Shad
     options.per_entry_point_map.entries.insert(ep.name.clone(), slots(m))
     let pipeline = naga_msl.default_pipeline_options()
     pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage, name: ep.name.clone() })
+    if pull is .Some(k) && ep.stage is .Vertex {
+        pipeline.vertex_pulling_transform = true
+        pipeline.vertex_buffer_mappings = vertex_buffers(m, ep, k)
+    }
     let written = naga_msl.write_module(resolved, options, pipeline) catch { e => return "//ERR write ${explain(e)}\n" }
     if written.info.entry_point_names.is_empty() { return "//ERR ep none\n" }
     match written.info.entry_point_names[0] {
@@ -83,6 +89,48 @@ fn explain(e: naga_msl.MslError) -> str {
         .Float64NotSupported => "f64"
         _ => "other"
     }
+}
+
+/// Two buffers holding the vertex inputs in turn, in formats that go round with `k` and the location.
+fn vertex_buffers(m: naga_ir.Module, ep: naga_ir.EntryPoint, k: u32) -> Vec<naga_msl.VertexBufferMapping> {
+    let buffers = [
+        naga_msl.VertexBufferMapping { id: 28, stride: 0, step_mode: .ByVertex, attributes: [] },
+        naga_msl.VertexBufferMapping { id: 27, stride: 0, step_mode: .ByInstance, attributes: [] },
+    ]
+    for a in ep.function.arguments {
+        match m.types.data[a.ty.index.to_u64()].inner {
+            .Struct { members, .. } => {
+                for f in members { add_input(m, f.binding, f.ty, k, mut buffers) }
+            }
+            _ => add_input(m, a.binding, a.ty, k, mut buffers)
+        }
+    }
+    let used: Vec<naga_msl.VertexBufferMapping> = []
+    for b in buffers { if b.stride > 0 { used.push(b.clone()) } }
+    used
+}
+
+fn add_input(
+    m: naga_ir.Module,
+    binding: Option<naga_ir.Binding>,
+    ty: naga_ir.Handle,
+    k: u32,
+    mut buffers: [naga_msl.VertexBufferMapping; 2],
+) {
+    let .Some(.Location { location, .. }) = binding else { return }
+    let kind: naga_ir.ScalarKind = match m.types.data[ty.index.to_u64()].inner {
+        .Scalar { scalar } | .Vector { scalar, .. } => scalar.kind
+        _ => .Float
+    }
+    let formats: Vec<u32> = match kind {
+        .Uint => [0, 1, 2, 12, 13, 14, 31, 32, 33, 34]
+        .Sint => [3, 4, 5, 15, 16, 17, 35, 36, 37, 38]
+        _ => [6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 43, 44]
+    }
+    let at = (location % 2).to_u64()
+    let format = formats[(k + location).to_u64() % formats.len()]
+    buffers[at].attributes.push(naga_msl.AttributeMapping { shader_location: location, offset: buffers[at].stride, format })
+    buffers[at].stride += 16
 }
 
 /// Consecutive slots in the order of the variables.
