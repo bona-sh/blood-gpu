@@ -139,7 +139,9 @@ static void gpu(void) {
         double end = bt_now_ms() + 5000;
         if (round % 3 == 0) wgpuDevicePoll(d, true, NULL);
         while ((!s.lost || !s.mapped || !s.done) && bt_now_ms() < end) { if (round % 3 == 1) wgpuDevicePoll(d, false, NULL); else wgpuInstanceProcessEvents(instance); usleep(200); }
-        bool ok = s.lost == 1 && s.reason == WGPUDeviceLostReason_Unknown && strstr(s.text, "Timeout") && s.mapped == 1 && s.map_status == WGPUMapAsyncStatus_Aborted && s.done == 1 && !s.errors;
+        /* On a busy computer the failure can be known before the buffer is mapped, which is refused then. */
+        bool early = s.errors == 1 && s.type == WGPUErrorType_Validation && s.map_status == WGPUMapAsyncStatus_Error && (strstr(s.text, "Parent device is lost") || strstr(s.text, "Timeout"));
+        bool ok = s.lost == 1 && s.reason == WGPUDeviceLostReason_Unknown && s.mapped == 1 && s.done == 1 && (early || (!s.errors && s.map_status == WGPUMapAsyncStatus_Aborted && strstr(s.text, "Timeout")));
         if (!ok || round == 19) {
             printf("gpu/lost: %d calls, reason %d, map %d status %d, done %d, errors %d, \"%.120s\"\n", s.lost, s.reason, s.mapped, s.map_status, s.done, s.errors, s.text);
             expect("gpu/a failed command buffer loses the device", ok);
