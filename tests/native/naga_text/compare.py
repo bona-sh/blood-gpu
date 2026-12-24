@@ -14,8 +14,7 @@ import sys
 GUARD = re.compile(
     r"^ *(uint2 loop_bound\w* = uint2\(\w+\);"
     r"|if \(metal::all\(loop_bound\w* == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*"
-    r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);"
-    r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
+    r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);)\n",
     re.M,
 )
 HIDDEN = re.compile(r"^    device .*& (\w+) = \(&(\w+)\)\[metal::simd_or\(0u\)\];\n", re.M)
