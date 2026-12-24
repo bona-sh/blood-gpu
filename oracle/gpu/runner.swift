@@ -30,6 +30,7 @@ let depth = texture(.depth32Float, .type2D, mips: 1, layers: 1, .shaderRead)
 fill(depth) { i, _, _ in (Float(i) / 16).bitPattern }
 func sampler(_ compare: MTLCompareFunction?) -> MTLSamplerState {
     let d = MTLSamplerDescriptor()
+    d.supportArgumentBuffers = true
     d.minFilter = .linear; d.magFilter = .linear; d.mipFilter = .linear
     if let c = compare { d.compareFunction = c }
     return dev.makeSamplerState(descriptor: d)!
@@ -53,6 +54,13 @@ func run(_ path: String, _ entry: String) -> String {
         let store = texture(.rgba8Unorm, .type2D, mips: 1, layers: 1, [.shaderRead, .shaderWrite])
         fill(store) { i, _, _ in UInt32(i) }
         let textures = [sampled, store, depth, layered], samplers = [filtering, comparison]
+        // The binding arrays of `tex_binding_array`: two textures, then two samplers.
+        let textureIds = dev.makeBuffer(length: 16, options: .storageModeShared)!
+        let samplerIds = dev.makeBuffer(length: 16, options: .storageModeShared)!
+        for i in 0..<2 {
+            textureIds.contents().bindMemory(to: MTLResourceID.self, capacity: 2)[i] = [sampled, store][i].gpuResourceID
+            samplerIds.contents().bindMemory(to: MTLResourceID.self, capacity: 2)[i] = filtering.gpuResourceID
+        }
         let cb = queue.makeCommandBuffer()!
         if f.functionType == .fragment {
             let d = MTLRenderPipelineDescriptor()
@@ -73,6 +81,8 @@ func run(_ path: String, _ entry: String) -> String {
             let e = cb.makeComputeCommandEncoder()!
             e.setComputePipelineState(p)
             e.setBuffer(out, offset: 0, index: 0); e.setBuffer(sizes, offset: 0, index: 24)
+            e.setBuffer(textureIds, offset: 0, index: 1); e.setBuffer(samplerIds, offset: 0, index: 2)
+            e.useResources([sampled, store], usage: .read)
             for (i, t) in textures.enumerated() { e.setTexture(t, index: i) }
             for (i, s) in samplers.enumerated() { e.setSamplerState(s, index: i) }
             for i in 0..<4 { e.setThreadgroupMemoryLength(256, index: i) }

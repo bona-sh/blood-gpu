@@ -59,7 +59,10 @@ pub fn gpu_cases() -> Vec<GpuCase> {
             let mut words = head.split_whitespace();
             let name = words.next().expect("case name").to_string();
             let flags: Vec<&str> = words.collect();
-            let mut src = String::new();
+            // Directives have to come before the declarations added here.
+            let is_directive = |l: &&str| l.starts_with("enable ") || l.starts_with("diagnostic(");
+            let mut src: String = body.lines().filter(is_directive).map(|l| format!("{l}\n")).collect();
+            let body: String = body.lines().filter(|l| !is_directive(l)).map(|l| format!("{l}\n")).collect();
             if !body.contains("@binding(0)") {
                 src.push_str(OUTPUT);
             }
@@ -67,7 +70,7 @@ pub fn gpu_cases() -> Vec<GpuCase> {
                 src.push_str(TEXTURES);
             }
             if body.contains("fn main") {
-                src.push_str(body);
+                src.push_str(&body);
             } else {
                 src.push_str(&format!("@compute @workgroup_size(1) fn main() {{\n{body}\n}}\n"));
             }
@@ -121,7 +124,9 @@ fn to_spirv(wgsl: &str) -> Result<Vec<u32>, String> {
         .map_err(|e| format!("{:?}", e.into_inner()))?;
     // Clamped array indexes and loop guards aren't in the reference either.
     let options = naga::back::spv::Options { force_loop_bounding: false, ..Default::default() };
-    naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| e.to_string())
+    // naga 31's SPIR-V and GLSL writers panic on some modules its validator accepts.
+    std::panic::catch_unwind(|| naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| e.to_string()))
+        .unwrap_or_else(|_| Err("Rust naga's SPIR-V writer panicked".into()))
 }
 
 fn to_glsl(wgsl: &str) -> Result<String, String> {
@@ -273,11 +278,15 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
         if resp["glsl"].as_str().is_some_and(|g| !g.is_empty()) {
             inputs.push((i, "own_glsl", serde_json::json!({ "glsl": resp["glsl"], "stage": stage })));
         }
-        let spv = to_spirv(&case.wgsl).map_err(|e| format!("Rust SPIR-V for `{}`: {e}", case.name))?;
-        inputs.push((i, "rust_spv", serde_json::json!({ "spv": spv })));
+        match to_spirv(&case.wgsl) {
+            Ok(spv) => inputs.push((i, "rust_spv", serde_json::json!({ "spv": spv }))),
+            Err(e) => sum.input_refused.push(format!("{} (rust_spv): {e}", case.name)),
+        }
         // Rust's GLSL writer has limits of its own. It also leaves division by zero as it is, which
         // GLSL doesn't define, so there is no right answer to compare.
-        let glsl = if case.name == "div_zero" { Err(String::new()) } else { to_glsl(&case.wgsl) };
+        let glsl = if case.name == "div_zero" { Err(String::new()) } else {
+            std::panic::catch_unwind(|| to_glsl(&case.wgsl)).unwrap_or_else(|_| Err(String::new()))
+        };
         if let Ok(glsl) = glsl {
             inputs.push((i, "rust_glsl", serde_json::json!({ "glsl": glsl, "stage": stage })));
         }
@@ -297,8 +306,11 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
         let (want, got, name) = (&outputs[&(i, "rust")], &outputs[&(i, kind)], &cases[i].name);
         if kind == "rust" {
             if want.starts_with("ERROR") {
-                return Err(format!("the Rust reference for `{name}` didn't run: {want}"));
+                sum.mismatches.push(format!("the Rust reference for `{name}` didn't run: {want}"));
             }
+            continue;
+        }
+        if want.starts_with("ERROR") {
             continue;
         }
         if want != got {
