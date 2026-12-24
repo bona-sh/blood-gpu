@@ -95,8 +95,8 @@ typedef struct {
  * then C * { key_off, key_len, value_lo, value_hi }   value is an f64 bit pattern; the key is an
  *      override's @id in decimal if it has one, otherwise its name. */
 enum {
-    BGN_TRANSLATE_BOUNDS_CHECKS = 1,       /* what wgpu does by default: buffers and images
-                                              ReadZeroSkipWrite, other indexing Restrict */
+    BGN_TRANSLATE_BOUNDS_CHECKS = 1,       /* what wgpu does by default: indexing, buffers
+                                              and image loads clamp to the last element */
     BGN_TRANSLATE_LOOP_BOUNDS = 2,
     BGN_TRANSLATE_ZERO_WORKGROUP = 4,
     BGN_TRANSLATE_POINT_SIZE = 8           /* vertex stage of a point-list pipeline */

@@ -94,6 +94,8 @@ pub struct Writer {
     pub flat_args: Vec<FlattenedArg>
     pub flat_names: Vec<str>
     pub inline_sampler_globals: Vec<(u32, u8)>
+    /// Per helper function, whether the selected entry point calls it. Every one when none is selected.
+    pub reachable: Vec<bool>
     /// Bitmasks deduplicating wrapped helper functions (neg/div/mod in lo, f2i/f2u in hi).
     pub wrapped_lo: u64
     pub wrapped_hi: u64
@@ -122,6 +124,7 @@ pub fn new_writer() -> Writer {
         flat_args: [],
         flat_names: [],
         inline_sampler_globals: [],
+        reachable: [],
         wrapped_lo: 0u64,
         wrapped_hi: 0u64,
         emit_int_div_checks: true,
@@ -169,6 +172,7 @@ priv fn new_writer_for_module(module: naga_ir_core.Module) -> Writer {
         flat_args: [],
         flat_names: [],
         inline_sampler_globals: [],
+        reachable: [],
         wrapped_lo: 0u64,
         wrapped_hi: 0u64,
         emit_int_div_checks: true,
@@ -902,16 +906,65 @@ priv fn put_default_constructible(mut out: std.bytes.Bytes) {
     out.push_str("struct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n")
 }
 
+priv fn selected_entry_point(module: naga_ir_core.Module, pipeline_options: PipelineOptions) -> Option<u64> {
+    let .Some(sel) = pipeline_options.entry_point else { return .None }
+    for i in 0..module.entry_points.len() {
+        if module.entry_points[i].stage == sel.stage && module.entry_points[i].name == sel.name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn entry_uses_global(analysis: ModuleAnalysis, selected: Option<u64>, global: u64) -> bool {
+    match selected {
+        .Some(e) => analysis.entry_points[e].global_uses[global] != 0
+        .None => true
+    }
+}
+
+priv fn mark_called(module: naga_ir_core.Module, stmts: [naga_ir_core.Statement], mut reachable: Vec<bool>) {
+    for s in stmts {
+        match s {
+            .Block { body } => mark_called(module, body, mut reachable)
+            .If { accept, reject, .. } => {
+                mark_called(module, accept, mut reachable)
+                mark_called(module, reject, mut reachable)
+            }
+            .Loop { body, continuing, .. } => {
+                mark_called(module, body, mut reachable)
+                mark_called(module, continuing, mut reachable)
+            }
+            .Call { function, .. } => {
+                let f = function.index.to_u64()
+                if f < reachable.len() && !reachable[f] {
+                    reachable[f] = true
+                    mark_called(module, module.functions[f].body, mut reachable)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn mark_reachable_functions(module: naga_ir_core.Module, selected: Option<u64>, mut reachable: Vec<bool>) {
+    reachable.clear()
+    for _ in module.functions { reachable.push(selected.is_none()) }
+    if selected is .Some(e) { mark_called(module, module.entry_points[e].function.body, mut reachable) }
+}
+
+/// `selected` is the only entry point being written, if there is one: the struct then lists just the
+/// globals it uses.
 priv fn write_buffer_sizes_struct(
     mut out: std.bytes.Bytes,
     module: naga_ir_core.Module,
+    analysis: ModuleAnalysis,
+    selected: Option<u64>,
     pipeline_options: PipelineOptions,
 ) {
     let any_dyn: bool = pipeline_options.vertex_buffer_mappings.len() > 0
     if !any_dyn {
         let g_i: u64 = 0
         while g_i < module.global_variables.len() {
-            if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) {
+            if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) && entry_uses_global(analysis, selected, g_i) {
                 any_dyn = true
                 break
             }
@@ -924,7 +977,7 @@ priv fn write_buffer_sizes_struct(
     out.push_str("struct _mslBufferSizes {\n")
     let g_i: u64 = 0
     while g_i < module.global_variables.len() {
-        if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) {
+        if type_needs_buffer_size(module, module.global_variables[g_i].ty.index) && entry_uses_global(analysis, selected, g_i) {
             out.push_str("    uint size")
             out.push_u64(g_i)
             out.push_str(";\n")
@@ -2574,7 +2627,20 @@ priv fn emit_stmt_call(
 ) fails { MslError } {
     let origin = ctx.origin
     let policies = ctx.policies
-    push_indent(mut w.out, level)
+    // Built-ins that take a pointer into a buffer read zero or do nothing when it is out of range,
+    // so the check goes around the whole call. The pointer inside it is then unchecked.
+    let guarded: Option<u32> = if arguments.len() > 0
+        && naga_ir_core.wgsl_builtin_name(module.functions[function.index.to_u64()]).is_some()
+        && resolved_pointer_space(module, expr_types[arguments[0].index.to_u64()]).is_some()
+        && choose_bounds_check_policy(policies, module, expr_types[arguments[0].index.to_u64()]) == .ReadZeroSkipWrite {
+        .Some(arguments[0].index)
+    } else { .None }
+    let has_check = false
+    if result.is_none() && guarded is .Some(pointer) {
+        has_check = put_bounds_checks(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, level, "if (")?
+        if has_check { emit(mut w.out, ") { ") }
+    }
+    if !has_check { push_indent(mut w.out, level) }
     if result is .Some(res_h) {
         let res_idx = res_h.index
         let res_u = res_idx.to_u64()
@@ -2588,13 +2654,19 @@ priv fn emit_stmt_call(
         push_temp_name(mut w.out, res_idx)
         push_eq_sp(mut w.out)
         expr_flags[res_u] = expr_flags[res_u] | EXPR_FLAG_NAMED
+        if guarded is .Some(pointer) {
+            has_check = put_bounds_checks(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer, 0, "")?
+            if has_check { emit(mut w.out, " ? ") }
+        }
     }
     push_fn_ident(mut w.out, w.names, function.index)
     w.out.push_byte(40)
     let a_i: u64 = 0
     for arg_h in arguments {
         if a_i > 0 { push_comma_sp(mut w.out) }
-        put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, arg_h.index, true)?
+        if has_check && a_i == 0 {
+            put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, arg_h.index, .ReadZeroSkipWrite)?
+        } else { put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, arg_h.index, true)? }
         a_i += 1
     }
     let sep: bool = arguments.len() > 0
@@ -2615,7 +2687,8 @@ priv fn emit_stmt_call(
         }
     }
     w.out.push_byte(41)
-    push_semi_nl(mut w.out)
+    if has_check && result.is_some() { emit(mut w.out, " : DefaultConstructible()") }
+    if has_check && result.is_none() { emit(mut w.out, "; }\n") } else { push_semi_nl(mut w.out) }
 }
 
 @overflow(wrap)
@@ -2912,6 +2985,10 @@ priv fn write_helper_functions(
 ) fails { MslError } {
     let f_i: u64 = 0
     while f_i < module.functions.len() {
+        if !w.reachable[f_i] {
+            f_i += 1
+            continue
+        }
         let fun = module.functions[f_i]
         let f_idx = f_i.to_u32()
         let analysis = mod_analysis.functions[f_i]
@@ -3693,7 +3770,9 @@ pub fn writer_write_into(
     }
 
     write_argument_buffer_wrapper_if_needed(mut w.out, module, pipeline_options)
-    write_buffer_sizes_struct(mut w.out, module, pipeline_options)
+    let selected = selected_entry_point(module, pipeline_options)
+    mark_reachable_functions(module, selected, mut w.reachable)
+    write_buffer_sizes_struct(mut w.out, module, w.analysis, selected, pipeline_options)
     write_type_defs(mut w, module)?
     if module.constants.len() > 0 { write_constants(mut w, module)? }
     let mod_analysis = std.mem.replace(mut w.analysis, new_module_analysis())

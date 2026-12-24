@@ -1,0 +1,181 @@
+/// Translation of one entry point to Metal for `bgn_translate`.
+namespace wgpu_native
+
+priv const REQUEST_HEADER_WORDS: u64 = 7
+priv const REQUEST_BINDING_WORDS: u64 = 7
+priv const REQUEST_CONSTANT_WORDS: u64 = 4
+
+priv const TRANSLATE_BOUNDS_CHECKS: u32 = 1
+priv const TRANSLATE_LOOP_BOUNDS: u32 = 2
+priv const TRANSLATE_ZERO_WORKGROUP: u32 = 4
+priv const TRANSLATE_POINT_SIZE: u32 = 8
+
+priv const OUT_NEEDS_SIZES: u32 = 1
+priv const OUT_USES_IMMEDIATES: u32 = 2
+
+priv struct TranslateRequest {
+    stage: naga_ir_core.ShaderStage
+    flags: u32
+    lang: naga_msl.LangVersion
+    resources: naga_msl.EntryPointResources
+    array_counts: Map<naga_ir_core.ResourceBinding, u32>
+    constants: Vec<naga_wgsl.OverrideValue>
+}
+
+priv fn stage_from_word(w: u32) -> Option<naga_ir_core.ShaderStage> {
+    match w {
+        0 => .Some(.Vertex)
+        1 => .Some(.Fragment)
+        2 => .Some(.Compute)
+        _ => .None
+    }
+}
+
+priv fn bad_request(what: str) -> CompileError {
+    CompileError { text: "Invalid translation request: $what" }
+}
+
+priv fn slot(word: u32) -> Option<u8> fails { CompileError } {
+    if word == NONE_WORD { return .None }
+    if word > 255 { fail bad_request("binding slot $word is over 255") }
+    .Some(word.to_u8())
+}
+
+priv fn parse_request(req: [u32], strings: [u8]) -> TranslateRequest fails { CompileError } {
+    if req.len() < REQUEST_HEADER_WORDS { fail bad_request("it has only ${req.len()} words") }
+    let .Some(stage) = stage_from_word(req[0]) else { fail bad_request("unknown shader stage ${req[0]}") }
+    let bindings = req[5].to_u64()
+    let constants = req[6].to_u64()
+    let want = REQUEST_HEADER_WORDS + bindings * REQUEST_BINDING_WORDS + constants * REQUEST_CONSTANT_WORDS
+    if req.len() != want { fail bad_request("it has ${req.len()} words, not $want") }
+    let resources = naga_msl.default_entry_point_resources()
+    resources.sizes_buffer = slot(req[3])?
+    resources.immediates_buffer = slot(req[4])?
+    let array_counts: Map<naga_ir_core.ResourceBinding, u32> = Map.new()
+    let at = REQUEST_HEADER_WORDS
+    for _ in 0..bindings {
+        let sampler: Option<naga_msl.BindSamplerTarget> = match slot(req[at + 4])? {
+            .Some(s) => .Some(.Resource { slot: s })
+            .None => .None
+        }
+        let target = naga_msl.BindTarget {
+            buffer: slot(req[at + 2])?,
+            texture: slot(req[at + 3])?,
+            sampler,
+            external_texture: .None,
+            mutable: req[at + 5] != 0,
+        }
+        naga_msl.binding_map_insert(mut resources.resources, req[at], req[at + 1], target)
+        if req[at + 6] != 0 { array_counts.insert(naga_ir_core.ResourceBinding { group: req[at], binding: req[at + 1] }, req[at + 6]) }
+        at += REQUEST_BINDING_WORDS
+    }
+    let values: Vec<naga_wgsl.OverrideValue> = []
+    for _ in 0..constants {
+        let off = req[at].to_u64()
+        let len = req[at + 1].to_u64()
+        if off + len > strings.len() { fail bad_request("a constant's name is outside the string data") }
+        let key = std.text.from_utf8_slice(strings[off..off + len]) catch {
+            std.Malformed { .. } => fail bad_request("a constant's name is not valid UTF-8")
+        }
+        values.push(naga_wgsl.OverrideValue { key, value: std.f64.from_bits(req[at + 2].to_u64() | (req[at + 3].to_u64() << 32)) })
+        at += REQUEST_CONSTANT_WORDS
+    }
+    TranslateRequest {
+        stage,
+        flags: req[1],
+        lang: naga_msl.lang_version((req[2] >> 8).to_u8(), (req[2] & 0xff).to_u8()),
+        resources: move resources,
+        array_counts: move array_counts,
+        constants: move values,
+    }
+}
+
+/// What wgpu-hal 29 asks naga for on Metal: everything out of range is clamped to the last element.
+priv fn bounds_checks() -> naga_msl.BoundsCheckPolicies {
+    naga_msl.BoundsCheckPolicies { index: .Restrict, buffer: .Restrict, image_load: .Restrict, binding_array: .Unchecked }
+}
+
+priv fn find_entry(module: naga_ir_core.Module, stage: naga_ir_core.ShaderStage, name: str) -> Option<u64> {
+    for i in 0..module.entry_points.len() {
+        if module.entry_points[i].stage == stage && module.entry_points[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn translate(m: ShaderModule, entry: [u8], req: [u32], strings: [u8]) -> CompileResult fails { CompileError } {
+    let name = std.text.from_utf8_slice(entry) catch {
+        std.Malformed { .. } => fail bad_request("the entry point name is not valid UTF-8")
+    }
+    let r = parse_request(req, strings)?
+    if find_entry(m.ir, r.stage, name).is_none() {
+        fail CompileError { text: "Unable to find entry point '$name'" }
+    }
+    for c in r.constants {
+        let known = for o in m.overrides {
+            if naga_wgsl.override_key_matches(c.key, o.name, o.id) { break true }
+        } else { false }
+        if !known { fail CompileError { text: "pipeline-overridable constant '${c.key}' not found in the shader" } }
+    }
+    if m.overrides.len() == 0 { return write_entry(m.ir, name, move r)? }
+    let plan = naga_wgsl.override_plan(.Resolve)
+    plan.values = std.mem.take(mut r.constants)
+    plan.entry_stage = r.stage
+    plan.entry_name = name.clone()
+    let ir = lower_wgsl(m.source, mut plan)?
+    write_entry(ir, name, move r)?
+}
+
+priv fn write_entry(module: naga_ir_core.Module, name: str, move r: TranslateRequest) -> CompileResult fails { CompileError } {
+    let .Some(at) = find_entry(module, r.stage, name) else {
+        fail CompileError { text: "Unable to find entry point '$name'" }
+    }
+    let options = naga_msl.default_options()
+    options.lang_version = r.lang
+    options.fake_missing_bindings = false
+    options.force_loop_bounding = (r.flags & TRANSLATE_LOOP_BOUNDS) != 0
+    options.zero_initialize_workgroup_memory = (r.flags & TRANSLATE_ZERO_WORKGROUP) != 0
+    if (r.flags & TRANSLATE_BOUNDS_CHECKS) != 0 { options.bounds_check_policies = bounds_checks() }
+    options.per_entry_point_map.entries.insert(name.clone(), std.mem.replace(mut r.resources, naga_msl.default_entry_point_resources()))
+    let pipeline = naga_msl.default_pipeline_options()
+    pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: r.stage, name: name.clone() })
+    pipeline.allow_and_force_point_size = (r.flags & TRANSLATE_POINT_SIZE) != 0 && r.stage == .Vertex
+    pipeline.binding_array_length_map = std.mem.replace(mut r.array_counts, Map.new())
+    let out = naga_msl.write_string(module, options, pipeline) catch {
+        e => fail CompileError { text: msl_error_text(e) }
+    }
+    if out.info.entry_point_names.len() == 0 { fail CompileError { text: "Unable to find entry point '$name'" } }
+    let msl_name = match out.info.entry_point_names[0] {
+        .Ok { name: n } => n.clone()
+        .Err { err } => fail CompileError { text: entry_error_text(err) }
+    }
+
+    let analysis = naga_msl.analyze_module(module, options.bounds_check_policies)
+    let uses = analysis.entry_points[at].global_uses
+    let sizes: Vec<u32> = []
+    let groups: Vec<u32> = []
+    let flags: u32 = 0
+    for g in 0..module.global_variables.len() {
+        if uses[g] == 0 { continue }
+        let gv = module.global_variables[g]
+        if gv.space == .PushConstant { flags |= OUT_USES_IMMEDIATES }
+        if gv.space == .WorkGroup { groups.push(naga_wgsl.round_up(naga_msl.type_byte_size(module, gv.ty.index), 16)) }
+        if naga_msl.type_needs_buffer_size(module, gv.ty.index) && gv.binding is .Some(b) {
+            sizes.push(b.group)
+            sizes.push(b.binding)
+        }
+    }
+    if sizes.len() > 0 { flags |= OUT_NEEDS_SIZES }
+    let ep = module.entry_points[at]
+    let compute = ep.stage == .Compute
+    let words: Vec<u32> = [
+        msl_name.len().to_u32(),
+        if compute { ep.workgroup_size_x } else { 0 },
+        if compute { ep.workgroup_size_y } else { 0 },
+        if compute { ep.workgroup_size_z } else { 0 },
+        (sizes.len() / 2).to_u32(), groups.len().to_u32(), flags, 0,
+    ]
+    words.append_copy(sizes)
+    words.append_copy(groups)
+    push_padded(mut words, std.bytes.of_str(msl_name))
+    CompileResult { ok: true, text: move out.source, words: move words, module: .None }
+}
