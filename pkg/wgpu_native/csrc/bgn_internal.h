@@ -425,6 +425,7 @@ struct WGPUShaderModuleImpl {
 };
 
 typedef struct { uint8_t group, entry; } BgnSizeRef;
+enum { BGN_NO_GROUP = 0xff }; /* A size the shader declares but doesn't use */
 typedef struct {
     BgnSizeRef sizes[BGN_BUFFER_SLOTS]; uint32_t nsizes;
     uint32_t tg_sizes[8]; uint32_t ntg;

@@ -365,6 +365,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         info->nsizes = z;
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
+            if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_NO_GROUP, 0}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
             info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};

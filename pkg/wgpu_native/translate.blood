@@ -117,19 +117,39 @@ priv fn translate(m: ShaderModule, entry: [u8], req: [u32], strings: [u8]) -> Co
         } else { false }
         if !known { fail CompileError { text: "pipeline-overridable constant '${c.key}' not found in the shader" } }
     }
-    if m.overrides.len() == 0 { return write_entry(m.ir, name, move r)? }
-    let plan = naga_wgsl.override_plan(.Resolve)
-    plan.values = std.mem.take(mut r.constants)
-    plan.entry_stage = r.stage
-    plan.entry_name = name.clone()
-    let ir = lower_wgsl(m.source, mut plan)?
-    write_entry(ir, name, move r)?
+    let constants = std.mem.take(mut r.constants)
+    if m.full is .Some(full) {
+        if m.overrides.len() > 0 {
+            // Only for its checks: the values may not be possible for the shader.
+            let _ = lower_wgsl(m.source, mut resolving_plan(constants, r.stage, name))?
+        }
+        let stage: naga_ir.ShaderStage = match r.stage {
+            .Vertex => .Vertex
+            .Fragment => .Fragment
+            .Compute => .Compute
+        }
+        let values: Vec<naga_ir.PipelineConstant> = []
+        for c in constants { values.push(naga_ir.PipelineConstant { key: c.key.clone(), value: c.value }) }
+        let ir = naga_ir.process_overrides(full, stage, name, values) catch { e => fail CompileError { text: e.message() } }
+        return write_full_entry(ir, name, move r)?
+    }
+    write_entry(m.ir, name, move r)?
 }
 
-priv fn write_entry(module: naga_ir_core.Module, name: str, move r: TranslateRequest) -> CompileResult fails { CompileError } {
-    let .Some(at) = find_entry(module, r.stage, name) else {
-        fail CompileError { text: "Unable to find entry point '$name'" }
-    }
+priv fn resolving_plan(constants: Vec<naga_wgsl.OverrideValue>, stage: naga_ir_core.ShaderStage, name: str) -> naga_wgsl.OverridePlan {
+    let plan = naga_wgsl.override_plan(.Resolve)
+    plan.values = constants.clone()
+    plan.entry_stage = stage
+    plan.entry_name = name.clone()
+    plan
+}
+
+priv struct WriterOptions {
+    options: naga_msl.Options
+    pipeline: naga_msl.PipelineOptions
+}
+
+priv fn writer_options(name: str, mut r: TranslateRequest) -> WriterOptions {
     let options = naga_msl.default_options()
     options.lang_version = r.lang
     options.fake_missing_bindings = false
@@ -141,42 +161,97 @@ priv fn write_entry(module: naga_ir_core.Module, name: str, move r: TranslateReq
     pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: r.stage, name: name.clone() })
     pipeline.allow_and_force_point_size = (r.flags & TRANSLATE_POINT_SIZE) != 0 && r.stage == .Vertex
     pipeline.binding_array_length_map = std.mem.replace(mut r.array_counts, Map.new())
-    let out = naga_msl.write_string(module, options, pipeline) catch {
-        e => fail CompileError { text: msl_error_text(e) }
-    }
+    WriterOptions { options, pipeline }
+}
+
+priv fn written_name(out: naga_msl.WriteOutput, name: str) -> str fails { CompileError } {
     if out.info.entry_point_names.len() == 0 { fail CompileError { text: "Unable to find entry point '$name'" } }
-    let msl_name = match out.info.entry_point_names[0] {
+    match out.info.entry_point_names[0] {
         .Ok { name: n } => n.clone()
         .Err { err } => fail CompileError { text: entry_error_text(err) }
     }
+}
 
+priv fn written_words(name: str, workgroup: [u32; 3], sizes: Vec<u32>, groups: Vec<u32>, immediates: bool) -> Vec<u32> {
+    let flags: u32 = if immediates { OUT_USES_IMMEDIATES } else { 0 }
+    if sizes.len() > 0 { flags |= OUT_NEEDS_SIZES }
+    let words: Vec<u32> = [
+        name.len().to_u32(), workgroup[0], workgroup[1], workgroup[2],
+        (sizes.len() / 2).to_u32(), groups.len().to_u32(), flags, 0,
+    ]
+    words.append_copy(sizes)
+    words.append_copy(groups)
+    push_padded(mut words, std.bytes.of_str(name))
+    words
+}
+
+priv fn write_full_entry(module: naga_ir.Module, name: str, move r: TranslateRequest) -> CompileResult fails { CompileError } {
+    let compute = r.stage == .Compute
+    let WriterOptions { options, pipeline } = writer_options(name, mut r)
+    let out = naga_msl.write_module(module, options, pipeline) catch {
+        e => fail CompileError { text: msl_error_text(e) }
+    }
+    let msl_name = written_name(out, name)?
+    let sizes: Vec<u32> = []
+    let groups: Vec<u32> = []
+    let immediates = false
+    for g in 0..module.global_variables.data.len() {
+        let gv: view naga_ir.GlobalVariable = module.global_variables.data[g]
+        let used = out.global_uses[0][g] != 0
+        // The size of a variable the entry point doesn't use still has its place.
+        if naga_msl.needs_array_length(module, gv.ty) {
+            let bound: Option<naga_ir.ResourceBinding> = if used { gv.binding } else { .None }
+            sizes.push(if bound is .Some(b) { b.group } else { NONE_WORD })
+            sizes.push(if bound is .Some(b) { b.binding } else { NONE_WORD })
+        }
+        if !used { continue }
+        if gv.space is .Immediate { immediates = true }
+        if gv.space is .WorkGroup {
+            let size = naga_msl.type_size(module, module.types.data[gv.ty.index.to_u64()].inner) catch {
+                e => fail CompileError { text: msl_error_text(e) }
+            }
+            groups.push(naga_wgsl.round_up(size, 16))
+        }
+    }
+    let workgroup: [u32; 3] = [0, 0, 0]
+    if compute {
+        for ep in module.entry_points {
+            if ep.name == name && ep.stage is .Compute { workgroup = ep.workgroup_size }
+        }
+    }
+    let words = written_words(msl_name, workgroup, sizes, groups, immediates)
+    CompileResult { ok: true, text: move out.source, words: move words, module: .None }
+}
+
+/// For modules of other languages.
+priv fn write_entry(module: naga_ir_core.Module, name: str, move r: TranslateRequest) -> CompileResult fails { CompileError } {
+    let .Some(at) = find_entry(module, r.stage, name) else {
+        fail CompileError { text: "Unable to find entry point '$name'" }
+    }
+    let WriterOptions { options, pipeline } = writer_options(name, mut r)
+    let out = naga_msl.write_string(module, options, pipeline) catch {
+        e => fail CompileError { text: msl_error_text(e) }
+    }
+    let msl_name = written_name(out, name)?
     let analysis = naga_msl.analyze_module(module, options.bounds_check_policies)
     let uses = analysis.entry_points[at].global_uses
     let sizes: Vec<u32> = []
     let groups: Vec<u32> = []
-    let flags: u32 = 0
+    let immediates = false
     for g in 0..module.global_variables.len() {
         if uses[g] == 0 { continue }
         let gv = module.global_variables[g]
-        if gv.space == .PushConstant { flags |= OUT_USES_IMMEDIATES }
+        if gv.space == .PushConstant { immediates = true }
         if gv.space == .WorkGroup { groups.push(naga_wgsl.round_up(naga_msl.type_byte_size(module, gv.ty.index), 16)) }
         if naga_msl.type_needs_buffer_size(module, gv.ty.index) && gv.binding is .Some(b) {
             sizes.push(b.group)
             sizes.push(b.binding)
         }
     }
-    if sizes.len() > 0 { flags |= OUT_NEEDS_SIZES }
     let ep = module.entry_points[at]
-    let compute = ep.stage == .Compute
-    let words: Vec<u32> = [
-        msl_name.len().to_u32(),
-        if compute { ep.workgroup_size_x } else { 0 },
-        if compute { ep.workgroup_size_y } else { 0 },
-        if compute { ep.workgroup_size_z } else { 0 },
-        (sizes.len() / 2).to_u32(), groups.len().to_u32(), flags, 0,
-    ]
-    words.append_copy(sizes)
-    words.append_copy(groups)
-    push_padded(mut words, std.bytes.of_str(msl_name))
+    let workgroup: [u32; 3] = if ep.stage == .Compute {
+        [ep.workgroup_size_x, ep.workgroup_size_y, ep.workgroup_size_z]
+    } else { [0, 0, 0] }
+    let words = written_words(msl_name, workgroup, sizes, groups, immediates)
     CompileResult { ok: true, text: move out.source, words: move words, module: .None }
 }
