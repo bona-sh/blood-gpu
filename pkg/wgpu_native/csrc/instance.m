@@ -135,7 +135,7 @@ static void default_limits(const WGPULimits *adapter, WGPULimits *l) {
 }
 
 #define NATIVE_LIMITS(X) X(maxNonSamplerBindings) X(maxBindingArrayElementsPerShaderStage) X(maxBindingArraySamplerElementsPerShaderStage) X(maxMultiviewViewCount)
-static const WGPUNativeLimits adapter_native = {.maxNonSamplerBindings = 4294967295u, .maxBindingArrayElementsPerShaderStage = 1000000, .maxBindingArraySamplerElementsPerShaderStage = 500000, .maxMultiviewViewCount = 0};
+static const WGPUNativeLimits adapter_native = {.maxNonSamplerBindings = 4294967295u, .maxBindingArrayElementsPerShaderStage = 1000000, .maxMultiviewViewCount = 0};
 static const WGPUNativeLimits default_native = {.maxNonSamplerBindings = 1000000};
 
 /* Copies values only, so that the caller's chain pointers stay as they are. */
@@ -205,6 +205,7 @@ static WGPUAdapter adapter_new(WGPUInstance i, id<MTLDevice> m) {
     adapter_features(m, &a->features);
     adapter_limits(m, &a->limits);
     a->native = adapter_native;
+    a->native.maxBindingArraySamplerElementsPerShaderStage = (uint32_t)a->mtl.maxArgumentBufferSamplerCount;
     return a;
 }
 void bgn_adapter_free(WGPUAdapter a) {

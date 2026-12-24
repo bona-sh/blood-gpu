@@ -12,7 +12,7 @@ REF_LIB=$(cd "$REF_LIB" && pwd) || exit 2
 TEST_LIB=$(cd "$TEST_LIB" && pwd) || exit 2
 for d in "$REF_LIB" "$TEST_LIB"; do [ -f "$d/libwgpu_native.dylib" ] || { echo "no libwgpu_native.dylib in $d" >&2; exit 2; }; done
 OUT=${OUT:-$here/../../target/native-samples}
-mkdir -p "$OUT/ref" "$OUT/test" && OUT=$(cd "$OUT" && pwd) || exit 2
+mkdir -p "$OUT/ref" "$OUT/test" "$OUT/again" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -I "$here/../../pkg/wgpu_native/include")
@@ -58,6 +58,19 @@ for s in "${samples[@]}"; do
             for f in "$OUT/ref/$s".*.raw "$OUT/test/$s".*.raw; do [ -f "$f" ] && basename "$f" .raw | cut -c$((${#s} + 2))-; done | sort -u)
         verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${extras[@]+"${extras[@]}"})
         code=$?
+        if [ $code -eq 1 ] && [ ${#extras[@]} -eq 0 ]; then
+            # Some GPUs don't give the reference the same picture twice (imageBlur on an M1). Then the test library may
+            # differ from it by no more than twice what two runs of the reference differ by.
+            render "$REF_LIB" again "$s" && own=$("$OUT/compare" "$OUT/ref/$s" "$OUT/again/$s")
+            case ${own:-ok} in
+                "FAIL max "*)
+                    read -r over percent <<< "$(echo "$own" | awk '{ n = split($3, c, ","); for (i = 1; i <= n; i++) if (c[i] > m) m = c[i]; print m, 2 * $5 }')"
+                    now=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" --over "$over" --percent "0")
+                    [ -n "$now" ] && awk -v a="$(echo "$verdict" | awk '{ print $5 + 0 }')" -v b="$percent" 'BEGIN { exit !(a <= b) }' \
+                        && case $now in ok*) verdict="$now (two runs of the reference: ${own#FAIL })"; code=0 ;; esac ;;
+            esac
+            own=
+        fi
         [ $code -eq 0 ] || case $verdict in FAIL*) ;; *) verdict="FAIL compare exited $code: $verdict" ;; esac
     fi
     case $verdict in ok*) ;; *) failed=$((failed + 1)) ;; esac
