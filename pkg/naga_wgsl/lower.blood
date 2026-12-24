@@ -31,9 +31,14 @@ priv struct ConstEntry {
 @derive(Copy, Eq)
 priv struct OverrideEntry {
     ty: naga_ir_core.Handle
-    has_default: bool
-    default_val: ConstVal
+    /// `OPEN` means `val` only stands in for a value that isn't known yet.
+    state: u8
+    val: ConstVal
 }
+
+const OVERRIDE_MISSING: u8 = 0
+const OVERRIDE_OPEN: u8 = 1
+const OVERRIDE_SET: u8 = 2
 
 @derive(Copy, Eq)
 priv struct FnEntry {
@@ -112,6 +117,12 @@ priv struct PrivateInit {
 
 priv struct Lowerer {
     private_inits: Vec<PrivateInit>
+    plan: OverridePlan
+    // Overrides may appear in the constant expression being evaluated, and one without a value did.
+    override_ok: bool
+    override_open: bool
+    // Array types whose length waits for an override.
+    open_arrays: Vec<u32>
     tu: TranslationUnit
     module: naga_ir_core.Module
     type_descs: Vec<TypeDesc>
@@ -497,9 +508,18 @@ priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) ->
         let base = resolve_type_expr(source, mut lw, t0)?
         let bl = compute_type_layout(lw.module.types, base)
         let stride = round_up(bl.size, bl.align)
+        check_array_is_sized(lw, base, span)?
         let arr_size: Option<u32> = if targs.len == 2 {
             let sz_span = lw.tu.exprs[t1.to_u64()].span
-            let cv = eval_const_expr(source, mut lw, t1, false)?
+            let (cv, open) = eval_override_expr(source, mut lw, t1)?
+            if open {
+                if !scalar_is_integer(cv.scalar) || cv.lanes != 1 { fail wgsl_error(.InvalidArraySize, sz_span, "array size must be an integer") }
+                // Big enough that no constant index looks out of range before the size is known.
+                let most = 1073741824u32 / (if stride == 0 { 1u32 } else { stride })
+                let h = push_type_raw(mut lw, .None, .Array { base, size: .Some(if most == 0 { 1 } else { most }), stride })
+                lw.open_arrays.push(h.index)
+                return h
+            }
             let cnt = const_val_as_u32(cv, sz_span)?
             if cnt == 0 { fail wgsl_error(.InvalidArraySize, sz_span, "array size must be greater than zero") }
             .Some(cnt)
@@ -581,6 +601,40 @@ priv fn resolve_type_expr(source: str, mut lw: Lowerer, expr_id: u32) -> naga_ir
     }
 }
 
+/// The value of an override-expression, and whether it waits for an override. If it does, the value
+/// is only a stand-in of the right type.
+@inline(never)
+priv fn eval_override_expr(source: str, mut lw: Lowerer, expr_id: u32) -> (ConstVal, bool) fails { WgslError } {
+    lw.override_ok = true
+    lw.override_open = false
+    let res = try eval_const_expr(source, mut lw, expr_id, false)
+    lw.override_ok = false
+    match res {
+        .Ok(v) => (v, lw.override_open)
+        .Err(e) => {
+            // Only the stand-in values divide by zero, for all we know. The real ones get checked
+            // when the pipeline supplies them.
+            if lw.override_open && e.kind == .ConstEvalFailed { (cv_scalar(SCALAR_ABSTRACT_INT, 1), true) } else { fail e }
+        }
+    }
+}
+
+/// A value nothing can fold, standing for an override without a value.
+priv fn emit_open_override(mut lw: Lowerer, mut f: FnOut, oe: OverrideEntry) -> naga_ir_core.Handle {
+    let lit = append_fn_expr(mut lw, mut f, .Literal { value: const_lane_to_literal(oe.val.scalar, oe.val.v0) }, oe.ty, false, NONE_U32)
+    if oe.val.scalar.kind is .Bool {
+        return append_fn_expr(mut lw, mut f, .Unary { op: .LogicalNot, expr: lit }, oe.ty, false, NONE_U32)
+    }
+    append_fn_expr(mut lw, mut f, .As { expr: lit, kind: oe.val.scalar.kind, convert: .Some(oe.val.scalar.width) }, oe.ty, false, NONE_U32)
+}
+
+/// Arrays sized by an override can only be the whole type of a workgroup variable.
+priv fn check_array_is_sized(lw: Lowerer, ty: naga_ir_core.Handle, span: Span) fails { WgslError } {
+    if lw.open_arrays.len() > 0 && lw.open_arrays.contains(ty.index) {
+        fail wgsl_error(.InvalidArraySize, span, "an array sized by an override can only be the type of a workgroup variable")
+    }
+}
+
 priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool) -> ConstVal fails { WgslError } {
     let e = lw.tu.exprs[expr_id.to_u64()]
     let span = e.span
@@ -601,9 +655,10 @@ priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool)
             let gk = lw.global_kind[sym.to_u64()]
             let gi = lw.global_idx[sym.to_u64()]
             if gk == GK_CONST { return lw.global_consts[gi.to_u64()].val }
-            if gk == GK_OVERRIDE {
+            if gk == GK_OVERRIDE && lw.override_ok {
                 let oe = lw.global_overrides[gi.to_u64()]
-                if oe.has_default { return oe.default_val }
+                if oe.state == OVERRIDE_OPEN { lw.override_open = true }
+                if oe.state != OVERRIDE_MISSING { return oe.val }
             }
             let w: view str = sym_text(source, lw.tu.syms, sym)
             fail wgsl_error(.ConstEvalFailed, span, "'$w' is not a compile-time constant")
@@ -779,6 +834,7 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
     while i < m_len {
         let m = lw.tu.members_pool[m_start + i]
         let mty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[m.ty_idx.to_u64()])?
+        check_array_is_sized(lw, mty, m.name_span)?
         let natural = compute_type_layout(lw.module.types, mty)
         let member_align = natural.align
         let member_size = natural.size
@@ -842,19 +898,66 @@ priv fn lower_const_decl(source: str, mut lw: Lowerer, decl: ConstDecl) fails { 
 @inline(never)
 priv fn lower_override_decl(source: str, mut lw: Lowerer, decl: OverrideDecl) fails { WgslError } {
     let has_def = decl.init != NONE_U32
-    let def_val = if has_def { eval_const_expr(source, mut lw, decl.init, false)? } else { cv_bool(false) }
-    let ty = if decl.ty_idx != NONE_U32 {
-        resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
-    } else if has_def {
-        intern_scalar(mut lw, scalar_concretize(def_val.scalar))
-    } else {
+    let name = sym_text(source, lw.tu.syms, decl.sym).to_owned()
+    let id: Option<u32> = if decl.id is .Some(id_expr) {
+        let id_span = lw.tu.exprs[id_expr.to_u64()].span
+        let n = const_val_as_u32(eval_const_expr(source, mut lw, id_expr, false)?, id_span)?
+        if n > 65535 { fail wgsl_error(.InvalidLayoutAttribute, id_span, "override id must be between 0 and 65535") }
+        for o in lw.plan.found {
+            if o.id == .Some(n) { fail wgsl_error(.Redefinition, id_span, "override id $n is used twice") }
+        }
+        .Some(n)
+    } else { .None }
+
+    let declared: Option<naga_ir_core.Scalar> = if decl.ty_idx != NONE_U32 {
+        let ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
+        match lw.module.types[ty.index.to_u64()].inner {
+            .Scalar { scalar } => .Some(scalar)
+            _ => fail wgsl_error(.TypeMismatch, decl.name_span, "override '$name' must have a scalar type")
+        }
+    } else { .None }
+
+    let given: Option<f64> = .None
+    if lw.plan.mode == .Resolve {
+        for v in lw.plan.values {
+            if override_key_matches(v.key, name, id) { given = .Some(v.value) }
+        }
+    }
+
+    // A supplied value replaces the initializer, but the initializer may still decide the type.
+    let entry_state = OVERRIDE_MISSING
+    let val = cv_bool(false)
+    if has_def && (given.is_none() || declared.is_none()) {
+        let (dv, open) = eval_override_expr(source, mut lw, decl.init)?
+        if dv.lanes != 1 { fail wgsl_error(.TypeMismatch, decl.name_span, "override '$name' must have a scalar type") }
+        let goal = declared ?? scalar_concretize(dv.scalar)
+        // The stand-in for an expression that couldn't be evaluated yet has no type to compare.
+        if !scalar_auto_converts_to(dv.scalar, goal) && !(open && dv.scalar == SCALAR_ABSTRACT_INT) {
+            fail wgsl_error(.TypeMismatch, decl.name_span, "cannot assign ${scalar_name(dv.scalar)} to override of type ${scalar_name(goal)}")
+        }
+        val = const_val_cast_scalar(dv, goal)
+        entry_state = if open { OVERRIDE_OPEN } else { OVERRIDE_SET }
+    }
+    let scalar = declared ?? (if has_def { val.scalar } else {
         fail wgsl_error(.TypeNotInferable, decl.name_span, "override requires either a type or an initializer")
+    })
+    if given is .Some(g) {
+        val = override_value_to_const(g, scalar, decl.name_span)?
+        entry_state = OVERRIDE_SET
     }
-    if decl.id is .Some(id_expr) {
-        let _ = const_val_as_u32(eval_const_expr(source, mut lw, id_expr, false)?, lw.tu.exprs[id_expr.to_u64()].span)?
+    if lw.plan.mode == .Unknown {
+        if entry_state == OVERRIDE_MISSING { val = const_val_cast_scalar(cv_scalar(SCALAR_ABSTRACT_INT, 1), scalar) }
+        entry_state = OVERRIDE_OPEN
     }
+    if lw.plan.mode == .Resolve && entry_state == OVERRIDE_MISSING {
+        let key = match id { .Some(n) => "$n", .None => name.clone() }
+        fail wgsl_error(.MissingOverrideValue, decl.name_span, "Missing value for pipeline-overridable constant with identifier string: '$key'")
+    }
+
+    let ty = intern_scalar(mut lw, scalar)
+    lw.plan.found.push(OverrideInfo { name, id, scalar, has_default: has_def })
     let idx = lw.global_overrides.len().to_u32()
-    lw.global_overrides.push(OverrideEntry { ty, has_default: has_def, default_val: def_val })
+    lw.global_overrides.push(OverrideEntry { ty, state: entry_state, val })
     lw.global_kind[decl.sym.to_u64()] = GK_OVERRIDE
     lw.global_idx[decl.sym.to_u64()] = idx
 }
@@ -884,7 +987,7 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     } else { .None }
 
     let has_init = decl.init != NONE_U32
-    let init_val = if has_init { eval_const_expr(source, mut lw, decl.init, false)? } else { cv_bool(false) }
+    let init_val = if has_init { eval_override_expr(source, mut lw, decl.init)?.0 } else { cv_bool(false) }
 
     let ty = if decl.ty_idx != NONE_U32 {
         resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
@@ -900,6 +1003,7 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
         let inner = lw.module.types[ty.index.to_u64()].inner
         if !(inner is .Image || inner is .Sampler) { space = .Private }
     }
+    if !(space is .WorkGroup) { check_array_is_sized(lw, ty, decl.name_span)? }
 
     let handle = naga_ir_core.Handle { index: lw.module.global_variables.len().to_u32() }
     let vname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
@@ -1946,8 +2050,10 @@ priv fn lower_expr_raw(
             if gk == GK_CONST { return emit_const_as_fn_expr(mut lw, mut f, lw.global_consts[gi.to_u64()].val) }
             if gk == GK_OVERRIDE {
                 let oe = lw.global_overrides[gi.to_u64()]
-                if oe.has_default { return emit_const_as_fn_expr(mut lw, mut f, oe.default_val) }
-                return append_fn_expr(mut lw, mut f, .ZeroValue { ty: oe.ty }, oe.ty, false, NONE_U32)
+                if oe.state == OVERRIDE_SET { return emit_const_as_fn_expr(mut lw, mut f, oe.val) }
+                if oe.state == OVERRIDE_OPEN { return emit_open_override(mut lw, mut f, oe) }
+                let w: view str = sym_text(source, lw.tu.syms, sym)
+                fail wgsl_error(.MissingOverrideValue, span, "Missing value for pipeline-overridable constant with identifier string: '$w'")
             }
             if gk == GK_VAR {
                 let gv = lw.global_vars[gi.to_u64()]
@@ -2082,6 +2188,7 @@ priv fn lower_stmt(
                         init_h = .Some(conc)
                         expr_ty(lw, conc)
                     } else { fail wgsl_error(.TypeNotInferable, span, "local var requires either a type or an initializer") }
+                    check_array_is_sized(lw, var_ty, span)?
                     let lv_idx = f.local_vars.len().to_u32()
                     let lname = sym_text(source, lw.tu.syms, sym).to_owned()
                     f.local_vars.push(naga_ir_core.LocalVariable { name: .Some(lname), ty: var_ty, init: .None })
@@ -2307,6 +2414,20 @@ priv fn lower_private_inits(mut lw: Lowerer, mut f: FnOut, mut stmts: Vec<naga_i
     }
 }
 
+/// One `@workgroup_size` component, and whether it waits for an override (then it is a stand-in 1).
+priv fn workgroup_axis(source: str, mut lw: Lowerer, stage: naga_ir_core.ShaderStage, expr: Option<u32>) -> (u32, bool) fails { WgslError } {
+    let .Some(e) = expr else { return (if stage is .Compute { 1 } else { 0 }, false) }
+    let span = lw.tu.exprs[e.to_u64()].span
+    let (v, open) = eval_override_expr(source, mut lw, e)?
+    if open {
+        if !scalar_is_integer(v.scalar) || v.lanes != 1 { fail wgsl_error(.ConstEvalFailed, span, "workgroup size must be an integer") }
+        return (1, true)
+    }
+    let n = const_val_as_u32(v, span)?
+    if n == 0 && lw.plan.mode == .Resolve { fail wgsl_error(.InvalidOverrideValue, span, "workgroup_size override isn't strictly positive") }
+    (n, false)
+}
+
 @inline(never)
 priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslError } {
     let f_sym: u32 = 0
@@ -2334,6 +2455,7 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
     while pi < p_len {
         let p = lw.tu.params_pool[p_start + pi]
         let pty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[p.ty_idx.to_u64()])?
+        check_array_is_sized(lw, pty, p.name_span)?
         let binding = lower_binding_attr(source, mut lw, p.binding)?
         let pname = sym_text(source, lw.tu.syms, p.sym).to_owned()
         ir_args.push(naga_ir_core.FunctionArgument { name: .Some(pname), ty: pty, binding })
@@ -2393,15 +2515,14 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
             expressions: f.expressions,
             body: body_stmts,
         }
-        let wx: u32 = if ep.workgroup_size_x is .Some(ex) {
-            const_val_as_u32(eval_const_expr(source, mut lw, ex, false)?, lw.tu.exprs[ex.to_u64()].span)?
-        } else if ep.stage is .Compute { 1 } else { 0 }
-        let wy: u32 = if ep.workgroup_size_y is .Some(ey) {
-            const_val_as_u32(eval_const_expr(source, mut lw, ey, false)?, lw.tu.exprs[ey.to_u64()].span)?
-        } else if ep.stage is .Compute { 1 } else { 0 }
-        let wz: u32 = if ep.workgroup_size_z is .Some(ez) {
-            const_val_as_u32(eval_const_expr(source, mut lw, ez, false)?, lw.tu.exprs[ez.to_u64()].span)?
-        } else if ep.stage is .Compute { 1 } else { 0 }
+        let open_axes: u8 = 0
+        let (wx, ox) = workgroup_axis(source, mut lw, ep.stage, ep.workgroup_size_x)?
+        let (wy, oy) = workgroup_axis(source, mut lw, ep.stage, ep.workgroup_size_y)?
+        let (wz, oz) = workgroup_axis(source, mut lw, ep.stage, ep.workgroup_size_z)?
+        if ox { open_axes = open_axes | 1 }
+        if oy { open_axes = open_axes | 2 }
+        if oz { open_axes = open_axes | 4 }
+        lw.plan.open_workgroup_axes.push(open_axes)
 
         lw.module.entry_points.push(naga_ir_core.EntryPoint {
             name: fname, stage: ep.stage, workgroup_size_x: wx, workgroup_size_y: wy, workgroup_size_z: wz, function: ir_fn,
@@ -2449,6 +2570,7 @@ pub struct LowerWorkspace {
     call_args_scratch: Vec<naga_ir_core.Handle>
     call_tys_scratch: Vec<naga_ir_core.Handle>
     call_consts_scratch: Vec<ConstVal>
+    pub plan: OverridePlan
 }
 
 pub fn lower_workspace_new() -> LowerWorkspace {
@@ -2472,6 +2594,7 @@ pub fn lower_workspace_new() -> LowerWorkspace {
         call_args_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
         call_tys_scratch: Vec.with_capacity<naga_ir_core.Handle>(16),
         call_consts_scratch: [],
+        plan: override_plan(.Defaults),
     }
 }
 
@@ -2525,7 +2648,7 @@ pub fn lower_from_workspaces(
         deps_pool: std.mem.take(mut p.deps_pool),
     }
 
-    let order_res = try order_global_decls(source, tu)
+    let order_res = if ws.plan.mode == .Resolve { try order_entry_decls(source, tu, ws.plan) } else { try order_global_decls(source, tu) }
     let n_syms = tu.syms.entries.len()
     let gk = std.mem.take(mut ws.global_kind)
     let gi = std.mem.take(mut ws.global_idx)
@@ -2558,6 +2681,10 @@ pub fn lower_from_workspaces(
 
     let lw = Lowerer {
         private_inits: [],
+        plan: std.mem.replace(mut ws.plan, override_plan(.Defaults)),
+        override_ok: false,
+        override_open: false,
+        open_arrays: [],
         tu,
         module: naga_ir_core.Module {
             types: Vec.with_capacity<naga_ir_core.Type>(40),
@@ -2611,6 +2738,7 @@ pub fn lower_from_workspaces(
     p.switch_cases = lw.tu.switch_cases
     p.deps_pool = lw.tu.deps_pool
 
+    ws.plan = lw.plan
     ws.type_descs = lw.type_descs
     ws.ptr_fn_cache = lw.ptr_fn_cache
     ws.global_kind = lw.global_kind
@@ -2650,6 +2778,10 @@ pub fn lower_ast_with_source(source: str, move tu: TranslationUnit) -> naga_ir_c
 
     let lw = Lowerer {
         private_inits: [],
+        plan: override_plan(.Defaults),
+        override_ok: false,
+        override_open: false,
+        open_arrays: [],
         tu,
         module: naga_ir_core.Module {
             types: Vec.with_capacity<naga_ir_core.Type>(40),
