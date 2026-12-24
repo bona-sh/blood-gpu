@@ -392,6 +392,7 @@ pub enum TypeError {
     EmptyStruct
     WidthError { source: WidthError }
     InvalidArraySize { handle: naga_ir_core.Handle }
+    BindingArrayBaseTypeNotStruct { base: naga_ir_core.Handle }
 }
 
 @derive(Copy, Eq)
@@ -521,6 +522,10 @@ pub enum VaryingError {
     UnsupportedCapability { capability: Capabilities }
     InvalidAttributeInStage { stage: naga_ir_core.ShaderStage }
     InvalidMultiDimensionalSubgroupBuiltIn
+    InvalidInterpolation
+    /// Dual-source outputs must be a fragment result struct holding `@location(0) @blend_src(0)`
+    /// and `@location(0) @blend_src(1)` of the same type, and nothing else at a location.
+    InvalidBlendSrc
 }
 
 @derive(Eq)
@@ -556,6 +561,7 @@ pub enum ValidationError {
     GlobalVariable { handle: naga_ir_core.Handle, name: str, source: GlobalVariableError }
     Function { handle: naga_ir_core.Handle, name: str, source: FunctionError }
     EntryPoint { stage: naga_ir_core.ShaderStage, name: str, source: EntryPointError }
+    Constant { handle: naga_ir_core.Handle }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +705,7 @@ pub struct Validator {
     pub subgroup_operations: SubgroupOperationSet
     // Single compact 24-byte/type array (ONE reserve, ONE push, ONE cache-line lookup!)
     priv types: Vec<CompactType>
+    priv constant_count: u64 = 0
     // Cold disalignment pool: only written when a type actually has a layout disalignment!
     priv disalignments: Vec<DisalignmentRecord>
     // Cold call-graph scratch (only touched on forward/cyclic function calls!)
@@ -919,6 +926,34 @@ priv fn validate_functions_slow_topo(
     true
 }
 
+/// Constants refer only to earlier constants, and each must match its own type.
+priv fn validate_constants(mut v: Validator, types: [CompactType], module: naga_ir_core.Module) -> bool {
+    for i in 0u64..module.constants.len() {
+        let c = module.constants[i]
+        let h = naga_ir_core.Handle { index: i.to_u32() }
+        if c.ty.index.to_u64() >= types.len() { return fail_bad_handle(mut v, "Type", c.ty.index) }
+        let ct = types[c.ty.index.to_u64()]
+        let good = match c.init {
+            .Literal { value } => validate_literal_fast(v.capabilities, value) == 0 && literal_packed_type(value) == ct.packed
+            .ZeroValue { ty } => ty == c.ty && (ct.flags & TF_CONSTRUCTIBLE) != 0
+            .Compose { ty, components } => {
+                let infos: Vec<ExpressionInfo> = Vec.with_capacity<ExpressionInfo>(components.len())
+                let handles: Vec<naga_ir_core.Handle> = Vec.with_capacity<naga_ir_core.Handle>(components.len())
+                for k in 0u64..components.len() {
+                    if components[k].index >= h.index { return fail_fwd_dep(mut v, "Constant", h.index, components[k].index) }
+                    let part = module.constants[components[k].index.to_u64()]
+                    infos.push(ExpressionInfo { ty: types[part.ty.index.to_u64()].packed, non_uniform_plus1: 0, ag_and_req: 0 })
+                    handles.push(naga_ir_core.Handle { index: k.to_u32() })
+                }
+                ty == c.ty && validate_compose(ty, types, module, handles, infos).is_ok()
+            }
+            _ => false
+        }
+        if !good { return validator_fail(mut v, .Constant { handle: h }) }
+    }
+    true
+}
+
 @overflow(wrap)
 priv fn validate_into_impl(
     mut v: Validator,
@@ -943,11 +978,14 @@ priv fn validate_into_impl(
     if ok {
         let types: [CompactType] = types_vec.items.slice(0, num_types)
 
+        v.constant_count = module.constants.len()
+        if v.constant_count > 0 && !validate_constants(mut v, types, module) { ok = false }
+
         // Phase 2: Global variable validation!
         let globals: [naga_ir_core.GlobalVariable] = module.global_variables
         let num_globals = globals.len()
-        for i in 0u64..num_globals {
-            if !validate_global_var(mut v, types, i.to_u32(), globals[i]) {
+        for i in 0u64..(if ok { num_globals } else { 0 }) {
+            if !validate_global_var(mut v, types, i.to_u32(), globals[i], module.types) {
                 ok = false
                 break
             }

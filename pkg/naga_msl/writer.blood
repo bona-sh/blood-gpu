@@ -32,7 +32,7 @@ priv enum FunctionOrigin {
 priv enum ResolvedBinding {
     BuiltIn { builtin: naga_ir_core.BuiltIn }
     Attribute { index: u32 }
-    Color { location: u32 }
+    Color { location: u32, blend_src: Option<u32> = .None }
     User { spirv_cross: bool, index: u32, interpolation: naga_ir_core.Interpolation, has_interp: bool }
     Fake
     Resource { target: BindTarget }
@@ -398,6 +398,10 @@ priv fn put_literal(mut out: std.bytes.Bytes, lit: naga_ir_core.Literal) fails {
         naga_ir_core.Literal.Bool { v } => {
             if v { out.push_str("true") } else { out.push_str("false") }
         }
+        naga_ir_core.Literal.F16 { v } => {
+            put_f32_bits(mut out, v)
+            out.push_byte(104)
+        }
     }
 }
 
@@ -608,6 +612,15 @@ priv fn put_type_name(
         naga_ir_core.TypeInner.Sampler { .. } => {
             out.push_str("metal::sampler")
         }
+        naga_ir_core.TypeInner.BindingArray { base, .. } => {
+            let bi = module.types[base.index.to_u64()].inner
+            if !(bi is naga_ir_core.TypeInner.Image { .. } || bi is naga_ir_core.TypeInner.Sampler { .. }) {
+                fail MslError.UnsupportedArrayOf { detail: "buffers: Metal binding_array holds textures and samplers only" }
+            }
+            out.push_str("constant NagaArgumentBufferWrapper<")
+            put_type_name(mut out, module, names, base.index, 0, false)?
+            out.push_str(">*")
+        }
     }
 }
 
@@ -716,10 +729,10 @@ priv fn resolve_local_binding(
             }
             ResolvedBinding.BuiltIn { builtin: builtin }
         }
-        naga_ir_core.Binding.Location { location, interpolation } => {
+        naga_ir_core.Binding.Location { location, interpolation, blend_src } => {
             match mode {
                 LocationMode.VertexInput => ResolvedBinding.Attribute { index: location }
-                LocationMode.FragmentOutput => ResolvedBinding.Color { location: location }
+                LocationMode.FragmentOutput => ResolvedBinding.Color { location: location, blend_src: blend_src }
                 LocationMode.VertexOutput | LocationMode.FragmentInput => {
                     ResolvedBinding.User {
                         spirv_cross: options.spirv_cross_compatibility,
@@ -766,6 +779,14 @@ priv fn put_resolved_binding(mut out: std.bytes.Bytes, rb: ResolvedBinding) fail
                 naga_ir_core.BuiltIn.NumWorkGroups => " [[threadgroups_per_grid]]"
                 naga_ir_core.BuiltIn.SubgroupSize => " [[threads_per_simdgroup]]"
                 naga_ir_core.BuiltIn.SubgroupInvocationId => " [[thread_index_in_simdgroup]]"
+                naga_ir_core.BuiltIn.NumSubgroups => " [[simdgroups_per_threadgroup]]"
+                naga_ir_core.BuiltIn.SubgroupId => " [[simdgroup_index_in_threadgroup]]"
+                naga_ir_core.BuiltIn.PrimitiveIndex => " [[primitive_id]]"
+                naga_ir_core.BuiltIn.ViewIndex => " [[amplification_id]]"
+                naga_ir_core.BuiltIn.Barycentric { perspective } => if perspective { " [[barycentric_coord]]" } else { " [[barycentric_coord, center_no_perspective]]" }
+                naga_ir_core.BuiltIn.ClipDistance => " [[clip_distance]]"
+                // Metal has no draw index.
+                naga_ir_core.BuiltIn.DrawIndex => fail MslError.UnsupportedBuiltIn { builtin: builtin }
             }
             out.push_str(attr)
         }
@@ -782,7 +803,14 @@ priv fn put_resolved_binding(mut out: std.bytes.Bytes, rb: ResolvedBinding) fail
                 }
             }
         }
-        ResolvedBinding.Color { location } => {
+        ResolvedBinding.Color { location, blend_src: .Some(src) } => {
+            out.push_str(" [[color(")
+            out.push_u64(location.to_u64())
+            out.push_str(") index(")
+            out.push_u64(src.to_u64())
+            out.push_str(")]]")
+        }
+        ResolvedBinding.Color { location, .. } => {
             match location {
                 0 => out.push_str(" [[color(0)]]")
                 1 => out.push_str(" [[color(1)]]")
@@ -1020,6 +1048,57 @@ priv fn write_type_defs(mut w: Writer, module: naga_ir_core.Module) fails { MslE
             }
         }
         ty_i += 1
+    }
+}
+
+/// The module constants a function reads. The parts they are made of are written in place.
+priv fn write_constants(mut w: Writer, module: naga_ir_core.Module) fails { MslError } {
+    let used: Vec<bool> = Vec.with_capacity<bool>(module.constants.len())
+    for _ in 0..module.constants.len() { used.push(false) }
+    for f in module.functions { mark_used_constants(f, mut used) }
+    for ep in module.entry_points { mark_used_constants(ep.function, mut used) }
+    for i in 0..module.constants.len() {
+        if used[i] {
+            w.out.push_str("constant ")
+            put_type_name(mut w.out, module, w.names, module.constants[i].ty.index, 0, false)?
+            w.out.push_str(" const_")
+            w.out.push_u64(i)
+            w.out.push_str(" = ")
+            put_constant(mut w, module, i)?
+            w.out.push_str(";\n")
+        }
+    }
+}
+
+priv fn mark_used_constants(fun: naga_ir_core.Function, mut used: Vec<bool>) {
+    for e in fun.expressions {
+        if e is naga_ir_core.Expression.Constant { handle } && handle.index.to_u64() < used.len() {
+            used[handle.index.to_u64()] = true
+        }
+    }
+}
+
+priv fn put_constant(mut w: Writer, module: naga_ir_core.Module, i: u64) fails { MslError } {
+    match module.constants[i].init {
+        naga_ir_core.Expression.Literal { value } => put_literal(mut w.out, value)?
+        naga_ir_core.Expression.ZeroValue { ty } => {
+            put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
+            w.out.push_str(" {}")
+        }
+        naga_ir_core.Expression.Compose { ty, components } => {
+            put_type_name(mut w.out, module, w.names, ty.index, 0, false)?
+            let inner = module.types[ty.index.to_u64()].inner
+            let is_array = inner is naga_ir_core.TypeInner.Array { .. }
+            let is_struct = inner is naga_ir_core.TypeInner.Struct { .. }
+            w.out.push_str(if is_array { " { { { " } else if is_struct { " { " } else { "(" })
+            for k in 0..components.len() {
+                if k > 0 { w.out.push_str(", ") }
+                if is_struct && struct_member_is_padded(w, ty.index, k.to_u32()) { w.out.push_str("{}, ") }
+                put_constant(mut w, module, components[k].index.to_u64())?
+            }
+            w.out.push_str(if is_array { " } } }" } else if is_struct { " }" } else { ")" })
+        }
+        _ => fail MslError.GenericValidation { detail: "constant isn't a literal, a zero value or made of constants" }
     }
 }
 
@@ -1591,6 +1670,11 @@ priv fn put_subscripted_access_chain(
         _ => false
     }
 
+    let is_binding_array: bool = match base_deref {
+        ResolvedType.Handle { ty } => module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.BindingArray { .. }
+        _ => false
+    }
+
     put_access_chain(mut w, module, fun, expr_types, expr_flags, origin, policies, base, policy)?
     if is_wrapped_fixed_array {
         w.out.push_u32_le(0x6e6e692eu32)
@@ -1644,6 +1728,7 @@ priv fn put_subscripted_access_chain(
     }
 
     w.out.push_byte(93)
+    if is_binding_array { w.out.push_str(".inner") }
 }
 
 @overflow(wrap)
@@ -2351,9 +2436,23 @@ priv fn put_return_value(
                 let m_i: u64 = 0
                 while m_i < members.len() {
                     if m_i > 0 { w.out.push_str(", ") }
-                    w.out.push_str(tmp)
-                    w.out.push_byte(46)
-                    push_member_ident(mut w.out, w.names, res_ty, m_i.to_u32())
+                    if clip_distance_len(module, members[m_i]) is .Some(n) {
+                        w.out.push_str("{ ")
+                        for k in 0u32..n {
+                            if k > 0 { w.out.push_str(", ") }
+                            w.out.push_str(tmp)
+                            w.out.push_byte(46)
+                            push_member_ident(mut w.out, w.names, res_ty, m_i.to_u32())
+                            w.out.push_str(".inner[")
+                            w.out.push_u64(k.to_u64())
+                            w.out.push_byte(93)
+                        }
+                        w.out.push_str(" }")
+                    } else {
+                        w.out.push_str(tmp)
+                        w.out.push_byte(46)
+                        push_member_ident(mut w.out, w.names, res_ty, m_i.to_u32())
+                    }
                     m_i += 1
                 }
                 if inject_ps {
@@ -2975,13 +3074,24 @@ priv fn validate_ep_bindings(
     .None
 }
 
+/// Metal rejects a pointer to an array of textures, but not one to an array of structs holding them.
 priv fn write_argument_buffer_wrapper_if_needed(
     mut out: std.bytes.Bytes,
+    module: naga_ir_core.Module,
     pipeline_options: PipelineOptions,
 ) {
-    if pipeline_options.binding_array_length_map.len() > 0 {
+    let needed = pipeline_options.binding_array_length_map.len() > 0
+    for ty in module.types {
+        if ty.inner is naga_ir_core.TypeInner.BindingArray { .. } { needed = true }
+    }
+    if needed {
         out.push_str("template <typename T>\nstruct NagaArgumentBufferWrapper {\n    T inner;\n};\n\n")
     }
+}
+
+/// Metal takes these inputs in the `[[stage_in]]` struct and every other one as a parameter.
+priv fn binding_is_varying(b: naga_ir_core.Binding) -> bool {
+    b is naga_ir_core.Binding.Location { .. } || b is naga_ir_core.Binding.BuiltIn { builtin: .Barycentric { .. } }
 }
 
 @inline(never)
@@ -2999,7 +3109,7 @@ priv fn emit_ep_stage_in_struct(
     w.out.push_str(" {\n")
     for fa in flat_args {
         if fa.binding is .Some(b) {
-            if b is naga_ir_core.Binding.Location { .. } {
+            if binding_is_varying(b) {
                 let is_int = type_is_integer_varying(module, fa.ty)
                 let resolved = resolve_local_binding(options, b, in_mode, is_int)?
                 w.out.push_str("    ")
@@ -3012,6 +3122,14 @@ priv fn emit_ep_stage_in_struct(
         }
     }
     w.out.push_str("};\n")
+}
+
+priv fn clip_distance_len(module: naga_ir_core.Module, member: naga_ir_core.StructMember) -> Option<u32> {
+    if !(member.binding is .Some(.BuiltIn { builtin: .ClipDistance })) { return .None }
+    match module.types[member.ty.index.to_u64()].inner {
+        naga_ir_core.TypeInner.Array { size, .. } => size
+        _ => .None
+    }
 }
 
 @inline(never)
@@ -3041,10 +3159,18 @@ priv fn emit_ep_stage_out_struct(
             let is_int = type_is_integer_varying(module, member.ty.index)
             let resolved = resolve_local_binding(options, mb, out_mode, is_int)?
             w.out.push_str("    ")
-            put_type_name(mut w.out, module, w.names, member.ty.index, 0, true)?
+            // `[[clip_distance]]` takes a plain array, not the struct that wraps WGSL arrays.
+            let clip_len = clip_distance_len(module, member)
+            if clip_len.is_some() { w.out.push_str("float") }
+            else { put_type_name(mut w.out, module, w.names, member.ty.index, 0, true)? }
             w.out.push_byte(32)
             push_member_ident(mut w.out, w.names, res.ty.index, m_i.to_u32())
             put_resolved_binding(mut w.out, resolved)?
+            if clip_len is .Some(n) {
+                w.out.push_str(" [")
+                w.out.push_u64(n.to_u64())
+                w.out.push_byte(93)
+            }
             w.out.push_str(";\n")
             m_i += 1
         }
@@ -3096,7 +3222,7 @@ priv fn emit_ep_recompose_args(
                 if struct_member_is_padded(w, arg.ty.index, m_i.to_u32()) {
                     w.out.push_str("{}, ")
                 }
-                if has_varyings && members[m_i].binding is .Some(naga_ir_core.Binding.Location { .. }) {
+                if has_varyings && members[m_i].binding is .Some(mb) && binding_is_varying(mb) {
                     w.out.push_str(varyings_member_name)
                     w.out.push_byte(46)
                 }
@@ -3106,7 +3232,7 @@ priv fn emit_ep_recompose_args(
             }
             w.out.push_str(" };\n")
         } else {
-            if has_varyings && arg.binding is .Some(naga_ir_core.Binding.Location { .. }) {
+            if has_varyings && arg.binding is .Some(ab) && binding_is_varying(ab) {
                 w.out.push_str("    const auto ")
                 push_arg_ident(mut w.out, w.names, origin, ra_i.to_u32())
                 w.out.push_str(" = ")
@@ -3325,7 +3451,7 @@ priv fn write_entry_points_into(
                     let member = members[m_i]
                     let raw_mname = name_table_member(w.names, arg.ty.index, m_i.to_u32()).to_owned()
                     let fresh_name = match member.binding {
-                        .Some(naga_ir_core.Binding.Location { .. }) => namer_call(mut w.varyings_namer, raw_mname)
+                        .Some(mb) if binding_is_varying(mb) => namer_call(mut w.varyings_namer, raw_mname)
                         _ => namer_call(mut w.namer, raw_mname)
                     }
                     let n_idx = flat_names.len().to_u32()
@@ -3357,7 +3483,7 @@ priv fn write_entry_points_into(
 
         // Emit `<ep>Input` stage_in struct only when Location varyings exist
         let has_varyings: bool = for fa in flat_args {
-            if fa.binding is .Some(naga_ir_core.Binding.Location { .. }) {
+            if fa.binding is .Some(fb) && binding_is_varying(fb) {
                 break true
             }
         } else {
@@ -3420,7 +3546,7 @@ priv fn write_entry_points_into(
         let local_invoc_idx_slot: Option<u32> = .None
         for fa in flat_args {
             if fa.binding is .Some(b) {
-                if b is naga_ir_core.Binding.BuiltIn { builtin } {
+                if !binding_is_varying(b) && b is naga_ir_core.Binding.BuiltIn { builtin } {
                     if builtin == naga_ir_core.BuiltIn.LocalInvocationIndex {
                         local_invoc_idx_slot = .Some(fa.name_idx)
                     }
@@ -3566,9 +3692,10 @@ pub fn writer_write_into(
         w.out.push_byte(10)
     }
 
-    write_argument_buffer_wrapper_if_needed(mut w.out, pipeline_options)
+    write_argument_buffer_wrapper_if_needed(mut w.out, module, pipeline_options)
     write_buffer_sizes_struct(mut w.out, module, pipeline_options)
     write_type_defs(mut w, module)?
+    if module.constants.len() > 0 { write_constants(mut w, module)? }
     let mod_analysis = std.mem.replace(mut w.analysis, new_module_analysis())
     write_helper_functions(mut w, module, mod_analysis, options, pipeline_options)?
     write_entry_points_into(mut w, module, mod_analysis, options, pipeline_options, mut info.entry_point_names)?

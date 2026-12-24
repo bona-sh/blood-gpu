@@ -61,13 +61,40 @@ priv fn fail_ep(mut v: Validator, ep: naga_ir_core.EntryPoint, move source: Entr
 // Global variable validation (zero-alloc, reads read-only CompactType slice!)
 // ---------------------------------------------------------------------------
 
-@inline(always)
+/// A `binding_array` of uniform or storage buffers: the rules for one buffer apply to its element.
+priv fn validate_buffer_binding_array(
+    mut v: Validator,
+    types: [CompactType],
+    idx: u32,
+    var: naga_ir_core.GlobalVariable,
+    m_types: [naga_ir_core.Type],
+) -> bool {
+    let cap = match var.space {
+        .Storage { .. } => CAP_STORAGE_BUFFER_BINDING_ARRAY
+        .Uniform => CAP_BUFFER_BINDING_ARRAY
+        _ => return fail_global(mut v, idx, var, .InvalidUsage { space: var.space })
+    }
+    if !v.capabilities.contains(cap) {
+        return fail_global(mut v, idx, var, .UnsupportedCapability { capability: Capabilities { bits: cap } })
+    }
+    let .BindingArray { base, .. } = m_types[var.ty.index.to_u64()].inner else { return false }
+    let one = naga_ir_core.GlobalVariable {
+        name: match var.name { .Some(n) => .Some(n.clone()), .None => .None },
+        space: var.space, binding: var.binding, ty: base, init: .None,
+    }
+    if pt_tag(types[base.index.to_u64()].packed) != PT_STRUCT {
+        return fail_global(mut v, idx, var, .InvalidType { space: var.space })
+    }
+    validate_global_var(mut v, types, idx, one, m_types)
+}
+
 @overflow(wrap)
 priv fn validate_global_var(
     mut v: Validator,
     types: [CompactType],
     idx: u32,
     var: naga_ir_core.GlobalVariable,
+    v_types: [naga_ir_core.Type],
 ) -> bool {
     let t_idx = var.ty.index.to_u64()
     if t_idx >= types.len() {
@@ -76,6 +103,9 @@ priv fn validate_global_var(
     let ct = types[t_idx]
     let required_flags: u8 = TF_NONE
     let is_resource = false
+    if pt_tag(ct.packed) == PT_BINDING_ARRAY && !(var.space is .Handle) {
+        return validate_buffer_binding_array(mut v, types, idx, var, v_types)
+    }
 
     match var.space {
         .Function => return fail_global(mut v, idx, var, .InvalidUsage { space: var.space })
@@ -98,7 +128,17 @@ priv fn validate_global_var(
         }
         .Handle => {
             let tag = pt_tag(ct.packed)
-            if tag != PT_IMAGE && tag != PT_SAMPLER {
+            if tag == PT_BINDING_ARRAY {
+                let elem = binding_array_elem(v_types, types, var.ty.index)
+                let is_storage = pt_tag(elem) == PT_IMAGE && ((elem >> 7) & 3) == 2
+                let cap = if is_storage { CAP_STORAGE_TEXTURE_BINDING_ARRAY } else { CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY }
+                if !v.capabilities.contains(cap) {
+                    return fail_global(mut v, idx, var, .UnsupportedCapability { capability: Capabilities { bits: cap } })
+                }
+                if pt_tag(elem) != PT_IMAGE && pt_tag(elem) != PT_SAMPLER {
+                    return fail_global(mut v, idx, var, .InvalidType { space: var.space })
+                }
+            } else if tag != PT_IMAGE && tag != PT_SAMPLER {
                 return fail_global(mut v, idx, var, .InvalidType { space: var.space })
             }
             required_flags = TF_NONE
@@ -166,6 +206,13 @@ priv fn builtin_bit(b: naga_ir_core.BuiltIn) -> u32 {
         .NumWorkGroups => 1 << 11
         .SubgroupSize => 1 << 12
         .SubgroupInvocationId => 1 << 13
+        .NumSubgroups => 1 << 14
+        .SubgroupId => 1 << 15
+        .PrimitiveIndex => 1 << 16
+        .ViewIndex => 1 << 17
+        .DrawIndex => 1 << 18
+        .Barycentric { .. } => 1 << 19
+        .ClipDistance => 1 << 20
     }
 }
 
@@ -191,6 +238,8 @@ priv struct VaryingState {
     loc_mask: u64
     built_in_mask: u32
     err: VaryingError
+    /// 1 + the packed type of the `@blend_src` outputs, or 0 when there are none.
+    blend_ty: u64 = 0
 }
 
 @inline
@@ -203,6 +252,7 @@ priv fn validate_varying_binding(
     output: bool,
     ty: naga_ir_core.Handle,
     binding: naga_ir_core.Binding,
+    module: naga_ir_core.Module,
 ) -> bool {
     let ct = types[ty.index.to_u64()]
     match binding {
@@ -216,7 +266,12 @@ priv fn validate_varying_binding(
 
             let required: u64 = match builtin {
                 .SampleIndex => CAP_MULTISAMPLED_SHADING
-                .SubgroupSize | .SubgroupInvocationId => CAP_SUBGROUP
+                .SubgroupSize | .SubgroupInvocationId | .NumSubgroups | .SubgroupId => CAP_SUBGROUP
+                .PrimitiveIndex => CAP_PRIMITIVE_INDEX
+                .ViewIndex => CAP_MULTIVIEW
+                .DrawIndex => CAP_DRAW_INDEX
+                .Barycentric { .. } => CAP_SHADER_BARYCENTRICS
+                .ClipDistance => CAP_CLIP_DISTANCES
                 _ => CAP_NONE
             }
             if !v.capabilities.contains(required) {
@@ -224,7 +279,7 @@ priv fn validate_varying_binding(
                 return false
             }
 
-            if (builtin is .SubgroupInvocationId) && (ep.workgroup_size_y > 1 || ep.workgroup_size_z > 1) {
+            if (builtin is .SubgroupInvocationId | .SubgroupId) && (ep.workgroup_size_y > 1 || ep.workgroup_size_z > 1) {
                 vs.err = .InvalidMultiDimensionalSubgroupBuiltIn
                 return false
             }
@@ -275,6 +330,35 @@ priv fn validate_varying_binding(
                     }
                     expected_pt = pack_scalar(SK_UINT, 4)
                 }
+                .NumSubgroups | .SubgroupId => {
+                    visible = (ep.stage is .Compute) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .PrimitiveIndex => {
+                    visible = (ep.stage is .Fragment) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .ViewIndex => {
+                    visible = !(ep.stage is .Compute) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .DrawIndex => {
+                    visible = (ep.stage is .Vertex) && !output
+                    expected_pt = pack_scalar(SK_UINT, 4)
+                }
+                .Barycentric { .. } => {
+                    visible = (ep.stage is .Fragment) && !output
+                    expected_pt = pack_vector(2, SK_FLOAT, 4)
+                }
+                .ClipDistance => {
+                    visible = (ep.stage is .Vertex) && output
+                    let ok = match module.types[ty.index.to_u64()].inner {
+                        .Array { base, size, .. } => types[base.index.to_u64()].packed == pack_scalar(SK_FLOAT, 4)
+                            && size is .Some(n) && n <= 8
+                        _ => false
+                    }
+                    expected_pt = if ok { ct.packed } else { ~ct.packed }
+                }
             }
 
             if !visible {
@@ -287,9 +371,36 @@ priv fn validate_varying_binding(
             }
             true
         }
-        .Location { location } => {
+        .Location { location, interpolation, blend_src } => {
             if (ct.flags & TF_IO_SHAREABLE) == 0 {
                 vs.err = .NotIOShareableType { ty }
+                return false
+            }
+            if !(interpolation is .Default | .Flat) && pt_sk(ct.packed) != SK_FLOAT {
+                vs.err = .InvalidInterpolation
+                return false
+            }
+            if blend_src is .Some(src) {
+                if !v.capabilities.contains(CAP_DUAL_SOURCE_BLENDING) {
+                    vs.err = .UnsupportedCapability { capability: Capabilities { bits: CAP_DUAL_SOURCE_BLENDING } }
+                    return false
+                }
+                if !(ep.stage is .Fragment) || !output || location != 0 || src > 1 {
+                    vs.err = .InvalidBlendSrc
+                    return false
+                }
+                let bit: u32 = 1u32 << (30 + src)
+                if (vs.built_in_mask & bit) != 0 || (vs.blend_ty == 0 && vs.loc_mask != 0) || (vs.blend_ty != 0 && vs.blend_ty != ct.packed + 1) {
+                    vs.err = .InvalidBlendSrc
+                    return false
+                }
+                vs.built_in_mask |= bit
+                vs.blend_ty = ct.packed + 1
+                vs.loc_mask |= 1
+                return true
+            }
+            if vs.blend_ty != 0 {
+                vs.err = .InvalidBlendSrc
                 return false
             }
             if v.flags.contains(VAL_BINDINGS) {
@@ -316,7 +427,7 @@ priv fn validate_varying(
     module: naga_ir_core.Module,
 ) -> bool {
     match binding {
-        .Some(b) => validate_varying_binding(mut v, mut vs, types, ep, output, ty, b)
+        .Some(b) => validate_varying_binding(mut v, mut vs, types, ep, output, ty, b, module)
         .None => match module.types[ty.index.to_u64()].inner {
             .Struct { members, span: _ } => {
                 for i in 0u64..members.len() {
@@ -329,7 +440,7 @@ priv fn validate_varying(
                             }
                         }
                         .Some(mb) => {
-                            if !validate_varying_binding(mut v, mut vs, types, ep, output, member.ty, mb) {
+                            if !validate_varying_binding(mut v, mut vs, types, ep, output, member.ty, mb, module) {
                                 return false
                             }
                         }
@@ -381,6 +492,7 @@ priv fn check_used_global_entry(
         .Storage { access } => storage_global_usage(access)
         .Handle => {
             let pt = types[var.ty.index.to_u64()].packed
+            if pt_tag(pt) == PT_BINDING_ARRAY { pt = binding_array_elem(module.types, types, var.ty.index) }
             if pt_tag(pt) == PT_IMAGE && ((pt >> 7) & 3) == 2 {
                 storage_global_usage(((pt >> 16) & 0xFF).to_u32())
             } else {
@@ -503,6 +615,9 @@ priv fn validate_entry_point(
             if !validate_varying(mut v, mut res_vs, types, ep, true, fr.ty, fr.binding, module) {
                 return fail_ep(mut v, ep, .Result { source: res_vs.err })
             }
+            if res_vs.blend_ty != 0 && (res_vs.built_in_mask >> 30) != 3 {
+                return fail_ep(mut v, ep, .Result { source: .InvalidBlendSrc })
+            }
             if ep.stage is .Vertex && (res_vs.built_in_mask & builtin_bit(.Position)) == 0 {
                 return fail_ep(mut v, ep, .MissingVertexOutputPosition)
             }
@@ -576,12 +691,12 @@ priv fn find_vertex_output_location(
         return .None
     }
     match fr.binding {
-        .Some(.Location { location: l }) if l == location => .Some(fr.ty)
+        .Some(.Location { location: l, .. }) if l == location => .Some(fr.ty)
         .Some(_) => .None
         .None => match module.types[fr.ty.index.to_u64()].inner {
             .Struct { members, .. } => {
                 for m in 0u64..members.len() {
-                    if members[m].binding is .Some(.Location { location: l }) && l == location {
+                    if members[m].binding is .Some(.Location { location: l, .. }) && l == location {
                         return .Some(members[m].ty)
                     }
                 }
@@ -633,14 +748,14 @@ pub fn validate_pipeline_interface(
     for i in 0u64..fs.function.arguments.len() {
         let arg = fs.function.arguments[i]
         match arg.binding {
-            .Some(.Location { location }) => {
+            .Some(.Location { location, .. }) => {
                 check_fragment_input_location(vs, module, location, arg.ty)?
             }
             .Some(_) => ()
             .None => {
                 if module.types[arg.ty.index.to_u64()].inner is .Struct { members, .. } {
                     for m in 0u64..members.len() {
-                        if members[m].binding is .Some(.Location { location }) {
+                        if members[m].binding is .Some(.Location { location, .. }) {
                             check_fragment_input_location(vs, module, location, members[m].ty)?
                         }
                     }

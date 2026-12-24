@@ -24,6 +24,7 @@ pub fn check_literal_value(lit: naga_ir_core.Literal) -> Result<(), LiteralError
             }
             .Ok(())
         }
+        .F16 { v } => check_literal_value(.F32 { v })
         .F64 { v } => {
             let exp_mask: u64 = 0x7FF0_0000_0000_0000
             if (v & exp_mask) == exp_mask {
@@ -56,6 +57,7 @@ priv fn validate_literal_fast(caps: Capabilities, lit: naga_ir_core.Literal) -> 
             }
         }
         .U64 { .. } | .I64 { .. } => if caps.contains(CAP_SHADER_INT64) { 0 } else { 7 }
+        .F16 { v } => validate_literal_fast(caps, .F32 { v })
         .U32 { .. } | .I32 { .. } | .Bool { .. } => 0
     }
 }
@@ -172,11 +174,26 @@ priv fn indexable_known_length(pt: u64, types: [CompactType]) -> u32 {
         vs_code_len(pt_cols(pt))
     } else if tag == PT_ARRAY {
         if (pt & 16) != 0 { types[pt_handle(pt).to_u64()].aux } else { 0xFFFF_FFFF }
+    } else if tag == PT_BINDING_ARRAY {
+        let count = types[pt_handle(pt).to_u64()].aux
+        if count != 0 { count } else { 0xFFFF_FFFF }
     } else if tag == PT_POINTER {
         indexable_known_length(types[pt_handle(pt).to_u64()].packed, types)
     } else {
         0xFFFF_FFFF
     }
+}
+
+@inline(never)
+priv fn binding_array_elem(m_types: [naga_ir_core.Type], types: [CompactType], h: u32) -> u64 {
+    if m_types[h.to_u64()].inner is .BindingArray { base, .. } { types[base.index.to_u64()].packed } else { 0 }
+}
+
+@inline(never)
+priv fn binding_array_ptr(m_types: [naga_ir_core.Type], types: [CompactType], h: u32, space_bits: u64) -> u64 {
+    if m_types[h.to_u64()].inner is .BindingArray { base, .. } {
+        pack_pointer_canonical(base.index, space_bits, types)
+    } else { 0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -1787,11 +1804,24 @@ priv fn validate_function_fast64(
                         }
                         pack_scalar(SK_SINT, 8)
                     }
+                    .F16 { .. } => {
+                        let code = validate_literal_fast(caps, value)
+                        if code != 0 {
+                            let _ = fail_expr_literal(mut v, entry_point, fn_idx, fun, idx, code, value)
+                            return 0
+                        }
+                        pack_scalar(SK_FLOAT, 2)
+                    }
                 }
             }
             .Constant { handle: ch } => {
-                let _ = fail_bad_handle(mut v, "Constant", ch.index)
-                return 0
+                if ch.index.to_u64() >= module.constants.len() {
+                    let _ = fail_bad_handle(mut v, "Constant", ch.index)
+                    return 0
+                }
+                valid_mask |= bit
+                const_mask |= bit
+                res_ty = types[module.constants[ch.index.to_u64()].ty.index.to_u64()].packed
             }
             .ZeroValue { ty } => {
                 let t_idx = ty.index.to_u64()
@@ -1877,7 +1907,9 @@ priv fn validate_function_fast64(
                 read_mask_sh |= 1u64 << ie.ag_and_req
                 let bpt = be.ty
                 let bt = pt_tag(bpt)
-                res_ty = if bt == PT_ARRAY {
+                res_ty = if bt == PT_BINDING_ARRAY {
+                    binding_array_elem(m_types, types, pt_handle(bpt))
+                } else if bt == PT_ARRAY {
                     if m_types[pt_handle(bpt).to_u64()].inner is .Array { base: elem_ty, .. } {
                         types[elem_ty.index.to_u64()].packed
                     } else {
@@ -1895,7 +1927,9 @@ priv fn validate_function_fast64(
                     let inner_pt = types[bh.to_u64()].packed
                     let itag = pt_tag(inner_pt)
                     let sp = pt_space_bits(bpt)
-                    if itag == PT_ARRAY {
+                    if itag == PT_BINDING_ARRAY {
+                        binding_array_ptr(m_types, types, bh, sp)
+                    } else if itag == PT_ARRAY {
                         if m_types[bh.to_u64()].inner is .Array { base: elem_ty, .. } {
                             pack_pointer_canonical(elem_ty.index, sp, types)
                         } else {
@@ -1952,6 +1986,13 @@ priv fn validate_function_fast64(
                         return 0
                     }
                     pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_BINDING_ARRAY {
+                    let count = types[pt_handle(bpt).to_u64()].aux
+                    if count != 0 && index >= count {
+                        let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                        return 0
+                    }
+                    binding_array_elem(m_types, types, pt_handle(bpt))
                 } else if bt == PT_ARRAY {
                     let ah = pt_handle(bpt)
                     if (bpt & 16) != 0 && index >= types[ah.to_u64()].aux {
@@ -1988,7 +2029,13 @@ priv fn validate_function_fast64(
                     let inner_pt = inner_ct.packed
                     let itag = pt_tag(inner_pt)
                     let sp = pt_space_bits(bpt)
-                    if itag == PT_ARRAY {
+                    if itag == PT_BINDING_ARRAY {
+                        if inner_ct.aux != 0 && index >= inner_ct.aux {
+                            let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                            return 0
+                        }
+                        binding_array_ptr(m_types, types, bh, sp)
+                    } else if itag == PT_ARRAY {
                         if (inner_pt & 16) != 0 && index >= inner_ct.aux {
                             let _ = fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
                             return 0
@@ -2793,7 +2840,17 @@ priv fn validate_function_general(
                 res_ty = literal_packed_type(value)
             }
             .Constant { handle: ch } => {
-                return fail_bad_handle(mut v, "Constant", ch.index)
+                if ch.index.to_u64() >= module.constants.len() {
+                    return fail_bad_handle(mut v, "Constant", ch.index)
+                }
+                if fast_scope {
+                    bs.valid_mask |= bit
+                    const_mask |= bit
+                } else {
+                    v.valid_gen[i] = gen
+                    if has_locals { v.const_gen[i] = gen }
+                }
+                res_ty = types[module.constants[ch.index.to_u64()].ty.index.to_u64()].packed
             }
             .ZeroValue { ty } => {
                 let t_idx = ty.index.to_u64()
@@ -2954,6 +3011,12 @@ priv fn validate_function_general(
                         return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_RES_OOB, base.index, index)
                     }
                     pack_vector(pt_rows(bpt), pt_sk(bpt), pt_width(bpt))
+                } else if bt == PT_BINDING_ARRAY {
+                    let count = types[pt_handle(bpt).to_u64()].aux
+                    if count != 0 && index >= count {
+                        return fail_expr_code(mut v, entry_point, fn_idx, fun, idx, EE_INDEX_OOB, base.index, index)
+                    }
+                    binding_array_elem(module.types, types, pt_handle(bpt))
                 } else if bt == PT_ARRAY {
                     let ah = pt_handle(bpt)
                     if check_exprs && (bpt & 16) != 0 && index >= types[ah.to_u64()].aux {
