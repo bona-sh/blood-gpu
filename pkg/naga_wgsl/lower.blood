@@ -536,6 +536,20 @@ priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) ->
         return intern_array(mut lw, base, arr_size, span)?
     }
 
+    if pt == PT_GEN_BINDING_ARRAY {
+        if targs.len == 0 { fail wgsl_error(.MissingTemplateArg, span, "binding_array requires an element type argument") }
+        if targs.len > 2 { fail wgsl_error(.UnusedTemplateArgs, ident.template_span, "binding_array accepts at most 2 template arguments") }
+        let base = resolve_type_expr(source, mut lw, t0)?
+        check_array_is_sized(lw, base, span)?
+        let size: Option<u32> = if targs.len == 2 {
+            let sz_span = lw.tu.exprs[t1.to_u64()].span
+            let cnt = const_val_as_u32(eval_const_expr(source, mut lw, t1)?, sz_span)?
+            if cnt == 0 { fail wgsl_error(.InvalidArraySize, sz_span, "binding_array size must be greater than zero") }
+            .Some(cnt)
+        } else { .None }
+        return intern_other_type(mut lw, .BindingArray { base, size })
+    }
+
     if pt == PT_GEN_ATOMIC {
         if targs.len != 1 { fail wgsl_error(.MissingTemplateArg, span, "atomic<T> requires 1 scalar type argument") }
         let elem_ty = resolve_type_expr(source, mut lw, t0)?
@@ -616,7 +630,7 @@ priv fn resolve_type_expr(source: str, mut lw: Lowerer, expr_id: u32) -> naga_ir
 priv fn eval_override_expr(source: str, mut lw: Lowerer, expr_id: u32) -> (ConstVal, bool) fails { WgslError } {
     lw.override_ok = true
     lw.override_open = false
-    let res = try eval_const_expr(source, mut lw, expr_id, false)
+    let res = try eval_const_expr(source, mut lw, expr_id)
     lw.override_ok = false
     match res {
         .Ok(v) => (v, lw.override_open)
@@ -644,7 +658,7 @@ priv fn check_array_is_sized(lw: Lowerer, ty: naga_ir_core.Handle, span: Span) f
     }
 }
 
-priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool) -> ConstVal fails { WgslError } {
+priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32) -> ConstVal fails { WgslError } {
     let e = lw.tu.exprs[expr_id.to_u64()]
     let span = e.span
     match e.kind {
@@ -652,11 +666,9 @@ priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool)
         .NumberLit { num_idx } => const_val_from_number(lw.tu.numbers[num_idx.to_u64()])
         .Ident { sym, local_id, .. } => {
             if local_id != NONE_U32 {
-                if in_fn {
-                    let le = lw.f_locals[local_id.to_u64()]
-                    if le.kind == LK_CONST && le.const_idx != NONE_U32 {
-                        return lw.f_const_pool[le.const_idx.to_u64()]
-                    }
+                let le = lw.f_locals[local_id.to_u64()]
+                if le.kind == LK_CONST && le.const_idx != NONE_U32 {
+                    return lw.f_const_pool[le.const_idx.to_u64()]
                 }
                 let w: view str = sym_text(source, lw.tu.syms, sym)
                 fail wgsl_error(.ConstEvalFailed, span, "local '$w' is not a compile-time constant")
@@ -673,28 +685,28 @@ priv fn eval_const_expr(source: str, mut lw: Lowerer, expr_id: u32, in_fn: bool)
             fail wgsl_error(.ConstEvalFailed, span, "'$w' is not a compile-time constant")
         }
         .Unary { op, expr } => {
-            let v = eval_const_expr(source, mut lw, expr, in_fn)?
+            let v = eval_const_expr(source, mut lw, expr)?
             const_unary(mut lw, op, v, span)?
         }
         .Binary { op, left, right } => {
-            let lv = eval_const_expr(source, mut lw, left, in_fn)?
+            let lv = eval_const_expr(source, mut lw, left)?
             if (op is .LogicalAnd || op is .LogicalOr) && lv.lanes == 1 && lv.scalar.kind is .Bool && (lv.v0 != 0) == (op is .LogicalOr) { return lv }
-            let rv = eval_const_expr(source, mut lw, right, in_fn)?
+            let rv = eval_const_expr(source, mut lw, right)?
             const_binary(mut lw, op, lv, rv, span)?
         }
         .Member { base, field_sym, field_span } => {
-            let bv = eval_const_expr(source, mut lw, base, in_fn)?
+            let bv = eval_const_expr(source, mut lw, base)?
             const_member(source, mut lw, bv, field_sym, field_span)?
         }
         .Index { base, index } => {
-            let bv = eval_const_expr(source, mut lw, base, in_fn)?
-            let iv = eval_const_expr(source, mut lw, index, in_fn)?
+            let bv = eval_const_expr(source, mut lw, base)?
+            let iv = eval_const_expr(source, mut lw, index)?
             const_index(mut lw, bv, iv, span)?
         }
         .Call { fn_idx, args } => {
             let cmark = lw.call_consts_scratch.len()
             for i in args.start..args.start + args.len {
-                let cv = eval_const_expr(source, mut lw, lw.tu.u32_pool[i.to_u64()], in_fn)?
+                let cv = eval_const_expr(source, mut lw, lw.tu.u32_pool[i.to_u64()])?
                 lw.call_consts_scratch.push(cv)
             }
             let out = eval_const_call(source, mut lw, lw.tu.ty_pool[fn_idx.to_u64()], cmark, args.len.to_u64(), span)?
@@ -760,9 +772,9 @@ priv fn lower_binding_attr(source: str, mut lw: Lowerer, attr: Option<BindingAtt
                 .Some(.Linear) => if centroid { .LinearCentroid } else if sample { .LinearSample } else { .Linear }
                 _ => if centroid { .PerspectiveCentroid } else if sample { .PerspectiveSample } else { .Default }
             }
-            let loc = const_val_as_u32(eval_const_expr(source, mut lw, location, false)?, span)?
+            let loc = const_val_as_u32(eval_const_expr(source, mut lw, location)?, span)?
             let src: Option<u32> = if blend_src is .Some(b) {
-                let v = const_val_as_u32(eval_const_expr(source, mut lw, b, false)?, span)?
+                let v = const_val_as_u32(eval_const_expr(source, mut lw, b)?, span)?
                 if v > 1 { fail wgsl_error(.InconsistentBinding, span, "@blend_src must be 0 or 1") }
                 .Some(v)
             } else { .None }
@@ -791,7 +803,7 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
 
         if m.align is .Some(a_expr) {
             let a_span = lw.tu.exprs[a_expr.to_u64()].span
-            let a = const_val_as_u32(eval_const_expr(source, mut lw, a_expr, false)?, a_span)?
+            let a = const_val_as_u32(eval_const_expr(source, mut lw, a_expr)?, a_span)?
             if !is_power_of_two(a) || a < natural.align {
                 fail wgsl_error(.InvalidLayoutAttribute, a_span, "@align($a) must be a power of two >= natural alignment (${natural.align})")
             }
@@ -799,7 +811,7 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
         }
         if m.size is .Some(s_expr) {
             let s_span = lw.tu.exprs[s_expr.to_u64()].span
-            let s = const_val_as_u32(eval_const_expr(source, mut lw, s_expr, false)?, s_span)?
+            let s = const_val_as_u32(eval_const_expr(source, mut lw, s_expr)?, s_span)?
             if s < natural.size { fail wgsl_error(.InvalidLayoutAttribute, s_span, "@size($s) must be >= natural size (${natural.size})") }
             member_size = s
         }
@@ -825,7 +837,7 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
 
 @inline(never)
 priv fn lower_const_decl(source: str, mut lw: Lowerer, decl: ConstDecl) fails { WgslError } {
-    let init = eval_const_expr(source, mut lw, decl.init, false)?
+    let init = eval_const_expr(source, mut lw, decl.init)?
     let (val, ty) = typed_const(source, mut lw, decl.ty_idx, init, decl.name_span)?
     let idx = lw.global_consts.len().to_u32()
     lw.global_consts.push(ConstEntry { val, ty })
@@ -839,7 +851,7 @@ priv fn lower_override_decl(source: str, mut lw: Lowerer, decl: OverrideDecl) fa
     let name = sym_text(source, lw.tu.syms, decl.sym).to_owned()
     let id: Option<u32> = if decl.id is .Some(id_expr) {
         let id_span = lw.tu.exprs[id_expr.to_u64()].span
-        let n = const_val_as_u32(eval_const_expr(source, mut lw, id_expr, false)?, id_span)?
+        let n = const_val_as_u32(eval_const_expr(source, mut lw, id_expr)?, id_span)?
         if n > 65535 { fail wgsl_error(.InvalidLayoutAttribute, id_span, "override id must be between 0 and 65535") }
         for o in lw.plan.found {
             if o.id == .Some(n) { fail wgsl_error(.Redefinition, id_span, "override id $n is used twice") }
@@ -919,8 +931,8 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     }
 
     let binding: Option<naga_ir_core.ResourceBinding> = if decl.binding is .Some(rb) {
-        let g = const_val_as_u32(eval_const_expr(source, mut lw, rb.group, false)?, lw.tu.exprs[rb.group.to_u64()].span)?
-        let b = const_val_as_u32(eval_const_expr(source, mut lw, rb.binding, false)?, lw.tu.exprs[rb.binding.to_u64()].span)?
+        let g = const_val_as_u32(eval_const_expr(source, mut lw, rb.group)?, lw.tu.exprs[rb.group.to_u64()].span)?
+        let b = const_val_as_u32(eval_const_expr(source, mut lw, rb.binding)?, lw.tu.exprs[rb.binding.to_u64()].span)?
         .Some(naga_ir_core.ResourceBinding { group: g, binding: b })
     } else { .None }
 
@@ -2024,7 +2036,7 @@ priv fn switch_type(source: str, mut lw: Lowerer, selector: naga_ir_core.Handle,
         for si in sels.start..sels.start + sels.len {
             let s = lw.tu.switch_selectors[si.to_u64()]
             if !s.is_default {
-                let v = eval_const_expr(source, mut lw, s.expr, true)?
+                let v = eval_const_expr(source, mut lw, s.expr)?
                 let both: Option<naga_ir_core.Scalar> = if v.lanes == 1 { scalar_auto_combine(acc, v.scalar) } else { .None }
                 let .Some(c) = both else { fail wgsl_error(.TypeMismatch, lw.tu.exprs[s.expr.to_u64()].span, "a case value has a different type than the switch selector") }
                 acc = c
@@ -2049,7 +2061,7 @@ priv fn lower_stmt(
             match kind {
                 .Const => {
                     if init == NONE_U32 { fail wgsl_error(.ConstEvalFailed, span, "local const requires initializer") }
-                    let init_val = eval_const_expr(source, mut lw, init, true)?
+                    let init_val = eval_const_expr(source, mut lw, init)?
                     let (val, ty) = typed_const(source, mut lw, ty_idx, init_val, span)?
                     let cidx = lw.f_const_pool.len().to_u32()
                     lw.f_const_pool.push(val)
@@ -2151,7 +2163,7 @@ priv fn lower_stmt(
                     if s.is_default {
                         has_default = true
                     } else {
-                        let sval = eval_const_expr(source, mut lw, s.expr, true)?
+                        let sval = eval_const_expr(source, mut lw, s.expr)?
                         let s_expr = emit_const_as_fn_expr(mut lw, mut f, cv_convert(mut lw, sval, sel_ty, span)?)
                         let eq_h = append_fn_expr(mut lw, mut f, .Binary { op: .Equal, left: conc_sel, right: s_expr }, bool_ty, false, NONE_U32)
                         cond_opt = match cond_opt {
@@ -2258,7 +2270,7 @@ priv fn lower_stmt(
         .Decrement { target } => lower_inc_dec(source, mut lw, mut f, target, .Subtract, span, mut out)?
         .Phony { value } => { let _ = lower_expr_val(source, mut lw, mut f, mut out, value)? }
         .ConstAssert { condition } => {
-            if !const_val_as_bool(eval_const_expr(source, mut lw, condition, true)?, span)? {
+            if !const_val_as_bool(eval_const_expr(source, mut lw, condition)?, span)? {
                 fail wgsl_error(.ConstAssertFailed, span, "const_assert condition evaluated to false")
             }
         }
@@ -2502,7 +2514,7 @@ priv fn lower_run_decls(source: str, mut lw: Lowerer, order: [u32]) fails { Wgsl
             .Var { decl: vd } => lower_global_var_decl(source, mut lw, vd)?
             .Fn { .. } => lower_fn_decl(source, mut lw, didx)?
             .ConstAssert { condition } => {
-                if !const_val_as_bool(eval_const_expr(source, mut lw, condition, false)?, span)? {
+                if !const_val_as_bool(eval_const_expr(source, mut lw, condition)?, span)? {
                     fail wgsl_error(.ConstAssertFailed, span, "module const_assert condition evaluated to false")
                 }
             }
@@ -2718,7 +2730,7 @@ pub fn lower_ast_with_source(source: str, move tu: TranslationUnit) -> naga_ir_c
             .Var { decl: vd } => lower_global_var_decl(source, mut lw, vd)?
             .Fn { .. } => lower_fn_decl(source, mut lw, didx)?
             .ConstAssert { condition } => {
-                if !const_val_as_bool(eval_const_expr(source, mut lw, condition, false)?, span)? {
+                if !const_val_as_bool(eval_const_expr(source, mut lw, condition)?, span)? {
                     fail wgsl_error(.ConstAssertFailed, span, "module const_assert condition evaluated to false")
                 }
             }
