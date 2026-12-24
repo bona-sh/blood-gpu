@@ -169,12 +169,13 @@ static Node *build_bvh(uint32_t *node_count, uint32_t *max_depth) {
     }
     Node *nodes = calloc(2 * g_nt, sizeof *nodes);
     uint32_t n = 1;
-    struct { uint32_t node, first, count, depth; } stack[128];
+    typedef struct { uint32_t node, first, count, depth; } Task;
+    Task stack[128];
     int top = 0;
-    stack[top++] = (typeof(stack[0])){0, 0, g_nt, 1};
+    stack[top++] = (Task){0, 0, g_nt, 1};
     *max_depth = 0;
     while (top) {
-        typeof(stack[0]) it = stack[--top];
+        Task it = stack[--top];
         if (it.depth > *max_depth) *max_depth = it.depth;
         Box all = empty_box(), mid = empty_box();
         for (uint32_t i = it.first; i < it.first + it.count; i++) {
@@ -225,8 +226,8 @@ static Node *build_bvh(uint32_t *node_count, uint32_t *max_depth) {
         }
         nd->first = n;
         nd->count = 0;
-        stack[top++] = (typeof(stack[0])){n, it.first, split - it.first, it.depth + 1};
-        stack[top++] = (typeof(stack[0])){n + 1, split, it.first + it.count - split, it.depth + 1};
+        stack[top++] = (Task){n, it.first, split - it.first, it.depth + 1};
+        stack[top++] = (Task){n + 1, split, it.first + it.count - split, it.depth + 1};
         n += 2;
     }
     Triangle *sorted = malloc(g_nt * sizeof *sorted);
