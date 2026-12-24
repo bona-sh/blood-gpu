@@ -5,14 +5,14 @@
 #
 #   build     the library, a copy with address checking, and the headers against the release's
 #   compiler  the shader compiler on its own: reflection, errors, threads, and that Apple's compiler takes its output
-#   scenes    eleven demanding scenes, picture against picture
+#   scenes    twelve scenes, most of them demanding, picture against picture
 #   samples   thirteen official WebGPU samples, picture against picture
 #   compute   compute shaders, result against result
 #   regress   one program for each bug found so far
 #   conform   what every call of the API returns and reports, right or wrong
 #   examples  wgpu-native's own C examples, unmodified
-#   asan      the programs above with memory and undefined-behaviour checks
-#   metal     the programs above under Apple's API and shader validation
+#   asan      unit, soak, conform, regress and small scene programs with memory and undefined-behaviour checks
+#   metal     the same programs under Apple's API and shader validation
 #
 # Prints one line per part and exits non-zero if any fails. Every other part needs "build" to have run once.
 #

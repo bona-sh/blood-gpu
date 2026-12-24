@@ -15,7 +15,7 @@ All packages live under `pkg/` and compile together in `workspace.blood`:
 | **Types** | `pkg/wgpu_types` | All 118 `TextureFormat`s (packed 64-bit LUT), 46 `VertexFormat`s, 61 `Limits`, bitflags, transfer math, C ABI structs |
 | **Shader Compiler (Naga 31.0.1)** | `pkg/naga_ir` | `UniqueArena`, `Layouter` (std140/std430/WGSL alignment), `Typifier`, `ConstEval`, IR `Compactor` |
 | | `pkg/naga_wgsl` | WGSL 1.0 + wgpu extension lexer, parser, name resolver, and IR lowering with reusable scratch `Frontend` |
-| | `pkg/naga_valid` | Zero-allocation reusable IR `Validator` (24B `CompactType`, 64-bit packed keys, single-pass expression/stmt/interface checks) |
+| | `pkg/naga_valid` | Zero-allocation reusable IR `Validator` (32B `CompactType`, 64-bit packed keys, single-pass expression/stmt/interface checks) |
 | | `pkg/naga_msl` | Metal Shading Language backend (namer, analysis, bounds checks, MSL 2.x/3.x writer) |
 | | `pkg/naga_spv` | SPIR-V reader (partial), structural verifier, and writer |
 | | `pkg/naga_hlsl_glsl` | GLSL 450 reader (partial); HLSL (SM 5.1/6.x), GLSL (Core/ES), and WGSL writers |
@@ -48,7 +48,7 @@ Line and test counts are in the [README](../README.md#architecture).
                            blood_gpu
 ```
 
-Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulkan`, and all `naga_*` packages except the test tool `naga_text`) declare `caps: []` — zero ambient filesystem, network, clock, or FFI authority. Only `wgpu_hal_metal` and `wgpu_native` (Apple Metal frameworks), `blood_gpu` and `wgpu_api` (`Stdio`, `Env`, `Clock`, `wgpu*` exports) request host capabilities.
+Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulkan`, and all `naga_*` packages except the test tool `naga_text`) declare `caps: []` — zero ambient filesystem, network, clock, or FFI authority. Only five packages reach the host: `wgpu_hal_metal` (Apple's Metal frameworks), `wgpu_native` (the C functions of its Metal runtime, which `scripts/build-native.sh` links), `wgpu_api` (`Stdio`, `Env`, `Clock`, and the `wgpu*` exports), `blood_gpu` (`Stdio`, `Env`, `Clock`, and Metal through `wgpu_hal_metal`) and `naga_text` (`Stdio`, `Env`, `Fs`). The diagram leaves out `naga_glsl`, `naga_text` and `wgpu_native`.
 
 ---
 
@@ -58,7 +58,7 @@ Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulk
 All **118 `TextureFormat`s** (uncompressed, depth/stencil, multi-planar, BCn, ETC2/EAC, and full ASTC 4×4–12×12) and **46 `VertexFormat`s** are stored in flat bit-packed `u64` lookup tables (`block_copy_size`, `block_width`, `block_height`, `components`, `sRGB`, `color`/`depth`/`stencil`, `compressed`, `BCn`/`ASTC`/`multi-planar`). This eliminates branch-heavy `match` ladders on hot texture validation and copy-footprint paths, dropping lookup cost to about a nanosecond or less.
 
 ### Generational Handle Hub (`HubStorage`)
-Every GPU object (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `CommandBuffer`, `RenderBundle`, `QuerySet`, `Surface`) is addressed by a generation-tagged handle (`(index, generation)`). Validation checks a single flat slot entry in **1.03 ns**, rejecting stale, freed, or cross-type handles deterministically without reference-counting contention.
+Every GPU object in `wgpu_core` (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `CommandBuffer`, `RenderBundle`, `QuerySet`) is addressed by a generation-tagged handle (`(index, generation)`). Validation checks a single flat slot entry in **1.03 ns**, rejecting stale, freed, or cross-type handles deterministically without reference-counting contention.
 
 ### Resource State Tracking & Barrier Synthesis
 - `BufferTracker` and `TextureTracker` track per-resource and per-subresource (mip × array layer) usage transitions across render and compute passes.
@@ -82,7 +82,7 @@ Every GPU object (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayou
 
 Key architectural choices for low latency and zero GC/heap churn:
 - **Reusable compiler workspaces**: `naga_wgsl.Frontend`, `naga_valid.Validator`, `naga_msl` writer, and `naga_spv` encoder/decoder retain their scratch arenas across compilations, achieving **0 heap allocations** in steady state and keeping peak RSS at **1.8–2.6 MiB**.
-- **24-byte `CompactType` & generation-stamped scopes** in `naga_valid`: validates vertex/fragment shaders in **~95 ns** and 16-function modules in **~515 ns**.
+- **32-byte `CompactType` & generation-stamped scopes** in `naga_valid`: validates vertex/fragment shaders in **~95 ns** and 16-function modules in **~515 ns**.
 - **Zero-RC 24-byte buffers**: Blood's value-owned `Vec<T>` and inline `str` (≤23 bytes inline) avoid atomic reference-count traffic during AST/IR traversal.
 
 ---
@@ -132,7 +132,7 @@ Targets live Apple Silicon hardware through a thin Objective-C ARC bridge (`meta
 ## 7. Differential Oracle (`oracle/`)
 
 The `oracle/` crate pins exact upstream crates (`wgpu = "=31.0.1"`, `wgpu-core = "=31.0.1"`, `wgpu-types = "=31.0.1"`, `naga = "=31.0.1"`) and verifies `blood-gpu` over an NDJSON protocol (`pkg/wgpu_api/protocol.blood`) and live C11 consumer binary (`pkg/wgpu_api/tests/cabi_consumer.c`):
-- Checks `118/118` texture format descriptors, `46/46` vertex format sizes, and all `Limits` fields for exact equality.
-- Runs `2,250` fuzzed positive & negative validation vectors across 11 subsystems (buffers, textures, samplers, bind group layouts, bind groups, pipeline layouts, render pipelines, copies, clears, compute/render passes, error scopes) and asserts identical accept/reject decisions (`0` mismatches).
+- Checks `118/118` texture format descriptors, `46/46` vertex format sizes, and the 29 default limits for exact equality.
+- Runs `2,250` fixed and fuzzed positive & negative validation vectors across 11 subsystems (buffers, textures, samplers, bind group layouts, bind groups, pipeline layouts, render pipelines, copies, clears, compute/render passes, error scopes) and asserts identical accept/reject decisions (`0` mismatches).
 - Executes head-to-head microbenchmarks and live Apple Metal GPU compute/render verification with FNV-1a framebuffer hashing.
 - Runs the shaders in `oracle/gpu/cases.txt` on the GPU as compiled by Rust `naga` and by Blood, and compares what they write (`cargo run --release -- e2e`).

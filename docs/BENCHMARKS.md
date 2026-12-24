@@ -21,10 +21,10 @@ This document records the exact hardware, compiler toolchains, benchmark methodo
 
 ### Measurement Methodology
 - **Blood microbenchmarks (`blood bench`)**: Run in `-O3` release mode with warmup batches and median / p95 nanoseconds-per-iteration + peak RSS reporting.
-- **Differential & Head-to-Head (`oracle/`)**: Compares Rust `wgpu 31.0.1` directly against `blood-gpu`'s compiled release binary (`wgpu_api.main`) and live C11 consumer (`cabi_consumer.c` compiled with `cc -O3` against `dist/lib/libblood_gpu.dylib`). Every run asserts `0` differential mismatches (`118/118` texture formats, `46/46` vertex formats, `100%` limits, `2,250/2,250` fuzzed validation vectors).
+- **Differential & Head-to-Head (`oracle/`)**: Compares Rust `wgpu 31.0.1` directly against `blood-gpu`'s compiled release binary (`wgpu_api.main`) and live C11 consumer (`cabi_consumer.c` compiled with `cc -O3` against a fresh `libblood_gpu.dylib`). Every run asserts `0` differential mismatches (`118/118` texture formats, `46/46` vertex formats, `29/29` default limits, `2,250/2,250` fixed and fuzzed validation vectors).
 - **Live Metal GPU (`pkg/wgpu_hal_metal` & `oracle/src/metal_gpu.rs`)**: Measures both **GPU-only timestamped execution** (`MTLCommandBuffer.GPUEndTime - GPUStartTime`) for hardware-limit benchmarks (SAXPY bandwidth, FMA TFLOP/s, batched 1080p render) and **wall-clock end-to-end submit+wait** latency so synchronous driver overhead is never hidden.
 
-Reproduce everything on your machine with:
+Run the current benchmarks on your machine with:
 
 ```sh
 ./scripts/bench-all.sh
@@ -50,7 +50,7 @@ Reproduce everything on your machine with:
 
 ## 3. Round 1 → Final Optimization Progression
 
-Saved baseline snapshots (`pkg/*/.blood/bench/baseline.jsonl` and `v1_baseline.jsonl`) compared against the final `-O3` measurements on the same Apple M4 Max:
+Earlier measurements (local files that aren't in this repo) compared against the final `-O3` measurements on the same Apple M4 Max:
 
 | Subsystem / Benchmark | Round 1 Baseline | Final Optimized | Speedup | Key Technique |
 |---|---:|---:|---:|---|
@@ -141,7 +141,7 @@ It is critical to separate **CPU-side API overhead** from **GPU hardware executi
 
 ### Where `blood-gpu` Translates Directly to Real Game Gains
 1. **CPU-bound, draw-call-heavy scenes (frame-time headroom):**
-   - Encoding 50,000 draw calls on the CPU takes ~1.3 ms in Rust `wgpu-core 31.0.1` vs. about **0.10 ms** via `libblood_gpu.dylib` per-call C11 FFI. The two do different work: Rust's time includes validating and replaying the pass, and Blood's library doesn't send its draws to a GPU yet. We haven't measured frame times in a game. The scenes that could gain are dense ones (foliage, cityscapes, complex 2D/UI batches, editor viewports).
+   - Encoding 50,000 draw calls on the CPU takes ~1.3 ms in Rust `wgpu-core 31.0.1` vs. about **0.17 ms** via `libblood_gpu.dylib` per-call C11 FFI. The two do different work: Rust's time includes validating and replaying the pass, and Blood's library doesn't send its draws to a GPU yet. We haven't measured frame times in a game. The scenes that could gain are dense ones (foliage, cityscapes, complex 2D/UI batches, editor viewports).
 2. **Reduced micro-stutter & allocation jitter (p99 / p99.9 frame times):**
    - LIFO-recycled 64-byte pass slabs, generational flat-array hubs, and zero-allocation reusable shader compiler workspaces eliminate per-frame allocator churn. Peak RSS stays at **1.6–2.6 MiB** per subsystem.
 3. **Faster shader translation on load and hot-reload:**

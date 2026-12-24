@@ -44,6 +44,7 @@ A `.Path` dependency only works inside one workspace, so it can't reach into a `
 ```sh
 # in package.blood: url: "file:///path/to/blood-gpu", rev: "<commit>"
 BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock
+BLOOD_PKG_ALLOW_LOCAL=1 blood run        # check, test and build need it too
 ```
 
 Only committed changes are visible this way.
@@ -87,8 +88,8 @@ This produces a self-contained, relocatable `dist/` tree and automatically verif
 ```text
 dist/
 ├── include/
-│   ├── webgpu.h                 # Umbrella header (includes webgpu_blood_core.h)
-│   └── webgpu_blood_core.h      # Generated Blood core C ABI declarations (150 wgpu* exports total)
+│   ├── webgpu.h                 # Umbrella header: 37 wgpu* functions, and webgpu_blood_core.h
+│   └── webgpu_blood_core.h      # Generated Blood core C ABI declarations (113 more, 150 in all)
 ├── lib/
 │   ├── libblood_gpu.dylib       # Public shared library (@rpath/libblood_gpu.dylib)
 │   └── libblood_gpu_core.dylib  # Re-exported Blood core (@rpath/libblood_gpu_core.dylib)
@@ -211,5 +212,5 @@ When shipping an application linked against `libblood_gpu`:
   otool -L dist/lib/libblood_gpu.dylib
   # Should show only @rpath/libblood_gpu.dylib, @rpath/libblood_gpu_core.dylib, and /usr/lib/libSystem.B.dylib
   ```
-- **Linux**: Copy both `libblood_gpu.so` and `libblood_gpu_core.so` into the same `lib/` directory; `libblood_gpu.so` uses `RUNPATH=$ORIGIN` so it resolves `libblood_gpu_core.so` automatically.
+- **Linux** (built for, but never run there): Copy both `libblood_gpu.so` and `libblood_gpu_core.so` into the same `lib/` directory; `libblood_gpu.so` uses `RUNPATH=$ORIGIN` so it resolves `libblood_gpu_core.so` automatically.
 - **Re-signing on macOS**: `scripts/build-dist.sh` ad-hoc signs `libblood_gpu_core.dylib` after setting its `@rpath` install name. For notarized macOS releases, re-sign both `.dylib` files with your Developer ID certificate.
