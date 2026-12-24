@@ -38,7 +38,8 @@ for case in "$@"; do
     if [ -f "$want" ] && [ "$test" = "$(cat "$want")" ]; then
         expected=$((expected + 1))
         [ "$ref" != "$test" ] || echo "NOTE $name: the reference gives the expected result too"
-    elif [ -f "$want" ] || [ -z "$test" ] || [ "$ref" != "$test" ]; then
+    # An error is never right, even when the reference has the same one.
+    elif [ -f "$want" ] || [ -z "$test" ] || [ "$ref" != "$test" ] || [[ "$test" == "$name error"* ]]; then
         differ=$((differ + 1))
         printf 'DIFF %s\n  ref:  %s\n  test: %s\n' "$name" "${ref#* }" "${test#* }"
         [ -f "$want" ] && printf '  want: %s\n' "$(cut -d' ' -f2- "$want")"
