@@ -199,6 +199,114 @@ static void indirect_out_of_range(uint32_t n) {
     kit_free(&k);
 }
 
+/* 384 sets of arguments written on the GPU just before they are used, inside a debug group that spans it all. The first
+ * 256 are out of range and draw nothing; so is every seventh of the others. */
+static void gpu_args_many(uint32_t n) {
+    static const char *const NAME[] = {"compute", "copy", "bundle", "multi", "rewritten"};
+    cf_name("gpu-args-many/%s", NAME[n]);
+    enum { SETS = 384 };
+    Kit k = kit_new();
+    uint32_t *a = calloc(SETS, 16);
+    for (uint32_t i = 0; i < SETS; i++) { uint32_t *x = a + i * 4; x[0] = 1; x[1] = 1; x[2] = i < 256 || i % 7 == 0 ? 32 : i % 16; x[3] = i / 16 % 8; }
+    WGPUBuffer from = cf_buf(SETS * 16, a), args = cf_buf(SETS * 16, NULL);
+    free(a);
+    CfTarget t = cf_target(W, H, WGPUTextureFormat_RGBA32Uint, 1, 0);
+    t.enc = wgpuDeviceCreateCommandEncoder(g.device, NULL);
+    wgpuCommandEncoderPushDebugGroup(t.enc, bt_sv("outside"));
+    if (n == 1) wgpuCommandEncoderCopyBufferToBuffer(t.enc, from, 0, args, 0, SETS * 16);
+    else {
+        WGPUShaderModule m = bt_shader(&g, "args", "@group(0) @binding(0) var<storage> a: array<vec4u>;\n@group(0) @binding(1) var<storage, read_write> o: array<vec4u>;\n@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3u) { o[i.x] = a[i.x]; }\n");
+        WGPUComputePipeline p = bt_compute(&g, "args", m, "main", NULL);
+        WGPUBindGroupLayout l = wgpuComputePipelineGetBindGroupLayout(p, 0);
+        WGPUBindGroup b = cf_group(l, (WGPUBindGroupEntry[]){CF_BIND_BUF(0, from), CF_BIND_BUF(1, args)}, 2);
+        WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(t.enc, NULL);
+        wgpuComputePassEncoderSetPipeline(c, p);
+        wgpuComputePassEncoderSetBindGroup(c, 0, b, 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(c, SETS / 64, 1, 1);
+        wgpuComputePassEncoderEnd(c);
+        wgpuComputePassEncoderRelease(c);
+        wgpuBindGroupRelease(b); wgpuBindGroupLayoutRelease(l); wgpuComputePipelineRelease(p); wgpuShaderModuleRelease(m);
+    }
+    WGPURenderBundle b = NULL;
+    if (n == 2) {
+        WGPURenderBundleEncoder e = bundle_encoder();
+        SETUP(wgpuRenderBundleEncoder, e, &k, &DRAWS[0]);
+        for (uint32_t i = 0; i < SETS; i++) wgpuRenderBundleEncoderDrawIndirect(e, args, i * 16);
+        b = wgpuRenderBundleEncoderFinish(e, NULL);
+        wgpuRenderBundleEncoderRelease(e);
+    }
+    for (uint32_t pass = 0; pass < (n == 4 ? 2 : 1); pass++) {
+        if (pass) { /* the first pass must have used what was there before this */
+            wgpuCommandEncoderClearBuffer(t.enc, args, 0, 320 * 16);
+            t.load = WGPULoadOp_Load;
+        }
+        WGPURenderPassEncoder p = cf_begin(&t);
+        SETUP(wgpuRenderPassEncoder, p, &k, &DRAWS[0]);
+        if (b) wgpuRenderPassEncoderExecuteBundles(p, 1, &b);
+        else if (n == 3) wgpuRenderPassEncoderMultiDrawIndirect(p, args, 0, SETS);
+        else for (uint32_t i = n == 4 && !pass ? 0 : n == 4 ? 300 : 0; i < (n == 4 && !pass ? 288 : SETS); i++) wgpuRenderPassEncoderDrawIndirect(p, args, i * 16);
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+    }
+    wgpuCommandEncoderPopDebugGroup(t.enc);
+    bt_submit(&g, t.enc);
+    t.enc = NULL;
+    show(NULL, &t);
+    if (b) wgpuRenderBundleRelease(b);
+    wgpuBufferRelease(from); wgpuBufferRelease(args);
+    cf_target_free(&t);
+    kit_free(&k);
+}
+/* A first instance in indirect arguments needs a feature: without it such a draw does nothing. */
+static void first_instance_without_feature(uint32_t n) {
+    static const char *const NAME[] = {"zero", "three"};
+    cf_name("indirect-first-instance-not-enabled/%s", NAME[n]);
+    Bt all = g;
+    g.device = cf_open_device(false);
+    g.queue = wgpuDeviceGetQueue(g.device);
+    Kit k = kit_new();
+    CfTarget t = cf_target(W, H, WGPUTextureFormat_RGBA32Uint, 1, 0);
+    WGPUBuffer args = cf_buf(16, (uint32_t[]){3, 2, 1, n * 3});
+    WGPURenderPassEncoder p = cf_begin(&t);
+    SETUP(wgpuRenderPassEncoder, p, &k, &DRAWS[0]);
+    wgpuRenderPassEncoderDrawIndirect(p, args, 0);
+    cf_end(&t, p);
+    show(NULL, &t);
+    wgpuBufferRelease(args);
+    cf_target_free(&t);
+    kit_free(&k);
+    wgpuQueueRelease(g.queue); wgpuDeviceRelease(g.device);
+    g = all;
+}
+static void got_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) { (void)s; (void)m; (void)u2; *(WGPUAdapter *)u1 = a; }
+/* An instance that doesn't check indirect arguments still draws and dispatches with good ones. */
+static void unchecked(uint32_t n) {
+    cf_name("indirect-unchecked/%s", DRAWS[n].name);
+    Bt checked = g;
+    WGPUInstanceExtras x = {.chain = {.sType = (WGPUSType)WGPUSType_InstanceExtras}, .backends = WGPUInstanceBackend_Metal, .flags = WGPUInstanceFlag_Empty};
+    g.instance = wgpuCreateInstance(&(WGPUInstanceDescriptor){.nextInChain = &x.chain});
+    wgpuInstanceRequestAdapter(g.instance, NULL, (WGPURequestAdapterCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous, .callback = got_adapter, .userdata1 = &g.adapter});
+    wgpuInstanceProcessEvents(g.instance);
+    g.device = cf_open_device(true);
+    g.queue = wgpuDeviceGetQueue(g.device);
+    const Draw *d = &DRAWS[n];
+    Kit k = kit_new();
+    CfTarget t = cf_target(W, H, WGPUTextureFormat_RGBA32Uint, 1, 0);
+    uint32_t a[5] = {0};
+    args_of(d, a);
+    WGPUBuffer args = cf_buf(20, a);
+    WGPURenderPassEncoder p = cf_begin(&t);
+    SETUP(wgpuRenderPassEncoder, p, &k, d);
+    ISSUE(wgpuRenderPassEncoder, p, d, args, 0);
+    cf_end(&t, p);
+    show(NULL, &t);
+    wgpuBufferRelease(args);
+    cf_target_free(&t);
+    kit_free(&k);
+    wgpuQueueRelease(g.queue); wgpuDeviceRelease(g.device); wgpuAdapterRelease(g.adapter); wgpuInstanceRelease(g.instance);
+    g = checked;
+}
+
 /* Several bundles in one call, one of them twice, between draws of the pass itself, in two passes. */
 static void bundle_mix(uint32_t i0) {
     (void)i0;
@@ -299,5 +407,6 @@ static void many(uint32_t i0) {
     cf_target_free(&t);
 }
 static const CfCheck CHECKS[] = {{"pass", pass, NDRAWS}, {"pass-indirect", pass_indirect, NDRAWS}, {"bundle", bundle, NDRAWS}, {"bundle-indirect", bundle_indirect, NDRAWS}, {"multi", multi, 6}, {"gpu-args", gpu_args, 0},
-                                 {"dispatch-indirect", dispatch_indirect, 4}, {"indirect-out-of-range", indirect_out_of_range, 3}, {"bundle-mix", bundle_mix, 0}, {"bundle-bindings", bundle_bindings, 0}, {"many", many, 0}};
+                                 {"dispatch-indirect", dispatch_indirect, 4}, {"indirect-out-of-range", indirect_out_of_range, 3}, {"gpu-args-many", gpu_args_many, 5},
+                                 {"indirect-first-instance-not-enabled", first_instance_without_feature, 2}, {"indirect-unchecked", unchecked, NDRAWS}, {"bundle-mix", bundle_mix, 0}, {"bundle-bindings", bundle_bindings, 0}, {"many", many, 0}};
 CF_GROUP(cf_draw, CHECKS, false);

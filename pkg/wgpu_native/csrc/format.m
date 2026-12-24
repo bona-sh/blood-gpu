@@ -13,13 +13,14 @@
 #define BF (FMT_BLEND | FMT_FILTER)
 #define N16 WGPUNativeFeature_TextureFormat16bitNorm
 
-/* F: name, metal, bytes, sample type, cost, align, components, guaranteed, adapter extras, feature */
+/* Metal reads every format as a storage texture; WGSL has names for only some of them.
+ * F: name, metal, bytes, sample type, cost, align, components, guaranteed, adapter extras, feature */
 #define F(n, m, by, s, c, al, co, g, x, fe) \
     [WGPUTextureFormat_##n] = {#n, MTLPixelFormat##m, 1, 1, by, ASPECT_COLOR, s, c, al, co, g, x, fe}
 #define D(n, m, by, as, s, g, x, fe) \
     [WGPUTextureFormat_##n] = {#n, MTLPixelFormat##m, 1, 1, by, as, s, 0, 0, 1, g, x, fe}
 #define C(n, m, w, h, by, co, fe) \
-    [WGPUTextureFormat_##n] = {#n, MTLPixelFormat##m, w, h, by, ASPECT_COLOR, FL, 0, 0, co, FMT_FILTER | FMT_BLEND, 0, fe}
+    [WGPUTextureFormat_##n] = {#n, MTLPixelFormat##m, w, h, by, ASPECT_COLOR, FL, 0, 0, co, FMT_FILTER | FMT_BLEND, FMT_ST_R, fe}
 #define ASTC(w, h) \
     C(ASTC##w##x##h##Unorm, ASTC_##w##x##h##_LDR, w, h, 16, 4, WGPUFeatureName_TextureCompressionASTC), \
     C(ASTC##w##x##h##UnormSrgb, ASTC_##w##x##h##_sRGB, w, h, 16, 4, WGPUFeatureName_TextureCompressionASTC)
@@ -70,12 +71,12 @@ static const BgnFormat formats[] = {
     F(RGBA32Float, RGBA32Float, 16, UF, 16, 4, 4, FMT_RENDER | SRW, RB | S3, 0),
     F(RGBA32Uint, RGBA32Uint, 16, UI, 16, 4, 4, FMT_RENDER | SRW, FMT_MSAA | S3, 0),
     F(RGBA32Sint, RGBA32Sint, 16, SI, 16, 4, 4, FMT_RENDER | SRW, FMT_MSAA | S3, 0),
-    D(Stencil8, Stencil8, 1, ASPECT_STENCIL, UI, RM, FMT_RESOLVE, 0),
-    D(Depth16Unorm, Depth16Unorm, 2, ASPECT_DEPTH, DE, RM, FMT_RESOLVE, 0),
-    D(Depth24Plus, Depth32Float, 0, ASPECT_DEPTH, DE, RM, FMT_RESOLVE, 0),
-    D(Depth24PlusStencil8, Depth32Float_Stencil8, 0, ASPECT_DEPTH | ASPECT_STENCIL, DE, RM, FMT_RESOLVE, 0),
-    D(Depth32Float, Depth32Float, 4, ASPECT_DEPTH, DE, RM, FMT_RESOLVE, 0),
-    D(Depth32FloatStencil8, Depth32Float_Stencil8, 0, ASPECT_DEPTH | ASPECT_STENCIL, DE, RM, FMT_RESOLVE, WGPUFeatureName_Depth32FloatStencil8),
+    D(Stencil8, Stencil8, 1, ASPECT_STENCIL, UI, RM, FMT_RESOLVE | FMT_ST_R, 0),
+    D(Depth16Unorm, Depth16Unorm, 2, ASPECT_DEPTH, DE, RM, FMT_RESOLVE | FMT_ST_R, 0),
+    D(Depth24Plus, Depth32Float, 0, ASPECT_DEPTH, DE, RM, FMT_RESOLVE | FMT_ST_R, 0),
+    D(Depth24PlusStencil8, Depth32Float_Stencil8, 0, ASPECT_DEPTH | ASPECT_STENCIL, DE, RM, FMT_RESOLVE | FMT_ST_R, 0),
+    D(Depth32Float, Depth32Float, 4, ASPECT_DEPTH, DE, RM, FMT_RESOLVE | FMT_ST_R, 0),
+    D(Depth32FloatStencil8, Depth32Float_Stencil8, 0, ASPECT_DEPTH | ASPECT_STENCIL, DE, RM, FMT_RESOLVE | FMT_ST_R, WGPUFeatureName_Depth32FloatStencil8),
     C(BC1RGBAUnorm, BC1_RGBA, 4, 4, 8, 4, BC),
     C(BC1RGBAUnormSrgb, BC1_RGBA_sRGB, 4, 4, 8, 4, BC),
     C(BC2RGBAUnorm, BC2_RGBA, 4, 4, 16, 4, BC),
