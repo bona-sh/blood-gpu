@@ -1,0 +1,346 @@
+/// Rules for calls to built-in functions that the overload table doesn't know: which texture goes
+/// with which sampler, coordinates and level, which operands have to be constants, and which
+/// operations need a capability. They follow `naga::valid` and are worded like it.
+namespace naga_wgsl
+
+// `naga::valid::Capabilities` bits.
+priv const CAP_EARLY_DEPTH_TEST: u64 = 1 << 11
+priv const CAP_SHADER_INT64_ATOMIC_MIN_MAX: u64 = 1 << 20
+priv const CAP_SHADER_INT64_ATOMIC_ALL_OPS: u64 = 1 << 21
+priv const CAP_SHADER_FLOAT32_ATOMIC: u64 = 1 << 22
+priv const CAP_TEXTURE_ATOMIC: u64 = 1 << 23
+priv const CAP_TEXTURE_INT64_ATOMIC: u64 = 1 << 24
+priv const CAP_SHADER_FLOAT16_IN_FLOAT32: u64 = 1 << 28
+priv const CAP_MEMORY_DECORATION_COHERENT: u64 = 1 << 41
+priv const CAP_MEMORY_DECORATION_VOLATILE: u64 = 1 << 42
+
+priv fn need_capability(lw: Lowerer, bit: u64, name: str, span: Span) fails { WgslError } {
+    if (lw.options.capabilities & bit) == 0 {
+        fail wgsl_error(.MissingCapability, span, "Shader requires capability Capabilities($name)")
+    }
+}
+
+priv fn need_decoration(lw: Lowerer, bit: u64, word: str, name: str, span: Span) fails { WgslError } {
+    if (lw.options.capabilities & bit) == 0 {
+        fail wgsl_error(.MissingCapability, span, "`@$word` requires the MEMORY_DECORATION_$name capability")
+    }
+}
+
+priv fn is_runtime_sized(lw: Lowerer, ty: naga_ir_core.Handle) -> bool {
+    match lw.module.types[ty.index.to_u64()].inner {
+        .Array { size, .. } => size.is_none()
+        .Struct { members, .. } => members.len() > 0 && is_runtime_sized(lw, members[members.len() - 1].ty)
+        _ => false
+    }
+}
+
+priv fn arg_error(message: str, span: Span) -> WgslError { wgsl_error(.WrongArgumentType, span, message) }
+
+priv fn is_scalar_or_vec(d: TypeDesc) -> bool { d.kind == TD_SCALAR || d.kind == TD_VEC }
+
+priv fn is_int_scalar(d: TypeDesc) -> bool { d.kind == TD_SCALAR && scalar_is_integer(scalar_from_slot(d.scalar)) }
+
+/// The shape each operand needs, and the scalar type it converts to when that isn't the type the
+/// operands agree on. `args` still holds abstract types.
+priv fn math_arg_scalar(bid: u8, name: str, descs: [TypeDesc], args: [naga_ir_core.Handle], i: u64, span: Span) -> Option<naga_ir_core.Scalar> fails { WgslError } {
+    let d = descs[args[i].index.to_u64()]
+    let first = descs[args[0].index.to_u64()]
+    let (goal, kind, cols) = match bid {
+        BI_PACK_U32 => (
+            if name == "pack4xI8" || name == "pack4xI8Clamp" { SCALAR_I32 }
+            else if name == "pack4xU8" || name == "pack4xU8Clamp" { SCALAR_U32 }
+            else { SCALAR_F32 },
+            TD_VEC, if name.starts_with("pack4") { 4u8 } else { 2u8 })
+        BI_UNPACK_4F | BI_UNPACK_2F | BI_UNPACK_4I | BI_UNPACK_4U | BI_DOT4_I8 | BI_DOT4_U8 => (SCALAR_U32, TD_SCALAR, 1u8)
+        BI_EXTRACT_BITS if i > 0 => (SCALAR_U32, TD_SCALAR, 1u8)
+        BI_INSERT_BITS if i > 1 => (SCALAR_U32, TD_SCALAR, 1u8)
+        BI_LDEXP if i == 1 => (SCALAR_I32, first.kind, first.cols)
+        BI_FLOAT_1 if name == "quantizeToF16" => (SCALAR_F32, d.kind, d.cols)
+        BI_REFRACT if i == 2 => {
+            if d.kind != TD_SCALAR { fail arg_error("the third argument of 'refract' is a scalar", span) }
+            return .None
+        }
+        BI_REFRACT => {
+            if d.kind != TD_VEC { fail arg_error("'refract' takes vectors", span) }
+            return .None
+        }
+        BI_FLOAT_2 | BI_FLOAT_3 if name == "reflect" || name == "faceForward" => {
+            if d.kind != TD_VEC { fail arg_error("'$name' takes vectors", span) }
+            return .None
+        }
+        BI_MIX if i == 2 => {
+            if d.kind == TD_VEC && d.cols != first.cols { fail arg_error("the third argument of 'mix' is a scalar, or a vector like the others", span) }
+            return .None
+        }
+        _ => return .None
+    }
+    if d.kind != kind || d.cols != cols || !scalar_auto_converts_to(scalar_from_slot(d.scalar), goal) {
+        let shape = if kind == TD_VEC { "vec$cols<${scalar_name(goal)}>" } else { scalar_name(goal) }
+        fail arg_error("argument #${i + 1} of '$name' must be `$shape`", span)
+    }
+    .Some(goal)
+}
+
+priv fn dim_name(dim: naga_ir_core.ImageDimension) -> str {
+    match dim { .D1 => "D1", .D2 => "D2", .D3 => "D3", .Cube => "Cube" }
+}
+
+priv fn class_name(class: naga_ir_core.ImageClass) -> str {
+    match class {
+        .Sampled { kind, multi } => "Sampled { kind: ${match kind { .Float => "Float", .Sint => "Sint", _ => "Uint" }}, multi: $multi }"
+        .Depth { multi } => "Depth { multi: $multi }"
+        .Storage { .. } => "Storage"
+    }
+}
+
+priv fn image_class_error(class: naga_ir_core.ImageClass, span: Span) -> WgslError {
+    arg_error("Unable to operate on image class ${class_name(class)}", span)
+}
+
+/// The operands of one texture built-in, taken in the order the call lists them.
+priv struct TexArgs {
+    args: Vec<naga_ir_core.Handle>
+    next: u64
+    span: Span
+}
+
+priv fn take_arg(lw: Lowerer, mut a: TexArgs) -> (naga_ir_core.Handle, TypeDesc) fails { WgslError } {
+    if a.next >= a.args.len() { fail wgsl_error(.WrongArgumentCount, a.span, "wrong number of arguments: expected at least ${a.next + 1}, found ${a.args.len()}") }
+    let h = a.args[a.next]
+    a.next += 1
+    (h, lw.type_descs[expr_ty(lw, h).index.to_u64()])
+}
+
+priv fn take_coordinates(lw: Lowerer, mut a: TexArgs, dim: naga_ir_core.ImageDimension, arrayed: bool, float: bool) fails { WgslError } {
+    let (h, d) = take_arg(lw, mut a)?
+    let n: u8 = match dim { .D1 => 1, .D2 => 2, .D3 => 3, .Cube => if float { 3 } else { 0 } }
+    let sc = scalar_from_slot(d.scalar)
+    let right = if float { sc.kind is .Float } else { sc == SCALAR_I32 || sc == SCALAR_U32 }
+    if !is_scalar_or_vec(d) || d.cols != n || !right {
+        fail arg_error("Image coordinate type of [${h.index}] does not match dimension ${dim_name(dim)}", a.span)
+    }
+    if arrayed {
+        let (ih, id) = take_arg(lw, mut a)?
+        if !is_int_scalar(id) || (!float && scalar_from_slot(id.scalar).width != 4) { fail arg_error("Image array index type of [${ih.index}] is not an integer scalar", a.span) }
+    }
+}
+
+priv fn take_float(lw: Lowerer, mut a: TexArgs, cols: u8, what: str) fails { WgslError } {
+    let (_, d) = take_arg(lw, mut a)?
+    if !is_scalar_or_vec(d) || d.cols != cols || !(scalar_from_slot(d.scalar).kind is .Float) { fail arg_error("$what", a.span) }
+}
+
+priv fn take_int(lw: Lowerer, mut a: TexArgs) fails { WgslError } {
+    let (h, d) = take_arg(lw, mut a)?
+    if !is_int_scalar(d) || scalar_from_slot(d.scalar).width != 4 {
+        fail arg_error("Image sample or level-of-detail index's type of [${h.index}] is not an integer scalar", a.span)
+    }
+}
+
+priv fn check_sample(lw: Lowerer, name: str, mut a: TexArgs) fails { WgslError } {
+    let gather = name == "textureGather" || name == "textureGatherCompare"
+    let compare = name.contains("Compare")
+    let clamp = name == "textureSampleBaseClampToEdge"
+    let (image, first) = take_arg(lw, mut a)?
+    if name == "textureGather" && first.kind != TD_IMAGE {
+        // Colour textures come after the component to gather.
+        let c = lw.f_expr_meta[image.index.to_u64()].const_idx
+        if c == NONE_U32 || !is_int_scalar(first) || scalar_from_slot(first.scalar).width != 4 {
+            fail arg_error("must be a const-expression that resolves to a concrete integer scalar (`u32` or `i32`)", a.span)
+        }
+        if lw.f_const_pool[c.to_u64()].v0 > 3 { fail arg_error("expected gather component to be one of 0, 1, 2 or 3", a.span) }
+        image = take_arg(lw, mut a)?.0
+    } else if name == "textureGather" && lw.module.types[expr_ty(lw, image).index.to_u64()].inner is .Image { class: .Sampled { .. }, .. } {
+        fail arg_error("must be a const-expression that resolves to a concrete integer scalar (`u32` or `i32`)", a.span)
+    }
+    let .Image { dim, arrayed, class } = lw.module.types[expr_ty(lw, image).index.to_u64()].inner else {
+        fail arg_error("expected an image, but found '${type_label(lw, expr_ty(lw, image))}' which is not an image", a.span)
+    }
+    let sampler = take_arg(lw, mut a)?.0
+    let .Sampler { comparison } = lw.module.types[expr_ty(lw, sampler).index.to_u64()].inner else {
+        fail arg_error("Needs to be a sampler instead of ${type_label(lw, expr_ty(lw, sampler))}", a.span)
+    }
+    let depth = match class {
+        .Sampled { kind, multi: false } if kind is .Float || gather => false
+        .Depth { multi: false } => true
+        _ => fail image_class_error(class, a.span)
+    }
+    if comparison != compare || (comparison && !depth) {
+        fail arg_error("Comparison sampling mismatch: image has class ${class_name(class)}, but the sampler is comparison=$comparison, and the reference was provided=$compare", a.span)
+    }
+    take_coordinates(lw, mut a, dim, arrayed, true)?
+    let cols: u8 = match dim { .D1 => 1, .D2 => 2, .D3 | .Cube => 3 }
+
+    if compare { take_float(lw, mut a, 1, "Depth reference is not a scalar float")? }
+    if gather && (dim is .D1 | .D3) { fail arg_error("Gather can't be done for image dimension ${dim_name(dim)}", a.span) }
+    if name == "textureSampleBias" {
+        take_float(lw, mut a, 1, "Sample level (bias) is not a scalar float")?
+        if depth { fail image_class_error(class, a.span) }
+        if dim is .D1 { fail arg_error("Bias can't be done for image dimension D1", a.span) }
+    } else if name == "textureSampleGrad" {
+        for _ in 0..2 { take_float(lw, mut a, cols, "Sample level (gradient) doesn't match the image dimension ${dim_name(dim)}")? }
+    } else if name == "textureSampleLevel" {
+        let (_, d) = take_arg(lw, mut a)?
+        let sc = scalar_from_slot(d.scalar)
+        if d.kind != TD_SCALAR || (if depth { !scalar_is_integer(sc) } else { !(sc.kind is .Float) }) { fail arg_error("Sample level (exact) type has an invalid type", a.span) }
+    }
+
+    if a.next < a.args.len() {
+        let (h, d) = take_arg(lw, mut a)?
+        if lw.f_expr_meta[h.index.to_u64()].const_idx == NONE_U32 { fail arg_error("this operation is not supported in a const context", a.span) }
+        if !is_scalar_or_vec(d) || d.cols != cols || !(scalar_from_slot(d.scalar).kind is .Sint) {
+            fail arg_error("Sample offset constant [${h.index}] doesn't match the image dimension ${dim_name(dim)}", a.span)
+        }
+        if clamp { fail arg_error("Clamping sample coordinate to edge is not supported with offset", a.span) }
+    }
+    if clamp {
+        if depth { fail arg_error("Clamping sample coordinate to edge is not supported with image class `${class_name(class)}`", a.span) }
+        if !(dim is .D2) { fail arg_error("Clamping sample coordinate to edge is not supported with image dimension `${dim_name(dim)}`", a.span) }
+        if arrayed { fail arg_error("Clamping sample coordinate to edge is not supported with array index", a.span) }
+    }
+}
+
+priv fn check_texture_access(lw: Lowerer, bid: u8, name: str, mut a: TexArgs) fails { WgslError } {
+    let image = take_arg(lw, mut a)?.0
+    let .Image { dim, arrayed, class } = lw.module.types[expr_ty(lw, image).index.to_u64()].inner else {
+        fail arg_error("expected an image, but found '${type_label(lw, expr_ty(lw, image))}' which is not an image", a.span)
+    }
+    let multi = match class { .Sampled { multi, .. } | .Depth { multi } => multi, .Storage { .. } => false }
+    let mipmapped = !multi && !(class is .Storage { .. })
+    match bid {
+        BI_TEX_LOAD => {
+            take_coordinates(lw, mut a, dim, arrayed, false)?
+            if mipmapped || multi { take_int(lw, mut a)? }
+        }
+        BI_TEX_STORE | BI_TEX_ATOMIC => {
+            take_coordinates(lw, mut a, dim, arrayed, false)?
+            let .Storage { format, access } = class else { fail image_class_error(class, a.span) }
+            let (h, d) = take_arg(lw, mut a)?
+            if bid == BI_TEX_STORE {
+                if d.kind != TD_VEC || d.cols != 4 || scalar_from_slot(d.scalar) != storage_format_scalar(format) {
+                    fail arg_error("Image store value parameter type mismatch", a.span)
+                }
+            } else {
+                if (access & naga_ir_core.STORAGE_ACCESS_ATOMIC) == 0 { fail arg_error("Image atomics require atomic storage access", a.span) }
+                if format == 25 {
+                    need_capability(lw, CAP_TEXTURE_INT64_ATOMIC, "TEXTURE_INT64_ATOMIC", a.span)?
+                    if name != "textureAtomicMin" && name != "textureAtomicMax" { fail arg_error("Image atomic function is invalid", a.span) }
+                } else { need_capability(lw, CAP_TEXTURE_ATOMIC, "TEXTURE_ATOMIC", a.span)? }
+                if d.kind != TD_SCALAR || scalar_from_slot(d.scalar) != storage_format_scalar(format) { fail arg_error("Image atomic value [${h.index}] is invalid", a.span) }
+            }
+        }
+        BI_TEX_DIMS => if a.next < a.args.len() {
+            take_int(lw, mut a)?
+            if !mipmapped { fail image_class_error(class, a.span) }
+        }
+        _ => {
+            let good = if name == "textureNumLayers" { arrayed } else if name == "textureNumLevels" { mipmapped } else { multi }
+            if !good { fail image_class_error(class, a.span) }
+        }
+    }
+}
+
+priv fn check_atomic(lw: Lowerer, bid: u8, name: str, pointer: naga_ir_core.Handle, result_unused: bool, span: Span) fails { WgslError } {
+    let .Pointer { base, space } = lw.module.types[expr_ty(lw, pointer).index.to_u64()].inner else { fail arg_error("atomic operation is done on a pointer to a non-atomic", span) }
+    let sc = scalar_from_slot(lw.type_descs[base.index.to_u64()].scalar)
+    if bid == BI_ATOMIC_STORE || (space is .Storage { .. }) {
+        if space is .Storage { access } && bid != BI_ATOMIC_LOAD && (access & naga_ir_core.STORAGE_ACCESS_STORE) == 0 {
+            fail arg_error("The pointer [${pointer.index}] doesn't relate to a valid destination for a store", span)
+        }
+    }
+    if bid == BI_ATOMIC_LOAD || bid == BI_ATOMIC_STORE { return }
+    if sc.width == 8 && (lw.options.capabilities & CAP_SHADER_INT64_ATOMIC_ALL_OPS) == 0 {
+        if (name == "atomicMin" || name == "atomicMax") && (space is .Storage { .. }) && result_unused {
+            need_capability(lw, CAP_SHADER_INT64_ATOMIC_MIN_MAX, "SHADER_INT64_ATOMIC_MIN_MAX", span)?
+        } else {
+            need_capability(lw, CAP_SHADER_INT64_ATOMIC_ALL_OPS, "SHADER_INT64_ATOMIC_ALL_OPS", span)?
+        }
+    }
+    if sc.kind is .Float {
+        need_capability(lw, CAP_SHADER_FLOAT32_ATOMIC, "SHADER_FLOAT32_ATOMIC", span)?
+        if name != "atomicAdd" && name != "atomicSub" && name != "atomicExchange" { fail arg_error("Operator $name is not supported.", span) }
+        if !(space is .Storage { .. }) { fail arg_error("Address space is not supported.", span) }
+    }
+}
+
+priv fn check_subgroup(lw: Lowerer, bid: u8, name: str, args: [naga_ir_core.Handle], span: Span) fails { WgslError } {
+    if args.len() == 0 {
+        if name == "subgroupAll" || name == "subgroupAny" { fail wgsl_error(.WrongArgumentCount, span, "wrong number of arguments: expected 1, found 0") }
+        return
+    }
+    let d = lw.type_descs[expr_ty(lw, args[0]).index.to_u64()]
+    let sc = scalar_from_slot(d.scalar)
+    if bid == BI_SUBGROUP_BOOL || bid == BI_SUBGROUP_BALLOT {
+        if name == "subgroupElect" { fail wgsl_error(.WrongArgumentCount, span, "wrong number of arguments: expected 0, found 1") }
+        if d.kind != TD_SCALAR || !(sc.kind is .Bool) { fail arg_error("Operand [${args[0].index}] has invalid type.", span) }
+        return
+    }
+    let bits = name == "subgroupAnd" || name == "subgroupOr" || name == "subgroupXor"
+    if !is_scalar_or_vec(d) || sc.kind is .Bool || (bits && !scalar_is_integer(sc)) { fail arg_error("Operand [${args[0].index}] has invalid type.", span) }
+    if bid == BI_SUBGROUP_BINARY {
+        let i = lw.type_descs[expr_ty(lw, args[1]).index.to_u64()]
+        if i.kind != TD_SCALAR || scalar_from_slot(i.scalar) != SCALAR_U32 { fail arg_error("Operand [${args[1].index}] has invalid type.", span) }
+        if (name == "subgroupBroadcast" || name == "quadBroadcast") && lw.f_expr_meta[args[1].index.to_u64()].const_idx == NONE_U32 {
+            fail arg_error("Invocation ID must be a const-expression", span)
+        }
+    }
+}
+
+/// Check a built-in call whose operands have their final types.
+priv fn check_builtin_call(lw: Lowerer, bid: u8, name: str, args: Vec<naga_ir_core.Handle>, result_unused: bool, span: Span) fails { WgslError } {
+    match bid {
+        BI_TEX_SAMPLE | BI_TEX_SAMPLE_CMP | BI_TEX_GATHER => {
+            let a = TexArgs { args: args.clone(), next: 0, span }
+            check_sample(lw, name, mut a)?
+            if a.next != args.len() { fail wgsl_error(.WrongArgumentCount, span, "wrong number of arguments: expected ${a.next}, found ${args.len()}") }
+        }
+        BI_TEX_LOAD | BI_TEX_STORE | BI_TEX_ATOMIC | BI_TEX_DIMS | BI_TEX_NUM => {
+            let a = TexArgs { args: args.clone(), next: 0, span }
+            check_texture_access(lw, bid, name, mut a)?
+        }
+        BI_ATOMIC_LOAD | BI_ATOMIC_STORE | BI_ATOMIC_RMW | BI_ATOMIC_CAS => check_atomic(lw, bid, name, args[0], result_unused, span)?
+        BI_SUBGROUP_BOOL | BI_SUBGROUP_BALLOT | BI_SUBGROUP_UNARY | BI_SUBGROUP_BINARY => check_subgroup(lw, bid, name, args, span)?
+        BI_ARRAY_LENGTH => {
+            let runtime_sized = match lw.module.types[expr_ty(lw, args[0]).index.to_u64()].inner {
+                .Pointer { base, .. } => lw.module.types[base.index.to_u64()].inner is .Array { size: .None, .. }
+                _ => false
+            }
+            if !runtime_sized { fail arg_error("Array length of [${args[0].index}] can't be done: it takes a pointer to a runtime-sized array", span) }
+        }
+        BI_WG_UNIFORM_LOAD => if !(lw.module.types[expr_ty(lw, args[0]).index.to_u64()].inner is .Pointer { space: .WorkGroup, .. }) {
+            fail arg_error("incorrect type passed to workgroupUniformLoad: expected a pointer to a `workgroup` variable", span)
+        }
+        _ => if name == "quantizeToF16" || name == "pack2x16float" || name == "unpack2x16float" {
+            need_capability(lw, CAP_SHADER_FLOAT16_IN_FLOAT32, "SHADER_FLOAT16_IN_FLOAT32", span)?
+        }
+    }
+}
+
+priv fn unused_result(source: str, fn_ident: TemplateIdent) -> WgslError {
+    wgsl_error(.UnusedMustUse, fn_ident.name_span, "unused return value from function annotated with @must_use")
+}
+
+/// Whether control can leave `body` at its end, judged like `naga::proc::ensure_block_returns`: by the
+/// last statement alone, so a loop counts as falling through even when nothing leaves it.
+priv fn falls_off_end(tu: TranslationUnit, body: SliceRange) -> bool {
+    let i = (body.start + body.len).to_u64()
+    while i > body.start.to_u64() {
+        i -= 1
+        match tu.stmts[tu.u32_pool[i].to_u64()].kind {
+            // These leave nothing behind.
+            .ConstAssert { .. } | .LocalDecl { kind: .Const, .. } | .LocalDecl { kind: .Var, init: NONE_U32, .. } => {}
+            .LocalDecl { init, .. } if tu.exprs[init.to_u64()].kind is .NumberLit { .. } | .BoolLit { .. } => {}
+            .Return { .. } | .Discard | .Break | .Continue => return false
+            .Block { stmts } => return falls_off_end(tu, stmts)
+            .If { accept, reject, .. } => return falls_off_end(tu, accept) || falls_off_end(tu, reject)
+            .Switch { cases, .. } => {
+                for ci in cases.start..cases.start + cases.len {
+                    if falls_off_end(tu, tu.switch_cases[ci.to_u64()].body) { return true }
+                }
+                return false
+            }
+            _ => return true
+        }
+    }
+    true
+}
