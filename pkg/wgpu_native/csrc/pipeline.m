@@ -587,10 +587,11 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
     p->nvb = (uint32_t)v->bufferCount;
     for (uint32_t i = 0; i < p->nvb; i++) {
         const WGPUVertexBufferLayout *b = &v->buffers[i];
-        if (!b->attributeCount) continue; /* a hole */
-        p->vb_used |= 1u << i;
+        if (!b->attributeCount && b->stepMode == WGPUVertexStepMode_Undefined) continue; /* a hole */
         if (b->arrayStride > l->maxVertexBufferArrayStride) return bgn_format_text("Vertex buffer %u stride %llu exceeds the limit %u", i, b->arrayStride, l->maxVertexBufferArrayStride);
         if (b->arrayStride % 4) return bgn_format_text("Vertex buffer %u stride %llu does not respect `VERTEX_ALIGNMENT` (4)", i, b->arrayStride);
+        if (!b->attributeCount) continue;
+        p->vb_used |= 1u << i;
         uint64_t max = b->arrayStride ? b->arrayStride : l->maxVertexBufferArrayStride, end = 0;
         for (size_t k = 0; k < b->attributeCount; k++) {
             const WGPUVertexAttribute *a = &b->attributes[k];
