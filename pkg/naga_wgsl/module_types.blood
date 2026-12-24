@@ -1,0 +1,497 @@
+/// Type specifiers and value constructors for `ModuleBuilder`.
+namespace naga_wgsl
+
+/// Arguments of a call or a template that are still to be read.
+struct Args {
+    ids: SliceRange
+    used: u32
+    min: u32
+    span: Span
+}
+
+fn Args.count_error(a: Args) -> WgslError {
+    let most = a.used + if a.used < a.ids.len { 0 } else { 1 }
+    let expected = if a.min + 1 > most { "${a.min}" } else { "${a.min} to $most" }
+    wgsl_error(.WrongArgumentCount, a.span, "wrong number of arguments: expected $expected, found ${a.ids.len}")
+}
+
+fn Args.finish(a: Args) fails { WgslError } {
+    if a.used < a.ids.len { fail a.count_error() }
+}
+
+fn ModuleBuilder.next_arg(b: ModuleBuilder, mut a: Args) -> u32 fails { WgslError } {
+    if a.used >= a.ids.len { fail a.count_error() }
+    a.used += 1
+    b.pooled(a.ids, a.used - 1)
+}
+
+fn ModuleBuilder.next_template(b: ModuleBuilder, mut a: Args, what: str) -> u32 fails { WgslError } {
+    if a.used >= a.ids.len { fail wgsl_error(.MissingTemplateArg, a.span, "`${b.text(a.span)}` needs a template argument specified: $what") }
+    b.next_arg(mut a)?
+}
+
+fn ModuleBuilder.finish_template(b: ModuleBuilder, a: Args) fails { WgslError } {
+    if a.used < a.ids.len {
+        fail wgsl_error(.UnusedTemplateArgs, b.expr_span(b.pooled(a.ids, a.used)), "unused expression for template")
+    }
+}
+
+/// What a predeclared name stands for before its template arguments are read.
+enum TypeName {
+    Inner { inner: naga_ir.TypeInner }
+    Vector { size: naga_ir.VectorSize }
+    Matrix { columns: naga_ir.VectorSize, rows: naga_ir.VectorSize }
+    Array
+    Atomic
+    Pointer
+    Sampled { dim: naga_ir.ImageDimension, arrayed: bool, multi: bool }
+    Storage { dim: naga_ir.ImageDimension, arrayed: bool }
+    BindingArray
+    /// Known, but this library doesn't implement it.
+    Unsupported { extensions: u32 }
+}
+
+fn type_letter(c: u8) -> Option<naga_ir.Scalar> {
+    match c {
+        'i' => .Some(naga_ir.SCALAR_I32)
+        'u' => .Some(naga_ir.SCALAR_U32)
+        'f' => .Some(naga_ir.SCALAR_F32)
+        'h' => .Some(naga_ir.SCALAR_F16)
+        _ => .None
+    }
+}
+
+/// `vec3`, `vec3f`, `mat4x3`, `mat4x3h`, …
+fn sized_type_name(word: [u8]) -> Option<TypeName> {
+    let n = word.len()
+    if n < 4 { return .None }
+    let .Some(first) = naga_ir.VectorSize.from_u32(word[3].to_u32().saturating_sub(48)) else { return .None }
+    if word[0] == 'v' && word[1] == 'e' && word[2] == 'c' {
+        if n == 4 { return .Some(.Vector { size: first }) }
+        let .Some(scalar) = type_letter(word[4]) else { return .None }
+        return if n == 5 { .Some(.Inner { inner: .Vector { size: first, scalar } }) } else { .None }
+    }
+    if n < 6 || word[0] != 'm' || word[1] != 'a' || word[2] != 't' || word[4] != 'x' { return .None }
+    let .Some(rows) = naga_ir.VectorSize.from_u32(word[5].to_u32().saturating_sub(48)) else { return .None }
+    if n == 6 { return .Some(.Matrix { columns: first, rows }) }
+    let .Some(scalar) = type_letter(word[6]) else { return .None }
+    if n != 7 || !(scalar.kind is .Float) { return .None }
+    .Some(.Inner { inner: .Matrix { columns: first, rows, scalar } })
+}
+
+fn depth_type(dim: naga_ir.ImageDimension, arrayed: bool, multi: bool) -> Option<TypeName> {
+    .Some(.Inner { inner: .Image { dim, arrayed, class: .Depth { multi } } })
+}
+
+fn type_name(word: str) -> Option<TypeName> {
+    if sized_type_name(word) is .Some(t) { return .Some(t) }
+    let scalar = match word {
+        "bool" => naga_ir.SCALAR_BOOL
+        "i32" => naga_ir.SCALAR_I32
+        "u32" => naga_ir.SCALAR_U32
+        "f32" => naga_ir.SCALAR_F32
+        "f16" => naga_ir.SCALAR_F16
+        "i64" => naga_ir.SCALAR_I64
+        "u64" => naga_ir.SCALAR_U64
+        "f64" => naga_ir.SCALAR_F64
+        _ => return match word {
+            "sampler" => .Some(.Inner { inner: .Sampler { comparison: false } })
+            "sampler_comparison" => .Some(.Inner { inner: .Sampler { comparison: true } })
+            "texture_depth_2d" => depth_type(.D2, false, false)
+            "texture_depth_2d_array" => depth_type(.D2, true, false)
+            "texture_depth_cube" => depth_type(.Cube, false, false)
+            "texture_depth_cube_array" => depth_type(.Cube, true, false)
+            "texture_depth_multisampled_2d" => depth_type(.D2, false, true)
+            "texture_external" => .Some(.Inner { inner: .Image { dim: .D2, arrayed: false, class: .External } })
+            "array" => .Some(.Array)
+            "atomic" => .Some(.Atomic)
+            "ptr" => .Some(.Pointer)
+            "texture_1d" => .Some(.Sampled { dim: .D1, arrayed: false, multi: false })
+            "texture_2d" => .Some(.Sampled { dim: .D2, arrayed: false, multi: false })
+            "texture_2d_array" => .Some(.Sampled { dim: .D2, arrayed: true, multi: false })
+            "texture_3d" => .Some(.Sampled { dim: .D3, arrayed: false, multi: false })
+            "texture_cube" => .Some(.Sampled { dim: .Cube, arrayed: false, multi: false })
+            "texture_cube_array" => .Some(.Sampled { dim: .Cube, arrayed: true, multi: false })
+            "texture_multisampled_2d" => .Some(.Sampled { dim: .D2, arrayed: false, multi: true })
+            "texture_storage_1d" => .Some(.Storage { dim: .D1, arrayed: false })
+            "texture_storage_2d" => .Some(.Storage { dim: .D2, arrayed: false })
+            "texture_storage_2d_array" => .Some(.Storage { dim: .D2, arrayed: true })
+            "texture_storage_3d" => .Some(.Storage { dim: .D3, arrayed: false })
+            "binding_array" => .Some(.BindingArray)
+            "RayDesc" | "RayIntersection" | "acceleration_structure" | "ray_query" => {
+                .Some(.Unsupported { extensions: EXT_WGPU_RAY_QUERY | EXT_WGPU_RAY_TRACING_PIPELINE })
+            }
+            "coop_mat8x8" | "coop_mat16x16" => .Some(.Unsupported { extensions: EXT_WGPU_COOPERATIVE_MATRIX })
+            _ => .None
+        }
+    }
+    .Some(.Inner { inner: .Scalar { scalar } })
+}
+
+/// The predeclared type `word` names, after checking that the shader enabled what it needs.
+fn ModuleBuilder.predeclared(b: ModuleBuilder, word: str, span: Span) -> Option<TypeName> fails { WgslError } {
+    let ty = type_name(word)
+    let needs = match ty {
+        .Some(.Inner { inner }) => if inner.scalar() == .Some(naga_ir.SCALAR_F16) { EXT_F16 } else { 0 }
+        .Some(.Unsupported { extensions }) => extensions
+        _ => 0
+    }
+    if needs != 0 && (b.tu.enable_extensions & needs) == 0 {
+        fail wgsl_error(.EnableExtensionNotEnabled, span, "the extension `$word` needs is not enabled")
+    }
+    if ty is .Some(.Unsupported { .. }) { fail wgsl_error(.UnknownType, span, "`$word` is not supported") }
+    ty
+}
+
+fn ModuleBuilder.optional_type(mut b: ModuleBuilder, ty_idx: u32) -> Option<naga_ir.Handle> fails { WgslError } {
+    if ty_idx == NONE_U32 { return .None }
+    .Some(b.type_specifier(b.tu.ty_pool[ty_idx.to_u64()], .None)?)
+}
+
+fn ModuleBuilder.not_a_type(b: ModuleBuilder, span: Span) -> WgslError {
+    wgsl_error(.UnknownType, span, "`${b.text(span)}` is not a type")
+}
+
+fn ModuleBuilder.type_specifier(mut b: ModuleBuilder, id: TemplateIdent, alias: Option<str>) -> naga_ir.Handle fails { WgslError } {
+    if id.local_id != NONE_U32 { fail b.not_a_type(id.name_span) }
+    let args = Args { ids: id.targs, used: 0, min: 0, span: id.name_span }
+    let handle = match b.globals[id.sym.to_u64()] {
+        .Type { handle } => handle
+        .None => {
+            let word = b.sym(id.sym).to_owned()
+            let .Some(ty) = b.predeclared(word, id.name_span)? else {
+                fail wgsl_error(.UnknownIdent, id.name_span, "no definition in scope for identifier: `$word`")
+            }
+            b.finalize_type(move ty, mut args, alias)?
+        }
+        _ => fail b.not_a_type(id.name_span)
+    }
+    b.finish_template(args)?
+    handle
+}
+
+fn ModuleBuilder.type_expression(mut b: ModuleBuilder, e: u32) -> naga_ir.Handle fails { WgslError } {
+    let span = b.expr_span(e)
+    let .Ident { sym, local_id, targs_start, targs_len } = b.tu.exprs[e.to_u64()].kind else { fail b.not_a_type(span) }
+    let targs = SliceRange { start: targs_start, len: targs_len }
+    b.type_specifier(TemplateIdent { sym, name_span: span, local_id, targs, template_span: SPAN_UNDEFINED }, .None)?
+}
+
+fn ModuleBuilder.scalar_arg(mut b: ModuleBuilder, mut args: Args) -> (naga_ir.Scalar, Span) fails { WgslError } {
+    let e = b.next_template(mut args, "`T`, a scalar type")?
+    let ty = b.type_expression(e)?
+    match b.ev.module.types.data[ty.index.to_u64()].inner {
+        .Scalar { scalar } => (scalar, b.expr_span(e))
+        _ => fail wgsl_error(.UnknownScalarType, b.expr_span(e), "unknown scalar type: `${b.text(b.expr_span(e))}`")
+    }
+}
+
+/// A word such as an address space or an access mode, which isn't an expression.
+fn ModuleBuilder.enumerant(b: ModuleBuilder, e: u32) -> str fails { WgslError } {
+    if b.tu.exprs[e.to_u64()].kind is .Ident { sym, local_id, targs_len, .. } {
+        if targs_len > 0 { fail wgsl_error(.UnexpectedTemplate, b.expr_span(e), "unexpected template") }
+        if local_id == NONE_U32 && b.globals[sym.to_u64()] is .None { return b.sym(sym).to_owned() }
+    }
+    fail wgsl_error(.EnumerantShadowed, b.expr_span(e), "unexpected expression for an enumerant")
+}
+
+fn ModuleBuilder.address_space(b: ModuleBuilder, e: u32) -> naga_ir.AddressSpace fails { WgslError } {
+    match b.enumerant(e)? {
+        "private" => .Private
+        "workgroup" => .WorkGroup
+        "uniform" => .Uniform
+        "storage" => .Storage { access: 0 }
+        "immediate" => .Immediate
+        "function" => .Function
+        _ => fail wgsl_error(.UnknownAddressSpace, b.expr_span(e), "unknown address space: `${b.text(b.expr_span(e))}`")
+    }
+}
+
+/// `storage` may be followed by an access mode.
+fn ModuleBuilder.with_access(mut b: ModuleBuilder, space: naga_ir.AddressSpace, mut args: Args) -> naga_ir.AddressSpace fails { WgslError } {
+    if !(space is .Storage { .. }) { return space }
+    if args.used >= args.ids.len { return .Storage { access: naga_ir.STORAGE_ACCESS_LOAD } }
+    let e = b.next_arg(mut args)?
+    .Storage { access: map_access_mode(b.enumerant(e)?, b.expr_span(e))? }
+}
+
+fn ModuleBuilder.var_space(mut b: ModuleBuilder, ids: SliceRange) -> naga_ir.AddressSpace fails { WgslError } {
+    if ids.len == 0 { return .Handle }
+    let args = Args { ids, used: 0, min: 0, span: SPAN_UNDEFINED }
+    let e = b.next_arg(mut args)?
+    let space = b.address_space(e)?
+    space = b.with_access(space, mut args)?
+    b.finish_template(args)?
+    space
+}
+
+fn ModuleBuilder.array_size(mut b: ModuleBuilder, mut args: Args) -> naga_ir.ArraySize fails { WgslError } {
+    if args.used >= args.ids.len { return .Dynamic }
+    let e = b.next_arg(mut args)?
+    let mode = b.ev.mode
+    b.ev.mode = b.const_mode()
+    let size = try b.const_u32(e)
+    b.ev.mode = mode
+    let positive = wgsl_error(.InvalidArraySize, b.expr_span(e), "array element count must be positive (> 0)")
+    match size {
+        .Ok(count) => { if count == 0 { fail move positive } else { .Constant { count } } }
+        .Err(err) if err.kind is .OverrideInConst => {
+            b.ev.mode = .GlobalOverride
+            let handle = try b.size_override(e)
+            b.ev.mode = mode
+            .Pending { handle: handle? }
+        }
+        .Err(err) => { if err.message.starts_with("must be non-negative") { fail move positive } else { fail err } }
+    }
+}
+
+fn ModuleBuilder.const_mode(b: ModuleBuilder) -> naga_ir.EvalMode {
+    match b.ev.mode {
+        .Runtime | .LocalConst => .LocalConst
+        _ => .GlobalConst
+    }
+}
+
+fn ModuleBuilder.size_override(mut b: ModuleBuilder, e: u32) -> naga_ir.Handle fails { WgslError } {
+    let init = b.override_integer(e)?
+    if b.ev.expr(init) is .Override { handle } { return handle }
+    let ty = b.register_type(init)?
+    b.ev.module.overrides.append(
+        naga_ir.Override { name: .None, id: .None, ty, init: .Some(init) },
+        ir_span(b.expr_span(e)),
+    )
+}
+
+fn ModuleBuilder.finalize_type(mut b: ModuleBuilder, move ty: TypeName, mut args: Args, alias: Option<str>) -> naga_ir.Handle fails { WgslError } {
+    let inner: naga_ir.TypeInner = match ty {
+        .Inner { inner } => {
+            if inner is .Image { class: .External, .. } { b.ev.module.generate_external_texture_types() }
+            inner
+        }
+        .Vector { size } => {
+            let (scalar, _) = b.scalar_arg(mut args)?
+            .Vector { size, scalar }
+        }
+        .Matrix { columns, rows } => {
+            let (scalar, span) = b.scalar_arg(mut args)?
+            if !(scalar.kind is .Float) {
+                fail wgsl_error(.UnknownScalarType, span, "matrix scalar type must be floating-point, but found `${scalar.wgsl_name()}`")
+            }
+            .Matrix { columns, rows, scalar }
+        }
+        .Array => {
+            let base = b.type_expression(b.next_template(mut args, "`T`, a type")?)?
+            let size = b.array_size(mut args)?
+            .Array { base, size, stride: b.layout_of(base, args.span)?.to_stride() }
+        }
+        .Atomic => {
+            let (scalar, _) = b.scalar_arg(mut args)?
+            .Atomic { scalar }
+        }
+        .Pointer => {
+            let space = b.address_space(b.next_template(mut args, "`AS`, an address space")?)?
+            let base = b.type_expression(b.next_template(mut args, "`T`, a type")?)?
+            space = b.with_access(space, mut args)?
+            .Pointer { base, space }
+        }
+        .Sampled { dim, arrayed, multi } => {
+            let (scalar, span) = b.scalar_arg(mut args)?
+            if scalar.width != 4 {
+                fail wgsl_error(
+                    .UnknownScalarType,
+                    span,
+                    "texture sample type must be one of f32, i32 or u32, but found ${scalar.wgsl_name()}",
+                )
+            }
+            .Image { dim, arrayed, class: .Sampled { kind: scalar.kind, multi } }
+        }
+        .Storage { dim, arrayed } => {
+            let f = b.next_template(mut args, "`Format`, a texel format")?
+            let format = naga_ir.StorageFormat.from_code(map_storage_format(b.enumerant(f)?, b.expr_span(f))?)
+            let a = b.next_template(mut args, "`Access`, an access mode")?
+            let access = map_access_mode(b.enumerant(a)?, b.expr_span(a))?
+            .Image { dim, arrayed, class: .Storage { format, access } }
+        }
+        .BindingArray => {
+            let base = b.type_expression(b.next_template(mut args, "`T`, a type")?)?
+            .BindingArray { base, size: b.array_size(mut args)? }
+        }
+        .Unsupported { .. } => fail wgsl_error(.UnknownType, args.span, "unsupported type")
+    }
+    b.add_type(alias, move inner)
+}
+
+// Constructors ---------------------------------------------------------------------------------------------------------
+
+/// The type a constructor call names; vectors, matrices and arrays may leave their component type out.
+@derive(Copy)
+enum Constructor {
+    Vector { size: naga_ir.VectorSize }
+    Matrix { columns: naga_ir.VectorSize, rows: naga_ir.VectorSize }
+    Array
+    Type { handle: naga_ir.Handle }
+}
+
+fn ModuleBuilder.common_scalar(mut b: ModuleBuilder, base: Option<naga_ir.Scalar>, parts: Vec<naga_ir.Handle>, args: SliceRange) -> naga_ir.Scalar fails { WgslError } {
+    match b.consensus(base, parts)? {
+        .Ok(s) => s
+        .Err(i) => fail b.bad_component(args, i.to_u32())
+    }
+}
+
+fn ModuleBuilder.bad_component(b: ModuleBuilder, args: SliceRange, i: u32) -> WgslError {
+    wgsl_error(.InvalidConstructor, b.expr_span(b.pooled(args, i)), "invalid type for constructor component at index [$i]")
+}
+
+fn ModuleBuilder.compose_columns(
+    mut b: ModuleBuilder,
+    parts: Vec<naga_ir.Handle>,
+    columns: naga_ir.VectorSize,
+    rows: naga_ir.VectorSize,
+    scalar: naga_ir.Scalar,
+) -> naga_ir.Expression fails { WgslError } {
+    let column = b.add_type(.None, .Vector { size: rows, scalar })
+    let out: Vec<naga_ir.Handle> = []
+    let n = rows.count().to_u64()
+    for c in 0..columns.count().to_u64() {
+        out.push(b.append(.Compose { ty: column, components: parts[c * n..(c + 1) * n].to_vec() }, SPAN_UNDEFINED)?)
+    }
+    .Compose { ty: b.add_type(.None, .Matrix { columns, rows, scalar }), components: move out }
+}
+
+fn ModuleBuilder.construct(mut b: ModuleBuilder, span: Span, ctor: Constructor, ty_span: Span, args: SliceRange) -> naga_ir.Handle fails { WgslError } {
+    let parts: Vec<naga_ir.Handle> = []
+    for i in 0..args.len { parts.push(b.value(b.pooled(args, i))?) }
+    for p in parts { let _ = b.type_of(p)? }
+    let n = parts.len()
+    let one: Option<naga_ir.ResolvedType> = if n == 1 { .Some(b.shape(parts[0])?) } else { .None }
+    let unfit = wgsl_error(.InvalidConstructor, ty_span, "type `${b.text(ty_span)}` is not constructible")
+    let undetermined = wgsl_error(.TypeNotInferable, ty_span, "type can't be inferred")
+
+    let e: naga_ir.Expression = match ctor {
+        .Vector { size } => {
+            if n == 0 {
+                .ZeroValue { ty: b.add_type(.None, .Vector { size, scalar: naga_ir.SCALAR_ABSTRACT_INT }) }
+            } else if one is .Some(ty) {
+                match ty {
+                    .Vector { size: from, .. } if from == size => return parts[0]
+                    .Scalar { .. } => .Splat { size, value: parts[0] }
+                    _ => fail move unfit
+                }
+            } else {
+                let scalar = b.common_scalar(.None, parts, args)?
+                b.cast_all(mut parts, scalar)?
+                .Compose { ty: b.add_type(.None, .Vector { size, scalar }), components: move parts }
+            }
+        }
+        .Matrix { columns, rows } => {
+            if n == 0 { fail move undetermined }
+            if one is .Some(ty) {
+                if ty is .Matrix { columns: c, rows: r, .. } && c == columns && r == rows { return parts[0] }
+                fail move unfit
+            }
+            if n == (columns.count() * rows.count()).to_u64() {
+                let scalar = b.common_scalar(.Some(naga_ir.SCALAR_ABSTRACT_FLOAT), parts, args)?
+                b.cast_all(mut parts, scalar)?
+                b.compose_columns(parts, columns, rows, scalar)?
+            } else if n == columns.count().to_u64() {
+                let scalar = b.common_scalar(.Some(naga_ir.SCALAR_ABSTRACT_FLOAT), parts, args)?
+                for p in mut parts { p = b.convert_to(p, .Vector { size: rows, scalar })? }
+                .Compose { ty: b.add_type(.None, .Matrix { columns, rows, scalar }), components: move parts }
+            } else {
+                fail move unfit
+            }
+        }
+        .Array => {
+            if n == 0 { fail move undetermined }
+            if b.consensus(.None, parts)? is .Ok(scalar) { b.cast_all(mut parts, scalar)? }
+            let base = b.register_type(parts[0])?
+            let stride = b.layout_of(base, ty_span)?.to_stride()
+            .Compose { ty: b.add_type(.None, .Array { base, size: .Constant { count: args.len }, stride }), components: move parts }
+        }
+        .Type { handle } => {
+            let inner = b.ev.inner_owned(handle)
+            let fits = inner.is_constructible(b.ev.module.types)
+            if n == 0 && fits { return b.append(.ZeroValue { ty: handle }, span)? }
+            match inner {
+                .Scalar { scalar } => {
+                    if n > 1 { fail wgsl_error(.InvalidConstructor, b.expr_span(b.pooled(args, 1)), "unexpected components") }
+                    if !(one is .Some(.Scalar { .. })) { fail b.bad_cast(handle, parts[0]) }
+                    .As { expr: parts[0], kind: scalar.kind, convert: .Some(scalar.width) }
+                }
+                .Vector { size, scalar } => {
+                    if one is .Some(ty) {
+                        match ty {
+                            .Vector { size: from, .. } if from == size => {
+                                .As { expr: parts[0], kind: scalar.kind, convert: .Some(scalar.width) }
+                            }
+                            .Scalar { scalar: from } => {
+                                if !from.converts_to(scalar) {
+                                    let ty = naga_ir.ResolvedType.Scalar { scalar: from }
+                                    fail b.bad_argument(b.text(ty_span), 0, ty, b.expr_span(b.pooled(args, 0)))
+                                }
+                                .Splat { size, value: b.cast_leaf(parts[0], scalar)? }
+                            }
+                            _ => fail b.bad_cast(handle, parts[0])
+                        }
+                    } else {
+                        for i in 0..n {
+                            let goal: naga_ir.ResolvedType = match b.shape(parts[i])? {
+                                .Scalar { .. } => .Scalar { scalar }
+                                .Vector { size, .. } => .Vector { size, scalar }
+                                _ => fail b.bad_component(args, i.to_u32())
+                            }
+                            parts[i] = b.convert_to(parts[i], goal)?
+                        }
+                        .Compose { ty: handle, components: move parts }
+                    }
+                }
+                .Matrix { columns, rows, scalar } => {
+                    if one is .Some(ty) {
+                        if !(ty is .Matrix { columns: c, rows: r, .. } && c == columns && r == rows) {
+                            fail b.bad_cast(handle, parts[0])
+                        }
+                        .As { expr: parts[0], kind: scalar.kind, convert: .Some(scalar.width) }
+                    } else if n == (columns.count() * rows.count()).to_u64() {
+                        for p in mut parts { p = b.convert_to(p, .Scalar { scalar })? }
+                        b.compose_columns(parts, columns, rows, scalar)?
+                    } else if n == columns.count().to_u64() {
+                        for p in mut parts { p = b.convert_to(p, .Vector { size: rows, scalar })? }
+                        .Compose { ty: handle, components: move parts }
+                    } else {
+                        fail move unfit
+                    }
+                }
+                .Array { base, .. } if fits => {
+                    for p in mut parts { p = b.convert_to(p, .Handle { handle: base })? }
+                    .Compose { ty: handle, components: move parts }
+                }
+                .Struct { members, .. } if fits => {
+                    for i in 0..n {
+                        if i < members.len() { parts[i] = b.convert_to(parts[i], .Handle { handle: members[i].ty })? }
+                    }
+                    .Compose { ty: handle, components: move parts }
+                }
+                _ => fail move unfit
+            }
+        }
+    }
+    b.append(move e, span)?
+}
+
+fn ModuleBuilder.bad_cast(mut b: ModuleBuilder, to: naga_ir.Handle, from: naga_ir.Handle) -> WgslError {
+    let ty = b.type_of(from) catch { e => return e }
+    wgsl_error(
+        .TypeMismatch,
+        b.span_of(from),
+        "cannot cast a ${b.type_text(ty)} to a ${b.type_text(.Handle { handle: to })}",
+    )
+}
+
+fn ModuleBuilder.bad_argument(b: ModuleBuilder, function: str, i: u32, ty: naga_ir.ResolvedType, span: Span) -> WgslError {
+    wgsl_error(
+        .WrongArgumentType,
+        span,
+        "wrong type passed as argument #${i + 1} to `$function`: it has type `${b.type_text(ty)}`",
+    )
+}
