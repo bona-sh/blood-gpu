@@ -11,12 +11,13 @@ import os
 import re
 import sys
 
-LOOP = [
-    (re.compile(r"^( *)uint2 (loop_bound\w*) = uint2\(4294967295u\);\n", re.M), r"\1<bound \2>\n"),
-    (re.compile(r"^( *)volatile bool (loop_bound\w*) = true;\n", re.M), r"\1<bound \2>\n"),
-    (re.compile(r"^( *)if \(metal::all\((loop_bound\w*) == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*\n", re.M), r"\1<check \2>\n"),
-    (re.compile(r"^( *)if \(!(loop_bound\w*)\) \{ break; \}\n", re.M), r"\1<check \2>\n"),
-]
+GUARD = re.compile(
+    r"^ *(uint2 loop_bound\w* = uint2\(\w+\);"
+    r"|if \(metal::all\(loop_bound\w* == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*"
+    r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);"
+    r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
+    re.M,
+)
 
 
 def entries(path):
@@ -29,8 +30,7 @@ def entries(path):
         head, body = part.split("\n", 1)
         if not body.startswith("//ERR"):
             body = re.sub(r"^// language: metal.*\n", "", body, count=1, flags=re.M)
-            for pattern, to in LOOP:
-                body = pattern.sub(to, body)
+            body = GUARD.sub("", body)
         out[tuple(head.split(" ", 1))] = body
     return out
 
