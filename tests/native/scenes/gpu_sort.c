@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
         }
         run(e, CHECK, g[0], p, n / 256);
         cpu += bt_now_ms() - t0;
-        b_submit(&bt, e);
+        cpu += b_submit(&bt, e);
         bt_wait(&bt);
         wall += bt_now_ms() - t0;
         verify(f, p.mode, p.seed, n, n_bitonic, pairs[0], sums, keys, stats);
