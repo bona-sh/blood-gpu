@@ -1,9 +1,10 @@
 # Integrating `blood-gpu`
 
-`blood-gpu` is completely standalone and has zero dependencies on any external game engine. You can consume it in two ways:
+`blood-gpu` is completely standalone and has zero dependencies on any external game engine. You can consume it in three ways:
 
-1. **Native Blood dependency** — import `blood_gpu` (or any individual `wgpu_*` / `naga_*` package) directly in `package.blood`.
-2. **C11 shared library** — link `dist/lib/libblood_gpu.dylib` (or `.so`) and `#include "webgpu.h"` from **C, C++, Rust, Zig, or Swift**. It isn't a drop-in for `libwgpu_native.dylib`, and it doesn't run GPU work yet.
+1. **Drop-in `libwgpu_native.dylib`** — replace the library of [`wgpu-native` v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) in a program for macOS 15 or later on Apple silicon ([section 3](#3-replacing-libwgpu_nativedylib)).
+2. **Native Blood dependency** — import `blood_gpu` (or any individual `wgpu_*` / `naga_*` package) directly in `package.blood`.
+3. **The older C11 library** — link `dist/lib/libblood_gpu.dylib` (or `.so`) and `#include "webgpu.h"` from **C, C++, Rust, Zig, or Swift**. It isn't a drop-in for `libwgpu_native.dylib`, and it doesn't run GPU work yet.
 
 ---
 
@@ -172,24 +173,26 @@ exe.addRPath(.{ .cwd_relative = "../blood-gpu/dist/lib" });
 
 ---
 
-## 3. Porting from `libwgpu_native.dylib`
+## 3. Replacing `libwgpu_native.dylib`
 
-Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can try `blood-gpu` with the steps below. **Your app won't render:** `wgpuQueueSubmit` doesn't run GPU work yet. Handles are `uint64_t` and many signatures differ, so calls need changes as well.
+```sh
+./scripts/build-native.sh    # dist/wgpu-native/lib/libwgpu_native.dylib and the two official headers
+./scripts/verify-native.sh   # optional: compares it with the official release on your GPU
+```
 
-1. **Build `dist/` from `blood-gpu`:**
-   ```sh
-   (cd /path/to/blood-gpu && ./scripts/build-dist.sh)
-   ```
-2. **Swap library & header search paths:**
-   - Replace `-I<wgpu_native>/include` with `-I<blood_gpu>/dist/include`.
-   - Replace `-lwgpu_native` with `-lblood_gpu` and bundle both `libblood_gpu.dylib` and `libblood_gpu_core.dylib` side-by-side in your app bundle's `Frameworks/` or `lib/` directory (matching `@rpath` + `@loader_path`).
-   - For Rust crates, point `build.rs` at `BLOOD_GPU_DIST/lib` (`cargo:rustc-link-lib=dylib=blood_gpu`) and generate or bind FFI signatures from `dist/include/webgpu.h`.
-3. **Wire thread lifecycle hooks:**
-   - Call `blood_thread_enter()` once on your render thread (and any worker thread recording command encoders) during HAL initialization, and `blood_thread_leave()` on shutdown.
-4. **Use the high-throughput draw paths where beneficial:**
-   - Standard single-call `wgpuRenderPassEncoderDraw` / `DrawIndexed` runs at about **2 ns/call (500M draws/s)** across the C ABI.
-   - Pre-reserving expected draw counts per pass (`wgpuRenderPassEncoderReserveDraws(pass, count)`) avoids mid-pass slab growth.
-   - For ECS batch submitters (like instanced scene renderers), `wgpuRenderPassEncoderDrawMulti(pass, args, len)` submits packed `{vertex_count, instance_count, first_vertex, first_instance}` arrays in a single FFI crossing at about **1.6 ns/draw (639M draws/s)**.
+1. Check that your program uses `wgpu-native` **v29.0.1.1**. Other versions have other headers.
+2. Put the new library in place of the official one. Its install name is `@rpath/libwgpu_native.dylib`. If your program found the old one under another name, set that with `install_name_tool -id` or `-change`.
+3. Sign it again if you ship it: the build signs it ad hoc.
+
+Nothing needs to be rebuilt, there are no other files, and threads need no registration. The differences from the official library that the tests know about are in [`accepted.txt`](../tests/native/conform/accepted.txt), each with its reason. The [README](../README.md#benchmarks) has the speed of both.
+
+To go back, put the official library in its place again.
+
+---
+
+## 4. The older `libblood_gpu` and `wgpu-native`
+
+`libblood_gpu` can't replace `wgpu-native`: `wgpuQueueSubmit` doesn't run GPU work, handles are `uint64_t`, and many signatures differ.
 
 ### Key ABI Notes vs. Upstream `wgpu-native`
 
@@ -199,9 +202,9 @@ Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can try `b
 
 ---
 
-## 4. Packaging & Distribution Checklist
+## 5. Packaging & Distribution Checklist for `libblood_gpu`
 
-When shipping an application linked against `blood-gpu`:
+When shipping an application linked against `libblood_gpu`:
 
 - **macOS**: Copy both `libblood_gpu.dylib` and `libblood_gpu_core.dylib` into the same directory (e.g., `MyApp.app/Contents/Frameworks/`) and ensure the executable has `-Wl,-rpath,@executable_path/../Frameworks`. Verify with:
   ```sh

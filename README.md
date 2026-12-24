@@ -57,7 +57,7 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | `wgpu-native`'s own C examples | 5 / 5 the same; the 2 that open a window aren't run |
 | The programs above with address and undefined-behaviour checks, and under Apple's API and shader validation | @ROBUST@ |
 
-[`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29. Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has.
+[`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29. Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
 
 Where the official library is wrong by the WebGPU or WGSL specification, this one follows the specification. For example, `naga` 29 doesn't reset a variable declared in a loop, and gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
 
@@ -107,7 +107,7 @@ Blood refuses the rest, except for the two mismatches named above.
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,037 tests** |
+| `blood test --release` | **1,041 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 58 tests with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |

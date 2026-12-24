@@ -19,7 +19,8 @@
 # Environment variables:
 #   REF_LIB    - Directory of the official libwgpu_native.dylib (default: the pinned release, downloaded into OUT)
 #   OUT        - Logs, pictures and results (default: <repo>/target/verify-native)
-#   GPU_RUN    - Goes in front of every program that uses the GPU, e.g. a script that takes a lock or sets a time limit
+#   GPU_RUN    - Goes in front of every program that uses the GPU, e.g. a script that takes a lock and sets a time limit
+#                (default: a limit of five minutes)
 #   BLOOD_BIN  - Path to the blood compiler binary (default: blood)
 
 set -uo pipefail
@@ -29,6 +30,11 @@ export OUT="${OUT:-$ROOT/target/verify-native}"
 export BLOOD_BIN="${BLOOD_BIN:-blood}" GPU_RUN="${GPU_RUN:-}"
 mkdir -p "$OUT/logs" && OUT="$(cd "$OUT" && pwd)" || exit 2
 BASE="$OUT"
+if [[ -z "$GPU_RUN" ]]; then
+    printf '#!/bin/sh\nexec /usr/bin/perl -e "alarm 300; exec @ARGV" "$@"\n' > "$BASE/limit"
+    chmod +x "$BASE/limit"
+    GPU_RUN="$BASE/limit"
+fi
 LIB="$ROOT/dist/wgpu-native/lib"
 CHECKED="$ROOT/dist/wgpu-native-sanitize/lib"
 TESTS="$ROOT/tests/native"
