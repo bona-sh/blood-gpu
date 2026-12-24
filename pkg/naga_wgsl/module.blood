@@ -1,0 +1,1224 @@
+/// Lowers the AST to a `naga_ir.Module` the way naga 29 does (`front::wgsl::lower`): the same expressions, types and
+/// statements in the same order. Generated names and temporaries of the back ends follow from that order.
+namespace naga_wgsl
+
+@derive(Copy)
+enum GlobalDef {
+    None
+    Function { handle: naga_ir.Handle, must_use: bool }
+    Var { handle: naga_ir.Handle }
+    Const { handle: naga_ir.Handle }
+    Override { handle: naga_ir.Handle }
+    Type { handle: naga_ir.Handle }
+    EntryPoint
+}
+
+/// An expression, and whether it denotes the memory its pointer points to.
+@derive(Copy)
+struct Operand {
+    expr: naga_ir.Handle
+    reference: bool
+}
+
+@derive(Copy)
+struct LocalDef {
+    operand: Operand
+    constant: bool
+}
+
+/// A value and whether dropping it is an error.
+@derive(Copy)
+struct CallValue {
+    expr: naga_ir.Handle
+    must_use: bool
+}
+
+struct ModuleBuilder {
+    tu: TranslationUnit
+    ev: naga_ir.Evaluator
+    globals: Vec<GlobalDef>
+    global_types: naga_ir.Typifier
+    // The function being built.
+    types: naga_ir.Typifier
+    arguments: Vec<naga_ir.FunctionArgument>
+    result: Option<naga_ir.FunctionResult>
+    variables: naga_ir.Arena<naga_ir.LocalVariable>
+    locals: Vec<LocalDef>
+    names: Map<naga_ir.Handle, str>
+}
+
+/// Parse and lower WGSL, naga 29's way.
+pub fn parse_module(source: str) -> naga_ir.Module fails { WgslError } {
+    let tu = parse_ast(source)?
+    lower_module(move tu)?
+}
+
+pub fn lower_module(move tu: TranslationUnit) -> naga_ir.Module fails { WgslError } {
+    let order = order_global_decls(tu.source, tu)?
+    let b = ModuleBuilder {
+        tu: move tu,
+        ev: naga_ir.Evaluator.new(naga_ir.Module.new()),
+        globals: [],
+        global_types: naga_ir.Typifier.new(),
+        types: naga_ir.Typifier.new(),
+        arguments: [],
+        result: .None,
+        variables: naga_ir.Arena.new(),
+        locals: [],
+        names: Map.new(),
+    }
+    for _ in 0..b.tu.syms.entries.len() { b.globals.push(.None) }
+    for d in order { b.global_decl(d.to_u64())? }
+    let module = move b.ev.module
+    naga_ir.compact(mut module, .Yes)
+    module
+}
+
+// Context --------------------------------------------------------------------------------------------------------------
+
+fn ir_span(s: Span) -> naga_ir.Span {
+    naga_ir.Span { start: s.start, end: s.end }
+}
+
+fn ModuleBuilder.sym(b: ModuleBuilder, sym: u32) -> view str {
+    sym_text(b.tu.source, b.tu.syms, sym)
+}
+
+fn ModuleBuilder.text(b: ModuleBuilder, s: Span) -> str {
+    b.tu.source[s.start.to_u64()..s.end.to_u64()]
+}
+
+fn ModuleBuilder.expr_span(b: ModuleBuilder, e: u32) -> Span {
+    b.tu.exprs[e.to_u64()].span
+}
+
+fn ModuleBuilder.pooled(b: ModuleBuilder, r: SliceRange, i: u32) -> u32 {
+    b.tu.u32_pool[(r.start + i).to_u64()]
+}
+
+fn eval_failure(e: naga_ir.EvalError, span: Span) -> WgslError {
+    wgsl_error(if e.kind is .Override { .OverrideInConst } else { .ConstEvalFailed }, span, e.message)
+}
+
+fn const_context(span: Span) -> WgslError {
+    wgsl_error(.ConstEvalFailed, span, "this operation is not supported in a const context")
+}
+
+fn ModuleBuilder.append(mut b: ModuleBuilder, move e: naga_ir.Expression, span: Span) -> naga_ir.Handle fails { WgslError } {
+    b.ev.span = ir_span(span)
+    b.ev.append(move e) catch { e => fail eval_failure(e, span) }
+}
+
+/// Append an expression that is usable everywhere, not only after the statement being lowered.
+fn ModuleBuilder.interrupt(mut b: ModuleBuilder, move e: naga_ir.Expression, span: Span) -> naga_ir.Handle fails { WgslError } {
+    b.ev.span = ir_span(span)
+    b.ev.interrupt_emitter(move e) catch { e => fail eval_failure(e, span) }
+}
+
+fn ModuleBuilder.runtime_only(b: ModuleBuilder, span: Span) fails { WgslError } {
+    if !(b.ev.mode is .Runtime) { fail const_context(span) }
+}
+
+/// Append the result expression of the statement that follows it.
+fn ModuleBuilder.statement_result(mut b: ModuleBuilder, move e: naga_ir.Expression, span: Span) -> naga_ir.Handle fails { WgslError } {
+    b.runtime_only(span)?
+    b.interrupt(move e, span)?
+}
+
+/// Add a statement; everything emitted before it is evaluated first.
+fn ModuleBuilder.push_after_emit(mut b: ModuleBuilder, move s: naga_ir.Statement, span: Span) fails { WgslError } {
+    b.runtime_only(span)?
+    b.ev.emit_finish()
+    b.ev.emit_begin()
+    b.ev.block.push(move s, ir_span(span))
+}
+
+fn ModuleBuilder.span_of(b: ModuleBuilder, h: naga_ir.Handle) -> Span {
+    let s = if b.ev.is_global() { b.ev.module.global_expressions.get_span(h) } else { b.ev.exprs.get_span(h) }
+    Span { start: s.start, end: s.end }
+}
+
+fn ModuleBuilder.type_of(mut b: ModuleBuilder, h: naga_ir.Handle) -> naga_ir.ResolvedType fails { WgslError } {
+    if b.ev.is_global() {
+        b.global_types.grow(h, b.ev.module.global_expressions, b.ev.module, [], naga_ir.Arena.new()) catch {
+            e => fail resolve_failure(e, b.span_of(h))
+        }
+        return b.global_types.get_fast(h)
+    }
+    b.types.grow(h, b.ev.exprs, b.ev.module, b.arguments, b.variables) catch { e => fail resolve_failure(e, b.span_of(h)) }
+    b.types.get_fast(h)
+}
+
+fn resolve_failure(e: naga_ir.ResolveError, span: Span) -> WgslError {
+    wgsl_error(.TypeMismatch, span, match e {
+        .OutOfBoundsIndex { index, .. } => "Index $index is out of bounds for expression"
+        .InvalidAccess { .. } | .InvalidSubAccess { .. } => "Invalid access into expression"
+        .InvalidScalar { .. } => "Invalid scalar"
+        .InvalidVector { .. } => "Invalid vector"
+        .InvalidPointer { .. } => "Invalid pointer"
+        .InvalidImage { .. } => "Invalid image"
+        .FunctionReturnsVoid => "Function without return type"
+        .IncompatibleOperands { detail } => "Incompatible operands: $detail"
+        .BuiltinArgumentsInvalid { detail } => "Incorrect arguments to builtin: $detail"
+        _ => "Type can't be resolved"
+    })
+}
+
+/// Type of an expression, looked up in the arena.
+fn ModuleBuilder.shape(mut b: ModuleBuilder, h: naga_ir.Handle) -> naga_ir.ResolvedType fails { WgslError } {
+    b.type_of(h)?.expand(b.ev.module.types)
+}
+
+fn ModuleBuilder.scalar_of(mut b: ModuleBuilder, h: naga_ir.Handle) -> Option<naga_ir.Scalar> fails { WgslError } {
+    b.type_of(h)?.scalar(b.ev.module.types)
+}
+
+fn ModuleBuilder.register_type(mut b: ModuleBuilder, h: naga_ir.Handle) -> naga_ir.Handle fails { WgslError } {
+    b.type_of(h)?.register(mut b.ev.module.types)
+}
+
+fn ModuleBuilder.add_type(mut b: ModuleBuilder, name: Option<str>, move inner: naga_ir.TypeInner) -> naga_ir.Handle {
+    b.ev.module.types.insert(naga_ir.Type { name: name.clone(), inner: move inner }, naga_ir.SPAN_UNDEFINED)
+}
+
+fn ModuleBuilder.type_text(b: ModuleBuilder, ty: naga_ir.ResolvedType) -> str {
+    match ty {
+        .Handle { handle } => {
+            let t = b.ev.module.types.data[handle.index.to_u64()]
+            if t.name is .Some(name) { return name.clone() }
+            match t.inner {
+                .Atomic { scalar } => "atomic<${scalar.wgsl_name()}>"
+                .Sampler { comparison } => if comparison { "sampler_comparison" } else { "sampler" }
+                .Image { .. } => "texture"
+                .BindingArray { base, .. } => "binding_array<${b.type_text(.Handle { handle: base })}>"
+                _ => {
+                    let e = ty.expand(b.ev.module.types)
+                    if e is .Handle { .. } { "{anonymous type}" } else { b.type_text(e) }
+                }
+            }
+        }
+        .Scalar { scalar } => scalar.wgsl_name()
+        .Vector { size, scalar } => "vec${size.count()}<${scalar.wgsl_name()}>"
+        .Matrix { columns, rows, scalar } => "mat${columns.count()}x${rows.count()}<${scalar.wgsl_name()}>"
+        .CooperativeMatrix { .. } => "coop_mat"
+        .Pointer { base, .. } => "ptr<${b.type_text(.Handle { handle: base })}>"
+        .ValuePointer { scalar, .. } => "ptr<${scalar.wgsl_name()}>"
+        .Array { base, size, .. } => match size {
+            .Constant { count } => "array<${b.type_text(.Handle { handle: base })}, $count>"
+            _ => "array<${b.type_text(.Handle { handle: base })}>"
+        }
+    }
+}
+
+// Conversions ----------------------------------------------------------------------------------------------------------
+
+/// Convert a value of an abstract type to `goal`.
+fn ModuleBuilder.convert_to(mut b: ModuleBuilder, e: naga_ir.Handle, goal: naga_ir.ResolvedType) -> naga_ir.Handle fails { WgslError } {
+    let ty = b.type_of(e)?
+    if !ty.is_abstract(b.ev.module.types) || naga_ir.compare_resolved_types(ty, goal, b.ev.module.types) { return e }
+    match ty.automatically_converts_to(goal, b.ev.module.types) {
+        .Some((_, scalar)) => b.convert_leaf(e, scalar)?
+        .None => fail wgsl_error(
+            .AutoConversionFailed,
+            b.span_of(e),
+            "automatic conversions cannot convert `${b.type_text(ty)}` to `${b.type_text(goal)}`",
+        )
+    }
+}
+
+fn ModuleBuilder.convert_leaf(mut b: ModuleBuilder, e: naga_ir.Handle, goal: naga_ir.Scalar) -> naga_ir.Handle fails { WgslError } {
+    let span = b.span_of(e)
+    if b.shape(e)? is .Array { .. } {
+        b.ev.span = ir_span(span)
+        return b.ev.cast_array(e, goal) catch { err => fail eval_failure(err, span) }
+    }
+    b.append(.As { expr: e, kind: goal.kind, convert: .Some(goal.width) }, span)?
+}
+
+/// Convert the components of a value to `goal`, which has to be possible automatically.
+fn ModuleBuilder.convert_leaf_to(mut b: ModuleBuilder, e: naga_ir.Handle, goal: naga_ir.Scalar) -> naga_ir.Handle fails { WgslError } {
+    let ty = b.type_of(e)?
+    let from = ty.leaf_scalar(b.ev.module.types)
+    if from == .Some(goal) { return e }
+    if from is .Some(s) { if s.converts_to(goal) { return b.convert_leaf(e, goal)? } }
+    fail wgsl_error(
+        .AutoConversionFailed,
+        b.span_of(e),
+        "automatic conversions cannot convert elements of `${b.type_text(ty)}` to `${goal.wgsl_name()}`",
+    )
+}
+
+fn ModuleBuilder.cast_leaf(mut b: ModuleBuilder, e: naga_ir.Handle, goal: naga_ir.Scalar) -> naga_ir.Handle fails { WgslError } {
+    if b.scalar_of(e)? == .Some(goal) { return e }
+    b.append(.As { expr: e, kind: goal.kind, convert: .Some(goal.width) }, b.span_of(e))?
+}
+
+fn ModuleBuilder.cast_all(mut b: ModuleBuilder, mut es: Vec<naga_ir.Handle>, goal: naga_ir.Scalar) fails { WgslError } {
+    for i in 0..es.len() { es[i] = b.cast_leaf(es[i], goal)? }
+}
+
+/// Give an expression of an abstract type a concrete one.
+fn ModuleBuilder.concretize(mut b: ModuleBuilder, e: naga_ir.Handle) -> naga_ir.Handle fails { WgslError } {
+    let ty = b.type_of(e)?
+    let .Some(scalar) = ty.leaf_scalar(b.ev.module.types) else { return e }
+    let goals: Vec<naga_ir.Scalar> = match scalar.kind {
+        .AbstractInt => [naga_ir.SCALAR_I32, naga_ir.SCALAR_U32, naga_ir.SCALAR_F32]
+        .AbstractFloat => [naga_ir.SCALAR_F32]
+        _ => return e
+    }
+    let span = b.span_of(e)
+    b.ev.span = ir_span(span)
+    let reason = ""
+    for goal in goals {
+        let cast = try b.ev.cast_array(e, goal)
+        match cast {
+            .Ok(h) => { return h }
+            .Err(err) => { if reason == "" { reason = err.message.clone() } }
+        }
+    }
+    fail wgsl_error(.ConcretizationFailed, span, "failed to convert expression to a concrete type: $reason")
+}
+
+/// The scalar the components of all these expressions convert to, or the index of the first one that doesn't fit.
+fn ModuleBuilder.consensus(mut b: ModuleBuilder, base: Option<naga_ir.Scalar>, es: [naga_ir.Handle]) -> Result<naga_ir.Scalar, u64> fails { WgslError } {
+    let best = base
+    for i in 0..es.len() {
+        let .Some(s) = b.scalar_of(es[i])? else { return .Err(i) }
+        best = match best {
+            .None => .Some(s)
+            .Some(x) => x.combine(s)
+        }
+        if best.is_none() { return .Err(i) }
+    }
+    match best {
+        .Some(s) => .Ok(s)
+        .None => .Err(0)
+    }
+}
+
+fn ModuleBuilder.load(mut b: ModuleBuilder, op: Operand) -> naga_ir.Handle fails { WgslError } {
+    if !op.reference { return op.expr }
+    b.append(.Load { pointer: op.expr }, b.span_of(op.expr))?
+}
+
+fn ModuleBuilder.splat_operand(mut b: ModuleBuilder, op: naga_ir.BinaryOperator, mut left: naga_ir.Handle, mut right: naga_ir.Handle) fails { WgslError } {
+    if !(op is .Add | .Subtract | .Divide | .Modulo) { return }
+    match (b.shape(left)?, b.shape(right)?) {
+        (.Vector { size, .. }, .Scalar { .. }) => { right = b.append(.Splat { size, value: right }, b.span_of(right))? }
+        (.Scalar { .. }, .Vector { size, .. }) => { left = b.append(.Splat { size, value: left }, b.span_of(left))? }
+        _ => {}
+    }
+}
+
+// Global declarations --------------------------------------------------------------------------------------------------
+
+fn ModuleBuilder.global_decl(mut b: ModuleBuilder, d: u64) fails { WgslError } {
+    let span = b.tu.decls[d].span
+    b.ev.mode = .GlobalConst
+    match b.tu.decls[d].kind {
+        .Fn { decl } => {
+            let sym = decl.sym
+            let def = b.function(d, span)?
+            b.globals[sym.to_u64()] = def
+        }
+        .Var { decl } => {
+            let v = decl
+            let explicit = b.optional_type(v.ty_idx)?
+            b.ev.mode = .GlobalOverride
+            let (ty, init) = b.typed_init(v.name_span, v.init, explicit, true)?
+            b.ev.mode = .GlobalConst
+            let binding: Option<naga_ir.ResourceBinding> = .None
+            if v.binding is .Some(rb) {
+                let group = b.const_u32(rb.group)?
+                binding = .Some(naga_ir.ResourceBinding { group, binding: b.const_u32(rb.binding)? })
+            }
+            let space = b.var_space(v.template_args)?
+            let decorations: u8 = 0
+            if v.coherent { decorations = decorations | naga_ir.MEMORY_DECORATION_COHERENT }
+            if v.volatile_mem { decorations = decorations | naga_ir.MEMORY_DECORATION_VOLATILE }
+            let handle = b.ev.module.global_variables.append(
+                naga_ir.GlobalVariable {
+                    name: .Some(b.sym(v.sym).to_owned()),
+                    space,
+                    binding,
+                    ty,
+                    init,
+                    memory_decorations: decorations,
+                },
+                ir_span(span),
+            )
+            b.globals[v.sym.to_u64()] = .Var { handle }
+        }
+        .Const { decl } => {
+            let c = decl
+            let explicit = b.optional_type(c.ty_idx)?
+            let (ty, init) = b.typed_init(c.name_span, c.init, explicit, false)?
+            let .Some(init) = init else { fail wgsl_error(.Internal, span, "constant without a value") }
+            let handle = b.ev.module.constants.append(
+                naga_ir.Constant { name: .Some(b.sym(c.sym).to_owned()), ty, init },
+                ir_span(span),
+            )
+            b.globals[c.sym.to_u64()] = .Const { handle }
+        }
+        .Override { decl } => {
+            let o = decl
+            let explicit = b.optional_type(o.ty_idx)?
+            b.ev.mode = .GlobalOverride
+            let (ty, init) = b.typed_init(o.name_span, o.init, explicit, true)?
+            b.ev.mode = .GlobalConst
+            let id: Option<u16> = .None
+            if o.id is .Some(e) {
+                let v = b.const_u32(e)?
+                if v > 65535 {
+                    fail wgsl_error(.InvalidOverrideValue, b.expr_span(e), "pipeline constant ID must be between 0 and 65535 inclusive")
+                }
+                id = .Some(v.to_u16())
+            }
+            let handle = b.ev.module.overrides.append(
+                naga_ir.Override { name: .Some(b.sym(o.sym).to_owned()), id, ty, init },
+                ir_span(span),
+            )
+            b.globals[o.sym.to_u64()] = .Override { handle }
+        }
+        .Struct { decl } => {
+            let s = decl
+            let handle = b.structure(s, span)?
+            b.globals[s.sym.to_u64()] = .Type { handle }
+        }
+        .Alias { decl } => {
+            let a = decl
+            let handle = b.type_specifier(b.tu.ty_pool[a.ty_idx.to_u64()], .Some(b.sym(a.sym).to_owned()))?
+            b.globals[a.sym.to_u64()] = .Type { handle }
+        }
+        .ConstAssert { condition } => b.const_assert(condition)?
+    }
+}
+
+fn ModuleBuilder.const_assert(mut b: ModuleBuilder, condition: u32) fails { WgslError } {
+    let h = b.expression(condition)?
+    let span = b.expr_span(condition)
+    let value = if b.ev.is_global() {
+        b.ev.module.const_literal(h, b.ev.module.global_expressions)
+    } else {
+        b.ev.module.const_literal(h, b.ev.exprs)
+    }
+    match value {
+        .Some(.Bool { v: true }) => {}
+        .Some(.Bool { v: false }) => fail wgsl_error(.ConstAssertFailed, span, "`const_assert` failure")
+        _ => fail wgsl_error(.ConstAssertFailed, span, "must be a const-expression that resolves to a `bool`")
+    }
+}
+
+/// Type and value of a declaration that has one of them or both.
+fn ModuleBuilder.typed_init(
+    mut b: ModuleBuilder,
+    name: Span,
+    init: u32,
+    explicit: Option<naga_ir.Handle>,
+    concrete: bool,
+) -> (naga_ir.Handle, Option<naga_ir.Handle>) fails { WgslError } {
+    if init == NONE_U32 {
+        let .Some(ty) = explicit else {
+            fail wgsl_error(.TypeNotInferable, name, "declaration of `${b.text(name)}` needs a type specifier or initializer")
+        }
+        return (ty, .None)
+    }
+    let value = b.value(init)?
+    if explicit is .Some(ty) {
+        let goal = naga_ir.ResolvedType.Handle { handle: ty }
+        value = b.convert_to(value, goal) catch {
+            e => {
+                if e.kind is .AutoConversionFailed { fail b.init_mismatch(name, goal, b.type_of(value)?) }
+                fail e
+            }
+        }
+        let actual = naga_ir.ResolvedType.Handle { handle: b.register_type(value)? }
+        if !naga_ir.compare_resolved_types(goal, actual, b.ev.module.types) { fail b.init_mismatch(name, goal, actual) }
+        return (ty, .Some(value))
+    }
+    if concrete { value = b.concretize(value)? }
+    (b.register_type(value)?, .Some(value))
+}
+
+fn ModuleBuilder.init_mismatch(b: ModuleBuilder, name: Span, expected: naga_ir.ResolvedType, got: naga_ir.ResolvedType) -> WgslError {
+    wgsl_error(
+        .TypeMismatch,
+        name,
+        "the type of `${b.text(name)}` is expected to be `${b.type_text(expected)}`, but got `${b.type_text(got)}`",
+    )
+}
+
+fn ModuleBuilder.const_u32(mut b: ModuleBuilder, e: u32) -> u32 fails { WgslError } {
+    let h = b.expression(e)?
+    match b.ev.const_u32(h) {
+        .Value { v } => v
+        .Negative => fail wgsl_error(.ConstEvalFailed, b.expr_span(e), "must be non-negative (>= 0)")
+        _ => fail b.not_an_integer(e)
+    }
+}
+
+fn ModuleBuilder.not_an_integer(b: ModuleBuilder, e: u32) -> WgslError {
+    wgsl_error(
+        .ConstEvalFailed,
+        b.expr_span(e),
+        "must be a const-expression that resolves to a concrete integer scalar (`u32` or `i32`)",
+    )
+}
+
+/// An integer that may depend on overrides, as an expression of the module.
+fn ModuleBuilder.override_integer(mut b: ModuleBuilder, e: u32) -> naga_ir.Handle fails { WgslError } {
+    let h = b.expression(e)?
+    match b.type_of(h)?.scalar(b.ev.module.types) {
+        .Some(s) if s.kind is .Sint | .Uint => h
+        _ => fail b.not_an_integer(e)
+    }
+}
+
+fn ModuleBuilder.binding(mut b: ModuleBuilder, attr: Option<BindingAttr>, ty: naga_ir.Handle) -> Option<naga_ir.Binding> fails { WgslError } {
+    match attr {
+        .None => .None
+        .Some(.BuiltIn { builtin, invariant, .. }) => {
+            let builtin: naga_ir.BuiltIn = if builtin is .Position { .Position { invariant } } else { naga_ir.builtin_from_core(builtin) }
+            .Some(.BuiltIn { builtin })
+        }
+        .Some(.Location { location, interpolation, sampling, blend_src, .. }) => {
+            let blend: Option<u32> = match blend_src {
+                .Some(e) => .Some(b.const_u32(e)?)
+                .None => .None
+            }
+            let location = b.const_u32(location)?
+            let inter: Option<naga_ir.Interpolation> = match interpolation {
+                .Some(.Perspective) => .Some(.Perspective)
+                .Some(.Linear) => .Some(.Linear)
+                .Some(.Flat) => .Some(.Flat)
+                .Some(.PerVertex) => .Some(.PerVertex)
+                .None => .None
+            }
+            let samp: Option<naga_ir.Sampling> = match sampling {
+                .Some(.Center) => .Some(.Center)
+                .Some(.Centroid) => .Some(.Centroid)
+                .Some(.Sample) => .Some(.Sample)
+                .Some(.First) => .Some(.First)
+                .Some(.Either) => .Some(.Either)
+                .None => .None
+            }
+            if inter.is_none() {
+                match b.ev.module.types.data[ty.index.to_u64()].inner.scalar_kind() {
+                    .Some(.Float) => { inter = .Some(.Perspective); samp = .Some(.Center) }
+                    .Some(.Sint) | .Some(.Uint) => { inter = .Some(.Flat); samp = .None }
+                    _ => {}
+                }
+            }
+            .Some(.Location { location, interpolation: inter, sampling: samp, blend_src: blend, per_primitive: false })
+        }
+    }
+}
+
+fn ModuleBuilder.layout_of(mut b: ModuleBuilder, ty: naga_ir.Handle, span: Span) -> naga_ir.TypeLayout fails { WgslError } {
+    b.ev.update_layouts() catch { _ => fail wgsl_error(.InvalidLayoutAttribute, span, "type is too large") }
+    b.ev.layouter.get(ty)
+}
+
+fn ModuleBuilder.structure(mut b: ModuleBuilder, s: StructDecl, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let offset: u32 = 0
+    let struct_align = naga_ir.ALIGN_ONE
+    let members: Vec<naga_ir.StructMember> = []
+    for i in 0..s.members.len {
+        let m = b.tu.members_pool[(s.members.start + i).to_u64()]
+        let ty = b.type_specifier(b.tu.ty_pool[m.ty_idx.to_u64()], .None)?
+        let layout = b.layout_of(ty, m.name_span)?
+        let size = layout.size
+        if m.size is .Some(e) {
+            size = b.const_u32(e)?
+            if size < layout.size {
+                fail wgsl_error(.InvalidLayoutAttribute, b.expr_span(e), "struct member size must be at least ${layout.size}")
+            }
+        }
+        let align = layout.alignment
+        if m.align is .Some(e) {
+            align = match naga_ir.Alignment.new(b.const_u32(e)?) {
+                .Some(a) => a
+                .None => fail wgsl_error(.InvalidLayoutAttribute, b.expr_span(e), "struct member alignment must be a power of 2")
+            }
+            if align.value < layout.alignment.value {
+                fail wgsl_error(
+                    .InvalidLayoutAttribute,
+                    b.expr_span(e),
+                    "struct member alignment must be at least ${layout.alignment.value}",
+                )
+            }
+        }
+        let binding = b.binding(m.binding, ty)?
+        offset = align.round_up(offset)
+        struct_align = struct_align.max_align(align)
+        members.push(naga_ir.StructMember { name: .Some(b.sym(m.sym).to_owned()), ty, binding, offset })
+        offset = offset.checked_add(size) ?? std.u32.MAX
+        if offset > naga_ir.MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, span, "type is too large") }
+    }
+    b.add_type(.Some(b.sym(s.sym).to_owned()), .Struct { members: move members, span: struct_align.round_up(offset) })
+}
+
+/// End every path through a block with a `return`, as the language allows leaving it out.
+fn ensure_returns(mut block: naga_ir.Block) {
+    let open = true
+    let popped = try block.stmts.pop()
+    if popped is .Ok(last) {
+        match last {
+            .Block { .. } | .If { .. } | .Switch { .. } => {
+                open = false
+                close_paths(mut last)
+            }
+            .Break | .Continue | .Return { .. } | .Kill => { open = false }
+            _ => {}
+        }
+        block.stmts.push(move last)
+    }
+    if open { block.push(.Return { value: .None }, naga_ir.SPAN_UNDEFINED) }
+}
+
+fn close_paths(mut stmt: naga_ir.Statement) {
+    let whole = std.mem.replace(mut stmt, .Break)
+    match whole {
+        .Block { block } => {
+            ensure_returns(mut block)
+            stmt = .Block { block: move block }
+        }
+        .If { condition, accept, reject } => {
+            ensure_returns(mut accept)
+            ensure_returns(mut reject)
+            stmt = .If { condition, accept: move accept, reject: move reject }
+        }
+        .Switch { selector, cases } => {
+            for c in mut cases { if !c.fall_through { ensure_returns(mut c.body) } }
+            stmt = .Switch { selector, cases: move cases }
+        }
+        _ => {}
+    }
+}
+
+fn ModuleBuilder.function(mut b: ModuleBuilder, d: u64, span: Span) -> GlobalDef fails { WgslError } {
+    let .Fn { decl } = b.tu.decls[d].kind else { fail wgsl_error(.Internal, span, "not a function") }
+    let sym = decl.sym
+    let params = decl.params
+    let ret = decl.result
+    let entry = decl.entry_point
+    let body = decl.body
+
+    b.types.clear()
+    b.arguments.clear()
+    b.variables.clear()
+    b.locals.clear()
+    b.names = Map.new()
+    b.ev.exprs.clear()
+    b.ev.kinds.kinds.clear()
+    b.ev.emit_start = .None
+    b.ev.block = naga_ir.Block.new()
+
+    for i in 0..params.len {
+        let p = b.tu.params_pool[(params.start + i).to_u64()]
+        let ty = b.type_specifier(b.tu.ty_pool[p.ty_idx.to_u64()], .None)?
+        b.ev.kinds.kinds.push(.Runtime)
+        let expr = b.ev.exprs.append(.FunctionArgument { index: i }, ir_span(p.name_span))
+        b.declare(p.local_id, Operand { expr, reference: false }, false)
+        let name = b.sym(p.sym).to_owned()
+        b.names.insert(expr, name.clone())
+        let binding = b.binding(p.binding, ty)?
+        b.arguments.push(naga_ir.FunctionArgument { name: .Some(move name), ty, binding })
+    }
+    b.result = match ret {
+        .Some(r) => {
+            let ty = b.type_specifier(b.tu.ty_pool[r.ty_idx.to_u64()], .None)?
+            .Some(naga_ir.FunctionResult { ty, binding: b.binding(r.binding, ty)? })
+        }
+        .None => .None
+    }
+
+    b.ev.mode = .Runtime
+    b.statements(body, false)?
+    let block = std.mem.replace(mut b.ev.block, naga_ir.Block.new())
+    ensure_returns(mut block)
+    let name = b.sym(sym).to_owned()
+    let function = naga_ir.Function {
+        name: .Some(name.clone()),
+        arguments: std.mem.take(mut b.arguments),
+        result: b.result,
+        local_variables: std.mem.replace(mut b.variables, naga_ir.Arena.new()),
+        expressions: std.mem.replace(mut b.ev.exprs, naga_ir.Arena.new()),
+        named_expressions: std.mem.replace(mut b.names, Map.new()),
+        body: move block,
+    }
+
+    b.ev.mode = .GlobalConst
+    let .Some(ep) = entry else {
+        let handle = b.ev.module.functions.append(move function, ir_span(span))
+        let must_use = if ret is .Some(r) { r.must_use } else { false }
+        return .Function { handle, must_use }
+    }
+    let size: [u32; 3] = [0, 0, 0]
+    let overrides: [Option<naga_ir.Handle>; 3] = [.None, .None, .None]
+    let any_override = false
+    if ep.stage is .Compute {
+        size = [1, 1, 1]
+        let given = [ep.workgroup_size_x, ep.workgroup_size_y, ep.workgroup_size_z]
+        for i in 0u64..3 {
+            if given[i] is .Some(e) {
+                let fixed = try b.const_u32(e)
+                match fixed {
+                    .Ok(v) => { size[i] = v }
+                    .Err(err) => {
+                        if !(err.kind is .OverrideInConst) { fail err }
+                        b.ev.mode = .GlobalOverride
+                        overrides[i] = .Some(b.override_integer(e)?)
+                        b.ev.mode = .GlobalConst
+                        any_override = true
+                    }
+                }
+            }
+        }
+    }
+    b.ev.module.entry_points.push(naga_ir.EntryPoint {
+        name: move name,
+        stage: match ep.stage {
+            .Vertex => .Vertex
+            .Fragment => .Fragment
+            .Compute => .Compute
+        },
+        early_depth_test: match ep.early_depth_test {
+            0 => .None
+            1 => .Some(.Force)
+            2 => .Some(.Allow { conservative: .GreaterEqual })
+            3 => .Some(.Allow { conservative: .LessEqual })
+            _ => .Some(.Allow { conservative: .Unchanged })
+        },
+        workgroup_size: size,
+        workgroup_size_overrides: if any_override { .Some(overrides) } else { .None },
+        function: move function,
+    })
+    .EntryPoint
+}
+
+// Statements -----------------------------------------------------------------------------------------------------------
+
+fn ModuleBuilder.declare(mut b: ModuleBuilder, id: u32, operand: Operand, constant: bool) {
+    let empty = LocalDef { operand: Operand { expr: naga_ir.Handle.new(0), reference: false }, constant: false }
+    while b.locals.len() <= id.to_u64() { b.locals.push(empty) }
+    b.locals[id.to_u64()] = LocalDef { operand, constant }
+}
+
+fn ModuleBuilder.statements(mut b: ModuleBuilder, r: SliceRange, in_loop: bool) fails { WgslError } {
+    for i in 0..r.len { b.statement(b.pooled(r, i), in_loop)? }
+}
+
+/// Lower statements into a block of their own.
+fn ModuleBuilder.nested(mut b: ModuleBuilder, r: SliceRange, in_loop: bool) -> naga_ir.Block fails { WgslError } {
+    let outer = std.mem.replace(mut b.ev.block, naga_ir.Block.new())
+    b.statements(r, in_loop)?
+    std.mem.replace(mut b.ev.block, move outer)
+}
+
+fn ModuleBuilder.push(mut b: ModuleBuilder, move s: naga_ir.Statement, span: Span) {
+    b.ev.block.push(move s, ir_span(span))
+}
+
+fn ModuleBuilder.statement(mut b: ModuleBuilder, id: u32, in_loop: bool) fails { WgslError } {
+    let st = b.tu.stmts[id.to_u64()]
+    let span = st.span
+    match st.kind {
+        .Block { stmts } => {
+            let block = b.nested(stmts, in_loop)?
+            b.push(.Block { block: move block }, span)
+        }
+        .LocalDecl { kind, sym, local_id, ty_idx, init } => b.local_decl(kind, sym, local_id, ty_idx, init, span, in_loop)?
+        .If { condition, accept, reject } => {
+            b.ev.emit_begin()
+            let condition = b.expression(condition)?
+            b.ev.emit_finish()
+            let accept = b.nested(accept, in_loop)?
+            let reject = b.nested(reject, in_loop)?
+            b.push(.If { condition, accept: move accept, reject: move reject }, span)
+        }
+        .Switch { selector, cases } => b.switch(selector, cases, span, in_loop)?
+        .Loop { body, continuing, break_if } => {
+            let body = b.nested(body, true)?
+            let continuing = b.nested(continuing, true)?
+            let end: Option<naga_ir.Handle> = .None
+            if break_if != NONE_U32 {
+                let outer = std.mem.replace(mut b.ev.block, move continuing)
+                b.ev.emit_begin()
+                end = .Some(b.expression(break_if)?)
+                b.ev.emit_finish()
+                continuing = std.mem.replace(mut b.ev.block, move outer)
+            }
+            b.push(.Loop { body: move body, continuing: move continuing, break_if: end }, span)
+        }
+        .Break => b.push(.Break, span)
+        .Continue => b.push(.Continue, span)
+        .Discard => b.push(.Kill, span)
+        .Return { value } => {
+            b.ev.emit_begin()
+            let result: Option<naga_ir.Handle> = .None
+            if value != NONE_U32 {
+                let h = b.value(value)?
+                if b.result is .Some(r) { h = b.convert_to(h, .Handle { handle: r.ty })? }
+                result = .Some(h)
+            }
+            b.ev.emit_finish()
+            b.push(.Return { value: result }, span)
+        }
+        .Call { fn_idx, args } => {
+            b.ev.emit_begin()
+            let _ = b.call(fn_idx, args, span, true)?
+            b.ev.emit_finish()
+        }
+        .Assign { target, has_op, op, value } => {
+            b.ev.emit_begin()
+            let to = b.reference(target)?
+            if !to.reference { fail b.bad_assignment(to.expr, b.expr_span(target)) }
+            let op = naga_ir.binary_op_from_core(op)
+            let types = b.type_of(to.expr)?.pointer_base(b.ev.module.types)
+            let goal: Option<naga_ir.Scalar> = if has_op && op is .ShiftLeft | .ShiftRight {
+                .Some(naga_ir.SCALAR_U32)
+            } else if types is .Some(base) {
+                base.leaf_scalar(b.ev.module.types)
+            } else {
+                .None
+            }
+            let left = if has_op { b.load(to)? } else { to.expr }
+            let right = b.value(value)?
+            if goal is .Some(s) { right = b.convert_leaf_to(right, s)? }
+            if has_op {
+                b.splat_operand(op, mut left, mut right)?
+                right = b.append(.Binary { op, left, right }, span)?
+            }
+            b.ev.emit_finish()
+            b.push(.Store { pointer: to.expr, value: right }, span)
+        }
+        .Increment { target } => b.step(target, .Add, span)?
+        .Decrement { target } => b.step(target, .Subtract, span)?
+        .Phony { value } => {
+            b.ev.emit_begin()
+            let h = b.expression(value)?
+            b.ev.emit_finish()
+            b.names.insert(h, "phony")
+        }
+        .ConstAssert { condition } => {
+            b.ev.emit_begin()
+            b.ev.mode = .LocalConst
+            b.const_assert(condition)?
+            b.ev.mode = .Runtime
+            b.ev.emit_finish()
+        }
+    }
+}
+
+fn ModuleBuilder.bad_assignment(b: ModuleBuilder, h: naga_ir.Handle, span: Span) -> WgslError {
+    let at = h
+    loop {
+        if b.names.get_view(at) is .Some(name) {
+            return wgsl_error(
+                .InvalidAssignmentTarget,
+                span,
+                "invalid left-hand side of assignment: consider declaring `$name` with `var` instead of `let`",
+            )
+        }
+        match b.ev.expr(at) {
+            .Access { base, .. } | .AccessIndex { base, .. } => { at = base }
+            .Swizzle { .. } => return wgsl_error(
+                .InvalidAssignmentTarget,
+                span,
+                "invalid left-hand side of assignment: WGSL does not support assignments to swizzles",
+            )
+            _ => return wgsl_error(.InvalidAssignmentTarget, span, "invalid left-hand side of assignment")
+        }
+    }
+}
+
+fn ModuleBuilder.local_decl(
+    mut b: ModuleBuilder,
+    kind: LocalDeclKind,
+    sym: u32,
+    local_id: u32,
+    ty_idx: u32,
+    init: u32,
+    span: Span,
+    in_loop: bool,
+) fails { WgslError } {
+    let name_span = span
+    b.ev.emit_begin()
+    b.ev.mode = .LocalConst
+    let explicit = b.optional_type(ty_idx)?
+    if !(kind is .Const) { b.ev.mode = .Runtime }
+    let (ty, init) = b.typed_init(name_span, init, explicit, !(kind is .Const))?
+    b.ev.mode = .Runtime
+    match kind {
+        .Const => {
+            b.ev.emit_finish()
+            if init is .Some(expr) { b.declare(local_id, Operand { expr, reference: false }, true) }
+        }
+        .Let => {
+            if b.ev.module.types.data[ty.index.to_u64()].inner.is_dynamically_sized(b.ev.module.types) {
+                fail wgsl_error(.InvalidConstructor, name_span, "type `${b.type_text(.Handle { handle: ty })}` is not constructible")
+            }
+            if init is .Some(expr) {
+                b.ev.kinds.force_non_const(expr)
+                b.ev.emit_finish()
+                b.declare(local_id, Operand { expr, reference: false }, false)
+                b.names.insert(expr, b.sym(sym).to_owned())
+            }
+        }
+        .Var => {
+            let constant: Option<naga_ir.Handle> = .None
+            if init is .Some(h) {
+                if !in_loop && b.ev.kinds.is_const_or_override(h) { constant = init }
+            }
+            let handle = b.variables.append(
+                naga_ir.LocalVariable { name: .Some(b.sym(sym).to_owned()), ty, init: constant },
+                ir_span(span),
+            )
+            let pointer = b.interrupt(.LocalVariable { handle }, span)?
+            b.ev.emit_finish()
+            b.declare(local_id, Operand { expr: pointer, reference: true }, false)
+            if init is .Some(value) {
+                if constant.is_none() { b.push(.Store { pointer, value }, span) }
+            }
+        }
+    }
+}
+
+/// `target++` and `target--`.
+fn ModuleBuilder.step(mut b: ModuleBuilder, target: u32, op: naga_ir.BinaryOperator, span: Span) fails { WgslError } {
+    b.ev.emit_begin()
+    let at = b.expr_span(target)
+    let to = b.reference(target)?
+    let one: Option<naga_ir.Literal> = .None
+    if to.reference {
+        if b.type_of(to.expr)?.canonical(b.ev.module.types) is .ValuePointer { size: .None, scalar, .. } {
+            if scalar.kind is .Sint | .Uint { one = naga_ir.Literal.one(scalar) }
+        }
+    }
+    let .Some(value) = one else {
+        fail wgsl_error(
+            .InvalidAssignmentTarget,
+            at,
+            "increment/decrement operation requires reference type to be one of i32 or u32",
+        )
+    }
+    let right = b.interrupt(.Literal { value }, span)?
+    b.ev.span = ir_span(at)
+    let left = b.ev.append_runtime(.Load { pointer: to.expr })
+    b.ev.span = ir_span(span)
+    let value = b.ev.append_runtime(.Binary { op, left, right })
+    b.ev.emit_finish()
+    b.push(.Store { pointer: to.expr, value }, span)
+}
+
+fn ModuleBuilder.switch(mut b: ModuleBuilder, selector: u32, cases: SliceRange, span: Span, in_loop: bool) fails { WgslError } {
+    b.ev.emit_begin()
+    let ids: Vec<u32> = [selector]
+    for c in 0..cases.len {
+        let sels = b.tu.switch_cases[(cases.start + c).to_u64()].selectors
+        for i in 0..sels.len {
+            let s = b.tu.switch_selectors[(sels.start + i).to_u64()]
+            if !s.is_default { ids.push(s.expr) }
+        }
+    }
+    let exprs: Vec<naga_ir.Handle> = []
+    for id in ids {
+        let h = b.value(id)?
+        if !(b.shape(h)? is .Scalar { scalar } && (scalar == naga_ir.SCALAR_I32 || scalar == naga_ir.SCALAR_U32 || scalar == naga_ir.SCALAR_ABSTRACT_INT)) {
+            fail wgsl_error(
+                .TypeMismatch,
+                b.expr_span(id),
+                if exprs.is_empty() { "invalid `switch` selector" } else { "invalid `switch` case selector value" },
+            )
+        }
+        exprs.push(h)
+    }
+    let goal = match b.consensus(.None, exprs)? {
+        .Ok(s) => s.concretize()
+        .Err(i) => fail wgsl_error(.TypeMismatch, b.expr_span(ids[i]), "invalid `switch` case selector value")
+    }
+    b.cast_all(mut exprs, goal)?
+    b.ev.emit_finish()
+
+    let next: u64 = 1
+    let out: Vec<naga_ir.SwitchCase> = []
+    for c in 0..cases.len {
+        let case = b.tu.switch_cases[(cases.start + c).to_u64()]
+        for i in 0..case.selectors.len {
+            let s = b.tu.switch_selectors[(case.selectors.start + i).to_u64()]
+            let value: naga_ir.SwitchValue = .Default
+            if !s.is_default {
+                value = match b.ev.module.const_literal(exprs[next], b.ev.exprs) {
+                    .Some(.I32 { v }) if b.ev.kinds.is_const(exprs[next]) => .I32 { v }
+                    .Some(.U32 { v }) if b.ev.kinds.is_const(exprs[next]) => .U32 { v }
+                    _ => fail wgsl_error(.TypeMismatch, b.expr_span(s.expr), "invalid `switch` case selector value")
+                }
+                next += 1
+            }
+            if i + 1 < case.selectors.len {
+                out.push(naga_ir.SwitchCase { value, body: naga_ir.Block.new(), fall_through: true })
+            } else {
+                let body = b.nested(case.body, in_loop)?
+                out.push(naga_ir.SwitchCase { value, body: move body })
+            }
+        }
+    }
+    b.push(.Switch { selector: exprs[0], cases: move out }, span)
+}
+
+// Expressions ----------------------------------------------------------------------------------------------------------
+
+/// Lower an expression to a value of a concrete type.
+fn ModuleBuilder.expression(mut b: ModuleBuilder, id: u32) -> naga_ir.Handle fails { WgslError } {
+    let h = b.value(id)?
+    b.concretize(h)?
+}
+
+/// Lower an expression to a value, abstract if its type is.
+fn ModuleBuilder.value(mut b: ModuleBuilder, id: u32) -> naga_ir.Handle fails { WgslError } {
+    let op = b.reference(id)?
+    b.load(op)?
+}
+
+fn ModuleBuilder.value_as(mut b: ModuleBuilder, id: u32, scalar: naga_ir.Scalar) -> naga_ir.Handle fails { WgslError } {
+    let h = b.value(id)?
+    b.convert_leaf_to(h, scalar)?
+}
+
+fn ModuleBuilder.reference(mut b: ModuleBuilder, id: u32) -> Operand fails { WgslError } {
+    let e = b.tu.exprs[id.to_u64()]
+    let span = e.span
+    match e.kind {
+        .BoolLit { value } => plain(b.interrupt(.Literal { value: .Bool { v: value } }, span)?)
+        .NumberLit { num_idx } => {
+            let value: naga_ir.Literal = match b.tu.numbers[num_idx.to_u64()] {
+                .AbstractInt { value } => .AbstractInt { v: value }
+                .AbstractFloat { bits } => .AbstractFloat { bits }
+                .I32 { value } => .I32 { v: value }
+                .U32 { value } => .U32 { v: value }
+                .I64 { value } => .I64 { v: value }
+                .U64 { value } => .U64 { v: value }
+                .F16 { f32_bits } => naga_ir.Literal.f16(std.f32.from_bits(f32_bits).to_f16())
+                .F32 { bits } => .F32 { bits }
+                .F64 { bits } => .F64 { bits }
+            }
+            plain(b.interrupt(.Literal { value }, span)?)
+        }
+        .StringLit { .. } => fail wgsl_error(.UnexpectedToken, span, "expected expression, found a string")
+        .Ident { sym, local_id, targs_len, .. } => b.identifier(sym, local_id, targs_len, span)?
+        .Unary { op, expr } => {
+            let expr = b.value(expr)?
+            plain(b.append(.Unary { op: naga_ir.unary_op_from_core(op), expr }, span)?)
+        }
+        .AddrOf { expr } => {
+            let op = b.reference(expr)?
+            if !op.reference {
+                fail wgsl_error(.TypeMismatch, span, "the operand of the `&` operator must be a reference")
+            }
+            b.runtime_only(span)?
+            let base: Option<naga_ir.Handle> = match b.ev.expr(op.expr) {
+                .Access { base, .. } | .AccessIndex { base, .. } => .Some(base)
+                _ => .None
+            }
+            if base is .Some(base) {
+                let pointee = b.type_of(base)?.pointer_base(b.ev.module.types)
+                if pointee is .Some(ty) {
+                    if ty.expand(b.ev.module.types) is .Vector { .. } {
+                        fail wgsl_error(.TypeMismatch, b.span_of(op.expr), "cannot take the address of a vector component")
+                    }
+                }
+            }
+            plain(op.expr)
+        }
+        .Deref { expr } => {
+            let pointer = b.expression(expr)?
+            if b.type_of(pointer)?.pointer_space(b.ev.module.types).is_none() {
+                fail wgsl_error(.TypeMismatch, span, "the operand of the `*` operator must be a pointer")
+            }
+            Operand { expr: pointer, reference: true }
+        }
+        .Binary { op, left, right } => b.binary(naga_ir.binary_op_from_core(op), left, right, span)?
+        .Call { fn_idx, args } => match b.call(fn_idx, args, span, false)? {
+            .Some(h) => plain(h)
+            .None => fail wgsl_error(.TypeMismatch, span, "function does not return any value")
+        }
+        .Index { base, index } => {
+            let base = b.reference(base)?
+            let index = b.expression(index)?
+            base = b.through_pointer(base)?
+            let at: Option<u32> = .None
+            if !(b.ev.mode is .GlobalOverride) && b.ev.kind(index) is .Const {
+                if b.ev.const_u32(index) is .Value { v } { at = .Some(v) }
+            }
+            let expr = match at {
+                .Some(index) => b.append(.AccessIndex { base: base.expr, index }, span)?
+                .None => {
+                    let from = b.concretize(base.expr)?
+                    b.append(.Access { base: from, index }, span)?
+                }
+            }
+            Operand { expr, reference: base.reference }
+        }
+        .Member { base, field_sym, field_span } => {
+            let base = b.reference(base)?
+            b.member(b.through_pointer(base)?, field_sym, field_span, span)?
+        }
+    }
+}
+
+fn plain(expr: naga_ir.Handle) -> Operand {
+    Operand { expr, reference: false }
+}
+
+/// Accessing part of a pointer's target needs no explicit dereference.
+fn ModuleBuilder.through_pointer(mut b: ModuleBuilder, op: Operand) -> Operand fails { WgslError } {
+    if op.reference || b.type_of(op.expr)?.pointer_space(b.ev.module.types).is_some() {
+        Operand { expr: op.expr, reference: true }
+    } else {
+        op
+    }
+}
+
+fn ModuleBuilder.identifier(mut b: ModuleBuilder, sym: u32, local_id: u32, targs: u32, span: Span) -> Operand fails { WgslError } {
+    if targs > 0 { fail wgsl_error(.UnexpectedTemplate, span, "unexpected template") }
+    if local_id != NONE_U32 {
+        let def = b.locals[local_id.to_u64()]
+        return match b.ev.mode {
+            .Runtime => def.operand
+            .LocalConst if def.constant => def.operand
+            _ => fail const_context(span)
+        }
+    }
+    let reference = false
+    let e: naga_ir.Expression = match b.globals[sym.to_u64()] {
+        .Var { handle } => {
+            reference = !(b.ev.module.global_variables.data[handle.index.to_u64()].space is .Handle)
+            .GlobalVariable { handle }
+        }
+        .Const { handle } => .Constant { handle }
+        .Override { handle } => .Override { handle }
+        .None => fail wgsl_error(.UnknownIdent, span, "no definition in scope for identifier: `${b.sym(sym)}`")
+        _ => fail wgsl_error(.UnexpectedToken, span, "expected variable access, found `${b.sym(sym)}`")
+    }
+    Operand { expr: b.interrupt(move e, span)?, reference }
+}
+
+/// Component a letter stands for, and whether it is one of `rgba`.
+fn swizzle_letter(c: u8) -> Option<(naga_ir.SwizzleComponent, bool)> {
+    match c {
+        'x' => .Some((.X, false))
+        'y' => .Some((.Y, false))
+        'z' => .Some((.Z, false))
+        'w' => .Some((.W, false))
+        'r' => .Some((.X, true))
+        'g' => .Some((.Y, true))
+        'b' => .Some((.Z, true))
+        'a' => .Some((.W, true))
+        _ => .None
+    }
+}
+
+fn ModuleBuilder.member(mut b: ModuleBuilder, base: Operand, field: u32, field_span: Span, span: Span) -> Operand fails { WgslError } {
+    let name = b.sym(field).to_owned()
+    let bad = wgsl_error(.UnknownMember, field_span, "invalid field accessor `$name`")
+    let ty = b.type_of(base.expr)?
+    if base.reference {
+        ty = match ty.pointer_base(b.ev.module.types) {
+            .Some(t) => t
+            .None => fail move bad
+        }
+    }
+    match ty.expand(b.ev.module.types) {
+        .Vector { size, .. } => {
+            let letters: [u8] = name
+            let n = letters.len()
+            if n == 0 || n > 4 { fail move bad }
+            let pattern: [naga_ir.SwizzleComponent; 4] = [.X, .X, .X, .X]
+            let colors: u64 = 0
+            for i in 0..n {
+                let .Some((c, color)) = swizzle_letter(letters[i]) else { fail move bad }
+                if c.index() >= size.count() { fail move bad }
+                pattern[i] = c
+                if color { colors += 1 }
+            }
+            if colors != 0 && colors != n { fail move bad }
+            if n == 1 {
+                let expr = b.append(.AccessIndex { base: base.expr, index: pattern[0].index() }, span)?
+                return Operand { expr, reference: base.reference }
+            }
+            let .Some(size) = naga_ir.VectorSize.from_u32(n.to_u32()) else { fail move bad }
+            let vector = b.load(base)?
+            plain(b.append(.Swizzle { size, vector, pattern }, span)?)
+        }
+        .Handle { handle } => {
+            let index: Option<u32> = .None
+            if b.ev.module.types.data[handle.index.to_u64()].inner is .Struct { members, .. } {
+                for i in 0..members.len() {
+                    if members[i].name is .Some(m) { if m == name { index = .Some(i.to_u32()); break } }
+                }
+            }
+            let .Some(index) = index else { fail move bad }
+            Operand { expr: b.append(.AccessIndex { base: base.expr, index }, span)?, reference: base.reference }
+        }
+        _ => fail move bad
+    }
+}
+
+fn ModuleBuilder.binary(mut b: ModuleBuilder, op: naga_ir.BinaryOperator, left: u32, right: u32, span: Span) -> Operand fails { WgslError } {
+    if op is .LogicalAnd | .LogicalOr {
+        let l = b.value(left)?
+        if b.shape(l)? is .Scalar { scalar } && scalar == naga_ir.SCALAR_BOOL { return b.logical(op, l, right, span)? }
+        let r = b.value(right)?
+        let _ = b.type_of(r)?
+        return plain(b.append(.Binary { op, left: l, right: r }, span)?)
+    }
+    let l = b.value(left)?
+    let r = b.value(right)?
+    b.splat_operand(op, mut l, mut r)?
+    if op is .ShiftLeft | .ShiftRight {
+        r = b.convert_leaf_to(r, naga_ir.SCALAR_U32)?
+        if !(b.ev.kind(r) is .Const) { l = b.concretize(l)? }
+    } else if b.consensus(.None, [l, r])? is .Ok(s) {
+        l = b.cast_leaf(l, s)?
+        r = b.cast_leaf(r, s)?
+    }
+    plain(b.append(.Binary { op, left: l, right: r }, span)?)
+}
+
+/// `&&` and `||`, which evaluate the right side only if the left one doesn't decide.
+fn ModuleBuilder.logical(mut b: ModuleBuilder, op: naga_ir.BinaryOperator, left: naga_ir.Handle, right: u32, span: Span) -> Operand fails { WgslError } {
+    let is_and = op is .LogicalAnd
+    if !(b.ev.mode is .Runtime) {
+        let known: Option<naga_ir.Literal> = if b.ev.is_global() {
+            b.ev.module.const_literal(left, b.ev.module.global_expressions)
+        } else {
+            b.ev.module.const_literal(left, b.ev.exprs)
+        }
+        if known is .Some(.Bool { v }) && !(b.ev.mode is .GlobalOverride) {
+            if v != is_and { return plain(b.append(b.ev.expr_owned(left), span)?) }
+        }
+        let r = b.value(right)?
+        let _ = b.type_of(r)?
+        return plain(b.append(.Binary { op, left, right: r }, span)?)
+    }
+    let condition = if is_and { left } else { b.append(.Unary { op: .LogicalNot, expr: left }, span)? }
+    let decided = b.append(.Literal { value: .Bool { v: !is_and } }, span)?
+    let ty = b.add_type(.None, .Scalar { scalar: naga_ir.SCALAR_BOOL })
+    let handle = b.variables.append(naga_ir.LocalVariable { name: .None, ty, init: .None }, ir_span(span))
+    let pointer = b.append(.LocalVariable { handle }, span)?
+
+    b.ev.emit_finish()
+    b.ev.emit_begin()
+    let outer = std.mem.replace(mut b.ev.block, naga_ir.Block.new())
+    let r = b.value(right)?
+    let _ = b.type_of(r)?
+    b.ev.emit_finish()
+    b.ev.emit_begin()
+    let accept = std.mem.replace(mut b.ev.block, move outer)
+    accept.push(.Store { pointer, value: r }, ir_span(span))
+    let reject = naga_ir.Block.new()
+    reject.push(.Store { pointer, value: decided }, ir_span(span))
+    b.push(.If { condition, accept: move accept, reject: move reject }, span)
+    Operand { expr: b.append(.LocalVariable { handle }, span)?, reference: true }
+}

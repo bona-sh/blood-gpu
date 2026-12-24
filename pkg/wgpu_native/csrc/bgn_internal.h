@@ -442,7 +442,7 @@ struct WGPUShaderModuleImpl {
 };
 
 typedef struct { uint8_t group, entry; } BgnSizeRef;
-#define BGN_SIZE_OF_VERTEX_BUFFER 0xff /* as group; the entry is the vertex buffer's index */
+enum { BGN_NO_GROUP = 0xff, BGN_VERTEX_BUFFER = 0xfe }; /* a size the shader declares but doesn't use; `entry` is a vertex buffer's index */
 typedef struct {
     BgnSizeRef sizes[BGN_BUFFER_SLOTS]; uint32_t nsizes;
     uint32_t tg_sizes[8]; uint32_t ntg;

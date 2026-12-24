@@ -1,0 +1,1036 @@
+/// Writes a `naga_ir.Module` as MSL, with the text of naga 29's `back::msl` (see `module_expr.blood` for why it has to
+/// be the same). Two differences are deliberate: how loops are kept from being assumed finite (`put_loop`), and the array
+/// layer of texture atomics, which naga leaves out.
+namespace naga_msl
+
+struct ModuleWriter {
+    out: std.bytes.Bytes
+    names: ModuleNames
+    namer: Namer
+    /// Per expression of the function being written, the temporary or name that holds it now.
+    named: Vec<Option<str>>
+    /// Per expression, whether evaluating it gets a temporary.
+    baked: Vec<bool>
+    /// Helper functions written so far.
+    helpers: Set<str>
+    /// Per struct type, which members have padding before them.
+    pads: Vec<Vec<bool>>
+    result_struct: str
+    /// Expressions and blocks being written inside one another.
+    nesting: u32
+}
+
+/// How a `@location` is spelled depends on what it belongs to.
+@derive(Copy)
+enum BindingMode {
+    VertexInput
+    VertexOutput
+    FragmentInput
+    FragmentOutput
+    Compute
+}
+
+/// An argument of an entry point, or a member of an argument that is a struct.
+struct FlatArgument {
+    name: str
+    ty: naga_ir.Handle
+    binding: Option<naga_ir.Binding>
+}
+
+/// Write a module whose overrides have values, as `naga_ir.compact` leaves it.
+pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptions) -> WriteOutput fails { MslError } {
+    let p = options.bounds_check_policies
+    if policies_contains(p, .ReadZeroSkipWrite) { fail unsupported("bounds checks that read zero and skip writes") }
+    let info = module_info(m)?
+    let namer = new_module_namer()
+    let names = name_module(mut namer, m)
+    let w = ModuleWriter {
+        out: std.bytes.Bytes.with_capacity(4096),
+        names: move names,
+        namer: move namer,
+        named: [],
+        baked: [],
+        helpers: Set.new(),
+        pads: [],
+        result_struct: "",
+        nesting: 0,
+    }
+    let v = options.lang_version
+    w.emit("// language: metal${v.major}.${v.minor}\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\n")
+    w.put_buffer_sizes(m, pipeline)
+    w.put_type_definitions(m)?
+    w.put_predeclared(m)?
+    w.put_constants(m, info, options, pipeline)?
+    let ids = (namer_call(mut w.namer, "v_id"), namer_call(mut w.namer, "i_id"))
+    for i in 0..m.functions.data.len() { w.put_function(m, info, options, pipeline, i)? }
+    let entry_point_names: Vec<EntryPointNameResult> = []
+    let global_uses: Vec<Vec<u8>> = []
+    let found = pipeline.entry_point.is_none()
+    for i in 0..m.entry_points.len() {
+        let ep: view naga_ir.EntryPoint = m.entry_points[i]
+        if pipeline.entry_point is .Some(wanted) {
+            if found || wanted.name != ep.name || !same_stage(wanted.stage, ep.stage) { continue }
+            found = true
+        }
+        entry_point_names.push(w.put_entry_point(m, info, options, pipeline, i, ids)?)
+        global_uses.push(info.entry_points[i].globals.clone())
+    }
+    if !found && pipeline.entry_point is .Some(wanted) {
+        fail .EntryPointNotFound { stage: wanted.stage, name: wanted.name.clone() }
+    }
+    WriteOutput {
+        source: w.out.into_str_lossy(),
+        info: TranslationInfo { entry_point_names: move entry_point_names },
+        global_uses: move global_uses,
+    }
+}
+
+fn same_stage(a: naga_ir_core.ShaderStage, b: naga_ir.ShaderStage) -> bool {
+    match b {
+        .Vertex => a is .Vertex
+        .Fragment => a is .Fragment
+        .Compute => a is .Compute
+        _ => false
+    }
+}
+
+fn ModuleWriter.put_buffer_sizes(mut w: ModuleWriter, m: naga_ir.Module, pipeline: PipelineOptions) {
+    let any = false
+    for i in 0..m.global_variables.data.len() {
+        if !needs_array_length(m, m.global_variables.data[i].ty) { continue }
+        if !any { w.emit("struct _mslBufferSizes {\n") }
+        any = true
+        w.line(1, "uint size$i;")
+    }
+    if pulls_vertices(pipeline) {
+        if !any { w.emit("struct _mslBufferSizes {\n") }
+        any = true
+        for b in pipeline.vertex_buffer_mappings { w.line(1, "uint buffer_size${b.id};") }
+    }
+    if any { w.emit("};\n\n") }
+}
+
+// Types ---------------------------------------------------------------------------------------------------------------
+
+fn ModuleWriter.put_type_definitions(mut w: ModuleWriter, m: naga_ir.Module) fails { MslError } {
+    let wrapped_bindings = false
+    let wrapped_external = false
+    for i in 0..m.types.data.len() {
+        let h = naga_ir.Handle.new(i.to_u32())
+        let ty: view naga_ir.Type = m.types.data[i]
+        w.pads.push([])
+        if ty.inner is .BindingArray { .. } && !wrapped_bindings {
+            wrapped_bindings = true
+            w.emit("template <typename T>\nstruct $ARGUMENT_BUFFER_WRAPPER_STRUCT {\n    T $WRAPPED_ARRAY_FIELD;\n};\n")
+        }
+        if is_external_texture(m, h) && !wrapped_external {
+            wrapped_external = true
+            w.line(0, "struct $EXTERNAL_TEXTURE_WRAPPER_STRUCT {")
+            for p in 0..3 { w.line(1, "metal::texture2d<float, metal::access::sample> plane$p;") }
+            let params = external_params_name(m, w.names)?
+            w.line(1, "$params params;")
+            w.line(0, "};")
+        }
+        if !needs_alias(ty) { continue }
+        let name = w.names.types[i].clone()
+        match ty.inner {
+            .Array { base, size, .. } => {
+                let of = type_name(m, w.names, base, 0, false)?
+                match array_count(m, size)? {
+                    .Some(count) => w.emit("struct $name {\n    $of $WRAPPED_ARRAY_FIELD[$count];\n};\n")
+                    .None => w.line(0, "typedef $of $name[1];")
+                }
+            }
+            .Struct { members, span } => w.put_struct(m, i, name, members, span)?
+            _ => w.line(0, "typedef ${type_name(m, w.names, h, 0, true)?} $name;")
+        }
+    }
+}
+
+fn external_params_name(m: naga_ir.Module, names: ModuleNames) -> str fails { MslError } {
+    let ty = m.special_types.external_texture_params ?? fail invalid("external texture parameters have no type")
+    names.types[ty.index.to_u64()].clone()
+}
+
+fn ModuleWriter.put_struct(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    ty: u64,
+    name: str,
+    members: [naga_ir.StructMember],
+    span: u32,
+) fails { MslError } {
+    w.line(0, "struct $name {")
+    let end: u32 = 0
+    for i in 0..members.len() {
+        let member: view naga_ir.StructMember = members[i]
+        let padded = member.offset > end
+        w.pads[ty].push(padded)
+        if padded { w.line(1, "char _pad$i[${member.offset - end}];") }
+        let inner: view naga_ir.TypeInner = m.types.data[member.ty.index.to_u64()].inner
+        end = member.offset + type_size(m, inner)?
+        let member_name = w.names.members[ty][i].clone()
+        if packed_member(m, members, span, i) is .Some(scalar) {
+            w.line(1, "metal::packed_${scalar_name(scalar)?}3 $member_name;")
+        } else {
+            w.line(1, "${type_name(m, w.names, member.ty, 0, false)?} $member_name;")
+            // Unpacked three-component vectors take the room of four.
+            if inner is .Vector { size: .Tri, scalar } { end += scalar.width.to_u32() }
+        }
+    }
+    if end < span { w.line(1, "char _pad${members.len()}[${span - end}];") }
+    w.line(0, "};")
+}
+
+fn ModuleWriter.put_predeclared(mut w: ModuleWriter, m: naga_ir.Module) fails { MslError } {
+    // Their structs were added in the order the shader asked for them.
+    for i in 0..m.types.data.len() {
+        for kind in m.special_types.predeclared_types.keys() {
+            if m.special_types.predeclared_types.lookup(kind) is .Some(ty) && ty.index.to_u64() == i {
+                w.put_predeclared_function(kind, w.names.types[i].clone())?
+            }
+        }
+    }
+}
+
+fn ModuleWriter.put_predeclared_function(
+    mut w: ModuleWriter,
+    kind: naga_ir.PredeclaredType,
+    move name: str,
+) fails { MslError } {
+    match kind {
+        .ModfResult { size, scalar } => {
+            let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
+            w.put_split_function(MODF_FUNCTION, "modf", name, argument, argument)
+        }
+        .FrexpResult { size, scalar } => {
+            let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
+            let exponent: str = match size {
+                .Some(n) => "int${n.count()}"
+                .None => "int"
+            }
+            w.put_split_function(FREXP_FUNCTION, "frexp", name, argument, exponent)
+        }
+        .AtomicCompareExchangeWeakResult { scalar } => {
+            let of = scalar_name(scalar)?
+            w.emit("\n")
+            for space in ["device", "threadgroup"] {
+                w.emit("template <typename A>\n$name $ATOMIC_COMP_EXCH_FUNCTION(\n    $space A *atomic_ptr,\n    $of cmp,\n    $of v\n) {\n")
+                w.emit("    bool swapped = metal::atomic_compare_exchange_weak_explicit(\n        atomic_ptr, &cmp, v,\n")
+                w.emit("        metal::memory_order_relaxed, metal::memory_order_relaxed\n    );\n")
+                w.emit("    return $name{cmp, swapped};\n}\n")
+            }
+        }
+    }
+}
+
+/// `modf` and `frexp` return their second result through a reference in Metal, in a struct in WGSL.
+fn ModuleWriter.put_split_function(
+    mut w: ModuleWriter,
+    name: str,
+    called: str,
+    result: str,
+    argument: str,
+    other: str,
+) {
+    w.emit("\n$result $name($argument arg) {\n    $other other;\n    $argument fract = metal::$called(arg, other);\n")
+    w.emit("    return $result{ fract, other };\n}\n")
+}
+
+fn ModuleWriter.put_constants(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    info: ModuleInfo,
+    options: Options,
+    pipeline: PipelineOptions,
+) fails { MslError } {
+    let cx = constant_context(m, info, options, pipeline)
+    for i in 0..m.constants.data.len() {
+        let c: view naga_ir.Constant = m.constants.data[i]
+        if c.name.is_none() { continue }
+        w.emit("constant ${type_name(m, w.names, c.ty, 0, false)?} ${w.names.constants[i]} = ")
+        w.put_expression(cx, c.init, true)?
+        w.emit(";\n")
+    }
+}
+
+fn constant_context(m: naga_ir.Module, info: ModuleInfo, options: Options, pipeline: PipelineOptions) -> ExprContext {
+    ExprContext {
+        module: m,
+        info,
+        options,
+        pipeline,
+        exprs: m.global_expressions,
+        types: info.constants,
+        scope: .Module,
+    }
+}
+
+// Helper functions ----------------------------------------------------------------------------------------------------
+
+/// Whether a helper has yet to be written; it counts as written from now on.
+fn ModuleWriter.is_new_helper(mut w: ModuleWriter, move key: str) -> bool {
+    if w.helpers.contains(key) { return false }
+    w.helpers.insert(move key)
+    true
+}
+
+/// Write the helpers a function needs that no function before it did.
+fn ModuleWriter.put_helpers(mut w: ModuleWriter, cx: ExprContext) fails { MslError } {
+    for i in 0..cx.exprs.data.len() {
+        let h = naga_ir.Handle.new(i.to_u32())
+        match cx.exprs.data[i] {
+            .Unary { op: .Negate, expr } if cx.kind(expr) is .Some(.Sint) => {
+                let ty = cx.integer_name(expr, false)?
+                if w.is_new_helper("neg $ty") {
+                    let bits = cx.integer_name(expr, true)?
+                    w.emit("$ty $NEG_FUNCTION($ty val) {\n    return as_type<$ty>(-as_type<$bits>(val));\n}\n\n")
+                }
+            }
+            .Binary { op, left, right } if (op is .Divide || op is .Modulo) && cx.is_integer(h) => {
+                w.put_division_helper(cx, h, op is .Divide, left, right)?
+            }
+            .Math { fun: .Abs, arg, .. } if cx.kind(arg) is .Some(.Sint) => {
+                let ty = cx.integer_name(arg, false)?
+                if w.is_new_helper("abs $ty") {
+                    let bits = cx.integer_name(arg, true)?
+                    w.emit("$ty $ABS_FUNCTION($ty val) {\n")
+                    w.emit("    return metal::select(as_type<$ty>(-as_type<$bits>(val)), val, val >= 0);\n}\n\n")
+                }
+            }
+            .Math { fun: .Dot, arg, .. } if cx.is_integer(arg) => {
+                if cx.ty(arg) is .Vector { size, scalar } {
+                    let name = dot_function_name(size, scalar)?
+                    if w.is_new_helper(name.clone()) {
+                        let ty = vector_name(.Some(size), scalar)?
+                        w.emit("${scalar_name(scalar)?} $name($ty a, $ty b) {\n    return (")
+                        for c in 0..size.count().to_u64() { w.emit(" + a.${COMPONENTS[c]} * b.${COMPONENTS[c]}") }
+                        w.emit(");\n}\n\n")
+                    }
+                }
+            }
+            .As { expr, kind, convert: .Some(width) } => w.put_cast_helper(cx, expr, naga_ir.Scalar { kind, width })?
+            .ImageLoad { image, .. } => {
+                if cx.image(image)?.class is .External && w.is_new_helper("external load") { w.emit(EXTERNAL_LOAD_SOURCE) }
+            }
+            .ImageQuery { image, query: .Size { .. } } => {
+                if cx.image(image)?.class is .External && w.is_new_helper("external size") { w.emit(EXTERNAL_SIZE_SOURCE) }
+            }
+            .ImageSample { image, clamp_to_edge: true, .. } => {
+                if cx.image(image)?.class is .External {
+                    if w.is_new_helper("external sample") { w.emit(EXTERNAL_SAMPLE_SOURCE) }
+                } else if w.is_new_helper("sample") {
+                    w.emit("metal::float4 $IMAGE_SAMPLE_BASE_CLAMP_TO_EDGE_FUNCTION(metal::texture2d<float, metal::access::sample> tex, metal::sampler samp, metal::float2 coords) {\n")
+                    w.emit("    metal::float2 half_texel = 0.5 / metal::float2(tex.get_width(0u), tex.get_height(0u));\n")
+                    w.emit("    return tex.sample(samp, metal::clamp(coords, half_texel, 1.0 - half_texel), metal::level(0.0));\n}\n\n")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Division by zero and overflow are undefined in Metal, not in WGSL.
+fn ModuleWriter.put_division_helper(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    h: naga_ir.Handle,
+    divides: bool,
+    left: naga_ir.Handle,
+    right: naga_ir.Handle,
+) fails { MslError } {
+    let name = if divides { DIV_FUNCTION } else { MOD_FUNCTION }
+    let right_ty = cx.integer_name(right, false)?
+    if !w.is_new_helper("$name ${cx.integer_name(left, false)?} $right_ty") { return }
+    let ty = cx.integer_name(h, false)?
+    w.emit("$ty $name($ty lhs, $ty rhs) {\n")
+    if cx.kind(h) is .Some(.Sint) {
+        let min = if cx.is_wide(h) { "(-9223372036854775807L - 1L)" } else { "(-2147483647 - 1)" }
+        let divisor = "metal::select(rhs, 1, (lhs == $min & rhs == -1) | (rhs == 0))"
+        if divides {
+            w.line(1, "return lhs / $divisor;")
+        } else {
+            w.line(1, "$right_ty divisor = $divisor;")
+            w.line(1, "return lhs - (lhs / divisor) * divisor;")
+        }
+    } else {
+        w.line(1, "return lhs ${if divides { "/" } else { "%" }} metal::select(rhs, 1u, rhs == 0u);")
+    }
+    w.emit("}\n\n")
+}
+
+/// Casting a float that is out of range is undefined in Metal, not in WGSL.
+fn ModuleWriter.put_cast_helper(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    expr: naga_ir.Handle,
+    target: naga_ir.Scalar,
+) fails { MslError } {
+    let .Some(p) = cx.ty(expr).vector_parts(cx.module.types) else { return }
+    if !(p.1.kind is .Float) || !(target.kind is .Sint || target.kind is .Uint) { return }
+    let from = vector_name(p.0, p.1)?
+    let to = vector_name(p.0, target)?
+    if !w.is_new_helper("cast $from $to") { return }
+    w.emit("$to ${float_to_int_name(target)?}($from value) {\n    return static_cast<$to>(metal::clamp(value, ")
+    put_ir_literal(mut w.out, naga_ir.Literal.from_f64(p.1, naga_ir.min_float_representable_by(p.1, target)))?
+    w.emit(", ")
+    put_ir_literal(mut w.out, naga_ir.Literal.from_f64(p.1, naga_ir.max_float_representable_by(p.1, target)))?
+    w.emit("));\n}\n\n")
+}
+
+// Functions -----------------------------------------------------------------------------------------------------------
+
+/// Declaration of a global variable: by reference as a parameter, or as a variable of the entry point.
+fn ModuleWriter.put_global(mut w: ModuleWriter, m: naga_ir.Module, g: u64, usage: u8, by_reference: bool) fails { MslError } {
+    let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+    let of: naga_ir.Handle = match m.types.data[v.ty.index.to_u64()].inner {
+        .BindingArray { base, .. } => base
+        _ => v.ty
+    }
+    let access: u32 = match v.space {
+        .Storage { access } => access
+        _ => match m.types.data[of.index.to_u64()].inner {
+            .Image { class: .Storage { access, .. }, .. } => access
+            _ => 0
+        }
+    }
+    let ty = type_name(m, w.names, v.ty, access, false)?
+    let space = space_name(v.space)
+    if by_reference && !space.is_empty() {
+        if v.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT != 0 { w.emit("coherent ") }
+        w.emit("$space $ty")
+        if v.space is .Storage { .. } && usage & USE_WRITE == 0 { w.emit(" const") }
+        w.emit("& ")
+    } else {
+        w.emit("$ty ")
+    }
+    w.out.push_str(w.names.globals[g])
+}
+
+fn ModuleWriter.put_locals(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Function) fails { MslError } {
+    for i in 0..f.local_variables.data.len() {
+        let v: view naga_ir.LocalVariable = f.local_variables.data[i]
+        let name = w.names.local(cx.scope, naga_ir.Handle.new(i.to_u32())).to_owned()
+        w.emit("    ${type_name(cx.module, w.names, v.ty, 0, false)?} $name = ")
+        if v.init is .Some(init) { w.put_expression(cx, init, true)? } else { w.emit("{}") }
+        w.emit(";\n")
+    }
+}
+
+fn ModuleNames.local(names: ModuleNames, scope: Scope, h: naga_ir.Handle) -> view str {
+    match scope {
+        .Function { handle } => names.functions[handle.index.to_u64()].locals[h.index.to_u64()]
+        .EntryPoint { index } => names.entry_points[index].locals[h.index.to_u64()]
+        .Module => ""
+    }
+}
+
+fn ModuleWriter.put_function(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    info: ModuleInfo,
+    options: Options,
+    pipeline: PipelineOptions,
+    index: u64,
+) fails { MslError } {
+    let f: view naga_ir.Function = m.functions.data[index]
+    let fi: view FunctionInfo = info.functions[index]
+    let cx = ExprContext {
+        module: m,
+        info,
+        options,
+        pipeline,
+        exprs: f.expressions,
+        types: fi.types,
+        scope: .Function { handle: naga_ir.Handle.new(index.to_u32()) },
+    }
+    w.emit("\n")
+    w.put_helpers(cx)?
+    let result: str = match f.result {
+        .Some(r) => type_name(m, w.names, r.ty, 0, false)?
+        .None => "void"
+    }
+    w.emit("$result ${w.names.functions[index].name}(")
+    let separator = "\n    "
+    for a in 0..f.arguments.len() {
+        w.emit("$separator${type_name(m, w.names, f.arguments[a].ty, 0, false)?} ${w.names.functions[index].arguments[a]}")
+        separator = ",\n    "
+    }
+    let needs_sizes = false
+    for g in 0..fi.globals.len() {
+        if fi.globals[g] == 0 { continue }
+        w.emit(separator)
+        separator = ",\n    "
+        w.put_global(m, g, fi.globals[g], true)?
+        if needs_array_length(m, m.global_variables.data[g].ty) { needs_sizes = true }
+    }
+    if needs_sizes { w.emit("${separator}constant _mslBufferSizes& _buffer_sizes") }
+    w.emit("\n) {\n")
+    w.choose_baked(cx, fi)
+    w.put_locals(cx, f)?
+    w.put_block(cx, f, f.body, 1)?
+    w.emit("}\n")
+}
+
+// Entry points --------------------------------------------------------------------------------------------------------
+
+fn builtin_attribute(b: naga_ir.BuiltIn, mode: BindingMode) -> str fails { MslError } {
+    match b {
+        .Position { invariant } => if invariant && mode is .VertexOutput { "position, invariant" } else { "position" }
+        .ViewIndex => "amplification_id"
+        .BaseInstance => "base_instance"
+        .BaseVertex => "base_vertex"
+        .ClipDistances => "clip_distance"
+        .InstanceIndex => "instance_id"
+        .PointSize => "point_size"
+        .VertexIndex => "vertex_id"
+        .FragDepth => "depth(any)"
+        .PointCoord => "point_coord"
+        .FrontFacing => "front_facing"
+        .PrimitiveIndex => "primitive_id"
+        .Barycentric { perspective } => if perspective { "barycentric_coord" } else { "barycentric_coord, center_no_perspective" }
+        .SampleIndex => "sample_id"
+        .SampleMask => "sample_mask"
+        .GlobalInvocationId => "thread_position_in_grid"
+        .LocalInvocationId => "thread_position_in_threadgroup"
+        .LocalInvocationIndex => "thread_index_in_threadgroup"
+        .WorkGroupId => "threadgroup_position_in_grid"
+        .WorkGroupSize => "dispatch_threads_per_threadgroup"
+        .NumWorkGroups => "threadgroups_per_grid"
+        .NumSubgroups => "simdgroups_per_threadgroup"
+        .SubgroupId => "simdgroup_index_in_threadgroup"
+        .SubgroupSize => "threads_per_simdgroup"
+        .SubgroupInvocationId => "thread_index_in_simdgroup"
+        _ => fail unsupported("this built-in value")
+    }
+}
+
+/// Metal before this version has no such attribute.
+fn builtin_version(b: naga_ir.BuiltIn, mode: BindingMode) -> LangVersion {
+    match b {
+        .Position { invariant: true } => lang_version(2, 1)
+        .BaseInstance | .InstanceIndex => lang_version(1, 2)
+        .PrimitiveIndex | .Barycentric { .. } => lang_version(2, 3)
+        .ViewIndex => lang_version(2, 2)
+        _ => lang_version(1, 0)
+    }
+}
+
+fn interpolation_attribute(i: naga_ir.Interpolation, s: naga_ir.Sampling) -> str fails { MslError } {
+    match (i, s) {
+        (.Flat, _) => "flat"
+        (.Perspective, .Center) => "center_perspective"
+        (.Perspective, .Centroid) => "centroid_perspective"
+        (.Perspective, .Sample) => "sample_perspective"
+        (.Linear, .Center) => "center_no_perspective"
+        (.Linear, .Centroid) => "centroid_no_perspective"
+        (.Linear, .Sample) => "sample_no_perspective"
+        _ => fail unsupported("this interpolation")
+    }
+}
+
+fn binding_attribute(options: Options, b: naga_ir.Binding, mode: BindingMode) -> str fails { MslError } {
+    match b {
+        .BuiltIn { builtin } => {
+            let name = builtin_attribute(builtin, mode)?
+            let needed = builtin_version(builtin, mode)
+            if lang_version_lt(options.lang_version, needed.major, needed.minor) { fail .UnsupportedAttribute { name } }
+            " [[$name]]"
+        }
+        .Location { location, interpolation, sampling, blend_src, .. } => match mode {
+            .VertexInput => " [[attribute($location)]]"
+            .FragmentOutput => match blend_src {
+                .Some(_) if lang_version_lt(options.lang_version, 1, 2) => fail .UnsupportedAttribute { name: "blend_src" }
+                .Some(src) => " [[color($location) index($src)]]"
+                .None => " [[color($location)]]"
+            }
+            .VertexOutput | .FragmentInput => {
+                let i = interpolation ?? fail invalid("a location has no interpolation")
+                let prefix = if options.spirv_cross_compatibility { "locn" } else { "loc" }
+                " [[user($prefix$location), ${interpolation_attribute(i, sampling ?? .Center)?}]]"
+            }
+            .Compute => fail invalid("a compute shader has no locations")
+        }
+    }
+}
+
+fn bind_target(options: Options, ep: str, b: naga_ir.ResourceBinding) -> Option<BindTarget> {
+    match options.per_entry_point_map.entries.get_view(ep) {
+        .Some(r) => binding_map_get(r.resources, naga_ir_core.ResourceBinding { group: b.group, binding: b.binding })
+        .None => .None
+    }
+}
+
+fn target_attribute(t: Option<BindTarget>) -> str fails { MslError } {
+    // Only options that fake missing bindings get this far without a target.
+    let .Some(t) = t else { return " [[user(fake0)]]" }
+    if t.buffer is .Some(slot) { return " [[buffer($slot)]]" }
+    if t.texture is .Some(slot) { return " [[texture($slot)]]" }
+    if t.sampler is .Some(.Resource { slot }) { return " [[sampler($slot)]]" }
+    fail .UnimplementedBindTarget
+}
+
+fn slot_target(slot: Option<u8>) -> Option<BindTarget> {
+    match slot {
+        .Some(slot) => .Some(bind_buffer(slot))
+        .None => .None
+    }
+}
+
+fn inline_sampler(options: Options, t: Option<BindTarget>) -> Option<InlineSampler> {
+    match t {
+        .Some(BindTarget { sampler: .Some(.Inline { index }), .. }) => .Some(options.inline_samplers[index.to_u64()])
+        _ => .None
+    }
+}
+
+fn extra_slots(options: Options, ep: str) -> (Option<u8>, Option<u8>) {
+    match options.per_entry_point_map.entries.get_view(ep) {
+        .Some(r) => (r.immediates_buffer, r.sizes_buffer)
+        .None => (.None, .None)
+    }
+}
+
+/// The first resource an entry point uses that has no place to go.
+fn missing_target(
+    m: naga_ir.Module,
+    options: Options,
+    ep: str,
+    globals: [u8],
+    needs_sizes: bool,
+) -> Option<EntryPointError> {
+    let slots = extra_slots(options, ep)
+    if needs_sizes && slots.1.is_none() { return .Some(.MissingSizesBuffer) }
+    for g in 0..globals.len() {
+        if globals[g] == 0 { continue }
+        let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+        match v.space {
+            .Uniform | .Storage { .. } | .Handle => {
+                let .Some(b) = v.binding else { return .Some(.MissingBinding { name: v.name.clone() ?? "" }) }
+                let bound = match bind_target(options, ep, b) {
+                    .Some(t) => match m.types.data[v.ty.index.to_u64()].inner {
+                        .Image { class: .External, .. } => t.external_texture.is_some()
+                        .Image { .. } => t.texture.is_some()
+                        .Sampler { .. } => t.sampler.is_some()
+                        _ => t.buffer.is_some()
+                    }
+                    .None => false
+                }
+                if !bound { return .Some(.MissingBindTarget { group: b.group, binding: b.binding }) }
+            }
+            .Immediate => {
+                if slots.0.is_none() { return .Some(.MissingImmediateData) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn ModuleWriter.put_entry_point(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    info: ModuleInfo,
+    options: Options,
+    pipeline: PipelineOptions,
+    index: u64,
+    ids: (str, str),
+) -> EntryPointNameResult fails { MslError } {
+    let ep: view naga_ir.EntryPoint = m.entry_points[index]
+    let f: view naga_ir.Function = ep.function
+    let fi: view FunctionInfo = info.entry_points[index]
+    let cx = ExprContext {
+        module: m,
+        info,
+        options,
+        pipeline,
+        exprs: f.expressions,
+        types: fi.types,
+        scope: .EntryPoint { index },
+    }
+    w.put_helpers(cx)?
+    let modes: (str, BindingMode, BindingMode) = match ep.stage {
+        .Vertex => ("vertex", .VertexInput, .VertexOutput)
+        .Fragment => ("fragment", .FragmentInput, .FragmentOutput)
+        .Compute => ("kernel", .Compute, .Compute)
+        _ => fail unsupported("this shader stage")
+    }
+    let pulls = ep.stage is .Vertex && pulls_vertices(pipeline)
+    let needs_sizes = pulls
+    let clears_workgroup = false
+    for g in 0..fi.globals.len() {
+        if fi.globals[g] == 0 { continue }
+        if needs_array_length(m, m.global_variables.data[g].ty) { needs_sizes = true }
+        if m.global_variables.data[g].space is .WorkGroup { clears_workgroup = options.zero_initialize_workgroup_memory }
+    }
+    clears_workgroup = clears_workgroup && ep.stage is .Compute
+    if !options.fake_missing_bindings {
+        if missing_target(m, options, ep.name, fi.globals, needs_sizes) is .Some(err) { return .Err { err } }
+    }
+    let name = w.names.entry_points[index].name.clone()
+    w.emit("\n")
+
+    let arguments = w.flatten_arguments(m, f, index, pulls)
+    let input_name = namer_call(mut w.namer, "${name}Input")
+    let varyings = namer_call(mut w.namer, "varyings")
+    let has_varyings = false
+    if arguments.len() > 0 && !pulls {
+        w.line(0, "struct $input_name {")
+        for a in arguments {
+            let .Some(binding) = a.binding else { continue }
+            let attribute = binding_attribute(options, binding, modes.1)?
+            if !is_varying(binding) { continue }
+            has_varyings = true
+            w.line(1, "${type_name(m, w.names, a.ty, 0, false)?} ${a.name}$attribute;")
+        }
+        w.line(0, "};")
+    }
+
+    let output_name = namer_call(mut w.namer, "${name}Output")
+    let member = namer_call(mut w.namer, "member")
+    w.put_output_struct(cx, f, output_name, member, modes.2)?
+    let result = if f.result.is_some() { output_name.clone() } else { "void" }
+    w.emit("${modes.0} $result $name(\n")
+
+    let separator = " "
+    if has_varyings {
+        w.line(0, "$separator $input_name $varyings [[stage_in]]")
+        separator = ","
+    }
+    let local_id: Option<str> = .None
+    let vertex_id = ids.0.clone()
+    let instance_id = ids.1.clone()
+    let has_vertex_id = false
+    let has_instance_id = false
+    for a in arguments {
+        let .Some(.BuiltIn { builtin }) = a.binding else { continue }
+        if builtin is .Barycentric { .. } { continue }
+        if builtin is .LocalInvocationId { local_id = .Some(a.name.clone()) }
+        if builtin is .VertexIndex && pulls { vertex_id = a.name.clone(); has_vertex_id = true }
+        if builtin is .InstanceIndex && pulls { instance_id = a.name.clone(); has_instance_id = true }
+        let attribute = binding_attribute(options, .BuiltIn { builtin }, modes.1)?
+        w.line(0, "$separator ${type_name(m, w.names, a.ty, 0, false)?} ${a.name}$attribute")
+        separator = ","
+    }
+    if clears_workgroup && local_id.is_none() {
+        w.line(0, "$separator metal::uint3 __local_invocation_id [[thread_position_in_threadgroup]]")
+        separator = ","
+    }
+    for g in 0..fi.globals.len() {
+        if fi.globals[g] == 0 || m.global_variables.data[g].space is .Private { continue }
+        if w.put_resource(cx, ep, g, fi.globals[g], separator)? { separator = "," }
+    }
+    let vertex_buffers: Vec<str> = []
+    if pulls {
+        if steps_by(pipeline.vertex_buffer_mappings, .ByVertex) && !has_vertex_id {
+            w.line(0, "$separator uint $vertex_id [[vertex_id]]")
+            separator = ","
+        }
+        if steps_by(pipeline.vertex_buffer_mappings, .ByInstance) && !has_instance_id {
+            w.line(0, "$separator uint $instance_id [[instance_id]]")
+            separator = ","
+        }
+        for b in pipeline.vertex_buffer_mappings {
+            let buffer = namer_call(mut w.namer, "vb_${b.id}_in")
+            w.line(0, "$separator const device uint* $buffer [[buffer(${b.id})]]")
+            separator = ","
+            vertex_buffers.push(buffer)
+        }
+    }
+    if needs_sizes {
+        let slot = slot_target(extra_slots(options, ep.name).1)
+        w.line(0, "$separator constant _mslBufferSizes& _buffer_sizes${target_attribute(slot)?}")
+    }
+    w.emit(") {\n")
+
+    if pulls {
+        let inputs: Vec<PulledInput> = []
+        for a in arguments {
+            let .Some(.Location { location, .. }) = a.binding else { continue }
+            let (components, scalar) = match m.types.data[a.ty.index.to_u64()].inner {
+                .Scalar { scalar } => (1u32, scalar)
+                .Vector { size, scalar } => (size.count(), scalar)
+                _ => fail no_vector_input()
+            }
+            let type_name = type_name(m, w.names, a.ty, 0, false)?
+            inputs.push(PulledInput { location, name: a.name.clone(), type_name, components, width: scalar.width.to_u32() })
+        }
+        let text = vertex_pulling(mut w.namer, pipeline.vertex_buffer_mappings, inputs, vertex_id, instance_id, vertex_buffers)?
+        w.emit(text)
+    }
+    if clears_workgroup { w.put_workgroup_clear(m, fi.globals, local_id ?? "__local_invocation_id")? }
+    for g in 0..fi.globals.len() {
+        if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g)? }
+    }
+    let at: u64 = 0
+    for i in 0..f.arguments.len() {
+        let argument: view naga_ir.FunctionArgument = f.arguments[i]
+        let argument_name = w.names.entry_points[index].arguments[i].clone()
+        let ty = argument.ty.index.to_u64()
+        if m.types.data[ty].inner is .Struct { members, .. } {
+            w.emit("    const ${w.names.types[ty]} $argument_name = { ")
+            for k in 0..members.len() {
+                if k > 0 { w.emit(", ") }
+                if w.pads[ty][k] { w.emit("{}, ") }
+                if members[k].binding is .Some(.Location { .. }) && has_varyings { w.emit("$varyings.") }
+                w.emit(arguments[at].name)
+                at += 1
+            }
+            w.emit(" };\n")
+        } else {
+            at += 1
+            if argument.binding is .Some(b) && is_varying(b) && has_varyings {
+                w.line(1, "const auto $argument_name = $varyings.$argument_name;")
+            }
+        }
+    }
+    w.result_struct = move output_name
+    w.choose_baked(cx, fi)
+    w.put_locals(cx, f)?
+    w.put_block(cx, f, f.body, 1)?
+    w.emit("}\n")
+    if index + 1 != m.entry_points.len() { w.emit("\n") }
+    .Ok { name }
+}
+
+fn is_varying(b: naga_ir.Binding) -> bool {
+    match b {
+        .Location { .. } | .BuiltIn { builtin: .Barycentric { .. } } => true
+        _ => false
+    }
+}
+
+fn ModuleWriter.flatten_arguments(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    index: u64,
+    pulls: bool,
+) -> Vec<FlatArgument> {
+    let flat: Vec<FlatArgument> = []
+    // Members of the input struct have names of their own; vertices fetched by the function are its locals.
+    let varyings = new_namer()
+    for i in 0..f.arguments.len() {
+        let a: view naga_ir.FunctionArgument = f.arguments[i]
+        let ty = a.ty.index.to_u64()
+        if m.types.data[ty].inner is .Struct { members, .. } {
+            for k in 0..members.len() {
+                let name = if members[k].binding is .Some(.Location { .. }) && !pulls {
+                    namer_call(mut varyings, w.names.members[ty][k])
+                } else {
+                    namer_call(mut w.namer, w.names.members[ty][k])
+                }
+                flat.push(FlatArgument { name, ty: members[k].ty, binding: members[k].binding })
+            }
+        } else {
+            flat.push(FlatArgument { name: w.names.entry_points[index].arguments[i].clone(), ty: a.ty, binding: a.binding })
+        }
+    }
+    flat
+}
+
+fn ModuleWriter.put_output_struct(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    name: str,
+    single: str,
+    mode: BindingMode,
+) fails { MslError } {
+    let .Some(result) = f.result else { return }
+    let force_point_size = cx.pipeline.allow_and_force_point_size
+    let has_point_size = false
+    let fields: Vec<FlatArgument> = []
+    let ty = result.ty.index.to_u64()
+    if cx.module.types.data[ty].inner is .Struct { members, .. } {
+        for i in 0..members.len() {
+            fields.push(FlatArgument { name: w.names.members[ty][i].clone(), ty: members[i].ty, binding: members[i].binding })
+        }
+    } else {
+        fields.push(FlatArgument { name: single.clone(), ty: result.ty, binding: result.binding })
+    }
+    w.line(0, "struct $name {")
+    for field in fields {
+        let binding = field.binding ?? fail invalid("a result has no binding")
+        if binding is .BuiltIn { builtin: .PointSize } {
+            has_point_size = true
+            if !force_point_size { continue }
+        }
+        let length: str = match cx.module.types.data[field.ty.index.to_u64()].inner {
+            .Array { size: .Constant { count }, .. } => " [$count]"
+            _ => ""
+        }
+        let attribute = binding_attribute(cx.options, binding, mode)?
+        w.line(1, "${type_name(cx.module, w.names, field.ty, 0, true)?} ${field.name}$length$attribute;")
+    }
+    if force_point_size && mode is .VertexOutput && !has_point_size { w.line(1, "float _point_size [[point_size]];") }
+    w.line(0, "};")
+}
+
+/// A resource as an entry point parameter; false for those that are none.
+fn ModuleWriter.put_resource(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    ep: naga_ir.EntryPoint,
+    g: u64,
+    usage: u8,
+    separator: str,
+) -> bool fails { MslError } {
+    let m: view naga_ir.Module = cx.module
+    let options: view Options = cx.options
+    let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+    check_resource_version(m, options, ep.stage, v)?
+    let target: Option<BindTarget> = match v.space {
+        .Immediate => slot_target(extra_slots(options, ep.name).0)
+        .WorkGroup => .None
+        _ => match v.binding {
+            .Some(b) => bind_target(options, ep.name, b)
+            .None => .None
+        }
+    }
+    if inline_sampler(options, target).is_some() { return false }
+    if is_external_texture(m, v.ty) {
+        let slots: Option<BindExternalTextureTarget> = match target {
+            .Some(t) => t.external_texture
+            .None => .None
+        }
+        let names = w.names.planes[g].clone()
+        let first = separator.clone()
+        for p in 0..3u64 {
+            let slot: str = match slots {
+                .Some(s) => " [[texture(${[s.plane0, s.plane1, s.plane2][p]})]]"
+                .None => ""
+            }
+            w.line(0, "$first metal::texture2d<float, metal::access::sample> ${names[p]}$slot")
+            first = ","
+        }
+        let slot: str = match slots {
+            .Some(s) => " [[buffer(${s.params})]]"
+            .None => ""
+        }
+        w.line(0, ", constant ${external_params_name(m, w.names)?}& ${names[3]}$slot")
+        return true
+    }
+    w.emit("$separator ")
+    w.put_global(m, g, usage, true)?
+    if !(v.space is .WorkGroup) { w.emit(target_attribute(target)?) }
+    if v.init is .Some(init) {
+        w.emit(" = ")
+        w.put_constant(cx, init)?
+    }
+    w.emit("\n")
+    true
+}
+
+fn check_resource_version(
+    m: naga_ir.Module,
+    options: Options,
+    stage: naga_ir.ShaderStage,
+    v: naga_ir.GlobalVariable,
+) fails { MslError } {
+    let version = options.lang_version
+    let inner: view naga_ir.TypeInner = m.types.data[v.ty.index.to_u64()].inner
+    if lang_version_lt(version, 1, 2) {
+        if v.space is .Storage { access } && access & naga_ir.STORAGE_ACCESS_STORE != 0 && stage is .Fragment {
+            fail .UnsupportedWritableStorageBuffer
+        }
+        if inner is .Image { class: .Storage { access, .. }, .. } && access & naga_ir.STORAGE_ACCESS_STORE != 0 {
+            if stage is .Vertex { fail .UnsupportedWritableStorageTexture { stage: .Vertex } }
+            if stage is .Fragment { fail .UnsupportedWritableStorageTexture { stage: .Fragment } }
+            if access & naga_ir.STORAGE_ACCESS_LOAD != 0 { fail .UnsupportedRWStorageTexture }
+        }
+    }
+    let .BindingArray { base, .. } = inner else { return }
+    if !(v.space is .Handle) { return }
+    let both = naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE
+    let needed: (u8, str) = match m.types.data[base.index.to_u64()].inner {
+        .Sampler { .. } => (2, "samplers")
+        .Image { class: .External, .. } => fail .UnsupportedArrayOf { detail: "external textures" }
+        .Image { class: .Storage { access, .. }, .. } if access & both == both => (3, "read-write textures")
+        .Image { .. } => (2, "textures")
+        _ => fail .UnsupportedArrayOf { detail: "buffers" }
+    }
+    if lang_version_lt(version, needed.0, 0) { fail .UnsupportedArrayOf { detail: needed.1 } }
+}
+
+/// Globals that live in the entry point itself.
+fn ModuleWriter.put_entry_global(mut w: ModuleWriter, cx: ExprContext, ep: str, g: u64) fails { MslError } {
+    let m: view naga_ir.Module = cx.module
+    let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+    if v.space is .Private {
+        w.emit("    ")
+        w.put_global(m, g, 0, false)?
+        w.emit(" = ")
+        if v.init is .Some(init) { w.put_constant(cx, init)? } else { w.emit("{}") }
+        w.emit(";\n")
+        return
+    }
+    let .Some(b) = v.binding else { return }
+    if inline_sampler(cx.options, bind_target(cx.options, ep, b)) is .Some(s) {
+        w.put_inline_sampler(g, s)
+    } else if is_external_texture(m, v.ty) {
+        w.line(1, "const $EXTERNAL_TEXTURE_WRAPPER_STRUCT ${w.names.globals[g]} {")
+        for p in 0..3u64 { w.line(2, ".plane$p = ${w.names.planes[g][p]},") }
+        w.line(2, ".params = ${w.names.planes[g][3]},")
+        w.line(1, "};")
+    }
+}
+
+fn ModuleWriter.put_inline_sampler(mut w: ModuleWriter, g: u64, s: InlineSampler) {
+    w.line(1, "constexpr metal::sampler ${w.names.globals[g]}(")
+    w.line(2, "metal::s_address::${address_as_str(s.address_s)},")
+    w.line(2, "metal::t_address::${address_as_str(s.address_t)},")
+    w.line(2, "metal::r_address::${address_as_str(s.address_r)},")
+    w.line(2, "metal::mag_filter::${filter_as_str(s.mag_filter)},")
+    w.line(2, "metal::min_filter::${filter_as_str(s.min_filter)},")
+    if s.mip_filter is .Some(mip) { w.line(2, "metal::mip_filter::${filter_as_str(mip)},") }
+    if !(s.border_color is .TransparentBlack) { w.line(2, "metal::border_color::${border_color_as_str(s.border_color)},") }
+    if !(s.compare_func is .Never) { w.line(2, "metal::compare_func::${compare_func_as_str(s.compare_func)},") }
+    w.line(2, "metal::coord::${coord_as_str(s.coord)}")
+    w.line(1, ");")
+}
+
+// Workgroup memory ----------------------------------------------------------------------------------------------------
+
+fn ModuleWriter.put_workgroup_clear(mut w: ModuleWriter, m: naga_ir.Module, globals: [u8], local_id: str) fails { MslError } {
+    w.line(1, "if (metal::all($local_id == metal::uint3(0u))) {")
+    for g in 0..globals.len() {
+        let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+        if globals[g] == 0 || !(v.space is .WorkGroup) { continue }
+        let place = w.names.globals[g].clone()
+        w.put_clear(m, v.ty, place, 0, 2)?
+    }
+    w.line(1, "}")
+    w.put_barrier(naga_ir.BARRIER_WORK_GROUP, 1)
+}
+
+fn ModuleWriter.put_clear(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    ty: naga_ir.Handle,
+    place: str,
+    depth: u32,
+    level: u32,
+) fails { MslError } {
+    let inner: view naga_ir.TypeInner = m.types.data[ty.index.to_u64()].inner
+    if inner.is_constructible(m.types) {
+        w.line(level, "$place = {};")
+        return
+    }
+    match inner {
+        .Atomic { .. } => w.line(level, "metal::atomic_store_explicit(&$place, 0, metal::memory_order_relaxed);")
+        .Array { base, size, .. } => {
+            let count = array_count(m, size)? ?? fail invalid("workgroup memory of unknown size")
+            w.line(level, "for (int __i$depth = 0; __i$depth < $count; __i$depth++) {")
+            w.put_clear(m, base, "$place.$WRAPPED_ARRAY_FIELD[__i$depth]", depth + 1, level + 1)?
+            w.line(level, "}")
+        }
+        .Struct { members, .. } => {
+            for i in 0..members.len() {
+                let member = "$place.${w.names.members[ty.index.to_u64()][i]}"
+                w.put_clear(m, members[i].ty, member, depth, level)?
+            }
+        }
+        _ => fail invalid("workgroup memory of a type that has no value")
+    }
+}

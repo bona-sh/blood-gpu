@@ -1,0 +1,619 @@
+/// Calls for `ModuleBuilder`: user functions, constructors and the built-in functions.
+namespace naga_wgsl
+
+/// Lower a call. `None` if it yields no value.
+fn ModuleBuilder.call(mut b: ModuleBuilder, fn_idx: u32, args: SliceRange, span: Span, statement: bool) -> Option<naga_ir.Handle> fails { WgslError } {
+    let callee = b.tu.ty_pool[fn_idx.to_u64()]
+    let name = b.sym(callee.sym).to_owned()
+    if callee.local_id != NONE_U32 { fail wgsl_error(.UnknownFunction, callee.name_span, "local declaration cannot be called") }
+    let fn_span = if callee.targs.len > 0 { span_merge(callee.name_span, callee.template_span) } else { callee.name_span }
+    let template = Args { ids: callee.targs, used: 0, min: 0, span: fn_span }
+    let result: Option<CallValue> = match b.globals[callee.sym.to_u64()] {
+        .Type { handle } => {
+            b.finish_template(template)?
+            .Some(CallValue { expr: b.construct(span, .Type { handle }, fn_span, args)?, must_use: true })
+        }
+        .Function { handle, must_use } => {
+            b.finish_template(template)?
+            b.user_call(handle, must_use, args, span)?
+        }
+        .EntryPoint => fail wgsl_error(.UnknownFunction, fn_span, "entry point cannot be called")
+        .None => {
+            if b.predeclared(name, fn_span)? is .Some(ty) {
+                let bare = callee.targs.len == 0
+                let ctor: Constructor = match ty {
+                    .Vector { size } if bare => .Vector { size }
+                    .Matrix { columns, rows } if bare => .Matrix { columns, rows }
+                    .Array if bare => .Array
+                    _ => .Type { handle: b.finalize_type(ty.clone(), mut template, .None)? }
+                }
+                b.finish_template(template)?
+                .Some(CallValue { expr: b.construct(span, ctor, fn_span, args)?, must_use: true })
+            } else {
+                let r = b.builtin(name, fn_span, args, mut template, statement)?
+                b.finish_template(template)?
+                r
+            }
+        }
+        _ => fail wgsl_error(.UnexpectedToken, fn_span, "expected a function, found `$name`")
+    }
+    match result {
+        .Some(r) => {
+            if statement && r.must_use { fail wgsl_error(.TypeMismatch, fn_span, "unused return value from function annotated with @must_use") }
+            .Some(r.expr)
+        }
+        .None => .None
+    }
+}
+
+fn ModuleBuilder.user_call(
+    mut b: ModuleBuilder,
+    function: naga_ir.Handle,
+    must_use: bool,
+    args: SliceRange,
+    span: Span,
+) -> Option<CallValue> fails { WgslError } {
+    let arguments: Vec<naga_ir.Handle> = []
+    let at = function.index.to_u64()
+    for i in 0..args.len {
+        let e = b.pooled(args, i)
+        if i.to_u64() < b.ev.module.functions.data[at].arguments.len() {
+            let ty = b.ev.module.functions.data[at].arguments[i.to_u64()].ty
+            let h = b.value(e)?
+            arguments.push(b.convert_to(h, .Handle { handle: ty })?)
+        } else {
+            arguments.push(b.expression(e)?)
+        }
+    }
+    b.runtime_only(span)?
+    b.ev.emit_finish()
+    let result: Option<naga_ir.Handle> = .None
+    if b.ev.module.functions.data[at].result.is_some() {
+        b.ev.span = ir_span(span)
+        result = .Some(b.ev.append_runtime(.CallResult { function }))
+    }
+    b.ev.emit_begin()
+    b.push(.Call { function, arguments: move arguments, result }, span)
+    match result {
+        .Some(expr) => .Some(CallValue { expr, must_use })
+        .None => .None
+    }
+}
+
+fn math_function(word: str) -> Option<naga_ir.MathFunction> {
+    .Some(match word {
+        "abs" => .Abs
+        "min" => .Min
+        "max" => .Max
+        "clamp" => .Clamp
+        "saturate" => .Saturate
+        "cos" => .Cos
+        "cosh" => .Cosh
+        "sin" => .Sin
+        "sinh" => .Sinh
+        "tan" => .Tan
+        "tanh" => .Tanh
+        "acos" => .Acos
+        "acosh" => .Acosh
+        "asin" => .Asin
+        "asinh" => .Asinh
+        "atan" => .Atan
+        "atanh" => .Atanh
+        "atan2" => .Atan2
+        "radians" => .Radians
+        "degrees" => .Degrees
+        "ceil" => .Ceil
+        "floor" => .Floor
+        "round" => .Round
+        "fract" => .Fract
+        "trunc" => .Trunc
+        "modf" => .Modf
+        "frexp" => .Frexp
+        "ldexp" => .Ldexp
+        "exp" => .Exp
+        "exp2" => .Exp2
+        "log" => .Log
+        "log2" => .Log2
+        "pow" => .Pow
+        "dot" => .Dot
+        "dot4I8Packed" => .Dot4I8Packed
+        "dot4U8Packed" => .Dot4U8Packed
+        "cross" => .Cross
+        "distance" => .Distance
+        "length" => .Length
+        "normalize" => .Normalize
+        "faceForward" => .FaceForward
+        "reflect" => .Reflect
+        "refract" => .Refract
+        "sign" => .Sign
+        "fma" => .Fma
+        "mix" => .Mix
+        "step" => .Step
+        "smoothstep" => .SmoothStep
+        "sqrt" => .Sqrt
+        "inverseSqrt" => .InverseSqrt
+        "transpose" => .Transpose
+        "determinant" => .Determinant
+        "quantizeToF16" => .QuantizeToF16
+        "countTrailingZeros" => .CountTrailingZeros
+        "countLeadingZeros" => .CountLeadingZeros
+        "countOneBits" => .CountOneBits
+        "reverseBits" => .ReverseBits
+        "extractBits" => .ExtractBits
+        "insertBits" => .InsertBits
+        "firstTrailingBit" => .FirstTrailingBit
+        "firstLeadingBit" => .FirstLeadingBit
+        "pack4x8snorm" => .Pack4x8snorm
+        "pack4x8unorm" => .Pack4x8unorm
+        "pack2x16snorm" => .Pack2x16snorm
+        "pack2x16unorm" => .Pack2x16unorm
+        "pack2x16float" => .Pack2x16float
+        "pack4xI8" => .Pack4xI8
+        "pack4xU8" => .Pack4xU8
+        "pack4xI8Clamp" => .Pack4xI8Clamp
+        "pack4xU8Clamp" => .Pack4xU8Clamp
+        "unpack4x8snorm" => .Unpack4x8snorm
+        "unpack4x8unorm" => .Unpack4x8unorm
+        "unpack2x16snorm" => .Unpack2x16snorm
+        "unpack2x16unorm" => .Unpack2x16unorm
+        "unpack2x16float" => .Unpack2x16float
+        "unpack4xI8" => .Unpack4xI8
+        "unpack4xU8" => .Unpack4xU8
+        _ => return .None
+    })
+}
+
+fn derivative(word: str) -> Option<(naga_ir.DerivativeAxis, naga_ir.DerivativeControl)> {
+    match word {
+        "dpdxCoarse" => .Some((.X, .Coarse))
+        "dpdyCoarse" => .Some((.Y, .Coarse))
+        "fwidthCoarse" => .Some((.Width, .Coarse))
+        "dpdxFine" => .Some((.X, .Fine))
+        "dpdyFine" => .Some((.Y, .Fine))
+        "fwidthFine" => .Some((.Width, .Fine))
+        "dpdx" => .Some((.X, .None))
+        "dpdy" => .Some((.Y, .None))
+        "fwidth" => .Some((.Width, .None))
+        _ => .None
+    }
+}
+
+fn atomic_function(word: str) -> Option<naga_ir.AtomicFunction> {
+    match word {
+        "atomicAdd" => .Some(.Add)
+        "atomicSub" => .Some(.Subtract)
+        "atomicAnd" => .Some(.And)
+        "atomicOr" => .Some(.InclusiveOr)
+        "atomicXor" => .Some(.ExclusiveOr)
+        "atomicMin" => .Some(.Min)
+        "atomicMax" => .Some(.Max)
+        "atomicExchange" => .Some(.Exchange { compare: .None })
+        _ => .None
+    }
+}
+
+fn subgroup_operation(word: str) -> Option<(naga_ir.SubgroupOperation, naga_ir.CollectiveOperation)> {
+    match word {
+        "subgroupAll" => .Some((.All, .Reduce))
+        "subgroupAny" => .Some((.Any, .Reduce))
+        "subgroupAdd" => .Some((.Add, .Reduce))
+        "subgroupMul" => .Some((.Mul, .Reduce))
+        "subgroupMin" => .Some((.Min, .Reduce))
+        "subgroupMax" => .Some((.Max, .Reduce))
+        "subgroupAnd" => .Some((.And, .Reduce))
+        "subgroupOr" => .Some((.Or, .Reduce))
+        "subgroupXor" => .Some((.Xor, .Reduce))
+        "subgroupExclusiveAdd" => .Some((.Add, .ExclusiveScan))
+        "subgroupExclusiveMul" => .Some((.Mul, .ExclusiveScan))
+        "subgroupInclusiveAdd" => .Some((.Add, .InclusiveScan))
+        "subgroupInclusiveMul" => .Some((.Mul, .InclusiveScan))
+        _ => .None
+    }
+}
+
+fn ModuleBuilder.next_expression(mut b: ModuleBuilder, mut a: Args) -> naga_ir.Handle fails { WgslError } {
+    let e = b.next_arg(mut a)?
+    b.expression(e)?
+}
+
+fn ModuleBuilder.next_as(mut b: ModuleBuilder, mut a: Args, scalar: naga_ir.Scalar) -> naga_ir.Handle fails { WgslError } {
+    let e = b.next_arg(mut a)?
+    b.value_as(e, scalar)?
+}
+
+/// The array index argument, which only calls on array textures have.
+fn ModuleBuilder.layer_arg(mut b: ModuleBuilder, mut a: Args, arrayed: bool) -> Option<naga_ir.Handle> fails { WgslError } {
+    if !arrayed { return .None }
+    a.min += 1
+    .Some(b.next_expression(mut a)?)
+}
+
+fn ModuleBuilder.image_type(mut b: ModuleBuilder, image: naga_ir.Handle, span: Span) -> (naga_ir.ImageClass, bool) fails { WgslError } {
+    if b.type_of(image)? is .Handle { handle } {
+        if b.ev.module.types.data[handle.index.to_u64()].inner is .Image { class, arrayed, .. } { return (class, arrayed) }
+    }
+    fail wgsl_error(.WrongArgumentType, span, "texture `${b.text(span)}`'s type is not a texture")
+}
+
+fn yields(expr: naga_ir.Handle, must_use: bool) -> Option<CallValue> {
+    .Some(CallValue { expr, must_use })
+}
+
+fn ModuleBuilder.builtin(
+    mut b: ModuleBuilder,
+    name: str,
+    span: Span,
+    ids: SliceRange,
+    mut template: Args,
+    statement: bool,
+) -> Option<CallValue> fails { WgslError } {
+    let args = Args { ids, used: 0, min: 1, span }
+    if math_function(name) is .Some(fun) { return yields(b.math(fun, name, ids, span)?, true) }
+    if derivative(name) is .Some((axis, ctrl)) {
+        let expr = b.next_expression(mut args)?
+        args.finish()?
+        return yields(b.append(.Derivative { axis, ctrl, expr }, span)?, true)
+    }
+    if name.starts_with("textureSample") || name.starts_with("textureGather") { return yields(b.texture_sample(name, ids, span)?, true) }
+    if atomic_function(name) is .Some(fun) { return b.atomic(fun, ids, span, statement)? }
+    if subgroup_operation(name) is .Some((op, collective_op)) {
+        let argument = b.next_expression(mut args)?
+        args.finish()?
+        let ty = b.register_type(argument)?
+        let result = b.statement_result(.SubgroupOperationResult { ty }, span)?
+        b.push(.SubgroupCollectiveOperation { op, collective_op, argument, result }, span)
+        return yields(result, true)
+    }
+    if name.starts_with("subgroup") || name.starts_with("quad") {
+        if b.subgroup_gather(name, ids, span)? is .Some(result) { return yields(result, true) }
+    }
+    match name {
+        "all" | "any" => {
+            let argument = b.next_expression(mut args)?
+            args.finish()?
+            if b.shape(argument)? is .Scalar { scalar } && scalar.kind is .Bool { return yields(argument, true) }
+            let fun: naga_ir.RelationalFunction = if name == "all" { .All } else { .Any }
+            yields(b.append(.Relational { fun, argument }, span)?, true)
+        }
+        "bitcast" => {
+            let ty = b.type_expression(b.next_template(mut template, "`T`, a type")?)?
+            let expr = b.next_expression(mut args)?
+            args.finish()?
+            let kind = match b.ev.inner(ty) {
+                .Scalar { scalar } | .Vector { scalar, .. } => scalar.kind
+                _ => fail b.bad_cast(ty, expr)
+            }
+            yields(b.append(.As { expr, kind, convert: .None }, span)?, true)
+        }
+        "select" => yields(b.select(ids, span)?, true)
+        "arrayLength" => {
+            let array = b.next_expression(mut args)?
+            args.finish()?
+            yields(b.append(.ArrayLength { array }, span)?, true)
+        }
+        "atomicLoad" => {
+            let (pointer, _) = b.atomic_pointer(b.next_arg(mut args)?)?
+            args.finish()?
+            yields(b.append(.Load { pointer }, span)?, false)
+        }
+        "atomicStore" => {
+            args.min = 2
+            let (pointer, scalar) = b.atomic_pointer(b.next_arg(mut args)?)?
+            let value = b.next_as(mut args, scalar)?
+            args.finish()?
+            b.push_after_emit(.Store { pointer, value }, span)?
+            .None
+        }
+        "atomicCompareExchangeWeak" => {
+            args.min = 3
+            let (pointer, scalar) = b.atomic_pointer(b.next_arg(mut args)?)?
+            let compare = b.next_as(mut args, scalar)?
+            let value = b.next_as(mut args, scalar)?
+            args.finish()?
+            let .Some(scalar) = b.scalar_of(value)? else { fail wgsl_error(.WrongArgumentType, span, "atomic operand type is inconsistent with the operation") }
+            let ty = b.ev.module.generate_predeclared_type(.AtomicCompareExchangeWeakResult { scalar })
+            let result = b.statement_result(.AtomicResult { ty, comparison: true }, span)?
+            b.push(.Atomic { pointer, fun: .Exchange { compare: .Some(compare) }, value, result: .Some(result) }, span)
+            yields(result, false)
+        }
+        "textureAtomicMin" | "textureAtomicMax" | "textureAtomicAdd" | "textureAtomicAnd" | "textureAtomicOr" | "textureAtomicXor" => {
+            args.min = 3
+            let image_id = b.next_arg(mut args)?
+            let image = b.expression(image_id)?
+            let coordinate = b.next_expression(mut args)?
+            let (_, arrayed) = b.image_type(image, b.expr_span(image_id))?
+            let array_index = b.layer_arg(mut args, arrayed)?
+            let value = b.next_expression(mut args)?
+            args.finish()?
+            let fun: naga_ir.AtomicFunction = match name {
+                "textureAtomicMin" => .Min
+                "textureAtomicMax" => .Max
+                "textureAtomicAdd" => .Add
+                "textureAtomicAnd" => .And
+                "textureAtomicOr" => .InclusiveOr
+                _ => .ExclusiveOr
+            }
+            b.push_after_emit(.ImageAtomic { image, coordinate, array_index, fun, value }, span)?
+            .None
+        }
+        "storageBarrier" => b.barrier(args, naga_ir.BARRIER_STORAGE)?
+        "workgroupBarrier" => b.barrier(args, naga_ir.BARRIER_WORK_GROUP)?
+        "subgroupBarrier" => b.barrier(args, naga_ir.BARRIER_SUB_GROUP)?
+        "textureBarrier" => b.barrier(args, naga_ir.BARRIER_TEXTURE)?
+        "workgroupUniformLoad" => {
+            let id = b.next_arg(mut args)?
+            args.finish()?
+            let pointer = b.expression(id)?
+            let pointee = b.type_of(pointer)?
+            if !(pointee.pointer_space(b.ev.module.types) is .Some(.WorkGroup)) {
+                fail wgsl_error(
+                    .WrongArgumentType,
+                    b.expr_span(id),
+                    "incorrect type passed to `workgroupUniformLoad`: expected a pointer in the `workgroup` address space",
+                )
+            }
+            let .Some(base) = pointee.pointer_base(b.ev.module.types) else { fail wgsl_error(.Internal, span, "pointer without a target") }
+            let ty = base.register(mut b.ev.module.types)
+            if b.ev.inner(ty) is .Atomic { scalar } { ty = b.add_type(.None, .Scalar { scalar }) }
+            let result = b.statement_result(.WorkGroupUniformLoadResult { ty }, span)?
+            b.push(.WorkGroupUniformLoad { pointer, result }, span)
+            yields(result, true)
+        }
+        "textureStore" => {
+            args.min = 3
+            let image_id = b.next_arg(mut args)?
+            let image_span = b.expr_span(image_id)
+            let image = b.expression(image_id)?
+            let coordinate = b.next_expression(mut args)?
+            let (class, arrayed) = b.image_type(image, image_span)?
+            let array_index = b.layer_arg(mut args, arrayed)?
+            let .Storage { format, .. } = class else {
+                fail wgsl_error(.WrongArgumentType, image_span, "texture `${b.text(image_span)}` is not a storage texture")
+            }
+            let value = b.next_as(mut args, format.scalar())?
+            args.finish()?
+            b.push_after_emit(.ImageStore { image, coordinate, array_index, value }, span)?
+            .None
+        }
+        "textureLoad" => {
+            args.min = 2
+            let image_id = b.next_arg(mut args)?
+            let image = b.expression(image_id)?
+            let coordinate = b.next_expression(mut args)?
+            let (class, arrayed) = b.image_type(image, b.expr_span(image_id))?
+            let array_index = b.layer_arg(mut args, arrayed)?
+            let multi = class is .Sampled { multi: true, .. } | .Depth { multi: true }
+            let level = b.layer_arg(mut args, !multi && class is .Sampled { .. } | .Depth { .. })?
+            let sample: Option<naga_ir.Handle> = if multi { .Some(b.next_expression(mut args)?) } else { .None }
+            args.finish()?
+            yields(b.append(.ImageLoad { image, coordinate, array_index, sample, level }, span)?, true)
+        }
+        "textureDimensions" => {
+            let image = b.next_expression(mut args)?
+            let level: Option<naga_ir.Handle> = if args.used < ids.len { .Some(b.next_expression(mut args)?) } else { .None }
+            args.finish()?
+            yields(b.append(.ImageQuery { image, query: .Size { level } }, span)?, true)
+        }
+        "textureNumLevels" | "textureNumLayers" | "textureNumSamples" => {
+            let image = b.next_expression(mut args)?
+            args.finish()?
+            let query: naga_ir.ImageQuery = match name {
+                "textureNumLevels" => .NumLevels
+                "textureNumLayers" => .NumLayers
+                _ => .NumSamples
+            }
+            yields(b.append(.ImageQuery { image, query }, span)?, true)
+        }
+        "subgroupBallot" => {
+            args.min = 0
+            let predicate: Option<naga_ir.Handle> = if ids.len == 1 { .Some(b.next_expression(mut args)?) } else { .None }
+            args.finish()?
+            let result = b.statement_result(.SubgroupBallotResult, span)?
+            b.push(.SubgroupBallot { result, predicate }, span)
+            yields(result, true)
+        }
+        _ => fail wgsl_error(.UnknownIdent, span, "no definition in scope for identifier: `$name`")
+    }
+}
+
+fn ModuleBuilder.barrier(mut b: ModuleBuilder, args: Args, flags: u32) -> Option<CallValue> fails { WgslError } {
+    if args.ids.len > 0 { fail Args { ids: args.ids, used: 0, min: 0, span: args.span }.count_error() }
+    b.runtime_only(args.span)?
+    b.push(.ControlBarrier { flags }, args.span)
+    .None
+}
+
+fn ModuleBuilder.math(mut b: ModuleBuilder, fun: naga_ir.MathFunction, name: str, ids: SliceRange, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let args: Vec<naga_ir.Handle> = []
+    let types: Vec<naga_ir.ResolvedType> = []
+    for i in 0..ids.len {
+        let h = b.value(b.pooled(ids, i))?
+        types.push(b.type_of(h)?)
+        args.push(h)
+    }
+    let set = fun.overloads()
+    if ids.len != set.arity() { fail Args { ids, used: if ids.len < set.arity() { ids.len } else { set.arity() }, min: set.arity(), span }.count_error() }
+    for i in 0..ids.len {
+        set.supply(i, types[i.to_u64()], b.ev.module.types)
+        if set.is_empty() { fail b.bad_argument(name, i, types[i.to_u64()], b.expr_span(b.pooled(ids, i))) }
+    }
+    let rule = set.most_preferred()
+    for i in 0..args.len() {
+        if rule[i].leaf_scalar(b.ev.module.types) is .Some(s) { args[i] = b.convert_leaf_to(args[i], s)? }
+    }
+    if fun.predeclared_result(rule[0], b.ev.module.types) is .Some(kind) { let _ = b.ev.module.generate_predeclared_type(kind) }
+    let arg1: Option<naga_ir.Handle> = if args.len() > 1 { .Some(args[1]) } else { .None }
+    let arg2: Option<naga_ir.Handle> = if args.len() > 2 { .Some(args[2]) } else { .None }
+    let arg3: Option<naga_ir.Handle> = if args.len() > 3 { .Some(args[3]) } else { .None }
+    b.append(.Math { fun, arg: args[0], arg1, arg2, arg3 }, span)?
+}
+
+fn ModuleBuilder.select(mut b: ModuleBuilder, ids: SliceRange, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let args = Args { ids, used: 0, min: 3, span }
+    let first = b.value(b.next_arg(mut args)?)?
+    let values = [first, b.value(b.next_arg(mut args)?)?].to_vec()
+    let condition = b.next_expression(mut args)?
+    args.finish()?
+    for i in 0..2u32 {
+        let ty = b.type_of(values[i.to_u64()])?
+        if ty.vector_parts(b.ev.module.types).is_none() {
+            fail wgsl_error(
+                .WrongArgumentType,
+                b.expr_span(b.pooled(ids, i)),
+                "unexpected argument type for `select` call: expected a scalar or a `vecN` of scalars, found `${b.type_text(ty)}`",
+            )
+        }
+    }
+    let scalar = match b.consensus(.None, values)? {
+        .Ok(s) => if b.ev.kind(condition) is .Const { s } else { s.concretize() }
+        .Err(_) => fail wgsl_error(.WrongArgumentType, span, "type mismatch for reject and accept values in `select` call")
+    }
+    b.cast_all(mut values, scalar)?
+    b.append(.Select { condition, accept: values[1], reject: values[0] }, span)?
+}
+
+fn ModuleBuilder.atomic_pointer(mut b: ModuleBuilder, id: u32) -> (naga_ir.Handle, naga_ir.Scalar) fails { WgslError } {
+    let pointer = b.expression(id)?
+    if b.type_of(pointer)?.pointer_base(b.ev.module.types) is .Some(.Handle { handle }) {
+        if b.ev.inner(handle) is .Atomic { scalar } { return (pointer, scalar) }
+    }
+    fail wgsl_error(.WrongArgumentType, b.expr_span(id), "atomic operation is done on a pointer to a non-atomic")
+}
+
+fn ModuleBuilder.atomic(mut b: ModuleBuilder, fun: naga_ir.AtomicFunction, ids: SliceRange, span: Span, statement: bool) -> Option<CallValue> fails { WgslError } {
+    let args = Args { ids, used: 0, min: 2, span }
+    let (pointer, scalar) = b.atomic_pointer(b.next_arg(mut args)?)?
+    let value = b.next_as(mut args, scalar)?
+    args.finish()?
+    // The 64 bit ones exist only without a result.
+    if statement && fun is .Min | .Max && b.shape(value)? is .Scalar { scalar: s } && s.width == 8 {
+        b.push_after_emit(.Atomic { pointer, fun, value, result: .None }, span)?
+        return .None
+    }
+    let ty = b.register_type(value)?
+    let result = b.statement_result(.AtomicResult { ty, comparison: false }, span)?
+    b.push(.Atomic { pointer, fun, value, result: .Some(result) }, span)
+    yields(result, false)
+}
+
+fn ModuleBuilder.subgroup_gather(mut b: ModuleBuilder, name: str, ids: SliceRange, span: Span) -> Option<naga_ir.Handle> fails { WgslError } {
+    let first = naga_ir.Handle.new(0)
+    let mode: naga_ir.GatherMode = match name {
+        "subgroupBroadcastFirst" => .BroadcastFirst
+        "subgroupBroadcast" => .Broadcast { index: first }
+        "subgroupShuffle" => .Shuffle { index: first }
+        "subgroupShuffleDown" => .ShuffleDown { index: first }
+        "subgroupShuffleUp" => .ShuffleUp { index: first }
+        "subgroupShuffleXor" => .ShuffleXor { index: first }
+        "quadBroadcast" => .QuadBroadcast { index: first }
+        "quadSwapX" => .QuadSwap { direction: .X }
+        "quadSwapY" => .QuadSwap { direction: .Y }
+        "quadSwapDiagonal" => .QuadSwap { direction: .Diagonal }
+        _ => return .None
+    }
+    let args = Args { ids, used: 0, min: 1, span }
+    let argument = b.next_expression(mut args)?
+    if !(mode is .BroadcastFirst | .QuadSwap { .. }) {
+        args.min = 2
+        let index = b.next_expression(mut args)?
+        mode = match mode {
+            .Broadcast { .. } => .Broadcast { index }
+            .Shuffle { .. } => .Shuffle { index }
+            .ShuffleDown { .. } => .ShuffleDown { index }
+            .ShuffleUp { .. } => .ShuffleUp { index }
+            .ShuffleXor { .. } => .ShuffleXor { index }
+            .QuadBroadcast { .. } => .QuadBroadcast { index }
+            m => m
+        }
+    }
+    args.finish()?
+    let ty = b.register_type(argument)?
+    let result = b.statement_result(.SubgroupOperationResult { ty }, span)?
+    b.push(.SubgroupGather { mode, argument, result }, span)
+    .Some(result)
+}
+
+fn ModuleBuilder.gather_component(mut b: ModuleBuilder, h: naga_ir.Handle, at: Span, span: Span) -> naga_ir.SwizzleComponent fails { WgslError } {
+    b.runtime_only(span)?
+    if b.ev.kind(h) is .Const {
+        match b.ev.const_u32(h) {
+            .Value { v } => return match v {
+                0 => .X
+                1 => .Y
+                2 => .Z
+                3 => .W
+                _ => fail wgsl_error(.InvalidIndex, at, "textureGather component `${b.text(at)}` doesn't exist, must be 0, 1, 2, or 3")
+            }
+            .Negative => fail wgsl_error(.ConstEvalFailed, at, "must be non-negative (>= 0)")
+            _ => {}
+        }
+    }
+    fail wgsl_error(
+        .ConstEvalFailed,
+        at,
+        "must be a const-expression that resolves to a concrete integer scalar (`u32` or `i32`)",
+    )
+}
+
+fn ModuleBuilder.texture_sample(mut b: ModuleBuilder, name: str, ids: SliceRange, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let min: u32 = match name {
+        "textureGather" | "textureSample" | "textureSampleBaseClampToEdge" => 3
+        "textureGatherCompare" => 4
+        "textureSampleBias" | "textureSampleCompare" | "textureSampleCompareLevel" | "textureSampleLevel" => 5
+        "textureSampleGrad" => 6
+        _ => fail wgsl_error(.UnknownIdent, span, "no definition in scope for identifier: `$name`")
+    }
+    let args = Args { ids, used: 0, min, span }
+    let f32_ = naga_ir.SCALAR_F32
+    let id = b.next_arg(mut args)?
+    let gather: Option<naga_ir.SwizzleComponent> = if name.starts_with("textureGather") { .Some(.X) } else { .None }
+    let image = if name == "textureGather" { b.expression(id)? } else { b.value(id)? }
+    if name == "textureGather" {
+        let depth = false
+        if b.type_of(image)? is .Handle { handle } { depth = b.ev.inner(handle) is .Image { class: .Depth { .. }, .. } }
+        if !depth {
+            let component = image
+            let at = b.expr_span(id)
+            id = b.next_arg(mut args)?
+            image = b.value(id)?
+            gather = .Some(b.gather_component(component, at, span)?)
+        }
+    }
+    let sampler = b.value(b.next_arg(mut args)?)?
+    let coordinate = b.next_as(mut args, f32_)?
+    let (class, arrayed) = b.image_type(image, b.expr_span(id))?
+    let array_index: Option<naga_ir.Handle> = if arrayed { .Some(b.next_expression(mut args)?) } else { .None }
+    let depth_ref: Option<naga_ir.Handle> = .None
+    let level: naga_ir.SampleLevel = .Zero
+    match name {
+        "textureSample" => { level = .Auto }
+        "textureSampleBias" => { level = .Bias { expr: b.next_as(mut args, f32_)? } }
+        "textureSampleCompare" => {
+            depth_ref = .Some(b.next_as(mut args, f32_)?)
+            level = .Auto
+        }
+        "textureGatherCompare" | "textureSampleCompareLevel" => { depth_ref = .Some(b.next_as(mut args, f32_)?) }
+        "textureSampleGrad" => {
+            let x = b.next_as(mut args, f32_)?
+            level = .Gradient { x, y: b.next_as(mut args, f32_)? }
+        }
+        "textureSampleLevel" => {
+            level = .Exact { expr: if class is .Sampled { .. } { b.next_as(mut args, f32_)? } else { b.next_expression(mut args)? } }
+        }
+        _ => {}
+    }
+    let offset: Option<naga_ir.Handle> = .None
+    if args.used < ids.len {
+        let mode = b.ev.mode
+        b.ev.mode = b.const_mode()
+        let value = try b.next_as(mut args, naga_ir.SCALAR_I32)
+        b.ev.mode = mode
+        offset = .Some(value?)
+    }
+    args.finish()?
+    let clamp_to_edge = name == "textureSampleBaseClampToEdge"
+    b.append(
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge },
+        span,
+    )?
+}

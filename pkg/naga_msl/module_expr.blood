@@ -1,0 +1,991 @@
+/// Expressions of a `naga_ir.Module` in MSL. The text follows naga 29's `back::msl::writer` exactly: with fast math on,
+/// Metal's compiler rounds differently for code that means the same but is written differently.
+namespace naga_msl
+
+@derive(Copy)
+enum Scope {
+    Function { handle: naga_ir.Handle }
+    EntryPoint { index: u64 }
+    /// Constant expressions of the module.
+    Module
+}
+
+/// Where the expressions being written come from.
+struct ExprContext {
+    module: view naga_ir.Module
+    info: view ModuleInfo
+    options: view Options
+    pipeline: view PipelineOptions
+    exprs: view naga_ir.Arena<naga_ir.Expression>
+    types: view Vec<naga_ir.ResolvedType>
+    scope: Scope
+}
+
+@derive(Copy)
+enum AccessKey {
+    Known { value: u32 }
+    Expr { handle: naga_ir.Handle }
+}
+
+@derive(Copy)
+enum AccessLimit {
+    Known { value: u32 }
+    Dynamic
+}
+
+@derive(Copy)
+enum LevelOfDetail {
+    Direct { handle: naga_ir.Handle }
+    /// The clamped level cached before the load.
+    Restricted { load: naga_ir.Handle }
+}
+
+@derive(Copy)
+struct TexelAddress {
+    coordinate: naga_ir.Handle
+    array_index: Option<naga_ir.Handle>
+    sample: Option<naga_ir.Handle>
+    level: Option<LevelOfDetail>
+}
+
+const COMPONENTS: [str; 4] = ["x", "y", "z", "w"]
+
+fn ExprContext.at(cx: ExprContext, h: naga_ir.Handle) -> view naga_ir.Expression {
+    cx.exprs.data[h.index.to_u64()]
+}
+
+/// Type of an expression, taken out of the arena unless only the arena can hold it.
+fn ExprContext.ty(cx: ExprContext, h: naga_ir.Handle) -> naga_ir.ResolvedType {
+    cx.types[h.index.to_u64()].expand(cx.module.types)
+}
+
+/// Type of an expression, or of what it points to.
+fn ExprContext.pointee(cx: ExprContext, h: naga_ir.Handle) -> naga_ir.ResolvedType {
+    let ty = cx.ty(h)
+    if ty is .Pointer { base, .. } {
+        return naga_ir.ResolvedType.Handle { handle: base }.expand(cx.module.types)
+    }
+    ty
+}
+
+fn ExprContext.scalar(cx: ExprContext, h: naga_ir.Handle) -> Option<naga_ir.Scalar> {
+    cx.types[h.index.to_u64()].scalar(cx.module.types)
+}
+
+fn ExprContext.kind(cx: ExprContext, h: naga_ir.Handle) -> Option<naga_ir.ScalarKind> {
+    match cx.scalar(h) {
+        .Some(s) => .Some(s.kind)
+        .None => .None
+    }
+}
+
+fn ExprContext.is_integer(cx: ExprContext, h: naga_ir.Handle) -> bool {
+    match cx.kind(h) {
+        .Some(.Sint) | .Some(.Uint) => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+struct ImageType {
+    dim: naga_ir.ImageDimension
+    arrayed: bool
+    class: naga_ir.ImageClass
+}
+
+fn ExprContext.image(cx: ExprContext, h: naga_ir.Handle) -> ImageType fails { MslError } {
+    if cx.types[h.index.to_u64()] is .Handle { handle } {
+        if cx.module.types.data[handle.index.to_u64()].inner is .Image { dim, arrayed, class } {
+            return ImageType { dim, arrayed, class }
+        }
+    }
+    fail invalid("expected an image")
+}
+
+fn ImageType.needs_lod(t: ImageType) -> bool {
+    let mipmapped = match t.class {
+        .Sampled { multi, .. } | .Depth { multi } => !multi
+        .Storage { .. } | .External => false
+    }
+    mipmapped && t.dim != .D1
+}
+
+fn ExprContext.policy(cx: ExprContext, base: naga_ir.Handle) -> BoundsCheckPolicy {
+    let policies = cx.options.bounds_check_policies
+    let ty = cx.ty(base)
+    if ty is .Handle { handle } {
+        if cx.module.types.data[handle.index.to_u64()].inner is .BindingArray { .. } { return policies.binding_array }
+    }
+    match ty.pointer_space(cx.module.types) {
+        .Some(.Storage { .. }) | .Some(.Uniform) => policies.buffer
+        _ => policies.index
+    }
+}
+
+fn limit_of(count: Option<u32>) -> AccessLimit {
+    match count {
+        .Some(value) => .Known { value }
+        .None => .Dynamic
+    }
+}
+
+/// Length to check `key` against, unless it is known to be in range.
+fn ExprContext.needs_check(cx: ExprContext, base: naga_ir.Handle, key: AccessKey) -> Option<AccessLimit> fails { MslError } {
+    let length: AccessLimit = match cx.pointee(base) {
+        .Vector { size, .. } | .ValuePointer { size: .Some(size), .. } => .Known { value: size.count() }
+        .Matrix { columns, .. } => .Known { value: columns.count() }
+        .Array { size, .. } => limit_of(array_count(cx.module, size)?)
+        .Handle { handle } => match cx.module.types.data[handle.index.to_u64()].inner {
+            .BindingArray { size, .. } => limit_of(array_count(cx.module, size)?)
+            _ => fail invalid("indexed a type without a length")
+        }
+        _ => fail invalid("indexed a type without a length")
+    }
+    let known: Option<u32> = match key {
+        .Known { value } => .Some(value)
+        .Expr { handle } => match cx.module.const_u32(handle, cx.exprs) {
+            .Value(v) => .Some(v)
+            _ => .None
+        }
+    }
+    if known is .Some(k) && length is .Known { value } && k < value { return .None }
+    .Some(length)
+}
+
+/// The scalar of a member stored as a packed vector, if `h` is one.
+fn ExprContext.packed(cx: ExprContext, h: naga_ir.Handle) -> Option<naga_ir.Scalar> {
+    let .AccessIndex { base, index } = cx.at(h) else { return .None }
+    let .Handle { handle } = cx.pointee(base) else { return .None }
+    let .Struct { members, span } = cx.module.types.data[handle.index.to_u64()].inner else { return .None }
+    packed_member(cx.module, members, span, index.to_u64())
+}
+
+fn ExprContext.originating_global(cx: ExprContext, pointer: naga_ir.Handle) -> naga_ir.Handle fails { MslError } {
+    let h = pointer
+    while true {
+        match cx.at(h) {
+            .Access { base, .. } | .AccessIndex { base, .. } => { h = base }
+            .GlobalVariable { handle } => return handle
+            _ => break
+        }
+    }
+    fail invalid("could not find the global variable behind an array of unknown length")
+}
+
+fn ExprContext.is_atomic_pointer(cx: ExprContext, h: naga_ir.Handle) -> bool {
+    cx.ty(h) is .Pointer { base, .. } && cx.module.types.data[base.index.to_u64()].inner is .Atomic { .. }
+}
+
+// Emission ------------------------------------------------------------------------------------------------------------
+
+fn ModuleWriter.emit(mut w: ModuleWriter, s: str) {
+    w.out.push_str(s)
+}
+
+/// `name(a, b, ...)`.
+fn ModuleWriter.put_call(mut w: ModuleWriter, cx: ExprContext, name: str, arguments: [naga_ir.Handle]) fails { MslError } {
+    w.emit(name)
+    w.emit("(")
+    for i in 0..arguments.len() {
+        if i > 0 { w.emit(", ") }
+        w.put_expression(cx, arguments[i], true)?
+    }
+    w.emit(")")
+}
+
+/// `before`, the expression on its own, and `after`.
+fn ModuleWriter.put_between(mut w: ModuleWriter, cx: ExprContext, before: str, h: naga_ir.Handle, after: str) fails { MslError } {
+    w.emit(before)
+    w.put_expression(cx, h, true)?
+    w.emit(after)
+}
+
+fn ModuleWriter.put_constant(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let outer = ExprContext {
+        module: cx.module,
+        info: cx.info,
+        options: cx.options,
+        pipeline: cx.pipeline,
+        exprs: cx.module.global_expressions,
+        types: cx.info.constants,
+        scope: .Module,
+    }
+    w.put_expression(outer, h, true)?
+}
+
+/// `scoped` is whether the surrounding text already keeps operators apart.
+fn ModuleWriter.put_expression(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, scoped: bool) fails { MslError } {
+    if !(cx.scope is .Module) && w.named[h.index.to_u64()] is .Some(name) {
+        w.out.push_str(name)
+        return
+    }
+    w.nesting += 1
+    if w.nesting > MAX_NESTING { fail unsupported("expressions this deep") }
+    w.put_unnamed(cx, h, scoped)?
+    w.nesting -= 1
+}
+
+fn ModuleWriter.put_unnamed(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, scoped: bool) fails { MslError } {
+    match cx.at(h) {
+        .Literal { value } => put_ir_literal(mut w.out, value)?
+        .Constant { handle } => {
+            let constant: view naga_ir.Constant = cx.module.constants.data[handle.index.to_u64()]
+            if constant.name.is_some() {
+                w.out.push_str(w.names.constants[handle.index.to_u64()])
+            } else {
+                w.put_constant(cx, constant.init)?
+            }
+        }
+        .ZeroValue { ty } => w.emit("${type_name(cx.module, w.names, ty, 0, false)?} {}")
+        .Compose { ty, components } => w.put_compose(cx, ty, components)?
+        .Splat { size, value } => {
+            let .Scalar { scalar } = cx.ty(value) else { fail invalid("a splat needs a scalar") }
+            w.put_between(cx, "${vector_name(.Some(size), scalar)?}(", value, ")")?
+        }
+        _ if cx.scope is .Module => fail invalid("a constant depends on an override without a value")
+        .Override { .. } => fail invalid("an override has no value")
+        .Access { base, .. } | .AccessIndex { base, .. } => w.put_chain(cx, h, cx.policy(base))?
+        .Swizzle { size, vector, pattern } => {
+            w.put_unpacked(cx, vector)?
+            w.emit(".")
+            for i in 0..size.count().to_u64() { w.emit(COMPONENTS[pattern[i].index().to_u64()]) }
+        }
+        .FunctionArgument { index } => {
+            let name: view str = match cx.scope {
+                .Function { handle } => w.names.functions[handle.index.to_u64()].arguments[index.to_u64()]
+                .EntryPoint { index: ep } => w.names.entry_points[ep].arguments[index.to_u64()]
+                .Module => ""
+            }
+            w.out.push_str(name)
+        }
+        .GlobalVariable { handle } => w.out.push_str(w.names.globals[handle.index.to_u64()])
+        .LocalVariable { handle } => w.out.push_str(w.names.local(cx.scope, handle))
+        .Load { pointer } => w.put_load(cx, pointer)?
+        .ImageSample { clamp_to_edge: true, image, sampler, coordinate, .. } => {
+            w.put_call(cx, IMAGE_SAMPLE_BASE_CLAMP_TO_EDGE_FUNCTION, [image, sampler, coordinate])?
+        }
+        .ImageSample { .. } => w.put_image_sample(cx, h)?
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let lod: Option<LevelOfDetail> = match level {
+                .Some(l) => .Some(.Direct { handle: l })
+                .None => .None
+            }
+            w.put_image_load(cx, h, image, TexelAddress { coordinate, array_index, sample, level: lod })?
+        }
+        .ImageQuery { image, query } => {
+            match query {
+                .Size { level } => {
+                    let lod: Option<LevelOfDetail> = match level {
+                        .Some(l) => .Some(.Direct { handle: l })
+                        .None => .None
+                    }
+                    w.put_image_size(cx, image, lod)?
+                }
+                .NumLevels => w.put_image_query(cx, image, "num_mip_levels", .None)?
+                .NumLayers => w.put_image_query(cx, image, "array_size", .None)?
+                .NumSamples => w.put_image_query(cx, image, "num_samples", .None)?
+            }
+        }
+        .Unary { op, expr } => {
+            let prefix = match op {
+                .Negate => if cx.kind(expr) is .Some(.Sint) { NEG_FUNCTION } else { "-" }
+                .LogicalNot => "!"
+                .BitwiseNot => "~"
+            }
+            w.emit(prefix)
+            w.emit("(")
+            w.put_expression(cx, expr, false)?
+            w.emit(")")
+        }
+        .Binary { op, left, right } => w.put_binary(cx, h, op, left, right, scoped)?
+        .Select { condition, accept, reject } => match cx.ty(condition) {
+            .Scalar { .. } => {
+                if !scoped { w.emit("(") }
+                w.put_expression(cx, condition, false)?
+                w.emit(" ? ")
+                w.put_expression(cx, accept, false)?
+                w.emit(" : ")
+                w.put_expression(cx, reject, false)?
+                if !scoped { w.emit(")") }
+            }
+            .Vector { .. } => w.put_call(cx, "metal::select", [reject, accept, condition])?
+            _ => fail invalid("a select needs a bool condition")
+        }
+        .Derivative { axis, expr, .. } => {
+            let name = match axis {
+                .X => "metal::dfdx"
+                .Y => "metal::dfdy"
+                .Width => "metal::fwidth"
+            }
+            w.put_call(cx, name, [expr])?
+        }
+        .Relational { fun, argument } => {
+            let name = match fun {
+                .Any => "metal::any"
+                .All => "metal::all"
+                .IsNan => "metal::isnan"
+                .IsInf => "metal::isinf"
+            }
+            w.put_call(cx, name, [argument])?
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            let arguments: Vec<naga_ir.Handle> = [arg]
+            for a in [arg1, arg2, arg3] {
+                if a is .Some(a) { arguments.push(a) }
+            }
+            w.put_math(cx, fun, arguments)?
+        }
+        .As { expr, kind, convert } => w.put_as(cx, expr, kind, convert)?
+        .ArrayLength { array } => {
+            let global = match cx.at(array) {
+                .AccessIndex { base, .. } => cx.originating_global(base)?
+                _ => cx.originating_global(array)?
+            }
+            if !scoped { w.emit("(") }
+            w.emit("1 + ")
+            w.put_max_index(cx, global)?
+            if !scoped { w.emit(")") }
+        }
+        .CallResult { .. }
+        | .AtomicResult { .. }
+        | .WorkGroupUniformLoadResult { .. }
+        | .SubgroupBallotResult
+        | .SubgroupOperationResult { .. } => fail invalid("the result of a statement is used before it")
+        .RayQueryVertexPositions { .. }
+        | .RayQueryProceedResult
+        | .RayQueryGetIntersection { .. }
+        | .HitObjectQuery { .. } => fail unsupported("ray tracing")
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail unsupported("cooperative matrices")
+    }
+}
+
+fn ModuleWriter.put_compose(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    ty: naga_ir.Handle,
+    components: [naga_ir.Handle],
+) fails { MslError } {
+    let name = type_name(cx.module, w.names, ty, 0, false)?
+    match cx.module.types.data[ty.index.to_u64()].inner {
+        .Scalar { .. } | .Vector { .. } | .Matrix { .. } => w.put_call(cx, name, components)?
+        .Array { .. } => {
+            w.emit("$name {{")
+            for i in 0..components.len() {
+                if i > 0 { w.emit(", ") }
+                w.put_expression(cx, components[i], true)?
+            }
+            w.emit("}}")
+        }
+        .Struct { .. } => {
+            w.emit("$name {")
+            for i in 0..components.len() {
+                if i > 0 { w.emit(", ") }
+                if w.pads[ty.index.to_u64()][i] { w.emit("{}, ") }
+                w.put_expression(cx, components[i], true)?
+            }
+            w.emit("}")
+        }
+        _ => fail .UnsupportedCompose { ty_index: ty.index }
+    }
+}
+
+// Operators -----------------------------------------------------------------------------------------------------------
+
+fn operator_text(op: naga_ir.BinaryOperator) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Modulo => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .And => "&"
+        .ExclusiveOr => "^"
+        .InclusiveOr => "|"
+        .LogicalAnd => "&&"
+        .LogicalOr => "||"
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+    }
+}
+
+fn unsigned(s: naga_ir.Scalar) -> naga_ir.Scalar {
+    naga_ir.Scalar { kind: .Uint, width: s.width }
+}
+
+fn ExprContext.integer_name(cx: ExprContext, h: naga_ir.Handle, to_unsigned: bool) -> str fails { MslError } {
+    let .Some(p) = cx.ty(h).vector_parts(cx.module.types) else { fail invalid("expected an integer scalar or vector") }
+    vector_name(p.0, if to_unsigned { unsigned(p.1) } else { p.1 })?
+}
+
+/// Name of an integer type as `using metal::uint` and the like leave it.
+fn ExprContext.bare_integer_name(cx: ExprContext, h: naga_ir.Handle) -> str fails { MslError } {
+    let .Some(p) = cx.ty(h).vector_parts(cx.module.types) else { fail invalid("expected an integer scalar or vector") }
+    let name = scalar_name(p.1)?
+    match p.0 {
+        .Some(size) => "$name${size.count()}"
+        .None => name
+    }
+}
+
+fn ModuleWriter.put_binary(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    h: naga_ir.Handle,
+    op: naga_ir.BinaryOperator,
+    left: naga_ir.Handle,
+    right: naga_ir.Handle,
+    scoped: bool,
+) fails { MslError } {
+    let integer = cx.is_integer(left)
+    if op is .Divide && integer { return w.put_call(cx, DIV_FUNCTION, [left, right])? }
+    if op is .Modulo {
+        return w.put_call(cx, if integer { MOD_FUNCTION } else { "metal::fmod" }, [left, right])?
+    }
+    let text = operator_text(op)
+    let arithmetic = match op {
+        .Add | .Subtract | .Multiply => true
+        _ => false
+    }
+    // Signed overflow is undefined in Metal.
+    if arithmetic && cx.kind(left) is .Some(.Sint) {
+        w.emit("as_type<${cx.integer_name(h, false)?}>(")
+        w.put_between(cx, "as_type<${cx.integer_name(left, true)?}>(", left, ")")?
+        w.emit(" $text ")
+        w.put_between(cx, "as_type<${cx.integer_name(right, true)?}>(", right, ")")?
+        w.emit(")")
+        return
+    }
+    if !scoped { w.emit("(") }
+    if op is .Multiply && cx.ty(right) is .Matrix { .. } {
+        w.put_unpacked(cx, left)?
+    } else {
+        w.put_expression(cx, left, false)?
+    }
+    w.emit(" $text ")
+    if op is .Multiply && cx.ty(left) is .Matrix { .. } {
+        w.put_unpacked(cx, right)?
+    } else {
+        w.put_expression(cx, right, false)?
+    }
+    if !scoped { w.emit(")") }
+}
+
+/// An operand that may be a packed vector, where Metal only takes a plain one.
+fn ModuleWriter.put_unpacked(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    if cx.packed(h) is .Some(scalar) {
+        w.emit("metal::${scalar_name(scalar)?}3(")
+        w.put_expression(cx, h, false)?
+        w.emit(")")
+    } else {
+        w.put_expression(cx, h, false)?
+    }
+}
+
+fn ModuleWriter.put_as(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    expr: naga_ir.Handle,
+    kind: naga_ir.ScalarKind,
+    convert: Option<u8>,
+) fails { MslError } {
+    if cx.ty(expr) is .Matrix { columns, rows, scalar } {
+        let target = naga_ir.Scalar { kind, width: convert ?? scalar.width }
+        return w.put_between(cx, "${matrix_name(columns, rows, target)?}(", expr, ")")?
+    }
+    let .Some(p) = cx.ty(expr).vector_parts(cx.module.types) else { fail invalid("unsupported type for a cast") }
+    let target = naga_ir.Scalar { kind, width: convert ?? p.1.width }
+    if p.1.kind is .Float && convert.is_some() && (kind is .Sint || kind is .Uint) {
+        return w.put_call(cx, float_to_int_name(target)?, [expr])?
+    }
+    let op = if convert.is_some() { "static_cast" } else { "as_type" }
+    w.put_between(cx, "$op<${vector_name(p.0, target)?}>(", expr, ")")?
+}
+
+fn float_to_int_name(target: naga_ir.Scalar) -> str fails { MslError } {
+    match (target.kind, target.width) {
+        (.Sint, 4) => F2I32_FUNCTION
+        (.Uint, 4) => F2U32_FUNCTION
+        (.Sint, 8) => F2I64_FUNCTION
+        (.Uint, 8) => F2U64_FUNCTION
+        _ => fail unsupported("16-bit integers")
+    }
+}
+
+// Built-in functions --------------------------------------------------------------------------------------------------
+
+/// Function that has the same meaning in Metal, `""` for those written out.
+fn math_name(fun: naga_ir.MathFunction) -> str {
+    match fun {
+        .Abs => "abs"
+        .Min => "min"
+        .Max => "max"
+        .Clamp => "clamp"
+        .Saturate => "saturate"
+        .Cos => "cos"
+        .Cosh => "cosh"
+        .Sin => "sin"
+        .Sinh => "sinh"
+        .Tan => "tan"
+        .Tanh => "tanh"
+        .Acos => "acos"
+        .Asin => "asin"
+        .Atan => "atan"
+        .Atan2 => "atan2"
+        .Asinh => "asinh"
+        .Acosh => "acosh"
+        .Atanh => "atanh"
+        .Ceil => "ceil"
+        .Floor => "floor"
+        .Round => "rint"
+        .Fract => "fract"
+        .Trunc => "trunc"
+        .Ldexp => "ldexp"
+        .Exp => "exp"
+        .Exp2 => "exp2"
+        .Log => "log"
+        .Log2 => "log2"
+        .Pow => "pow"
+        .Dot => "dot"
+        .Cross => "cross"
+        .Distance => "distance"
+        .Length => "length"
+        .Normalize => "normalize"
+        .FaceForward => "faceforward"
+        .Reflect => "reflect"
+        .Refract => "refract"
+        .Sign => "sign"
+        .Fma => "fma"
+        .Mix => "mix"
+        .Step => "step"
+        .SmoothStep => "smoothstep"
+        .Sqrt => "sqrt"
+        .InverseSqrt => "rsqrt"
+        .Transpose => "transpose"
+        .Determinant => "determinant"
+        .CountTrailingZeros => "ctz"
+        .CountLeadingZeros => "clz"
+        .CountOneBits => "popcount"
+        .ReverseBits => "reverse_bits"
+        .Pack4x8snorm => "pack_float_to_snorm4x8"
+        .Pack4x8unorm => "pack_float_to_unorm4x8"
+        .Pack2x16snorm => "pack_float_to_snorm2x16"
+        .Pack2x16unorm => "pack_float_to_unorm2x16"
+        .Unpack4x8snorm => "unpack_snorm4x8_to_float"
+        .Unpack4x8unorm => "unpack_unorm4x8_to_float"
+        .Unpack2x16snorm => "unpack_snorm2x16_to_float"
+        .Unpack2x16unorm => "unpack_unorm2x16_to_float"
+        _ => ""
+    }
+}
+
+fn packed_chars(signed: bool) -> str {
+    if signed { "packed_char4" } else { "packed_uchar4" }
+}
+
+fn dot_function_name(size: naga_ir.VectorSize, scalar: naga_ir.Scalar) -> str fails { MslError } {
+    "${DOT_FUNCTION_PREFIX}_${scalar_name(scalar)?}${size.count()}"
+}
+
+fn ExprContext.lang_ge(cx: ExprContext, major: u8, minor: u8) -> bool {
+    lang_version_ge(cx.options.lang_version, major, minor)
+}
+
+fn ModuleWriter.put_math(mut w: ModuleWriter, cx: ExprContext, fun: naga_ir.MathFunction, a: [naga_ir.Handle]) fails { MslError } {
+    let arg = a[0]
+    let ty = cx.ty(arg)
+    let is_scalar = ty is .Scalar { .. }
+    let signed = cx.kind(arg) is .Some(.Sint)
+    let bits: u32 = match cx.scalar(arg) {
+        .Some(s) => s.width.to_u32() * 8
+        .None => 0
+    }
+    match fun {
+        .ReverseBits | .ExtractBits | .InsertBits if !cx.lang_ge(1, 2) => {
+            fail .UnsupportedFunction { name: "bit functions before Metal 1.2" }
+        }
+        .Dot => {
+            if ty is .Vector { size, scalar } && cx.is_integer(arg) {
+                w.put_call(cx, dot_function_name(size, scalar)?, a)?
+            } else {
+                w.put_call(cx, "metal::dot", a)?
+            }
+        }
+        .Dot4I8Packed | .Dot4U8Packed => w.put_packed_dot(cx, fun is .Dot4I8Packed, arg, a[1])?
+        .Length if is_scalar => w.put_call(cx, "metal::abs", a)?
+        .Sign if signed => {
+            let plain = cx.bare_integer_name(arg)?
+            let zero = if ty is .Vector { scalar, .. } { scalar_name(scalar)? } else { plain.clone() }
+            w.put_between(cx, "metal::select(metal::select($plain(-1), $plain(1), (", arg, " > 0)), $zero(0), (")?
+            w.put_expression(cx, arg, true)?
+            w.emit(" == 0))")
+        }
+        .Abs if signed => w.put_call(cx, ABS_FUNCTION, a)?
+        .Distance if is_scalar => {
+            w.emit("metal::abs(")
+            w.put_expression(cx, arg, false)?
+            w.emit(" - ")
+            w.put_expression(cx, a[1], false)?
+            w.emit(")")
+        }
+        .FirstTrailingBit => w.put_between(cx, "(((metal::ctz(", arg, ") + 1) % ${bits + 1}) - 1)")?
+        .FirstLeadingBit => {
+            w.emit("metal::select(${bits - 1} - metal::clz(")
+            if signed {
+                w.put_between(cx, "metal::select(", arg, ", ~")?
+                w.put_expression(cx, arg, true)?
+                w.put_between(cx, ", ", arg, " < 0)")?
+            } else {
+                w.put_expression(cx, arg, true)?
+            }
+            let plain = cx.bare_integer_name(arg)?
+            w.put_between(cx, "), $plain(-1), ", arg, " == 0 || ")?
+            w.put_expression(cx, arg, true)?
+            w.emit(" == -1)")
+        }
+        .Unpack2x16float | .Pack2x16float | .Radians | .Degrees => {
+            let around: (str, str) = match fun {
+                .Unpack2x16float => ("float2(as_type<half2>(", "))")
+                .Pack2x16float => ("as_type<uint>(half2(", "))")
+                .Radians => ("((", ") * 0.017453292519943295474)")
+                _ => ("((", ") * 57.295779513082322865)")
+            }
+            w.emit(around.0)
+            w.put_expression(cx, arg, false)?
+            w.emit(around.1)
+        }
+        .ExtractBits => {
+            w.put_between(cx, "metal::extract_bits(", arg, ", metal::min(")?
+            w.put_expression(cx, a[1], true)?
+            w.put_between(cx, ", ${bits}u), metal::min(", a[2], ", ${bits}u - metal::min(")?
+            w.put_expression(cx, a[1], true)?
+            w.emit(", ${bits}u)))")
+        }
+        .InsertBits => {
+            w.put_between(cx, "metal::insert_bits(", arg, ", ")?
+            w.put_expression(cx, a[1], true)?
+            w.put_between(cx, ", metal::min(", a[2], ", ${bits}u), metal::min(")?
+            w.put_expression(cx, a[3], true)?
+            w.put_between(cx, ", ${bits}u - metal::min(", a[2], ", ${bits}u)))")?
+        }
+        .Modf => w.put_call(cx, MODF_FUNCTION, a)?
+        .Frexp => w.put_call(cx, FREXP_FUNCTION, a)?
+        .Pack4xI8 => w.put_pack4x8(cx, arg, true, .None)?
+        .Pack4xU8 => w.put_pack4x8(cx, arg, false, .None)?
+        .Pack4xI8Clamp => w.put_pack4x8(cx, arg, true, .Some("-128, 127"))?
+        .Pack4xU8Clamp => w.put_pack4x8(cx, arg, false, .Some("0, 255"))?
+        .Unpack4xI8 | .Unpack4xU8 => {
+            let u = if fun is .Unpack4xU8 { "u" } else { "" }
+            if cx.lang_ge(2, 1) {
+                w.put_between(cx, "${u}int4(as_type<packed_${u}char4>(", arg, "))")?
+            } else {
+                w.put_between(cx, "(${u}int4(", arg, ", ")?
+                w.put_expression(cx, arg, true)?
+                w.put_between(cx, " >> 8, ", arg, " >> 16, ")?
+                w.put_expression(cx, arg, true)?
+                w.emit(" >> 24) << 24 >> 24)")
+            }
+        }
+        .QuantizeToF16 => {
+            if ty is .Vector { size, .. } {
+                let n = size.count()
+                w.put_between(cx, "metal::float$n(metal::half$n(", arg, "))")?
+            } else {
+                w.put_between(cx, "float(half(", arg, "))")?
+            }
+        }
+        .Outer | .Inverse => fail .UnsupportedCall { name: if fun is .Outer { "outer" } else { "inverse" } }
+        _ => w.put_call(cx, "metal::${math_name(fun)}", a)?
+    }
+}
+
+fn ModuleWriter.put_packed_dot(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    signed: bool,
+    a: naga_ir.Handle,
+    b: naga_ir.Handle,
+) fails { MslError } {
+    w.emit("(")
+    for i in 0..4 {
+        if cx.lang_ge(2, 1) {
+            let chars = packed_chars(signed)
+            w.emit(" + reinterpreted_${chars}_e${a.index}[$i] * reinterpreted_${chars}_e${b.index}[$i]")
+        } else {
+            let conversion = if signed { "int" } else { "" }
+            let after = if i == 3 { ") >> 24)" } else { ") << ${(3 - i) * 8} >> 24)" }
+            w.put_between(cx, " + ($conversion(", a, after)?
+            w.put_between(cx, " * ($conversion(", b, after)?
+        }
+    }
+    w.emit(")")
+}
+
+fn ModuleWriter.put_pack4x8(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    arg: naga_ir.Handle,
+    signed: bool,
+    clamp: Option<str>,
+) fails { MslError } {
+    let before = if clamp.is_some() { "metal::clamp(" } else { "" }
+    let after = if clamp is .Some(range) { ", $range)" } else { "" }
+    if cx.lang_ge(2, 1) {
+        return w.put_between(cx, "as_type<uint>(${packed_chars(signed)}($before", arg, "$after))")?
+    }
+    if signed { w.emit("uint(") }
+    w.put_between(cx, "($before", arg, "$after[0] & 0xFF) | ((")?
+    w.put_between(cx, before, arg, "$after[1] & 0xFF) << 8) | ((")?
+    w.put_between(cx, before, arg, "$after[2] & 0xFF) << 16) | ((")?
+    w.put_between(cx, before, arg, "$after[3] & 0xFF) << 24)")?
+    if signed { w.emit(")") }
+}
+
+// Memory --------------------------------------------------------------------------------------------------------------
+
+/// Last valid index of the array of unknown length in a global.
+fn ModuleWriter.put_max_index(mut w: ModuleWriter, cx: ExprContext, global: naga_ir.Handle) fails { MslError } {
+    let ty = cx.module.global_variables.data[global.index.to_u64()].ty
+    let place: (u32, naga_ir.Handle) = match cx.module.types.data[ty.index.to_u64()].inner {
+        .Struct { members, .. } if members.len() > 0 => {
+            let last: view naga_ir.StructMember = members[members.len() - 1]
+            (last.offset, last.ty)
+        }
+        _ => (0, ty)
+    }
+    let .Array { base, stride, .. } = cx.module.types.data[place.1.index.to_u64()].inner else {
+        fail invalid("expected an array of unknown length")
+    }
+    let size = type_size(cx.module, cx.module.types.data[base.index.to_u64()].inner)?
+    w.emit("(_buffer_sizes.size${global.index} - ${place.0} - $size) / $stride")
+}
+
+fn ModuleWriter.put_index(mut w: ModuleWriter, cx: ExprContext, key: AccessKey) fails { MslError } {
+    match key {
+        .Known { value } => w.emit("$value")
+        .Expr { handle } => w.put_expression(cx, handle, true)?
+    }
+}
+
+fn ModuleWriter.put_chain(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, policy: BoundsCheckPolicy) fails { MslError } {
+    match cx.at(h) {
+        .Access { base, index } => w.put_subscript(cx, base, .Expr { handle: index }, policy)?
+        .AccessIndex { base, index } => match cx.pointee(base) {
+            .Vector { .. } | .ValuePointer { .. } => {
+                w.put_chain(cx, base, policy)?
+                if cx.packed(base).is_some() {
+                    w.emit("[$index]")
+                } else {
+                    w.emit(".")
+                    w.emit(COMPONENTS[index.to_u64()])
+                }
+            }
+            .Handle { handle } if cx.module.types.data[handle.index.to_u64()].inner is .Struct { .. } => {
+                w.put_chain(cx, base, policy)?
+                w.emit(".")
+                w.out.push_str(w.names.members[handle.index.to_u64()][index.to_u64()])
+            }
+            _ => w.put_subscript(cx, base, .Known { value: index }, policy)?
+        }
+        _ => w.put_expression(cx, h, false)?
+    }
+}
+
+fn ModuleWriter.put_subscript(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    base: naga_ir.Handle,
+    key: AccessKey,
+    policy: BoundsCheckPolicy,
+) fails { MslError } {
+    let ty = cx.pointee(base)
+    let in_array = ty is .Array { size, .. } && !(size is .Dynamic)
+    let in_bindings = ty is .Handle { handle }
+        && cx.module.types.data[handle.index.to_u64()].inner is .BindingArray { .. }
+    w.put_chain(cx, base, policy)?
+    if in_array { w.emit(".$WRAPPED_ARRAY_FIELD") }
+    w.emit("[")
+    let limit: Option<AccessLimit> = if policy is .Restrict { cx.needs_check(base, key)? } else { .None }
+    if limit is .Some(limit) {
+        w.emit("metal::min(unsigned(")
+        w.put_index(cx, key)?
+        w.emit("), ")
+        match limit {
+            .Known { value } => w.emit("${value - 1}u")
+            .Dynamic => w.put_max_index(cx, cx.originating_global(base)?)?
+        }
+        w.emit(")")
+    } else {
+        w.put_index(cx, key)?
+    }
+    w.emit("]")
+    if in_bindings { w.emit(".$WRAPPED_ARRAY_FIELD") }
+}
+
+fn ModuleWriter.put_load(mut w: ModuleWriter, cx: ExprContext, pointer: naga_ir.Handle) fails { MslError } {
+    let policy = cx.policy(pointer)
+    if cx.is_atomic_pointer(pointer) {
+        w.emit("metal::atomic_load_explicit(&")
+        w.put_chain(cx, pointer, policy)?
+        w.emit(", metal::memory_order_relaxed)")
+    } else {
+        w.put_chain(cx, pointer, policy)?
+    }
+}
+
+// Images --------------------------------------------------------------------------------------------------------------
+
+fn ModuleWriter.put_lod(mut w: ModuleWriter, cx: ExprContext, lod: LevelOfDetail) fails { MslError } {
+    match lod {
+        .Direct { handle } => w.put_expression(cx, handle, true)?
+        .Restricted { load } => w.emit("$CLAMPED_LOD_LOAD_PREFIX${load.index}")
+    }
+}
+
+fn ModuleWriter.put_image_query(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    image: naga_ir.Handle,
+    query: str,
+    lod: Option<LevelOfDetail>,
+) fails { MslError } {
+    w.put_expression(cx, image, false)?
+    w.emit(".get_$query(")
+    if lod is .Some(l) { w.put_lod(cx, l)? }
+    w.emit(")")
+}
+
+fn ModuleWriter.put_image_size(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    image: naga_ir.Handle,
+    lod: Option<LevelOfDetail>,
+) fails { MslError } {
+    let ty = cx.image(image)?
+    if ty.class is .External { return w.put_call(cx, IMAGE_SIZE_EXTERNAL_FUNCTION, [image])? }
+    match ty.dim {
+        .D1 => w.put_image_query(cx, image, "width", .None)?
+        .D2 => {
+            w.emit("metal::uint2(")
+            w.put_image_query(cx, image, "width", lod)?
+            w.emit(", ")
+            w.put_image_query(cx, image, "height", lod)?
+            w.emit(")")
+        }
+        .D3 => {
+            w.emit("metal::uint3(")
+            w.put_image_query(cx, image, "width", lod)?
+            w.emit(", ")
+            w.put_image_query(cx, image, "height", lod)?
+            w.emit(", ")
+            w.put_image_query(cx, image, "depth", lod)?
+            w.emit(")")
+        }
+        .Cube => {
+            w.emit("metal::uint2(")
+            w.put_image_query(cx, image, "width", lod)?
+            w.emit(")")
+        }
+    }
+}
+
+fn ModuleWriter.put_uint_coordinate(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let .Some(p) = cx.ty(h).vector_parts(cx.module.types) else { fail invalid("invalid type for an image coordinate") }
+    w.put_between(cx, "${vector_name(p.0, naga_ir.SCALAR_U32)?}(", h, ")")?
+}
+
+fn ModuleWriter.put_restricted_image_index(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    image: naga_ir.Handle,
+    index: naga_ir.Handle,
+    limit: str,
+) fails { MslError } {
+    w.put_between(cx, "metal::min(uint(", index, "), ")?
+    w.put_expression(cx, image, false)?
+    w.emit(".$limit() - 1)")
+}
+
+fn ModuleWriter.put_image_load(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    load: naga_ir.Handle,
+    image: naga_ir.Handle,
+    address: TexelAddress,
+) fails { MslError } {
+    let ty = cx.image(image)?
+    if ty.class is .External {
+        w.put_between(cx, "$IMAGE_LOAD_EXTERNAL_FUNCTION(", image, ", ")?
+        w.put_uint_coordinate(cx, address.coordinate)?
+        w.emit(")")
+        return
+    }
+    w.put_expression(cx, image, false)?
+    w.emit(".read(")
+    if cx.options.bounds_check_policies.image_load is .Restrict {
+        let lod: Option<LevelOfDetail> = if address.level.is_some() && ty.needs_lod() { .Some(.Restricted { load }) } else { .None }
+        w.emit("metal::min(")
+        w.put_uint_coordinate(cx, address.coordinate)?
+        w.emit(", ")
+        w.put_image_size(cx, image, lod)?
+        w.emit(" - 1)")
+        if address.array_index is .Some(i) {
+            w.emit(", ")
+            w.put_restricted_image_index(cx, image, i, "get_array_size")?
+        }
+        if address.sample is .Some(i) {
+            w.emit(", ")
+            w.put_restricted_image_index(cx, image, i, "get_num_samples")?
+        }
+        if lod is .Some(l) {
+            w.emit(", ")
+            w.put_lod(cx, l)?
+        }
+    } else {
+        w.put_uint_coordinate(cx, address.coordinate)?
+        for part in [address.array_index, address.sample] {
+            if part is .Some(p) { w.put_between(cx, ", ", p, "")? }
+        }
+        if address.level is .Some(l) && ty.needs_lod() {
+            w.emit(", ")
+            w.put_lod(cx, l)?
+        }
+    }
+    w.emit(")")
+}
+
+fn ModuleWriter.put_image_sample(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, .. } = cx.at(h) else { return }
+    let ty = cx.image(image)?
+    w.put_expression(cx, image, false)?
+    w.emit(if gather.is_some() { ".gather" } else { ".sample" })
+    if depth_ref.is_some() { w.emit("_compare") }
+    w.put_between(cx, "(", sampler, ", ")?
+    w.put_expression(cx, coordinate, true)?
+    for part in [array_index, depth_ref] {
+        if part is .Some(p) { w.put_between(cx, ", ", p, "")? }
+    }
+    if ty.needs_lod() {
+        match level {
+            .Auto | .Zero => {}
+            .Exact { expr } => w.put_between(cx, ", metal::level(", expr, ")")?
+            .Bias { expr } => w.put_between(cx, ", metal::bias(", expr, ")")?
+            .Gradient { x, y } => {
+                w.put_between(cx, ", metal::gradient2d(", x, ", ")?
+                w.put_expression(cx, y, true)?
+                w.emit(")")
+            }
+        }
+    }
+    if offset is .Some(o) { w.put_between(cx, ", ", o, "")? }
+    if gather is .Some(component) && !(component is .X) {
+        if offset.is_none() && !(ty.dim is .Cube) { w.emit(", metal::int2(0)") }
+        w.emit(", metal::component::${COMPONENTS[component.index().to_u64()]}")
+    }
+    w.emit(")")
+}

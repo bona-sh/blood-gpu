@@ -10,7 +10,7 @@
 #   process cpu  CPU time of the whole process, with setup and Metal's threads
 #   shaders      all wgpuDeviceCreateShaderModule calls
 #   pipelines    all wgpuDeviceCreate{Compute,Render}Pipeline calls, with Metal's shader cache filled
-#   cold         shaders and pipelines when Metal has never seen the program: a fresh name has an empty cache
+#   cold         shaders and pipelines when Metal has never seen the program: a fresh signature has an empty cache
 #   peak memory  largest footprint of the process, GPU memory included
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -32,6 +32,7 @@ if [ "${1:-}" = --measure ]; then # scene; everything else comes from the outer 
             [ $side = ref ] && lib=$REF_LIB || lib=$TEST_LIB
             fresh=$OUT/$s-$side-$$-$i
             cp "$OUT/$s" "$fresh"
+            codesign --force --sign - --identifier "$s-$side-$$-$i" "$fresh" 2> /dev/null || exit 1
             run "$lib" "$fresh" "$OUT/$s.cold$side"
             rm "$fresh"
         done
@@ -73,7 +74,7 @@ row() { # scene, title, awk expression, ref file, test file
         function sort(x, k,  i, j, t) { for (i = 2; i <= k; i++) { t = x[i]; for (j = i - 1; j > 0 && x[j] > t; j--) x[j + 1] = x[j]; x[j + 1] = t } }
         function mid(x, k) { return k % 2 ? x[(k + 1) / 2] : (x[k / 2] + x[k / 2 + 1]) / 2 }
         function text(x, k) { return sprintf(\"%9.3f [%8.3f %9.3f]\", mid(x, k), x[1], x[k]) }
-        END { sort(a, n); sort(b, m); r = mid(a, n); printf \"%-12s %-15s %s  %s  %s\n\", scene, title, text(a, n), text(b, m), r > 0 ? sprintf(\"%.2f\", mid(b, m) / r) : \"-\" }" "$4" "$5"
+        END { sort(a, n); sort(b, m); r = mid(a, n); printf \"%-12s %-15s %s  %s  %s\n\", scene, title, text(a, n), text(b, m), (r > 0 ? sprintf(\"%.2f\", mid(b, m) / r) : \"-\") }" "$4" "$5"
 }
 
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  $ROUNDS rounds, load $(sysctl -n vm.loadavg)"

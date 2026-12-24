@@ -1,0 +1,248 @@
+/// What the writer needs to know about a module beyond its IR, as naga 29's validator computes it: the type and use
+/// count of every expression, and how each function uses the global variables.
+namespace naga_msl
+
+const USE_READ: u8 = 1
+const USE_WRITE: u8 = 2
+const USE_QUERY: u8 = 4
+const USE_ATOMIC: u8 = 8
+
+struct FunctionInfo {
+    types: Vec<naga_ir.ResolvedType>
+    ref_counts: Vec<u32>
+    /// Per global variable, `USE_*` bits; includes the uses of called functions.
+    globals: Vec<u8>
+    /// Per expression, the global variable it is a place in.
+    places: Vec<Option<naga_ir.Handle>>
+}
+
+struct ModuleInfo {
+    constants: Vec<naga_ir.ResolvedType>
+    functions: Vec<FunctionInfo>
+    entry_points: Vec<FunctionInfo>
+}
+
+fn unresolved(e: naga_ir.ResolveError) -> MslError {
+    let detail = match e {
+        .IncompatibleOperands { detail } | .BuiltinArgumentsInvalid { detail } => detail.clone()
+        .FunctionNotDefined { name } => "function `$name` is not defined"
+        _ => "an expression has no valid type"
+    }
+    .GenericValidation { detail }
+}
+
+fn module_info(m: naga_ir.Module) -> ModuleInfo fails { MslError } {
+    let global = naga_ir.Typifier.new()
+    global.resolve_all_global(m) catch { e => fail unresolved(e) }
+    let info = ModuleInfo { constants: move global.fast, functions: [], entry_points: [] }
+    for f in m.functions.data {
+        let fi = function_info(m, f, info.functions)?
+        info.functions.push(move fi)
+    }
+    for ep in m.entry_points {
+        let fi = function_info(m, ep.function, info.functions)?
+        info.entry_points.push(move fi)
+    }
+    info
+}
+
+fn function_info(m: naga_ir.Module, f: naga_ir.Function, others: [FunctionInfo]) -> FunctionInfo fails { MslError } {
+    let typifier = naga_ir.Typifier.new()
+    typifier.resolve_all_function(m, f) catch { e => fail unresolved(e) }
+    let info = FunctionInfo { types: move typifier.fast, ref_counts: [], globals: [], places: [] }
+    for _ in 0..m.global_variables.data.len() { info.globals.push(0) }
+    for e in f.expressions.data { info.expression(e) }
+    for v in f.local_variables.data {
+        if v.init is .Some(init) { info.use_value(init) }
+    }
+    info.block(f.body, others)
+    for h in f.named_expressions.keys() {
+        if info.places[h.index.to_u64()] is .Some(g) {
+            if info.globals[g.index.to_u64()] == 0 { info.globals[g.index.to_u64()] = USE_QUERY }
+        }
+    }
+    info
+}
+
+fn FunctionInfo.use_as(mut info: FunctionInfo, h: naga_ir.Handle, usage: u8) {
+    let i = h.index.to_u64()
+    info.ref_counts[i] += 1
+    if info.places[i] is .Some(g) {
+        info.globals[g.index.to_u64()] = info.globals[g.index.to_u64()] | usage
+    }
+}
+
+fn FunctionInfo.use_value(mut info: FunctionInfo, h: naga_ir.Handle) {
+    info.use_as(h, USE_READ)
+}
+
+fn FunctionInfo.use_opt(mut info: FunctionInfo, h: Option<naga_ir.Handle>) {
+    if h is .Some(h) { info.use_value(h) }
+}
+
+fn FunctionInfo.expression(mut info: FunctionInfo, e: naga_ir.Expression) {
+    let place: Option<naga_ir.Handle> = .None
+    match e {
+        .Access { base, index } => {
+            info.ref_counts[base.index.to_u64()] += 1
+            place = info.places[base.index.to_u64()]
+            info.use_value(index)
+        }
+        .AccessIndex { base, .. } => {
+            info.ref_counts[base.index.to_u64()] += 1
+            place = info.places[base.index.to_u64()]
+        }
+        .GlobalVariable { handle } => { place = .Some(handle) }
+        .Splat { value, .. } => info.use_value(value)
+        .Swizzle { vector, .. } => info.use_value(vector)
+        .Compose { components, .. } => {
+            for c in components { info.use_value(c) }
+        }
+        .Load { pointer } => info.use_value(pointer)
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            info.use_opt(array_index)
+            match level {
+                .Auto | .Zero => {}
+                .Exact { expr } | .Bias { expr } => info.use_value(expr)
+                .Gradient { x, y } => {
+                    info.use_value(x)
+                    info.use_value(y)
+                }
+            }
+            info.use_opt(depth_ref)
+            info.use_opt(offset)
+            info.use_value(image)
+            info.use_value(sampler)
+            info.use_value(coordinate)
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            info.use_opt(array_index)
+            info.use_opt(sample)
+            info.use_opt(level)
+            info.use_value(image)
+            info.use_value(coordinate)
+        }
+        .ImageQuery { image, query } => {
+            if query is .Size { level } { info.use_opt(level) }
+            info.use_as(image, USE_QUERY)
+        }
+        .Unary { expr, .. } | .Derivative { expr, .. } | .As { expr, .. } => info.use_value(expr)
+        .Relational { argument, .. } => info.use_value(argument)
+        .Binary { left, right, .. } => {
+            info.use_value(left)
+            info.use_value(right)
+        }
+        .Select { condition, accept, reject } => {
+            info.use_value(condition)
+            info.use_value(accept)
+            info.use_value(reject)
+        }
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            info.use_value(arg)
+            info.use_opt(arg1)
+            info.use_opt(arg2)
+            info.use_opt(arg3)
+        }
+        .ArrayLength { array } => info.use_as(array, USE_QUERY)
+        .RayQueryVertexPositions { query, .. } | .RayQueryGetIntersection { query, .. } => info.use_value(query)
+        .HitObjectQuery { hit_object, .. } => info.use_value(hit_object)
+        .CooperativeLoad { data, .. } => {
+            info.use_value(data.pointer)
+            info.use_value(data.stride)
+        }
+        .CooperativeMultiplyAdd { a, b, c } => {
+            info.use_value(a)
+            info.use_value(b)
+            info.use_value(c)
+        }
+        .Literal { .. }
+        | .Constant { .. }
+        | .Override { .. }
+        | .ZeroValue { .. }
+        | .FunctionArgument { .. }
+        | .LocalVariable { .. }
+        | .CallResult { .. }
+        | .AtomicResult { .. }
+        | .WorkGroupUniformLoadResult { .. }
+        | .RayQueryProceedResult
+        | .SubgroupBallotResult
+        | .SubgroupOperationResult { .. } => {}
+    }
+    info.ref_counts.push(0)
+    info.places.push(place)
+}
+
+fn FunctionInfo.block(mut info: FunctionInfo, b: naga_ir.Block, others: [FunctionInfo]) {
+    for s in b.stmts { info.statement(s, others) }
+}
+
+fn FunctionInfo.statement(mut info: FunctionInfo, s: naga_ir.Statement, others: [FunctionInfo]) {
+    match s {
+        .Emit { .. } | .Break | .Continue | .Kill | .ControlBarrier { .. } | .MemoryBarrier { .. } => {}
+        .Block { block } => info.block(block, others)
+        .If { condition, accept, reject } => {
+            info.use_value(condition)
+            info.block(accept, others)
+            info.block(reject, others)
+        }
+        .Switch { selector, cases } => {
+            info.use_value(selector)
+            for c in cases { info.block(c.body, others) }
+        }
+        .Loop { body, continuing, break_if } => {
+            info.block(body, others)
+            info.block(continuing, others)
+            info.use_opt(break_if)
+        }
+        .Return { value } => info.use_opt(value)
+        .Store { pointer, value } => {
+            info.use_as(pointer, USE_WRITE)
+            info.use_value(value)
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            info.use_as(image, USE_WRITE)
+            info.use_opt(array_index)
+            info.use_value(coordinate)
+            info.use_value(value)
+        }
+        .Atomic { pointer, fun, value, .. } => {
+            info.use_as(pointer, USE_READ | USE_WRITE)
+            info.use_value(value)
+            if fun is .Exchange { compare } { info.use_opt(compare) }
+        }
+        .ImageAtomic { image, coordinate, array_index, value, .. } => {
+            info.use_as(image, USE_ATOMIC)
+            info.use_value(coordinate)
+            info.use_opt(array_index)
+            info.use_value(value)
+        }
+        .WorkGroupUniformLoad { pointer, .. } => info.use_value(pointer)
+        .Call { function, arguments, .. } => {
+            for a in arguments { info.use_value(a) }
+            for g in 0..info.globals.len() {
+                info.globals[g] = info.globals[g] | others[function.index.to_u64()].globals[g]
+            }
+        }
+        .SubgroupBallot { predicate, .. } => info.use_opt(predicate)
+        .SubgroupGather { mode, argument, .. } => {
+            info.use_value(argument)
+            match mode {
+                .Broadcast { index }
+                | .Shuffle { index }
+                | .ShuffleDown { index }
+                | .ShuffleUp { index }
+                | .ShuffleXor { index }
+                | .QuadBroadcast { index } => info.use_value(index)
+                .BroadcastFirst | .QuadSwap { .. } => {}
+            }
+        }
+        .SubgroupCollectiveOperation { argument, .. } | .SubgroupBallotFindBit { argument, .. } => {
+            info.use_value(argument)
+        }
+        .DebugPrintf { arguments, .. } => {
+            for a in arguments { info.use_value(a) }
+        }
+        // The writer refuses these.
+        .RayQuery { .. } | .RayPipelineFunction { .. } | .HitObject { .. } | .CooperativeStore { .. } => {}
+    }
+}

@@ -1,0 +1,263 @@
+/// MSL spelling of the types, literals and declarations of a `naga_ir.Module`, as naga 29 writes them.
+namespace naga_msl
+
+fn invalid(detail: str) -> MslError {
+    .GenericValidation { detail: detail.clone() }
+}
+
+fn unsupported(detail: str) -> MslError {
+    .FeatureNotImplemented { detail: detail.clone() }
+}
+
+fn scalar_name(s: naga_ir.Scalar) -> str fails { MslError } {
+    match (s.kind, s.width) {
+        (.Float, 4) => "float"
+        (.Float, 2) => "half"
+        (.Sint, 4) => "int"
+        (.Uint, 4) => "uint"
+        (.Sint, 8) => "long"
+        (.Uint, 8) => "ulong"
+        (.Bool, _) => "bool"
+        (.Float, _) => fail .Float64NotSupported
+        _ => fail unsupported("scalars of ${s.width.to_u32() * 8} bits")
+    }
+}
+
+fn vector_name(size: Option<naga_ir.VectorSize>, s: naga_ir.Scalar) -> str fails { MslError } {
+    let name = scalar_name(s)?
+    match size {
+        .Some(n) => "metal::$name${n.count()}"
+        .None => name
+    }
+}
+
+fn matrix_name(columns: naga_ir.VectorSize, rows: naga_ir.VectorSize, s: naga_ir.Scalar) -> str fails { MslError } {
+    "metal::${scalar_name(s)?}${columns.count()}x${rows.count()}"
+}
+
+fn space_name(space: naga_ir.AddressSpace) -> str {
+    match space {
+        .Handle => ""
+        .Uniform | .Immediate => "constant"
+        .Storage { .. } => "device"
+        .Private | .Function | .RayPayload => "thread"
+        .WorkGroup => "threadgroup"
+        .TaskPayload => "object_data"
+        .IncomingRayPayload => "ray_data"
+    }
+}
+
+pub fn type_size(m: naga_ir.Module, inner: naga_ir.TypeInner) -> u32 fails { MslError } {
+    naga_ir.type_inner_try_size(inner, m) ?? fail invalid("a type is too large")
+}
+
+/// Whether a type is written by name instead of spelled out.
+fn needs_alias(ty: naga_ir.Type) -> bool {
+    match ty.inner {
+        .Struct { .. } | .Array { .. } => true
+        .Scalar { .. } | .Vector { .. } | .Matrix { .. } | .Atomic { .. } | .Pointer { .. } | .ValuePointer { .. } => {
+            ty.name.is_some()
+        }
+        _ => false
+    }
+}
+
+fn image_name(dim: naga_ir.ImageDimension, arrayed: bool, class: naga_ir.ImageClass, access: u32) -> str fails { MslError } {
+    let dim_name = match dim {
+        .D1 => "1d"
+        .D2 => "2d"
+        .D3 => "3d"
+        .Cube => "cube"
+    }
+    let array = if arrayed { "_array" } else { "" }
+    let head: str = match class {
+        .External => return EXTERNAL_TEXTURE_WRAPPER_STRUCT
+        .Sampled { multi, .. } => if multi { "texture${dim_name}_ms" } else { "texture$dim_name" }
+        .Depth { multi } => if multi { "depth${dim_name}_ms" } else { "depth$dim_name" }
+        .Storage { .. } => "texture$dim_name"
+    }
+    let scalar = match class {
+        .Sampled { kind, .. } => naga_ir.Scalar { kind, width: 4 }
+        .Storage { format, .. } => format.scalar()
+        _ => naga_ir.SCALAR_F32
+    }
+    let load = access & naga_ir.STORAGE_ACCESS_LOAD != 0
+    let store = access & naga_ir.STORAGE_ACCESS_STORE != 0
+    let mode = match class {
+        .Sampled { multi: true, .. } | .Depth { multi: true } => "read"
+        .Storage { .. } => if load && store {
+            "read_write"
+        } else if store {
+            "write"
+        } else if load {
+            "read"
+        } else {
+            fail invalid("a storage texture is neither read nor written")
+        }
+        _ => "sample"
+    }
+    "metal::$head$array<${scalar_name(scalar)?}, metal::access::$mode>"
+}
+
+/// `access` is how a storage texture is used; `spelled` writes a named type out instead of using its name.
+fn type_name(m: naga_ir.Module, names: ModuleNames, h: naga_ir.Handle, access: u32, spelled: bool) -> str fails { MslError } {
+    let ty: view naga_ir.Type = m.types.data[h.index.to_u64()]
+    if needs_alias(ty) && !spelled { return names.types[h.index.to_u64()].clone() }
+    match ty.inner {
+        .Scalar { scalar } => scalar_name(scalar)?
+        .Atomic { scalar } => "metal::atomic_${scalar_name(scalar)?}"
+        .Vector { size, scalar } => vector_name(.Some(size), scalar)?
+        .Matrix { columns, rows, scalar } => matrix_name(columns, rows, scalar)?
+        .Pointer { base, space } => {
+            let of = space_name(space)
+            if of.is_empty() { "" } else { "$of ${type_name(m, names, base, access, false)?}&" }
+        }
+        .ValuePointer { size, scalar, space } => {
+            let of = space_name(space)
+            if of.is_empty() { "" } else { "$of ${vector_name(size, scalar)?}&" }
+        }
+        .Array { base, .. } => type_name(m, names, base, access, false)?
+        .Struct { .. } => names.types[h.index.to_u64()].clone()
+        .Image { dim, arrayed, class } => image_name(dim, arrayed, class, access)?
+        .Sampler { .. } => "metal::sampler"
+        .BindingArray { base, .. } => {
+            "constant $ARGUMENT_BUFFER_WRAPPER_STRUCT<${type_name(m, names, base, access, false)?}>*"
+        }
+        .AccelerationStructure { .. } | .RayQuery { .. } | .HitObject => fail unsupported("ray tracing")
+        .CooperativeMatrix { .. } => fail unsupported("cooperative matrices")
+    }
+}
+
+/// Type of a value a statement or temporary holds.
+fn value_type_name(m: naga_ir.Module, names: ModuleNames, ty: naga_ir.ResolvedType) -> str fails { MslError } {
+    match ty {
+        .Handle { handle } => type_name(m, names, handle, 0, false)?
+        .Scalar { scalar } => scalar_name(scalar)?
+        .Vector { size, scalar } => vector_name(.Some(size), scalar)?
+        .Matrix { columns, rows, scalar } => matrix_name(columns, rows, scalar)?
+        .CooperativeMatrix { .. } => fail unsupported("cooperative matrices")
+        .Pointer { .. } | .ValuePointer { .. } | .Array { .. } => fail unsupported("weird local type")
+    }
+}
+
+/// The scalar of a three-component member that nothing separates from the next one, which Metal has to pack.
+fn packed_member(m: naga_ir.Module, members: [naga_ir.StructMember], span: u32, index: u64) -> Option<naga_ir.Scalar> {
+    let member: view naga_ir.StructMember = members[index]
+    let .Vector { size: .Tri, scalar } = m.types.data[member.ty.index.to_u64()].inner else { return .None }
+    if scalar.width != 4 && scalar.width != 2 { return .None }
+    let next = if index + 1 < members.len() { members[index + 1].offset } else { span }
+    if next == member.offset + 3 * scalar.width.to_u32() { .Some(scalar) } else { .None }
+}
+
+fn is_dynamic_array(m: naga_ir.Module, ty: naga_ir.Handle) -> bool {
+    m.types.data[ty.index.to_u64()].inner is .Array { size: .Dynamic, .. }
+}
+
+/// Whether a global of this type has a length only known at run time.
+pub fn needs_array_length(m: naga_ir.Module, ty: naga_ir.Handle) -> bool {
+    match m.types.data[ty.index.to_u64()].inner {
+        .Struct { members, .. } => members.len() > 0 && is_dynamic_array(m, members[members.len() - 1].ty)
+        _ => is_dynamic_array(m, ty)
+    }
+}
+
+/// Number of elements, or none if only known at run time.
+fn array_count(m: naga_ir.Module, size: naga_ir.ArraySize) -> Option<u32> fails { MslError } {
+    match size {
+        .Constant { count } => .Some(count)
+        .Dynamic => .None
+        .Pending { handle } => {
+            if m.overrides.data[handle.index.to_u64()].init is .Some(init) {
+                if m.const_u32(init, m.global_expressions) is .Value(count) && count > 0 { return .Some(count) }
+            }
+            fail invalid("the size of an array is not positive")
+        }
+    }
+}
+
+// Literals -------------------------------------------------------------------------------------------------------------
+
+/// Shortest decimal digits that give `v` back, never with an exponent, and with a fraction.
+fn put_f32(mut out: std.bytes.Bytes, v: f32) {
+    if v.is_nan() {
+        out.push_str("NAN")
+        return
+    }
+    if v.is_infinite() {
+        out.push_str(if v < 0.0 { "-INFINITY" } else { "INFINITY" })
+        return
+    }
+    let shown = std.text.show(v)
+    let at = shown.find_from("e", 0) catch { _ => shown.len() }
+    let exponent: i64 = if at < shown.len() { std.text.parse_i64(shown[at + 1..shown.len()]) catch { _ => 0 } } else { 0 }
+    let digits = std.text.Builder.new()
+    // Number of digits before the point.
+    let whole: i64 = -1
+    for i in 0..at {
+        let c = std.text.byte(shown, i)
+        if c == 45 {
+            out.push_byte(c)
+        } else if c == 46 {
+            whole = digits.len().to_i64()
+        } else if c < 128 {
+            digits.push_byte(c)
+        }
+    }
+    let count = digits.len().to_i64()
+    if whole < 0 { whole = count }
+    whole += exponent
+    if whole <= 0 { out.push_byte(48) }
+    for i in 0..whole { out.push_byte(if i < count { digits.byte(i.to_u64()) } else { 48 }) }
+    out.push_byte(46)
+    for _ in whole..0 { out.push_byte(48) }
+    if whole >= count {
+        out.push_byte(48)
+        return
+    }
+    let last = count
+    while last > 1 && digits.byte((last - 1).to_u64()) == 48 { last -= 1 }
+    let first = if whole > 0 { whole } else { 0 }
+    if last <= first {
+        out.push_byte(48)
+    } else {
+        for i in first..last { out.push_byte(digits.byte(i.to_u64())) }
+    }
+}
+
+fn put_ir_literal(mut out: std.bytes.Bytes, lit: naga_ir.Literal) fails { MslError } {
+    match lit {
+        .F32 { bits } => put_f32(mut out, std.f32.from_bits(bits))
+        .F16 { bits } => {
+            let v = std.f16.from_bits(bits).to_f32()
+            put_f32(mut out, v)
+            if !v.is_nan() && !v.is_infinite() { out.push_byte(104) }
+        }
+        .U32 { v } => out.push_str("${v}u")
+        .I32 { v } => out.push_str(if v == std.i32.MIN { "(-2147483647 - 1)" } else { "$v" })
+        .U64 { v } => out.push_str("${v}uL")
+        .I64 { v } => out.push_str(if v == std.i64.MIN { "(-9223372036854775807L - 1L)" } else { "${v}L" })
+        .Bool { v } => out.push_str(if v { "true" } else { "false" })
+        .F64 { .. } => fail .Float64NotSupported
+        .I16 { .. } | .U16 { .. } => fail unsupported("16-bit integers")
+        .AbstractInt { .. } | .AbstractFloat { .. } => fail invalid("an abstract literal is left")
+    }
+}
+
+test "f32 literals are written like Rust's Display" {
+    let cases: Vec<(f32, str)> = [
+        (0.0, "0.0"),
+        (-0.0, "-0.0"),
+        (1.5, "1.5"),
+        (100.0, "100.0"),
+        (0.017453292, "0.017453292"),
+        (1.0e30, "1000000000000000000000000000000.0"),
+        (1.0e-10, "0.0000000001"),
+        (-2147483600.0, "-2147483600.0"),
+        (3.4028235e38, "340282350000000000000000000000000000000.0"),
+    ]
+    for c in cases {
+        let out = std.bytes.Bytes.new()
+        put_f32(mut out, c.0)
+        assert (out.to_str()?) == c.1
+    }
+}
