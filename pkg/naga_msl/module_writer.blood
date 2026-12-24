@@ -41,7 +41,7 @@ struct FlatArgument {
 pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptions) -> WriteOutput fails { MslError } {
     let p = options.bounds_check_policies
     if policies_contains(p, .ReadZeroSkipWrite) { fail unsupported("bounds checks that read zero and skip writes") }
-    let info = module_info(m)?
+    let info = naga_ir.module_info(m) catch { e => fail .GenericValidation { detail: e.message() } }
     let namer = new_module_namer()
     let names = name_module(mut namer, m)
     let w = ModuleWriter {
@@ -184,7 +184,7 @@ fn ModuleWriter.put_predeclared(mut w: ModuleWriter, m: naga_ir.Module) fails { 
     for i in 0..m.types.data.len() {
         for kind in m.special_types.predeclared_types.keys() {
             if m.special_types.predeclared_types.lookup(kind) is .Some(ty) && ty.index.to_u64() == i {
-                w.put_predeclared_function(kind, w.names.types[i].clone())?
+                w.put_predeclared_function(kind, w.names.types[i].clone(), i)?
             }
         }
     }
@@ -194,11 +194,12 @@ fn ModuleWriter.put_predeclared_function(
     mut w: ModuleWriter,
     kind: naga_ir.PredeclaredType,
     move name: str,
+    ty: u64,
 ) fails { MslError } {
     match kind {
         .ModfResult { size, scalar } => {
             let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
-            w.put_split_function(MODF_FUNCTION, "modf", name, argument, argument)
+            w.put_split_function(MODF_FUNCTION, "modf", name, argument, argument, w.pads[ty][1])
         }
         .FrexpResult { size, scalar } => {
             let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
@@ -206,7 +207,7 @@ fn ModuleWriter.put_predeclared_function(
                 .Some(n) => "int${n.count()}"
                 .None => "int"
             }
-            w.put_split_function(FREXP_FUNCTION, "frexp", name, argument, exponent)
+            w.put_split_function(FREXP_FUNCTION, "frexp", name, argument, exponent, w.pads[ty][1])
         }
         .AtomicCompareExchangeWeakResult { scalar } => {
             let of = scalar_name(scalar)?
@@ -229,15 +230,17 @@ fn ModuleWriter.put_split_function(
     result: str,
     argument: str,
     other: str,
+    padded: bool,
 ) {
+    let pad = if padded { "{}, " } else { "" }
     w.emit("\n$result $name($argument arg) {\n    $other other;\n    $argument fract = metal::$called(arg, other);\n")
-    w.emit("    return $result{ fract, other };\n}\n")
+    w.emit("    return $result{ fract, ${pad}other };\n}\n")
 }
 
 fn ModuleWriter.put_constants(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
 ) fails { MslError } {
@@ -251,7 +254,7 @@ fn ModuleWriter.put_constants(
     }
 }
 
-fn constant_context(m: naga_ir.Module, info: ModuleInfo, options: Options, pipeline: PipelineOptions) -> ExprContext {
+fn constant_context(m: naga_ir.Module, info: naga_ir.ModuleInfo, options: Options, pipeline: PipelineOptions) -> ExprContext {
     ExprContext {
         module: m,
         info,
@@ -396,7 +399,7 @@ fn ModuleWriter.put_global(mut w: ModuleWriter, m: naga_ir.Module, g: u64, usage
     if by_reference && !space.is_empty() {
         if v.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT != 0 { w.emit("coherent ") }
         w.emit("$space $ty")
-        if v.space is .Storage { .. } && usage & USE_WRITE == 0 { w.emit(" const") }
+        if v.space is .Storage { .. } && usage & naga_ir.USE_WRITE == 0 { w.emit(" const") }
         w.emit("& ")
     } else {
         w.emit("$ty ")
@@ -425,13 +428,13 @@ fn ModuleNames.local(names: ModuleNames, scope: Scope, h: naga_ir.Handle) -> vie
 fn ModuleWriter.put_function(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
     index: u64,
 ) fails { MslError } {
     let f: view naga_ir.Function = m.functions.data[index]
-    let fi: view FunctionInfo = info.functions[index]
+    let fi: view naga_ir.FunctionInfo = info.functions[index]
     let cx = ExprContext {
         module: m,
         info,
@@ -627,7 +630,7 @@ fn missing_target(
 fn ModuleWriter.put_entry_point(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
     pulling: VertexPulling,
@@ -635,7 +638,7 @@ fn ModuleWriter.put_entry_point(
 ) -> EntryPointNameResult fails { MslError } {
     let ep: view naga_ir.EntryPoint = m.entry_points[index]
     let f: view naga_ir.Function = ep.function
-    let fi: view FunctionInfo = info.entry_points[index]
+    let fi: view naga_ir.FunctionInfo = info.entry_points[index]
     let cx = ExprContext {
         module: m,
         info,
@@ -759,10 +762,10 @@ fn ModuleWriter.put_entry_point(
             }
             w.emit(" };\n")
         } else {
-            at += 1
             if argument.binding is .Some(b) && is_varying(b) && has_varyings {
-                w.line(1, "const auto $argument_name = $varyings.$argument_name;")
+                w.line(1, "const auto $argument_name = $varyings.${arguments[at].name};")
             }
+            at += 1
         }
     }
     w.result_struct = move output_name
@@ -798,7 +801,9 @@ fn ModuleWriter.flatten_arguments(mut w: ModuleWriter, m: naga_ir.Module, f: nag
                 flat.push(FlatArgument { name, ty: members[k].ty, binding: members[k].binding })
             }
         } else {
-            flat.push(FlatArgument { name: w.names.entry_points[index].arguments[i].clone(), ty: a.ty, binding: a.binding })
+            let name = w.names.entry_points[index].arguments[i].clone()
+            if a.binding is .Some(b) && is_varying(b) && !pulls { name = namer_call(mut varyings, name) }
+            flat.push(FlatArgument { name, ty: a.ty, binding: a.binding })
         }
     }
     flat
@@ -831,12 +836,13 @@ fn ModuleWriter.put_output_struct(
             has_point_size = true
             if !force_point_size { continue }
         }
+        // Metal wants the length of `clip_distance` after the attribute; naga writes it before.
         let length: str = match cx.module.types.data[field.ty.index.to_u64()].inner {
             .Array { size: .Constant { count }, .. } => " [$count]"
             _ => ""
         }
         let attribute = binding_attribute(cx.options, binding, mode)?
-        w.line(1, "${type_name(cx.module, w.names, field.ty, 0, true)?} ${field.name}$length$attribute;")
+        w.line(1, "${type_name(cx.module, w.names, field.ty, 0, true)?} ${field.name}$attribute$length;")
     }
     if force_point_size && mode is .VertexOutput && !has_point_size { w.line(1, "float _point_size [[point_size]];") }
     w.line(0, "};")

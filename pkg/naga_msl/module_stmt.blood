@@ -21,7 +21,7 @@ fn ModuleWriter.line(mut w: ModuleWriter, level: u32, s: str) {
     w.out.push_byte(10)
 }
 
-fn ModuleWriter.choose_baked(mut w: ModuleWriter, cx: ExprContext, info: FunctionInfo) {
+fn ModuleWriter.choose_baked(mut w: ModuleWriter, cx: ExprContext, info: naga_ir.FunctionInfo) {
     w.named.clear()
     w.baked.clear()
     let n = cx.exprs.data.len()
@@ -200,6 +200,9 @@ fn ModuleWriter.put_statement(
         .Kill => w.line(level, "metal::discard_fragment();")
         .ControlBarrier { flags } | .MemoryBarrier { flags } => w.put_barrier(flags, level)
         .Store { pointer, value } => {
+            if cx.ty(pointer) is .Pointer { base, space: .Storage { .. } } {
+                if has_padding(cx.module, base)? { return w.put_padded_store(cx, pointer, value, base, level)? }
+            }
             w.indent(level)
             let policy = cx.policy(pointer)
             if cx.is_atomic_pointer(pointer) {
@@ -258,6 +261,62 @@ fn ModuleWriter.put_statement(
         .DebugPrintf { .. } => fail unsupported("debugPrintf")
         .RayQuery { .. } | .RayPipelineFunction { .. } | .HitObject { .. } => fail unsupported("ray tracing")
         .CooperativeStore { .. } => fail unsupported("cooperative matrices")
+    }
+}
+
+/// WGSL never writes the bytes between the members of a structure, the columns of a matrix or the elements of an array;
+/// Metal's assignment of a whole value copies them, and so does naga's text.
+fn ModuleWriter.put_padded_store(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    pointer: naga_ir.Handle,
+    value: naga_ir.Handle,
+    ty: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    let to = namer_call(mut w.namer, "to")
+    let stored = namer_call(mut w.namer, "stored")
+    w.line(level, "{")
+    w.indent(level + 1)
+    w.emit("device auto& $to = ")
+    w.put_chain(cx, pointer, cx.policy(pointer))?
+    w.emit(";\n")
+    w.indent(level + 1)
+    w.put_between(cx, "const auto $stored = ", value, ";\n")?
+    w.put_parts(cx.module, to, stored, ty, level + 1)?
+    w.line(level, "}")
+}
+
+fn ModuleWriter.put_parts(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    to: str,
+    value: str,
+    ty: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    if !has_padding(m, ty)? {
+        w.line(level, "$to = $value;")
+        return
+    }
+    match m.types.data[ty.index.to_u64()].inner {
+        .Struct { members, .. } => {
+            for i in 0..members.len() {
+                let name = w.names.members[ty.index.to_u64()][i].clone()
+                w.put_parts(m, "$to.$name", "$value.$name", members[i].ty, level)?
+            }
+        }
+        .Matrix { columns, .. } => {
+            for i in 0..columns.count() { w.line(level, "$to[$i] = $value[$i];") }
+        }
+        .Array { base, size, .. } => {
+            let count = array_count(m, size)? ?? fail invalid("stored an array without a length")
+            let i = namer_call(mut w.namer, "i")
+            w.line(level, "for (uint $i = 0; $i < $count; $i++) {")
+            w.put_parts(m, "$to.$WRAPPED_ARRAY_FIELD[$i]", "$value.$WRAPPED_ARRAY_FIELD[$i]", base, level + 1)?
+            w.line(level, "}")
+        }
+        _ => {}
     }
 }
 
@@ -355,7 +414,7 @@ fn ModuleWriter.put_function_call(
         first = false
         w.put_expression(cx, a, true)?
     }
-    let uses: view FunctionInfo = cx.info.functions[function.index.to_u64()]
+    let uses: view naga_ir.FunctionInfo = cx.info.functions[function.index.to_u64()]
     let needs_sizes = false
     for g in 0..uses.globals.len() {
         if uses.globals[g] == 0 { continue }

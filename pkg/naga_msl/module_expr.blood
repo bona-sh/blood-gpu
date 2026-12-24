@@ -13,7 +13,7 @@ enum Scope {
 /// Where the expressions being written come from.
 struct ExprContext {
     module: view naga_ir.Module
-    info: view ModuleInfo
+    info: view naga_ir.ModuleInfo
     options: view Options
     pipeline: view PipelineOptions
     exprs: view naga_ir.Arena<naga_ir.Expression>
@@ -374,7 +374,7 @@ fn ModuleWriter.put_compose(
             w.emit("$name {{")
             for i in 0..components.len() {
                 if i > 0 { w.emit(", ") }
-                w.put_expression(cx, components[i], true)?
+                w.put_initializer(cx, components[i])?
             }
             w.emit("}}")
         }
@@ -383,12 +383,18 @@ fn ModuleWriter.put_compose(
             for i in 0..components.len() {
                 if i > 0 { w.emit(", ") }
                 if w.pads[ty.index.to_u64()][i] { w.emit("{}, ") }
-                w.put_expression(cx, components[i], true)?
+                w.put_initializer(cx, components[i])?
             }
             w.emit("}")
         }
         _ => fail .UnsupportedCompose { ty_index: ty.index }
     }
+}
+
+/// `&` and `|` of two `bool` give an `int` in Metal, which braces don't turn back into a `bool`.
+fn ModuleWriter.put_initializer(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let widened = cx.at(h) is .Binary { op: .And, .. } | .Binary { op: .InclusiveOr, .. }
+    if widened && cx.kind(h) == .Some(.Bool) && cx.ty(h) is .Scalar { .. } { w.put_between(cx, "static_cast<bool>(", h, ")")? } else { w.put_expression(cx, h, true)? }
 }
 
 // Operators -----------------------------------------------------------------------------------------------------------
@@ -646,9 +652,23 @@ fn ModuleWriter.put_math(mut w: ModuleWriter, cx: ExprContext, fun: naga_ir.Math
                 w.put_expression(cx, arg, true)?
             }
             let plain = cx.bare_integer_name(arg)?
-            w.put_between(cx, "), $plain(-1), ", arg, " == 0 || ")?
-            w.put_expression(cx, arg, true)?
-            w.emit(" == -1)")
+            if signed {
+                w.put_between(cx, "), $plain(-1), ", arg, " == 0 || ")?
+                w.put_expression(cx, arg, true)?
+                w.emit(" == -1)")
+            } else {
+                // naga gives -1 for an unsigned value with all bits set as well.
+                w.put_between(cx, "), $plain(-1), ", arg, " == 0)")?
+            }
+        }
+        .HalvesFromBits | .BitsFromHalves => {
+            let scalar = if fun is .HalvesFromBits { naga_ir.SCALAR_F16 } else { naga_ir.SCALAR_U32 }
+            let size: Option<naga_ir.VectorSize> = match (fun, ty) {
+                (.HalvesFromBits, .Scalar { .. }) | (_, .Vector { size: .Quad, .. }) => .Some(.Bi)
+                (.HalvesFromBits, _) => .Some(.Quad)
+                _ => .None
+            }
+            w.put_between(cx, "as_type<${vector_name(size, scalar)?}>(", arg, ")")?
         }
         .Unpack2x16float | .Pack2x16float | .Radians | .Degrees => {
             let around: (str, str) = match fun {
@@ -969,16 +989,27 @@ fn ModuleWriter.put_image_sample(mut w: ModuleWriter, cx: ExprContext, h: naga_i
     if depth_ref.is_some() { w.emit("_compare") }
     w.put_between(cx, "(", sampler, ", ")?
     w.put_expression(cx, coordinate, true)?
-    for part in [array_index, depth_ref] {
-        if part is .Some(p) { w.put_between(cx, ", ", p, "")? }
+    if array_index is .Some(i) {
+        // A layer below 0 is layer 0. Metal takes an unsigned number, which naga leaves to become the last layer.
+        let below = cx.kind(i) == .Some(.Sint) && !(cx.at(i) is .Literal { value: .I32 { v } } && v >= 0)
+        if below { w.put_between(cx, ", metal::max(", i, ", 0)")? } else { w.put_between(cx, ", ", i, "")? }
     }
+    if depth_ref is .Some(d) { w.put_between(cx, ", ", d, "")? }
     if ty.needs_lod() {
         match level {
-            .Auto | .Zero => {}
+            .Auto => {}
+            // naga leaves the level of a comparison to the derivatives.
+            .Zero => if gather.is_none() { w.emit(", metal::level(0)") }
             .Exact { expr } => w.put_between(cx, ", metal::level(", expr, ")")?
             .Bias { expr } => w.put_between(cx, ", metal::bias(", expr, ")")?
             .Gradient { x, y } => {
-                w.put_between(cx, ", metal::gradient2d(", x, ", ")?
+                // naga writes `gradient2d` for all of them.
+                let shape = match ty.dim {
+                    .D3 => "3d"
+                    .Cube => "cube"
+                    _ => "2d"
+                }
+                w.put_between(cx, ", metal::gradient$shape(", x, ", ")?
                 w.put_expression(cx, y, true)?
                 w.emit(")")
             }
