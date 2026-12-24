@@ -877,6 +877,7 @@ static int run_child(const CaseFile *cases, size_t count, size_t skip) {
     static const int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGALRM, SIGSYS};
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) signal(sigs[i], on_death);
 
+    alarm(CASE_TIMEOUT_SEC);
     Runner r;
     if (!runner_init(&r)) {
         emit_raw("!nodev\n", 7);
