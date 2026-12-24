@@ -26,10 +26,12 @@ var<workgroup> cells: array<u32, size>;
 }
 "
 
+priv const ALL_CAPABILITIES: u64 = 0xffff_ffff_ffff_ffff
+
 priv const EMPTY: str = "@compute @workgroup_size(1) fn main() {}"
 
 test "module reflection words" {
-    let m = compile(SOURCE_WGSL, 0, DOUBLE)
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, DOUBLE)
     assert m.ok
     assert m.text == ""
     let header: Vec<u32> = [1, 1, 1, 1, 0, 1, 12, 0]
@@ -47,7 +49,7 @@ test "module reflection words" {
 
 test "translation words and text" {
     provide { Threads } {
-        let m = store_result(compile(SOURCE_WGSL, 0, DOUBLE))
+        let m = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, DOUBLE))
         let t = translate_main(m, 7, "7", 6.0)
         assert t.ok
         assert t.text.contains("[[buffer(0)]]")
@@ -67,7 +69,7 @@ test "translation words and text" {
 
 test "override errors read like naga's" {
     provide { Threads } {
-        let m = store_result(compile(SOURCE_WGSL, 0, DOUBLE))
+        let m = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, DOUBLE))
         let missing = translate_main(m, 7, "", 0.0)
         assert !missing.ok
         assert missing.text == "Missing value for pipeline-overridable constant with identifier string: '7'"
@@ -80,7 +82,7 @@ test "override errors read like naga's" {
 }
 
 test "shader errors show the source line" {
-    let m = compile(SOURCE_WGSL, 0, "fn main() {\n    let x = missing;\n}\n")
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "fn main() {\n    let x = missing;\n}\n")
     assert !m.ok
     assert m.words.len() == 0
     assert m.text.starts_with("Shader parsing error: ")
@@ -90,7 +92,7 @@ test "shader errors show the source line" {
 
 test "stale handles" {
     provide { Threads } {
-        let m = store_result(compile(SOURCE_WGSL, 0, EMPTY))
+        let m = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, EMPTY))
         assert translate_main(m, 7, "", 0.0).ok
         release_result(m)
         release_result(m)
@@ -103,12 +105,15 @@ test "stale handles" {
 
 test "bad translation requests" {
     provide { Threads } {
-        let m = store_result(compile(SOURCE_WGSL, 0, EMPTY))
+        let m = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, EMPTY))
         let requests: Vec<Vec<u32>> = [
             [],
             [2, 7],
             [9, 7, 0x301, 30, 29, 0, 0],
-            [2, 16, 0x301, 30, 29, 0, 0],
+            [2, 32, 0x301, 30, 29, 0, 0],
+            [0, 16, 0x301, 30, 29, 0, 0, 30, 16, 1],
+            [0, 16, 0x301, 30, 29, 0, 0, 30, 16, 1, 1, 0, 0],
+            [0, 16, 0x301, 30, 29, 0, 0, 30, 16, 3, 0],
             [2, 7, 0x301, 30, 256, 0, 0],
             [2, 7, 0x301, 30, 29, 1, 0],
         ]
@@ -124,11 +129,11 @@ test "bad translation requests" {
 test "SPIR-V modules reflect and translate" {
     provide { Threads } {
         let plan = naga_wgsl.override_plan(.Defaults)
-        let ir = lower_wgsl("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }", mut plan) catch {
+        let ir = lower_wgsl("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }", ALL_CAPABILITIES, mut plan) catch {
             CompileError { .. } => { assert false; return }
         }
         let bytes = naga_spv.write_module_bytes(ir)?
-        let m = compile(SOURCE_SPIRV, 0, bytes)
+        let m = compile(SOURCE_SPIRV, 0, ALL_CAPABILITIES, bytes)
         assert m.text == ""
         assert m.words[1] == 1
         assert m.words[2] == 1
@@ -139,14 +144,29 @@ test "SPIR-V modules reflect and translate" {
         assert t.words[1] == 3
         release_result(h)
         let junk: Vec<u8> = [1, 2, 3, 4]
-        assert !compile(SOURCE_SPIRV, 0, junk).ok
+        assert !compile(SOURCE_SPIRV, 0, ALL_CAPABILITIES, junk).ok
+    }
+}
+
+test "memory decorations" {
+    provide { Threads } {
+        let source = "@group(0) @binding(0) @coherent var<storage, read_write> a: array<u32>;\n@compute @workgroup_size(1) fn main() { a[0] = a[1]; }\n"
+        let h = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source))
+        let req: Vec<u32> = [2, 7, 0x301, 30, NONE_WORD, 1, 0, 0, 0, 2, NONE_WORD, NONE_WORD, 0, 0]
+        assert translate_result(h, "main", req, "").text.contains("coherent device type_1& a [[buffer(2)]]")
+        release_result(h)
+        assert compile(SOURCE_WGSL, 0, 0, source).text.contains("`@coherent` requires the MEMORY_DECORATION_COHERENT capability")
+        let volatile_var = source.replace("@coherent", "@volatile")
+        assert compile(SOURCE_WGSL, 0, 0, volatile_var).text.contains("`@volatile` requires the MEMORY_DECORATION_VOLATILE capability")
+        let private_var = "@coherent var<private> a: u32;\n@compute @workgroup_size(1) fn main() { a = 1u; }\n"
+        assert compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, private_var).text.contains("only valid for variables in the `storage` address space")
     }
 }
 
 test "GLSL modules reflect and translate" {
     provide { Threads } {
         let source = "#version 450\nlayout(location = 0) in vec3 p;\nlayout(set = 0, binding = 0) uniform U { mat4 m; } u;\nvoid main() { gl_Position = u.m * vec4(p, 1.0); }\n"
-        let m = compile(SOURCE_GLSL, 0, source)
+        let m = compile(SOURCE_GLSL, 0, ALL_CAPABILITIES, source)
         assert m.text == ""
         let h = store_result(move m)
         let req: Vec<u32> = [0, 7, 0x301, 30, NONE_WORD, 1, 0, 0, 0, 2, NONE_WORD, NONE_WORD, 0, 0]
@@ -154,13 +174,37 @@ test "GLSL modules reflect and translate" {
         assert t.text.contains("[[buffer(2)]]")
         assert t.text.contains("[[attribute(0)]]")
         release_result(h)
-        assert compile(SOURCE_GLSL, 7, source).text == "Unknown shader stage 7"
+        assert compile(SOURCE_GLSL, 7, ALL_CAPABILITIES, source).text == "Unknown shader stage 7"
+    }
+}
+
+test "GLSL mixes types as the language allows" {
+    let source = """
+#version 450
+layout(location = 0) out vec4 o;
+int half_of(int i) { return i / 2; }
+void main() {
+    uint u = 3;
+    float f = gl_VertexIndex / 2;
+    f += 1;
+    f = half_of(int(u));
+    vec3 v = vec3(1.0) - f;
+    v = 2 / v + (u < 4 ? 1 : 0.5);
+    v *= 2;
+    uvec2 w = uvec2(u, 1) << 2;
+    w |= 1;
+    o = vec4(v * (u % 2), float(w.x));
+    gl_Position = o + gl_InstanceIndex;
+}
+"""
+    provide { Threads } {
+        assert compile(SOURCE_GLSL, 0, ALL_CAPABILITIES, source).text == ""
     }
 }
 
 test "point size is written only when asked for" {
     provide { Threads } {
-        let h = store_result(compile(SOURCE_WGSL, 0, "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(); }"))
+        let h = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(); }"))
         let req: Vec<u32> = [0, 7, 0x301, NONE_WORD, NONE_WORD, 0, 0]
         assert !translate_result(h, "main", req, "").text.contains("[[point_size]]")
         req[1] = 15
@@ -180,7 +224,7 @@ fn unused_helper(i: u32) { atomicStore(&a[i], 0u); }
 
 test "atomics are checked with either policy, and unreached functions left out" {
     let plan = naga_wgsl.override_plan(.Defaults)
-    let ir = lower_wgsl(ATOMICS, mut plan) catch { CompileError { .. } => { assert false; return } }
+    let ir = lower_wgsl(ATOMICS, ALL_CAPABILITIES, mut plan) catch { CompileError { .. } => { assert false; return } }
     let options = naga_msl.default_options()
     let pipeline = naga_msl.default_pipeline_options()
     pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: .Compute, name: "main" })
@@ -194,4 +238,41 @@ test "atomics are checked with either policy, and unreached functions left out" 
     let clamped = naga_msl.write_string(ir, options, pipeline)?.source
     assert clamped.contains("metal::min(")
     assert !clamped.contains("DefaultConstructible()")
+}
+
+priv const PULLED: str = "
+struct In { @location(0) color: vec4<f32>, @builtin(vertex_index) at: u32, @location(2) id: u32 }
+@vertex fn main(in: In, @location(1) shift: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return in.color + vec4<f32>(shift, f32(in.id + in.at), 0.0);
+}
+"
+
+test "vertex buffers are read by the shader" {
+    provide { Threads } {
+        let h = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, PULLED))
+        // Slot 30: 12 bytes a vertex, location 0 as unorm8x2 at 6 and 2 as uint32 at 8. Slot 28: once per instance, 1 as float32x3.
+        let req: Vec<u32> = [0, 23, 0x302, 5, NONE_WORD, 0, 0, 30, 12, 1, 2, 0, 6, 8, 2, 8, 32, 28, 16, 2, 1, 1, 4, 30]
+        let t = translate_result(h, "main", req, "")
+        assert t.ok
+        assert !t.text.contains("[[stage_in]]")
+        for part in [
+            "uint buffer_size30;", "uint buffer_size28;", "[[buffer(30)]]", "[[buffer(28)]]", "[[instance_id]]",
+            "< (_buffer_sizes.buffer_size30 / 12)) {", "< (_buffer_sizes.buffer_size28 / 16)) {",
+            " = float4(float2(as_type<uchar4>(vb_30_elem[1]).zw) / 255.0f, 0, 1);", " = (uint(vb_30_elem[2]));",
+            " = (as_type<float3>(uint3(vb_28_elem[1], vb_28_elem[2], vb_28_elem[3]))).xy;",
+        ] { assert t.text.contains(part) }
+        // One declaration of the vertex index, for the shader's own use and the fetch.
+        assert t.text.split("[[vertex_id]]").len() == 2
+        // Two sizes, both of vertex buffers.
+        assert t.words[4] == 2
+        let sizes: Vec<u32> = [NONE_WORD, 30, NONE_WORD, 28]
+        assert t.words[8..12] == sizes[..]
+
+        req[11] = 5
+        assert translate_result(h, "main", req, "").text.contains("no vertex attribute has location 0")
+        req[11] = 0
+        req[13] = 42
+        assert translate_result(h, "main", req, "").text.contains("unknown vertex format 42")
+        release_result(h)
+    }
 }

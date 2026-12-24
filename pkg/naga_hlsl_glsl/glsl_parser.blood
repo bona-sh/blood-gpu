@@ -2417,7 +2417,9 @@ priv fn GlslParser.parse_ternary_inner(
         let _ = p.expect(.Colon, "':' in ternary expression")?
         let rej = p.parse_expr_rvalue(mut ctx, mut stmts)?
         p.check_no_side_effects(stmts, before)?
-        return ctx.emit_expr(.Select { condition: c_val, accept: acc, reject: rej })
+        let yes = p.convert(mut ctx, acc, resolve_expr_type(p.module, ctx.func, rej))
+        let no = p.convert(mut ctx, rej, resolve_expr_type(p.module, ctx.func, yes))
+        return ctx.emit_expr(.Select { condition: c_val, accept: yes, reject: no })
     }
     cond
 }
@@ -2448,18 +2450,54 @@ priv fn binary_prec_and_op(kind: TokKind) -> Option<(u32, naga_ir_core.BinaryOpe
     }
 }
 
-/// GLSL also shifts by signed amounts. The IR only shifts by unsigned ones.
-priv fn GlslParser.shift_amount(
-    p: GlslParser,
+/// GLSL converts int to uint, both to float and float to double where the other side needs it.
+priv fn conversion_rank(sc: naga_ir_core.Scalar) -> u32 {
+    match sc.kind {
+        .Sint => 1
+        .Uint => 2
+        .Float => if sc.width == 4 { 3 } else { 4 }
+        _ => 0
+    }
+}
+
+/// `h` converted to `to` if GLSL does that without asking.
+priv fn GlslParser.convert(p: GlslParser, mut ctx: FnBuildCtx, h: naga_ir_core.Handle, to: ResolvedType) -> naga_ir_core.Handle {
+    let .Some(want) = resolved_scalar(to) else { return h }
+    let .Some(have) = resolved_scalar(resolve_expr_type(p.module, ctx.func, h)) else { return h }
+    if conversion_rank(have) == 0 || conversion_rank(have) >= conversion_rank(want) { return h }
+    ctx.emit_expr(.As { expr: h, kind: want.kind, convert: .Some(want.width) })
+}
+
+priv fn GlslParser.splat(mut p: GlslParser, mut ctx: FnBuildCtx, h: naga_ir_core.Handle, size: naga_ir_core.VectorSize) -> naga_ir_core.Handle {
+    let .Some(sc) = resolved_scalar(resolve_expr_type(p.module, ctx.func, h)) else { return h }
+    let parts: Vec<naga_ir_core.Handle> = Vec.with_capacity(4)
+    for _ in 0..vector_size_u32(size) { parts.push(h) }
+    ctx.emit_expr(.Compose { ty: p.intern_vector(size, sc.kind, sc.width), components: parts })
+}
+
+/// The IR wants operands of the same type, and shifts by unsigned amounts only.
+priv fn GlslParser.binary(
+    mut p: GlslParser,
     mut ctx: FnBuildCtx,
     op: naga_ir_core.BinaryOperator,
-    h: naga_ir_core.Handle,
+    left: naga_ir_core.Handle,
+    right: naga_ir_core.Handle,
 ) -> naga_ir_core.Handle {
-    if op != .ShiftLeft && op != .ShiftRight { return h }
-    if resolved_scalar(resolve_expr_type(p.module, ctx.func, h)) is .Some(sc) && sc.kind == .Sint {
-        return ctx.emit_expr(.As { expr: h, kind: .Uint, convert: .Some(sc.width) })
+    let l = left
+    let r = right
+    if op == .ShiftLeft || op == .ShiftRight {
+        r = p.convert(mut ctx, r, .Scalar { scalar: naga_ir_core.Scalar { kind: .Uint, width: 4 } })
+    } else {
+        l = p.convert(mut ctx, l, resolve_expr_type(p.module, ctx.func, r))
+        r = p.convert(mut ctx, r, resolve_expr_type(p.module, ctx.func, l))
     }
-    h
+    let lt = resolve_expr_type(p.module, ctx.func, l)
+    let rt = resolve_expr_type(p.module, ctx.func, r)
+    if op != .Multiply {
+        if lt is .Vector { size, .. } && rt is .Scalar { .. } { r = p.splat(mut ctx, r, size) }
+        if rt is .Vector { size, .. } && lt is .Scalar { .. } { l = p.splat(mut ctx, l, size) }
+    }
+    ctx.emit_expr(.Binary { op, left: l, right: r })
 }
 
 priv fn GlslParser.parse_binary(
@@ -2479,8 +2517,7 @@ priv fn GlslParser.parse_binary(
         let right_raw = p.parse_binary(mut ctx, mut stmts, prec + 1)?
         if op == .LogicalAnd || op == .LogicalOr { p.check_no_side_effects(stmts, before)? }
         let right = p.load_if_ptr(mut ctx, right_raw)
-        let rval = p.shift_amount(mut ctx, op, right)
-        left = ctx.emit_expr(.Binary { op, left: lval, right: rval })
+        left = p.binary(mut ctx, op, lval, right)
         if op == .Equal || op == .NotEqual {
             // Comparing vectors gives one bool.
             if resolve_expr_type(p.module, ctx.func, lval) is .Vector { size, .. } {
@@ -3046,7 +3083,8 @@ priv fn GlslParser.parse_var_decl_no_semi(
         let lh = ctx.add_local(vname, vty, .None)
         if p.cur().kind == .Eq {
             let _ = p.bump()
-            let init_val = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let init_raw = p.parse_expr_rvalue(mut ctx, mut stmts)?
+            let init_val = p.convert(mut ctx, init_raw, resolve_handle_to_resolved(p.module, vty))
             let ptr_expr = ctx.emit_expr(.LocalVariable { handle: lh })
             ctx.flush(mut stmts)
             stmts.push(.Store { pointer: ptr_expr, value: init_val })
@@ -3088,15 +3126,15 @@ priv fn GlslParser.parse_assign_or_expr(
     let lhs = p.parse_expr_lvalue(mut ctx, mut stmts)?
     if p.cur().kind == .Eq {
         let _ = p.bump()
-        let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let value = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let rhs = p.convert(mut ctx, value, resolve_expr_type(p.module, ctx.func, lhs))
         ctx.flush(mut stmts)
         stmts.push(.Store { pointer: lhs, value: rhs })
     } else if compound_assign_op(p.cur().kind) is .Some(op) {
         let _ = p.bump()
         let value = p.parse_expr_rvalue(mut ctx, mut stmts)?
-        let rhs = p.shift_amount(mut ctx, op, value)
         let lval = p.load_if_ptr(mut ctx, lhs)
-        let combined = ctx.emit_expr(.Binary { op, left: lval, right: rhs })
+        let combined = p.binary(mut ctx, op, lval, value)
         ctx.flush(mut stmts)
         stmts.push(.Store { pointer: lhs, value: combined })
     }

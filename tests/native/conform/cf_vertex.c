@@ -1,5 +1,5 @@
 /* Every vertex format read as a full vec4 (missing components become 0, 0, 1), plus strides,
- * offsets, step modes and several buffers. */
+ * offsets, step modes and several buffers. Then every value bit for bit, and indices outside the buffer. */
 #include "cf.h"
 
 static const struct { const char *name; WGPUVertexFormat f; uint8_t comps, size; char type; } V[] = {
@@ -120,5 +120,75 @@ static void stride_zero(uint32_t i0) {
     wgpuBufferRelease(b);
     wgpuRenderPipelineRelease(p);
 }
-static const CfCheck CHECKS[] = {{"format", one_format, sizeof V / sizeof V[0]}, {"several-buffers", layouts, 2}, {"stride-zero", stride_zero, 0}};
+/* One point per vertex on a 256x256 target, so that a pixel holds the bits of what a vertex got. */
+static void vertex_bits(const char *sub, const char *type, WGPUVertexBufferLayout vb, WGPUBuffer b, uint64_t size, const uint32_t *index, uint32_t n) {
+    bool half = type[strlen(type) - 1] == 'h', scalar = strstr(type, "vec") == NULL;
+    char comps = scalar ? '1' : type[3], value[64], src[900];
+    if (half) snprintf(value, sizeof value, scalar ? "f32(a)" : "vec%cf(a)", comps);
+    else snprintf(value, sizeof value, "a");
+    char wide[96];
+    snprintf(wide, sizeof wide, comps == '1' ? "vec4u(bitcast<u32>(%s), 0, 0, 0)" : comps == '2' ? "vec4u(bitcast<vec2u>(%s), 0, 0)" : comps == '3' ? "vec4u(bitcast<vec3u>(%s), 0)" : "bitcast<vec4u>(%s)", value);
+    snprintf(src, sizeof src,
+             "%sstruct V { @builtin(position) p: vec4f, @location(0) @interpolate(flat) c: vec4u }\n"
+             "@vertex fn vs(@builtin(instance_index) i: u32, @location(0) a: %s) -> V {\n"
+             "  return V(vec4f((vec2f(f32(i %% 256), f32(i / 256)) + 0.5) / 128.0 - 1.0, 0.0, 1.0), %s);\n}\n"
+             "@fragment fn fs(v: V) -> @location(0) vec4u { return v.c; }\n", half ? "enable f16;\n" : "", type, wide);
+    WGPURenderPipeline p = cf_pipe((CfPipe){.wgsl = src, .color = {WGPUTextureFormat_RGBA32Uint}, .vb = &vb, .nvb = 1, .topology = WGPUPrimitiveTopology_PointList});
+    if (cf_failed()) { cf_out(sub, "no pipeline"); wgpuRenderPipelineRelease(p); return; }
+    CfTarget t = cf_target(256, 256, WGPUTextureFormat_RGBA32Uint, 1, 0);
+    t.clear = (WGPUColor){7, 7, 7, 7};
+    WGPURenderPassEncoder rp = cf_begin(&t);
+    wgpuRenderPassEncoderSetPipeline(rp, p);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, b, 4, size);
+    if (index) {
+        WGPUBuffer ib = cf_buf(n * 4, index);
+        wgpuRenderPassEncoderSetIndexBuffer(rp, ib, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        for (uint32_t i = 0; i < n; i++) wgpuRenderPassEncoderDrawIndexed(rp, 1, 1, i, i == 1 ? -1 : 0, i);
+        wgpuBufferRelease(ib);
+    } else wgpuRenderPassEncoderDraw(rp, 1, n, 0, 0);
+    cf_end(&t, rp);
+    uint8_t *px = cf_pixels(&t, 16);
+    cf_hex(sub, px, n * 16);
+    free(px);
+    cf_target_free(&t);
+    wgpuRenderPipelineRelease(p);
+}
+
+/* Each format with every value of its components (32-bit ones: 65536 of them), read as each type a shader may use. */
+static void every_value(uint32_t n) {
+    cf_name("every-%s", V[n].name);
+    enum { COUNT = 65536 };
+    uint32_t bytes = V[n].size ? (uint32_t)V[n].comps * V[n].size : 4, stride = (bytes + 3) & ~3u;
+    uint8_t *data = calloc(1, 4 + COUNT * stride);
+    cf_fill(data, 4 + COUNT * stride, n + 1);
+    if (V[n].size && V[n].size < 4) for (uint32_t i = 0; i < COUNT; i++) for (uint32_t k = 0; k < V[n].comps; k++) {
+        uint16_t v = (uint16_t)(i * (2 * k + 1) + k * 77);
+        memcpy(data + 4 + i * stride + k * V[n].size, &v, V[n].size);
+    }
+    WGPUBuffer b = cf_buf(4 + COUNT * stride, data);
+    WGPUVertexAttribute a = {.format = V[n].f, .offset = 0, .shaderLocation = 0};
+    WGPUVertexBufferLayout vb = {.stepMode = WGPUVertexStepMode_Instance, .arrayStride = stride, .attributeCount = 1, .attributes = &a};
+    static const char *const types[3][8] = {{"u32", "vec2u", "vec3u", "vec4u"}, {"i32", "vec2i", "vec3i", "vec4i"}, {"f32", "vec2f", "vec3f", "vec4f", "vec2h", "vec3h", "vec4h"}};
+    const char *const *t = types[V[n].type == 'u' ? 0 : V[n].type == 'i' ? 1 : 2];
+    for (int i = 0; i < 8 && t[i]; i++) vertex_bits(t[i], t[i], vb, b, COUNT * stride, NULL, COUNT);
+    wgpuBufferRelease(b);
+    free(data);
+}
+
+/* An index past the end of the vertex buffer, also one that only reaches into the last element. */
+static void out_of_range(uint32_t i0) {
+    (void)i0;
+    uint32_t data[64];
+    for (uint32_t i = 0; i < 64; i++) data[i] = 1000 + i;
+    WGPUBuffer b = cf_buf(sizeof data, data);
+    WGPUVertexAttribute a = {.format = WGPUVertexFormat_Uint32x2, .offset = 4, .shaderLocation = 0};
+    WGPUVertexBufferLayout vb = {.stepMode = WGPUVertexStepMode_Vertex, .arrayStride = 16, .attributeCount = 1, .attributes = &a};
+    const uint32_t index[] = {0, 1, 2, 3, 4, 5, 15, 16, 1000, 0x10000000, 0x7fffffff, 0xffffffff};
+    vertex_bits("whole", "vec4u", vb, b, 64, index, 12);
+    vertex_bits("cut", "vec4u", vb, b, 60, index, 12);
+    vertex_bits("short", "vec4u", vb, b, 8, index, 12);
+    wgpuBufferRelease(b);
+}
+static const CfCheck CHECKS[] = {{"format", one_format, sizeof V / sizeof V[0]}, {"several-buffers", layouts, 2}, {"stride-zero", stride_zero, 0},
+                                 {"every-value", every_value, sizeof V / sizeof V[0]}, {"out-of-range", out_of_range, 0}};
 CF_GROUP(cf_vertex, CHECKS, false);

@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
         wgpuRenderPassEncoderRelease(r);
         b_post_run(&post, e);
         cpu += bt_now_ms() - c0;
-        b_submit(&bt, e);
+        cpu += b_submit(&bt, e);
     }
     bt_wait(&bt);
     double wall = bt_now_ms() - t0;

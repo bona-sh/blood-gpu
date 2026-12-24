@@ -12,6 +12,7 @@ enum { BGN_STACK_NEEDED = 6 << 20, BGN_STACK_SIZE = 16 << 20 };
 
 typedef struct {
     uint32_t source_kind, stage;
+    uint64_t capabilities;
     const uint8_t *src;
     size_t src_len;
     uint64_t module;
@@ -51,7 +52,7 @@ static uint64_t bgn_stack_call(BgnStackCall *c) {
 
 static void bgn_run_module_create(void *p) {
     BgnStackCall *c = p;
-    c->result = bgn_module_create(c->source_kind, c->stage, c->src, c->src_len);
+    c->result = bgn_module_create(c->source_kind, c->stage, c->capabilities, c->src, c->src_len);
 }
 
 static void bgn_run_translate(void *p) {
@@ -59,8 +60,8 @@ static void bgn_run_translate(void *p) {
     c->result = bgn_translate(c->module, c->entry, c->entry_len, c->req, c->req_words, c->strings, c->strings_len);
 }
 
-static inline uint64_t bgn_module_create_deep(uint32_t source_kind, uint32_t stage, const uint8_t *src, size_t src_len) {
-    BgnStackCall c = {.run = bgn_run_module_create, .source_kind = source_kind, .stage = stage, .src = src, .src_len = src_len};
+static inline uint64_t bgn_module_create_deep(uint32_t source_kind, uint32_t stage, uint64_t capabilities, const uint8_t *src, size_t src_len) {
+    BgnStackCall c = {.run = bgn_run_module_create, .source_kind = source_kind, .stage = stage, .capabilities = capabilities, .src = src, .src_len = src_len};
     return bgn_stack_call(&c);
 }
 

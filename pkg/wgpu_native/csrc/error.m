@@ -145,6 +145,7 @@ bool bgn_alive(WGPUDevice d, const char *fn, const char *label) {
 }
 
 void wgpuDevicePushErrorScope(WGPUDevice d, WGPUErrorFilter filter) {
+    NEED(d, "device");
     if (filter != WGPUErrorFilter_Validation && filter != WGPUErrorFilter_OutOfMemory && filter != WGPUErrorFilter_Internal)
         bgn_panic("invalid error filter: %u", (unsigned)filter);
     os_unfair_lock_lock(&d->err_lock);
@@ -154,6 +155,7 @@ void wgpuDevicePushErrorScope(WGPUDevice d, WGPUErrorFilter filter) {
 }
 
 WGPUFuture wgpuDevicePopErrorScope(WGPUDevice d, WGPUPopErrorScopeCallbackInfo cb) {
+    NEED(d, "device");
     os_unfair_lock_lock(&d->err_lock);
     if (!d->nscopes) {
         os_unfair_lock_unlock(&d->err_lock);

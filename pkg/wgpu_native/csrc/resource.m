@@ -7,6 +7,7 @@ static NSString *ns_label(const char *l) { return [NSString stringWithUTF8String
 #define BUFFER_USAGES ((WGPUBufferUsage)0x3ff)
 
 WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateBuffer: invalid descriptor");
     const char *fn = "wgpuDeviceCreateBuffer";
     WGPUBuffer b = bgn_new(sizeof *b, BGN_BUFFER, d, desc->label);
@@ -63,8 +64,8 @@ void bgn_buffer_free(WGPUBuffer b) {
     free(b);
 }
 
-uint64_t wgpuBufferGetSize(WGPUBuffer b) { return b->size; }
-WGPUBufferUsage wgpuBufferGetUsage(WGPUBuffer b) { return b->usage; }
+uint64_t wgpuBufferGetSize(WGPUBuffer b) { NEED(b, "buffer"); return b->size; }
+WGPUBufferUsage wgpuBufferGetUsage(WGPUBuffer b) { NEED(b, "buffer"); return b->usage; }
 
 /* qlock held. Moves a pending map of `b` to the list of finished ones as aborted. */
 static void abort_map(WGPUDevice d, WGPUBuffer b, const char *why) {
@@ -93,6 +94,7 @@ void wgpuBufferRelease(WGPUBuffer b) {
 }
 
 WGPUFuture wgpuBufferMapAsync(WGPUBuffer b, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo cb) {
+    NEED(b, "buffer");
     const char *fn = "wgpuBufferMapAsync";
     WGPUDevice d = b->obj.device;
     if (mode != WGPUMapMode_Read && mode != WGPUMapMode_Write) bgn_panic("invalid map mode: 0x%llx", (unsigned long long)mode);
@@ -131,6 +133,7 @@ WGPUFuture wgpuBufferMapAsync(WGPUBuffer b, WGPUMapMode mode, size_t offset, siz
 }
 
 static void *mapped_range(WGPUBuffer b, const char *fn, size_t offset, size_t size) {
+    if (!b) bgn_panic("%s: invalid buffer (NULL)", fn);
     WGPUDevice d = b->obj.device;
     pthread_mutex_lock(&d->qlock);
     uint64_t len = size != WGPU_WHOLE_MAP_SIZE ? size : offset <= b->size ? b->size - offset : 0;
@@ -166,6 +169,7 @@ static void unmap(WGPUDevice d, WGPUBuffer b) {
 }
 
 void wgpuBufferUnmap(WGPUBuffer b) {
+    NEED(b, "buffer");
     WGPUDevice d = b->obj.device;
     if (b->obj.error) { bgn_error(d, "wgpuBufferUnmap", bgn_label(b), "Buffer with '%s' label is invalid", bgn_label(b)); return; }
     pthread_mutex_lock(&d->qlock);
@@ -178,6 +182,7 @@ void wgpuBufferUnmap(WGPUBuffer b) {
 }
 
 void wgpuBufferDestroy(WGPUBuffer b) {
+    NEED(b, "buffer");
     WGPUDevice d = b->obj.device;
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&b->obj.destroyed, true)) {
@@ -249,8 +254,7 @@ static char *texture_problem(WGPUDevice d, const WGPUTextureDescriptor *t) {
         if (t->usage & WGPUTextureUsage_StorageBinding) return bgn_format_text("Multisampled textures can't have STORAGE_BINDING usage");
         if (!(t->usage & WGPUTextureUsage_RenderAttachment)) return bgn_format_text("Multisampled textures must have RENDER_ATTACHMENT usage");
         if (!(fl & FMT_MSAA)) return bgn_format_text("Format %s does not support multisampling", f->name);
-        bool any = bgn_feature(d, WGPUNativeFeature_TextureAdapterSpecificFormatFeatures) && [d->mtl supportsTextureSampleCount:t->sampleCount];
-        if (t->sampleCount != 4 && !any) return bgn_format_text("Sample count %u is not supported by format %s on this device", t->sampleCount, f->name);
+        if (!bgn_samples_ok(d, t->sampleCount)) return bgn_format_text("Sample count %u is not supported by format %s on this device", t->sampleCount, f->name);
     }
     if (t->usage & WGPUTextureUsage_RenderAttachment && !(fl & FMT_RENDER)) return bgn_format_text("Texture usages RENDER_ATTACHMENT are not allowed on a texture of type %s", f->name);
     if (t->usage & WGPUTextureUsage_StorageBinding && !(fl & (FMT_ST_R | FMT_ST_W | FMT_ST_RW))) return bgn_format_text("Texture usages STORAGE_BINDING are not allowed on a texture of type %s", f->name);
@@ -264,7 +268,7 @@ static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool 
     MTLTextureUsage m = 0;
     if (u & WGPUTextureUsage_RenderAttachment) m |= MTLTextureUsageRenderTarget;
     if (u & WGPUTextureUsage_TextureBinding) m |= MTLTextureUsageShaderRead;
-    if (u & WGPUTextureUsage_StorageBinding) m |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    if (u & WGPUTextureUsage_StorageBinding) m |= MTLTextureUsageShaderRead | ((f->flags | f->extra) & FMT_ST_W ? MTLTextureUsageShaderWrite : 0);
     if (!(f->aspects & ASPECT_COLOR)) {
         if (d2) m |= MTLTextureUsageRenderTarget; /* cleared with a render pass */
         if (f->aspects == (ASPECT_DEPTH | ASPECT_STENCIL)) m |= MTLTextureUsagePixelFormatView;
@@ -273,6 +277,7 @@ static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool 
 }
 
 WGPUTexture wgpuDeviceCreateTexture(WGPUDevice d, WGPUTextureDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateTexture: invalid descriptor");
     const char *fn = "wgpuDeviceCreateTexture";
     WGPUTextureDescriptor t = *desc;
@@ -342,6 +347,7 @@ void bgn_texture_free(WGPUTexture t) {
 }
 
 void wgpuTextureDestroy(WGPUTexture t) {
+    NEED(t, "texture");
     WGPUDevice d = t->obj.device;
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&t->obj.destroyed, true)) {
@@ -352,15 +358,15 @@ void wgpuTextureDestroy(WGPUTexture t) {
     pthread_mutex_unlock(&d->qlock);
 }
 
-uint32_t wgpuTextureGetWidth(WGPUTexture t) { return t->size.width; }
-uint32_t wgpuTextureGetHeight(WGPUTexture t) { return t->size.height; }
-uint32_t wgpuTextureGetDepthOrArrayLayers(WGPUTexture t) { return t->size.depthOrArrayLayers; }
-WGPUTextureDimension wgpuTextureGetDimension(WGPUTexture t) { return t->dim; }
-WGPUTextureFormat wgpuTextureGetFormat(WGPUTexture t) { return t->format; }
-uint32_t wgpuTextureGetMipLevelCount(WGPUTexture t) { return t->mips; }
-uint32_t wgpuTextureGetSampleCount(WGPUTexture t) { return t->samples; }
-WGPUTextureUsage wgpuTextureGetUsage(WGPUTexture t) { return t->usage; }
-void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { return (__bridge void *)t->mtl; }
+uint32_t wgpuTextureGetWidth(WGPUTexture t) { NEED(t, "texture"); return t->size.width; }
+uint32_t wgpuTextureGetHeight(WGPUTexture t) { NEED(t, "texture"); return t->size.height; }
+uint32_t wgpuTextureGetDepthOrArrayLayers(WGPUTexture t) { NEED(t, "texture"); return t->size.depthOrArrayLayers; }
+WGPUTextureDimension wgpuTextureGetDimension(WGPUTexture t) { NEED(t, "texture"); return t->dim; }
+WGPUTextureFormat wgpuTextureGetFormat(WGPUTexture t) { NEED(t, "texture"); return t->format; }
+uint32_t wgpuTextureGetMipLevelCount(WGPUTexture t) { NEED(t, "texture"); return t->mips; }
+uint32_t wgpuTextureGetSampleCount(WGPUTexture t) { NEED(t, "texture"); return t->samples; }
+WGPUTextureUsage wgpuTextureGetUsage(WGPUTexture t) { NEED(t, "texture"); return t->usage; }
+void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { NEED(t, "texture"); return (__bridge void *)t->mtl; }
 
 /* ---- Views -------------------------------------------------------------------------------------- */
 static WGPUTextureFormat aspect_format(WGPUTextureFormat f, uint32_t aspects) {
@@ -407,6 +413,7 @@ static char *view_problem(WGPUTexture t, const WGPUTextureViewDescriptor *desc, 
 }
 
 WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor const *desc) {
+    NEED(t, "texture");
     static const WGPUTextureViewDescriptor whole = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
     const char *fn = "wgpuTextureCreateView";
     if (!desc) desc = &whole;
@@ -476,6 +483,7 @@ static MTLSamplerAddressMode address(uint32_t m, uint32_t border) {
 }
 
 WGPUSampler wgpuDeviceCreateSampler(WGPUDevice d, WGPUSamplerDescriptor const *desc) {
+    NEED(d, "device");
     static const WGPUSamplerDescriptor plain = WGPU_SAMPLER_DESCRIPTOR_INIT;
     const char *fn = "wgpuDeviceCreateSampler";
     if (!desc) desc = &plain;
@@ -496,8 +504,8 @@ WGPUSampler wgpuDeviceCreateSampler(WGPUDevice d, WGPUSamplerDescriptor const *d
         bgn_error(d, fn, label, "Features ADDRESS_MODE_CLAMP_TO_ZERO are required but not enabled on the device");
         return s;
     }
-    if (!(k.lo >= 0)) { bgn_error(d, fn, label, "Invalid lod_min_clamp: %g. Must be greater or equal to 0.0", k.lo); return s; }
-    if (!(k.hi >= k.lo)) { bgn_error(d, fn, label, "Invalid lod_max_clamp: %g. Must be greater or equal to lod_min_clamp (which is %g).", k.hi, k.lo); return s; }
+    if (k.lo < 0) { bgn_error(d, fn, label, "Invalid lod_min_clamp: %g. Must be greater or equal to 0.0", k.lo); return s; }
+    if (k.hi < k.lo) { bgn_error(d, fn, label, "Invalid lod_max_clamp: %g. Must be greater or equal to lod_min_clamp (which is %g).", k.hi, k.lo); return s; }
     if (k.aniso < 1) { bgn_error(d, fn, label, "Invalid anisotropic clamp: %u. Must be at least 1.", k.aniso); return s; }
     if (k.aniso != 1 && !(k.mag && k.min && k.mip)) {
         bgn_error(d, fn, label, "Invalid filter mode for %s: Nearest. When anisotropic clamp is not 1 (it is %u), all filter modes must be linear.", !k.min ? "minFilter" : !k.mag ? "magFilter" : "mipmapFilter", k.aniso);
@@ -547,6 +555,7 @@ void bgn_sampler_free(WGPUSampler s) {
 #define MAX_QUERIES 4096
 
 WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateQuerySet: invalid descriptor");
     const char *fn = "wgpuDeviceCreateQuerySet";
     uint32_t type = desc->type;
@@ -588,6 +597,6 @@ void bgn_query_set_free(WGPUQuerySet q) {
     free(q);
 }
 
-void wgpuQuerySetDestroy(WGPUQuerySet q) { atomic_store(&q->obj.destroyed, true); }
-uint32_t wgpuQuerySetGetCount(WGPUQuerySet q) { return q->count; }
-WGPUQueryType wgpuQuerySetGetType(WGPUQuerySet q) { return q->type; }
+void wgpuQuerySetDestroy(WGPUQuerySet q) { NEED(q, "query set"); atomic_store(&q->obj.destroyed, true); }
+uint32_t wgpuQuerySetGetCount(WGPUQuerySet q) { NEED(q, "query set"); return q->count; }
+WGPUQueryType wgpuQuerySetGetType(WGPUQuerySet q) { NEED(q, "query set"); return q->type; }

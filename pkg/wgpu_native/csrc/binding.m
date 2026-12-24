@@ -149,6 +149,7 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
 }
 
 WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice d, WGPUBindGroupLayoutDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateBindGroupLayout: invalid descriptor");
     const char *fn = "wgpuDeviceCreateBindGroupLayout";
     uint32_t n = (uint32_t)desc->entryCount;
@@ -225,6 +226,7 @@ WGPUPipelineLayout bgn_pipeline_layout_make(WGPUDevice d, const char *fn, WGPUBi
 }
 
 WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice d, WGPUPipelineLayoutDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreatePipelineLayout: invalid descriptor");
     for (size_t i = 0; i < desc->bindGroupLayoutCount; i++) {
         WGPUBindGroupLayout g = desc->bindGroupLayouts[i];
@@ -298,6 +300,7 @@ static uint8_t texture_use(const BgnBinding *e) {
 typedef struct { const WGPUBindGroupEntry *in; const WGPUBindGroupEntryExtras *ex; uint32_t nview, nsmp; } Source;
 
 WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice d, WGPUBindGroupDescriptor const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateBindGroup: invalid descriptor");
     if (!desc->layout) bgn_panic("wgpuDeviceCreateBindGroup: invalid bind group layout");
     const char *fn = "wgpuDeviceCreateBindGroup";
@@ -369,7 +372,10 @@ WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice d, WGPUBindGroupDescriptor co
             g->sizes[k] = size;
             bind = (BgnBufBind){b->mtl, in->offset, e->dynamic ? e->dyn_index : BGN_NONE};
             if (e->dynamic) g->dyn[e->dyn_index] = (BgnDyn){b->size - in->offset - size, e->binding, e->kind == BGN_KIND_UNIFORM ? d->limits.minUniformBufferOffsetAlignment : d->limits.minStorageBufferOffsetAlignment};
-            g->writes |= e->kind == BGN_KIND_STORAGE_READ_WRITE;
+            if (e->kind == BGN_KIND_STORAGE_READ_WRITE) {
+                g->writes = true;
+                g->writes_indirect |= (b->usage & WGPUBufferUsage_Indirect) != 0;
+            }
         }
         if (e->count) {
             table = [d->mtl newBufferWithLength:(NSUInteger)e->count * 8 options:MTLResourceStorageModeShared];
@@ -406,20 +412,6 @@ WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice d, WGPUBindGroupDescriptor co
             else if (is_sampler(e->kind)) g->smps[s][is[s]++] = smp;
             else g->texs[s][it[s]++] = tex;
         }
-    }
-    if (!why && g->writes) { /* a writable resource must not appear twice in different ways */
-        for (uint32_t i = 0; i < g->ntex_uses && !why; i++)
-            for (uint32_t k = 0; k < i && !why; k++) {
-                WGPUTextureView a = g->tex_uses[i].view, b = g->tex_uses[k].view;
-                uint32_t u = g->tex_uses[i].use | g->tex_uses[k].use;
-                if (a->tex == b->tex && u & USE_WRITES && u & (u - 1) && a->mip < b->mip + b->mips && b->mip < a->mip + a->mips && a->layer < b->layer + b->layers && b->layer < a->layer + a->layers)
-                    why = bgn_format_text("Attempted to use Texture with '%s' label with conflicting usages in one bind group", bgn_label(a->tex));
-            }
-        for (uint32_t i = 0; i < g->nbuf_uses && !why; i++)
-            for (uint32_t k = 0; k < i && !why; k++) {
-                uint32_t u = g->buf_uses[i].use | g->buf_uses[k].use;
-                if (g->buf_uses[i].buffer == g->buf_uses[k].buffer && u & USE_WRITES && u & (u - 1)) why = bgn_format_text("Attempted to use Buffer with '%s' label with conflicting usages in one bind group", bgn_label(g->buf_uses[i].buffer));
-            }
     }
     if (src != local) free(src);
     if (why) {

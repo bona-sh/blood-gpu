@@ -333,7 +333,7 @@ int main(int argc, char **argv) {
             dispatches++;
             if (i + 1 == slots) { b_dispatch(e, resolve, &g_resolve, 1, (a.width + 7) / 8, (a.height + 7) / 8, 1); dispatches++; }
             cpu += bt_now_ms() - c0;
-            b_submit(&bt, e);
+            cpu += b_submit(&bt, e);
         }
     }
     bt_wait(&bt);

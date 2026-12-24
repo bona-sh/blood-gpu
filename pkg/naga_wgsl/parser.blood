@@ -62,6 +62,7 @@ pub struct ParserState {
     pub pending: Vec<u32>
     pos: u64
     cur: Token
+    pub options: Options = Options {}
     pub enable_extensions: u32
     pub language_ext_count: u32
     pub diagnostic_filters: Vec<DiagnosticFilter>
@@ -470,8 +471,40 @@ priv fn map_enable_extension(word: str, span: Span) -> u32 fails { WgslError } {
         "wgpu_int16" => EXT_WGPU_INT16
         "wgpu_debug_printf" => EXT_WGPU_DEBUG_PRINTF
         "subgroups" => EXT_SUBGROUPS
-        _ => fail wgsl_error(.UnknownEnableExtension, span, "unknown enable extension '$word'")
+        _ => fail wgsl_error(.UnknownEnableExtension, span, "unknown enable-extension `$word`")
     }
+}
+
+/// The `naga::valid::Capabilities` bit an extension needs.
+priv fn extension_capability(ext: u32) -> u64 {
+    match ext {
+        EXT_F16 => 1 << 26
+        EXT_DUAL_SOURCE_BLENDING => 1 << 14
+        EXT_CLIP_DISTANCES => 1 << 7
+        EXT_WGPU_MESH_SHADER => 1 << 30
+        EXT_WGPU_RAY_QUERY => 1 << 13
+        EXT_WGPU_RAY_QUERY_VERTEX_RETURN => 1 << 25
+        EXT_WGPU_RAY_TRACING_PIPELINE => 1 << 38
+        EXT_WGPU_COOPERATIVE_MATRIX => 1 << 36
+        EXT_DRAW_INDEX => 1 << 39
+        EXT_PRIMITIVE_INDEX => 1 << 2
+        _ => 0
+    }
+}
+
+priv fn enable_extension(mut p: ParserState, word: str, span: Span) fails { WgslError } {
+    let ext = map_enable_extension(word, span)?
+    if p.options.naga29 {
+        let newer = EXT_WGPU_RAY_TRACING_INVOCATION_REORDER | EXT_WGPU_PER_VERTEX | EXT_WGPU_BINDING_ARRAY
+            | EXT_WGPU_F64 | EXT_WGPU_INT16 | EXT_WGPU_DEBUG_PRINTF
+        if (ext & newer) != 0 { fail wgsl_error(.UnknownEnableExtension, span, "unknown enable-extension `$word`") }
+        if ext == EXT_SUBGROUPS { fail wgsl_error(.UnknownEnableExtension, span, "the `subgroups` enable-extension is not yet supported") }
+    }
+    let needs = extension_capability(ext)
+    if (p.options.capabilities & needs) != needs {
+        fail wgsl_error(.UnknownEnableExtension, span, "the `$word` extension is not supported in the current environment")
+    }
+    p.enable_extensions |= ext
 }
 
 priv fn is_known_language_extension(word: str) -> bool {
@@ -961,6 +994,11 @@ priv fn parse_varying_binding(source: str, mut p: ParserState) -> Option<Binding
     finish_binding_attr(builder, span_merge(start_span, prev_span(p)))?
 }
 
+/// The uniformity analysis takes one severity per function, as naga's does.
+priv fn diagnostic_not_implemented(span: Span) -> WgslError {
+    wgsl_error(.DiagnosticOnUnsupportedSite, span, "`@diagnostic(…)` attribute(s) not yet implemented")
+}
+
 priv fn parse_compound_block(source: str, mut p: ParserState, brace_depth: u32) -> (SliceRange, Span) fails { WgslError } {
     let start_span = token_span(peek_tok(p))
     let blk_diags: Vec<DiagnosticFilter> = []
@@ -973,6 +1011,7 @@ priv fn parse_compound_block(source: str, mut p: ParserState, brace_depth: u32) 
             fail wgsl_error(.UnknownAttribute, attr.2, "expected @diagnostic attribute on compound statement")
         }
     }
+    if blk_diags.len() > 0 { fail diagnostic_not_implemented(blk_diags[0].span) }
     let brace_span = expect_tag(mut p, TOK_LBRACE, "'{'")?
     let next_depth = brace_depth + 1
     if next_depth > MAX_BRACE_NESTING {
@@ -1182,6 +1221,8 @@ priv fn parse_statement_push(source: str, mut p: ParserState, brace_depth: u32) 
             leave_recursion(mut p)
             fail wgsl_error(.DiagnosticOnUnsupportedSite, stmt_diags[0].span, "@diagnostic attribute is not allowed on this statement")
         }
+        leave_recursion(mut p)
+        fail diagnostic_not_implemented(stmt_diags[0].span)
     }
 
     match tag {
@@ -1520,7 +1561,7 @@ priv fn parse_directives(source: str, mut p: ParserState) fails { WgslError } {
             advance(mut p)
             while true {
                 let id = next_raw_ident(source, mut p)?
-                p.enable_extensions = p.enable_extensions | map_enable_extension(sym_text(source, p.syms, id.0), id.1)?
+                enable_extension(mut p, sym_text(source, p.syms, id.0).to_owned(), id.1)?
                 if eat_tag(mut p, TOK_COMMA) {
                     if peek_tag(p) == TOK_SEMICOLON { advance(mut p); break }
                     continue
@@ -1533,7 +1574,10 @@ priv fn parse_directives(source: str, mut p: ParserState) fails { WgslError } {
             while true {
                 let id = next_raw_ident(source, mut p)?
                 let w: view str = sym_text(source, p.syms, id.0)
-                if !is_known_language_extension(w) { fail wgsl_error(.UnknownLanguageExtension, id.1, "unknown language extension '$w'") }
+                if !is_known_language_extension(w) { fail wgsl_error(.UnknownLanguageExtension, id.1, "unknown language extension `$w`") }
+                if p.options.naga29 && w == "unrestricted_pointer_parameters" {
+                    fail wgsl_error(.UnknownLanguageExtension, id.1, "the `$w` language extension is not yet supported")
+                }
                 p.language_ext_count += 1
                 if eat_tag(mut p, TOK_COMMA) {
                     if peek_tag(p) == TOK_SEMICOLON { advance(mut p); break }
@@ -1671,7 +1715,11 @@ priv fn parse_global_decl(source: str, mut p: ParserState) fails { WgslError } {
         return
     }
     if tag == TOK_EOF { return }
-    if tag == TOK_UNTERM_COMMENT { fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment") }
+    if tag == TOK_UNTERM_COMMENT {
+        // naga 29 skips to the end of the source.
+        if p.options.naga29 { return }
+        fail wgsl_error(.UnterminatedBlockComment, sp, "unterminated block comment")
+    }
     if tag == TOK_KW_ENABLE || tag == TOK_KW_REQUIRES || tag == TOK_KW_DIAGNOSTIC {
         let w: view str = token_text(source, sp)
         fail wgsl_error(.DirectiveAfterGlobalDecl, sp, "directive '$w' must appear before global declarations")

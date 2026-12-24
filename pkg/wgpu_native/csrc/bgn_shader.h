@@ -17,10 +17,50 @@ enum { BGN_SRC_WGSL = 0, BGN_SRC_SPIRV = 1, BGN_SRC_GLSL = 2 };
 /* naga stage numbering used everywhere in this header. */
 enum { BGN_STAGE_VERTEX = 0, BGN_STAGE_FRAGMENT = 1, BGN_STAGE_COMPUTE = 2 };
 
+/* What the shader may use: the bits of naga 29's `valid::Capabilities`, which wgpu derives from the
+ * device's features. A WGSL `enable` that needs a missing one is refused too. */
+#define BGN_CAP_IMMEDIATES                    (1ull << 0)
+#define BGN_CAP_FLOAT64                       (1ull << 1)
+#define BGN_CAP_PRIMITIVE_INDEX               (1ull << 2)
+#define BGN_CAP_TEXTURE_BINDING_ARRAY         (1ull << 3)   /* sampled textures and samplers */
+#define BGN_CAP_BUFFER_BINDING_ARRAY          (1ull << 4)
+#define BGN_CAP_STORAGE_TEXTURE_BINDING_ARRAY (1ull << 5)
+#define BGN_CAP_STORAGE_BUFFER_BINDING_ARRAY  (1ull << 6)
+#define BGN_CAP_CLIP_DISTANCE                 (1ull << 7)
+#define BGN_CAP_STORAGE_16BIT_NORM            (1ull << 9)
+#define BGN_CAP_MULTIVIEW                     (1ull << 10)
+#define BGN_CAP_EARLY_DEPTH_TEST              (1ull << 11)
+#define BGN_CAP_MULTISAMPLED_SHADING          (1ull << 12)
+#define BGN_CAP_RAY_QUERY                     (1ull << 13)
+#define BGN_CAP_DUAL_SOURCE_BLENDING          (1ull << 14)
+#define BGN_CAP_CUBE_ARRAY                    (1ull << 15)
+#define BGN_CAP_INT64                         (1ull << 16)
+#define BGN_CAP_SUBGROUP                      (1ull << 17)
+#define BGN_CAP_SUBGROUP_BARRIER              (1ull << 18)
+#define BGN_CAP_SUBGROUP_VERTEX               (1ull << 19)
+#define BGN_CAP_INT64_ATOMIC_MIN_MAX          (1ull << 20)
+#define BGN_CAP_INT64_ATOMIC_ALL_OPS          (1ull << 21)
+#define BGN_CAP_FLOAT32_ATOMIC                (1ull << 22)
+#define BGN_CAP_TEXTURE_ATOMIC                (1ull << 23)
+#define BGN_CAP_TEXTURE_INT64_ATOMIC          (1ull << 24)
+#define BGN_CAP_FLOAT16                       (1ull << 26)
+#define BGN_CAP_TEXTURE_EXTERNAL              (1ull << 27)
+#define BGN_CAP_FLOAT16_IN_FLOAT32            (1ull << 28)
+#define BGN_CAP_BARYCENTRICS                  (1ull << 29)
+#define BGN_CAP_NON_UNIFORM_TEXTURE_ARRAY         (1ull << 32)
+#define BGN_CAP_NON_UNIFORM_BUFFER_ARRAY          (1ull << 33)
+#define BGN_CAP_NON_UNIFORM_STORAGE_TEXTURE_ARRAY (1ull << 34)
+#define BGN_CAP_NON_UNIFORM_STORAGE_BUFFER_ARRAY  (1ull << 35)
+#define BGN_CAP_COOPERATIVE_MATRIX            (1ull << 36)
+#define BGN_CAP_PER_VERTEX                    (1ull << 37)
+#define BGN_CAP_DRAW_INDEX                    (1ull << 39)
+#define BGN_CAP_MEMORY_COHERENT               (1ull << 41)
+#define BGN_CAP_MEMORY_VOLATILE               (1ull << 42)
+
 /* Parse and validate. `stage` is only read for GLSL. Always returns a non-zero result handle;
  * bgn_result_ok() says whether it holds a module or an error message. A module result is
  * reference-free: it stays valid until bgn_result_release(), and may be read by many threads. */
-uint64_t bgn_module_create(uint32_t source_kind, uint32_t stage, const uint8_t *src, size_t src_len);
+uint64_t bgn_module_create(uint32_t source_kind, uint32_t stage, uint64_t capabilities, const uint8_t *src, size_t src_len);
 
 /* ---- Results (used by both module_create and translate) ----------------------------------- */
 uint32_t bgn_result_ok(uint64_t result);            /* 1 = success, 0 = error or stale handle */
@@ -95,13 +135,20 @@ typedef struct {
  *      (unused slots 0xffffffff; a binding array takes only a buffer slot, for an argument buffer
  *      of array_count resource IDs),
  * then C * { key_off, key_len, value_lo, value_hi }   value is an f64 bit pattern; the key is an
- *      override's @id in decimal if it has one, otherwise its name. */
+ *      override's @id in decimal if it has one, otherwise its name.
+ * With BGN_TRANSLATE_VERTEX_PULLING the rest, one per vertex buffer:
+ *      { buffer_slot, stride, step (0 constant, 1 vertex, 2 instance), attribute count A },
+ *      A * { location, offset, WGPUVertexFormat }.
+ *      Strides, offsets of attributes of 4 bytes or more, and the buffer's bound offset must be multiples of 4;
+ *      a constant buffer's stride is its size and may be any. */
 enum {
     BGN_TRANSLATE_BOUNDS_CHECKS = 1,       /* what wgpu does by default: indexing, buffers
                                               and image loads clamp to the last element */
     BGN_TRANSLATE_LOOP_BOUNDS = 2,
     BGN_TRANSLATE_ZERO_WORKGROUP = 4,
-    BGN_TRANSLATE_POINT_SIZE = 8           /* vertex stage of a point-list pipeline */
+    BGN_TRANSLATE_POINT_SIZE = 8,          /* vertex stage of a point-list pipeline */
+    BGN_TRANSLATE_VERTEX_PULLING = 16      /* the function reads the vertex buffers itself, as wgpu's
+                                              do; indices past the end give zeros, not [[stage_in]] */
 };
 uint64_t bgn_translate(uint64_t module,
                        const uint8_t *entry, size_t entry_len,
@@ -111,7 +158,7 @@ uint64_t bgn_translate(uint64_t module,
  * [0] function name length in bytes N   [1..3] workgroup size (after overrides)
  * [4] sizes count Z   [5] threadgroup memory count T   [6] flags (BGN_OUT_*)   [7] reserved
  * then Z * { group, binding }: what the runtime writes in the sizes buffer, one u32 byte size
- *      each, in this order,
+ *      each, in this order; group 0xffffffff is the vertex buffer in slot `binding`,
  * then T * { byte size }: for setThreadgroupMemoryLength at index 0..T-1, already 16-aligned,
  * then the function name bytes padded to a word. */
 enum { BGN_OUT_NEEDS_SIZES = 1, BGN_OUT_USES_IMMEDIATES = 2 };
