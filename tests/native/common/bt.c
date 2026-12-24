@@ -17,7 +17,7 @@ static void die(const char *what, WGPUStringView m) {
 
 BtArgs bt_args(int argc, char **argv, uint32_t w, uint32_t h, uint32_t frames, uint32_t samples) {
     BtArgs a = {w, h, frames, samples, NULL};
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc; i += 2) {
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!v) { fprintf(stderr, "missing value for %s\n", argv[i]); exit(2); }
         if (!strcmp(argv[i], "--out")) a.out = v;
@@ -26,7 +26,6 @@ BtArgs bt_args(int argc, char **argv, uint32_t w, uint32_t h, uint32_t frames, u
         else if (!strcmp(argv[i], "--size")) {
             if (sscanf(v, "%ux%u", &a.width, &a.height) != 2) { fprintf(stderr, "bad --size %s\n", v); exit(2); }
         } else { fprintf(stderr, "unknown option %s\n", argv[i]); exit(2); }
-        i++;
     }
     return a;
 }
