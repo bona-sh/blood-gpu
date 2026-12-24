@@ -12,7 +12,7 @@ pub enum PipelineError {
     Validation { detail: str }
     Msl { detail: str }
     Spv { detail: str }
-    SpvVerify { detail: str }
+    SpvStructure { detail: str }
     Hlsl { detail: str }
     Glsl { detail: str }
     NoEntryPoint
@@ -24,7 +24,7 @@ pub fn pipeline_error_message(err: PipelineError) -> str {
         .Validation { detail } => "validation error: ${detail}"
         .Msl { detail } => "msl error: ${detail}"
         .Spv { detail } => "spir-v error: ${detail}"
-        .SpvVerify { detail } => "spir-v verify error: ${detail}"
+        .SpvStructure { detail } => "spir-v structure error: ${detail}"
         .Hlsl { detail } => "hlsl error: ${detail}"
         .Glsl { detail } => "glsl error: ${detail}"
         .NoEntryPoint => "shader module contains no entry points"
@@ -315,7 +315,7 @@ pub struct AllBackendsOutput {
     pub msl: str
     pub msl_info: naga_msl.TranslationInfo
     pub spv: Vec<u32>
-    pub spv_valid: bool
+    pub spv_well_formed: bool
     pub hlsl: str
     pub glsl: str
     pub glsl_entry_count: u64
@@ -326,7 +326,7 @@ pub struct AllBackendsOutput {
 pub struct AllBackendsSizes {
     pub msl_bytes: u64
     pub spv_words: u64
-    pub spv_valid: bool
+    pub spv_well_formed: bool
     pub hlsl_bytes: u64
     pub glsl_bytes: u64
     pub entry_point_count: u64
@@ -413,13 +413,13 @@ pub fn compile_wgsl_to_spv(wgsl: str) -> Vec<u32> fails { PipelineError } {
     }
 }
 
-/// Compile WGSL -> validate -> SPIR-V binary words AND structurally verify via `naga_spv.verify`.
-pub fn compile_wgsl_to_spv_verified(wgsl: str) -> Vec<u32> fails { PipelineError } {
+/// Compile WGSL -> validate -> SPIR-V binary words AND structurally check via `naga_spv.check_structure`.
+pub fn compile_wgsl_to_spv_checked(wgsl: str) -> Vec<u32> fails { PipelineError } {
     let words = compile_wgsl_to_spv(wgsl)?
-    let rep = naga_spv.verify(words)
-    if !rep.valid {
-        let msg = if rep.errors.len() > 0 { rep.errors[0].clone() } else { "SPIR-V verification failed" }
-        fail .SpvVerify { detail: msg }
+    let rep = naga_spv.check_structure(words)
+    if !rep.well_formed {
+        let msg = if rep.errors.len() > 0 { rep.errors[0].clone() } else { "SPIR-V structural check failed" }
+        fail .SpvStructure { detail: msg }
     }
     words
 }
@@ -513,11 +513,11 @@ pub fn compile_wgsl_all_backends(wgsl: str) -> AllBackendsOutput fails { Pipelin
     }
     let msl_final = finalize_msl_for_metal31(msl_out.source)
 
-    // 2. SPIR-V 1.3 + structural verification
+    // 2. SPIR-V 1.3 + structural check
     let spv = naga_spv.write_module(module) catch {
         e => fail .Spv { detail: format_spv_error(e) }
     }
-    let spv_rep = naga_spv.verify(spv)
+    let spv_rep = naga_spv.check_structure(spv)
 
     let full = parse_wgsl_module(wgsl)?
     let hlsl = write_hlsl(full, naga_hlsl_glsl.HlslOptions.default())?
@@ -527,7 +527,7 @@ pub fn compile_wgsl_all_backends(wgsl: str) -> AllBackendsOutput fails { Pipelin
         msl: move msl_final,
         msl_info: move msl_out.info,
         spv: move spv,
-        spv_valid: spv_rep.valid,
+        spv_well_formed: spv_rep.well_formed,
         hlsl: move hlsl,
         glsl: move glsl,
         glsl_entry_count: module.entry_points.len(),
@@ -541,7 +541,7 @@ pub fn compile_wgsl_all_backends(wgsl: str) -> AllBackendsOutput fails { Pipelin
 
 /// Reusable multi-backend shader compiler retaining all scratch arenas across calls:
 /// `naga_wgsl.Frontend` + `naga_valid.Validator` + `naga_msl.Writer` +
-/// `naga_spv.SpvEncoder` + `naga_spv.SpvVerifier`.
+/// `naga_spv.SpvEncoder` + `naga_spv.SpvStructureChecker`.
 pub struct ShaderCompiler {
     pub frontend: naga_wgsl.Frontend
     pub validator: naga_valid.Validator
@@ -550,7 +550,7 @@ pub struct ShaderCompiler {
     pub msl_options: naga_msl.Options
     pub msl_pipeline_options: naga_msl.PipelineOptions
     pub spv_encoder: naga_spv.SpvEncoder
-    pub spv_verifier: naga_spv.SpvVerifier
+    pub spv_checker: naga_spv.SpvStructureChecker
     pub spv_buf: Vec<u32>
     pub hlsl_options: naga_hlsl_glsl.HlslOptions
     pub hlsl: str
@@ -575,7 +575,7 @@ pub fn ShaderCompiler.new() -> ShaderCompiler {
         msl_options: move msl_opts,
         msl_pipeline_options: naga_msl.default_pipeline_options(),
         spv_encoder: naga_spv.SpvEncoder.new(naga_spv.default_write_options()),
-        spv_verifier: naga_spv.SpvVerifier.new(),
+        spv_checker: naga_spv.SpvStructureChecker.new(),
         spv_buf: Vec.with_capacity<u32>(1024),
         hlsl_options: naga_hlsl_glsl.HlslOptions.default(),
         hlsl: "",
@@ -693,8 +693,8 @@ pub fn ShaderCompiler.compile_all_into(
     let module = sc.parse_and_validate(wgsl)?
     let msl_bytes = sc.compile_msl_into(module)?
     let spv_words = sc.compile_spv_into(module)?
-    let spv_valid = if verify_spv {
-        sc.spv_verifier.verify_fast(sc.spv_buf)
+    let spv_well_formed = if verify_spv {
+        sc.spv_checker.check_structure_fast(sc.spv_buf)
     } else {
         spv_words >= 5
     }
@@ -704,7 +704,7 @@ pub fn ShaderCompiler.compile_all_into(
     AllBackendsSizes {
         msl_bytes,
         spv_words,
-        spv_valid,
+        spv_well_formed,
         hlsl_bytes,
         glsl_bytes,
         entry_point_count: module.entry_points.len(),

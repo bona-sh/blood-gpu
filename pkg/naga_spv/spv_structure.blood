@@ -1,15 +1,18 @@
-/// High-performance O(n) structural SPIR-V 1.0–1.6 verifier and disassembler.
-/// Features reusable zero-alloc `SpvVerifier`, O(1) direct-indexed ID tables
-/// (with adversarial huge-bound fallback), O(1) `.rodata` opcode metadata,
-/// 64-bit bitset dominators, OpPhi/merge/CFG validation, and `spirv-dis` disassembler.
+/// O(n) structural SPIR-V 1.0–1.6 checker and disassembler.
+/// Checks binary framing, section ordering, ID bounds, SSA dominance, OpPhi, and CFG/merge structure.
+/// Does NOT perform full Vulkan semantic validation (type checking, capability matrices, or layout rules);
+/// use `spirv-val` for full validation.
 namespace naga_spv
 
 // ============================================================================
 // Public Types
 // ============================================================================
 
-pub struct VerifyReport {
-    pub valid: bool
+/// Result of structural SPIR-V checking (`check_structure`).
+/// `well_formed` reports only binary framing, section order, ID bounds, SSA dominance, and CFG structure;
+/// it does not imply acceptance by `spirv-val`.
+pub struct StructureReport {
+    pub well_formed: bool
     pub errors: Vec<str>
     pub version_major: u8
     pub version_minor: u8
@@ -20,8 +23,8 @@ pub struct VerifyReport {
     pub entry_point_count: u64
 }
 
-pub struct VerifyFailed {
-    pub report: VerifyReport
+pub struct StructureCheckFailed {
+    pub report: StructureReport
 }
 
 // ============================================================================
@@ -58,7 +61,7 @@ priv struct FlatBlock {
 // Reusable Zero-Alloc SPIR-V Verifier
 // ============================================================================
 
-pub struct SpvVerifier {
+pub struct SpvStructureChecker {
     // Direct-indexed ID tables (0..capacity), O(1) reset via epoch counters (zero clearing loops!)
     priv id_kind: Vec<u8>
     priv id_gen: Vec<u32>
@@ -89,7 +92,7 @@ pub struct SpvVerifier {
     priv param_ids: Vec<u32>
 }
 
-priv fn verifier_with_cap(init_cap: u64) -> SpvVerifier {
+priv fn verifier_with_cap(init_cap: u64) -> SpvStructureChecker {
     let id_kind = Vec.with_capacity<u8>(init_cap)
     let id_gen = Vec.with_capacity<u32>(init_cap)
     let id_def_block = Vec.with_capacity<u32>(init_cap)
@@ -104,7 +107,7 @@ priv fn verifier_with_cap(init_cap: u64) -> SpvVerifier {
         label_to_block.push(0xFFFF_FFFF)
         label_gen.push(0)
     }
-    SpvVerifier {
+    SpvStructureChecker {
         id_kind,
         id_gen,
         epoch: 1,
@@ -134,11 +137,11 @@ priv fn verifier_with_cap(init_cap: u64) -> SpvVerifier {
 }
 
 /// Create a reusable SPIR-V verifier with pre-allocated flat buffers.
-pub fn SpvVerifier.new() -> SpvVerifier {
+pub fn SpvStructureChecker.new() -> SpvStructureChecker {
     verifier_with_cap(512)
 }
 
-priv fn SpvVerifier.ensure_direct_cap(mut v: SpvVerifier, bound: u32) {
+priv fn SpvStructureChecker.ensure_direct_cap(mut v: SpvStructureChecker, bound: u32) {
     let need = bound.to_u64()
     while v.id_kind.len() < need {
         v.id_kind.push(ID_UNDEF)
@@ -151,7 +154,7 @@ priv fn SpvVerifier.ensure_direct_cap(mut v: SpvVerifier, bound: u32) {
 }
 
 @overflow(wrap)
-priv fn SpvVerifier.bump_epoch(mut v: SpvVerifier) -> u32 {
+priv fn SpvStructureChecker.bump_epoch(mut v: SpvStructureChecker) -> u32 {
     v.epoch += 1
     if v.epoch >= 0xE000_0000 {
         let i: u64 = 0
@@ -165,7 +168,7 @@ priv fn SpvVerifier.bump_epoch(mut v: SpvVerifier) -> u32 {
     v.epoch
 }
 
-priv fn SpvVerifier.clear_fn_local_defs(mut v: SpvVerifier) {
+priv fn SpvStructureChecker.clear_fn_local_defs(mut v: SpvStructureChecker) {
     let lim = v.id_def_block.len()
     for pid in v.param_ids {
         if pid.to_u64() < lim {
@@ -186,7 +189,7 @@ priv fn SpvVerifier.clear_fn_local_defs(mut v: SpvVerifier) {
 }
 
 @overflow(wrap)
-priv fn SpvVerifier.bump_label_epoch(mut v: SpvVerifier) -> u32 {
+priv fn SpvStructureChecker.bump_label_epoch(mut v: SpvStructureChecker) -> u32 {
     v.label_epoch += 1
     if v.label_epoch >= 0xFFFF_FFFE {
         let i: u64 = 0
@@ -200,7 +203,7 @@ priv fn SpvVerifier.bump_label_epoch(mut v: SpvVerifier) -> u32 {
     v.label_epoch
 }
 
-priv fn SpvVerifier.clear_touched_ids(mut v: SpvVerifier) {
+priv fn SpvStructureChecker.clear_touched_ids(mut v: SpvStructureChecker) {
     for id in v.touched_ids {
         let idx = id.to_u64()
         v.id_kind[idx] = ID_UNDEF
@@ -208,7 +211,7 @@ priv fn SpvVerifier.clear_touched_ids(mut v: SpvVerifier) {
     v.touched_ids.clear()
 }
 
-priv fn SpvVerifier.clear_touched_labels(mut v: SpvVerifier) {
+priv fn SpvStructureChecker.clear_touched_labels(mut v: SpvStructureChecker) {
     for lbl in v.touched_labels {
         v.label_to_block[lbl.to_u64()] = 0xFFFF_FFFF
     }
@@ -221,8 +224,8 @@ priv fn SpvVerifier.clear_touched_labels(mut v: SpvVerifier) {
 
 @overflow(wrap)
 @inline
-priv fn SpvVerifier.check_single_operand(
-    v: SpvVerifier,
+priv fn SpvStructureChecker.check_single_operand(
+    v: SpvStructureChecker,
     ref_id: u32,
     bound: u32,
     in_fn: bool,
@@ -293,8 +296,8 @@ priv fn SpvVerifier.check_single_operand(
     true
 }
 
-priv fn SpvVerifier.check_inst_operands(
-    v: SpvVerifier,
+priv fn SpvStructureChecker.check_inst_operands(
+    v: SpvStructureChecker,
     words: [u32],
     sp: InstSpan,
     bound: u32,
@@ -594,8 +597,8 @@ priv fn SpvVerifier.check_inst_operands(
 // ============================================================================
 
 @overflow(wrap)
-priv fn SpvVerifier.verify_function(
-    mut v: SpvVerifier,
+priv fn SpvStructureChecker.verify_function(
+    mut v: SpvStructureChecker,
     words: [u32],
     fn_id: u32,
     bound: u32,
@@ -949,8 +952,8 @@ priv fn SpvVerifier.verify_function(
 // Core Verification Driver (Fast Zero-Alloc Path + Full Report Path)
 // ============================================================================
 
-priv fn SpvVerifier.run_verify(
-    mut v: SpvVerifier,
+priv fn SpvStructureChecker.run_verify(
+    mut v: SpvStructureChecker,
     words: [u32],
     collect_errors: bool,
     mut errors: Vec<str>,
@@ -1272,7 +1275,7 @@ priv fn SpvVerifier.run_verify(
 @overflow(wrap)
 @inline
 priv fn check_fn_op_fast(
-    v: SpvVerifier,
+    v: SpvStructureChecker,
     ref_id: u32,
     bound_m1: u32,
     ep_base: u32,
@@ -1307,8 +1310,8 @@ priv fn check_fn_op_fast(
 }
 
 @overflow(wrap)
-priv fn SpvVerifier.verify_fn_words_fast(
-    v: SpvVerifier,
+priv fn SpvStructureChecker.verify_fn_words_fast(
+    v: SpvStructureChecker,
     words: [u32],
     bound_m1: u32,
     ep_base: u32,
@@ -1479,7 +1482,7 @@ priv fn SpvVerifier.verify_fn_words_fast(
 /// and Vec reloads), single-pass streaming for 1-block AND structured multi-block functions,
 /// and falls back to bitset CFG+dominators only on cross-block SSA / OpPhi / malformed inputs.
 @overflow(wrap)
-pub fn SpvVerifier.verify_fast(mut v: SpvVerifier, words: [u32]) -> bool {
+pub fn SpvStructureChecker.check_structure_fast(mut v: SpvStructureChecker, words: [u32]) -> bool {
     let wlen = words.len()
     if wlen < 5 { return false }
     if words[0] != MAGIC_NUMBER { return false }
@@ -2260,8 +2263,8 @@ priv fn verify_block0_fast(
 
 /// Separate multi-block streaming verifier operating on fixed-length slices (zero Vec bounds checks!).
 @overflow(wrap)
-priv fn SpvVerifier.verify_multiblock_stream_fast(
-    mut v: SpvVerifier,
+priv fn SpvStructureChecker.verify_multiblock_stream_fast(
+    mut v: SpvStructureChecker,
     words: [u32],
     start_cursor: u64,
     b0_lbl: u32,
@@ -2621,8 +2624,8 @@ priv fn verify_multiblock_scan_slices(
 
 /// Bitset CFG + SSA dominance verification for multi-block functions (where Block 0 is already verified).
 @overflow(wrap)
-priv fn SpvVerifier.verify_multiblock_tail_fast(
-    mut v: SpvVerifier,
+priv fn SpvStructureChecker.verify_multiblock_tail_fast(
+    mut v: SpvStructureChecker,
     words: [u32],
     bound_m1: u32,
     ep_base: u32,
@@ -2809,16 +2812,16 @@ priv fn SpvVerifier.verify_multiblock_tail_fast(
     true
 }
 
-/// Full diagnostic structural verification on a reusable `SpvVerifier`.
-pub fn SpvVerifier.verify(mut v: SpvVerifier, words: [u32]) -> VerifyReport {
+/// Full diagnostic structural check on a reusable `SpvStructureChecker`.
+pub fn SpvStructureChecker.check_structure(mut v: SpvStructureChecker, words: [u32]) -> StructureReport {
     let errors = Vec.new<str>()
     let (ok, icount, fcount, epcount) = v.run_verify(words, true, mut errors)
     let vmaj: u8 = if words.len() >= 2 { version_major(words[1]) } else { 0 }
     let vmin: u8 = if words.len() >= 2 { version_minor(words[1]) } else { 0 }
     let gen: u32 = if words.len() >= 3 { words[2] } else { 0 }
     let bnd: u32 = if words.len() >= 4 { words[3] } else { 0 }
-    VerifyReport {
-        valid: ok && errors.is_empty(),
+    StructureReport {
+        well_formed: ok && errors.is_empty(),
         errors,
         version_major: vmaj,
         version_minor: vmin,
@@ -2830,22 +2833,24 @@ pub fn SpvVerifier.verify(mut v: SpvVerifier, words: [u32]) -> VerifyReport {
     }
 }
 
-/// Structurally verify a SPIR-V binary word stream, returning a full diagnostic report.
-pub fn verify(words: [u32]) -> VerifyReport {
+/// Structurally check a SPIR-V binary word stream, returning a diagnostic report.
+/// Checks binary framing, section order, ID bounds, SSA dominance, and CFG structure
+/// (not full Vulkan `spirv-val` semantic validation).
+pub fn check_structure(words: [u32]) -> StructureReport {
     let cap: u64 = if words.len() >= 4 && words[3] > 0 && words[3] <= MAX_DIRECT_BOUND {
         words[3].to_u64()
     } else {
         32
     }
     let v = verifier_with_cap(cap)
-    v.verify(words)
+    v.check_structure(words)
 }
 
-/// Strictly verify a SPIR-V word stream, failing with `VerifyFailed` if any error is found.
-pub fn verify_strict(words: [u32]) -> VerifyReport fails { VerifyFailed } {
-    let report = verify(words)
-    if !report.valid {
-        fail VerifyFailed { report }
+/// Strictly check SPIR-V structure, failing with `StructureCheckFailed` if any structural error is found.
+pub fn check_structure_strict(words: [u32]) -> StructureReport fails { StructureCheckFailed } {
+    let report = check_structure(words)
+    if !report.well_formed {
+        fail StructureCheckFailed { report }
     }
     report
 }
