@@ -406,10 +406,10 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_types_core`](pkg/wgpu_types_core/) | 377 | 1 | Shared enums, limits and usage flags |
 | [`wgpu_types`](pkg/wgpu_types/) | 10,782 | 133 | Packed format tables, limits, copy math, C layouts |
 | [`naga_ir_core`](pkg/naga_ir_core/) | 387 | 1 | Shared shader IR |
-| [`naga_ir`](pkg/naga_ir/) | 12,198 | 46 | Layout, type inference, constant evaluation, compaction |
-| [`naga_wgsl`](pkg/naga_wgsl/) | 15,939 | 98 | WGSL parser and lowering |
+| [`naga_ir`](pkg/naga_ir/) | 12,225 | 46 | Layout, type inference, constant evaluation, compaction |
+| [`naga_wgsl`](pkg/naga_wgsl/) | 15,948 | 98 | WGSL parser and lowering |
 | [`naga_valid`](pkg/naga_valid/) | 17,089 | 260 | IR validator |
-| [`naga_msl`](pkg/naga_msl/) | 16,077 | 65 | Metal output |
+| [`naga_msl`](pkg/naga_msl/) | 16,350 | 65 | Metal output |
 | [`naga_spv`](pkg/naga_spv/) | 18,335 | 43 | SPIR-V reader, verifier and writer |
 | [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 15,063 | 74 | GLSL parser; HLSL, GLSL and WGSL output |
 | [`naga_glsl`](pkg/naga_glsl/) | 5,270 | 6 | GLSL reader |
@@ -420,7 +420,7 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
 | [`blood_gpu`](pkg/blood_gpu/) | 3,484 | 20 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,312 | 22 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,381 | 22 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 
