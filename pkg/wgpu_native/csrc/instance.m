@@ -167,7 +167,7 @@ static const uint32_t always[] = {
     WGPUNativeFeature_AddressModeClampToZero, WGPUNativeFeature_AddressModeClampToBorder, WGPUNativeFeature_PolygonModeLine,
     WGPUNativeFeature_ClearTexture, WGPUNativeFeature_Subgroup, WGPUNativeFeature_SubgroupBarrier,
     WGPUNativeFeature_ShaderInt64, WGPUNativeFeature_ShaderFloat32Atomic, WGPUNativeFeature_TextureAtomic,
-    WGPUNativeFeature_ShaderBarycentrics,
+    WGPUNativeFeature_ShaderBarycentrics, WGPUNativeFeature_MemoryDecorationCoherent,
 };
 static void add(BgnFeatures *f, uint32_t name) {
     int b = bgn_feature_bit(name);
@@ -180,6 +180,7 @@ static void adapter_features(id<MTLDevice> m, BgnFeatures *f) {
     add(f, WGPUFeatureName_TextureCompressionETC2);
     add(f, WGPUFeatureName_TextureCompressionASTC);
     add(f, WGPUFeatureName_TextureCompressionASTCSliced3D);
+    if ([m supportsFamily:MTLGPUFamilyApple9] || ([m supportsFamily:MTLGPUFamilyApple8] && [m supportsFamily:MTLGPUFamilyMac2])) add(f, WGPUNativeFeature_ShaderInt64AtomicMinMax);
     if ([m supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) { add(f, WGPUFeatureName_TimestampQuery); add(f, WGPUNativeFeature_TimestampQueryInsideEncoders); }
 }
 
