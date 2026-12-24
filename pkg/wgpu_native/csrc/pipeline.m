@@ -153,14 +153,17 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     return m;
 }
 
+/* WGSL says workgroup memory starts at zero. The official library leaves out the code for it, and on an M1 its shaders
+ * do read what the last ones left there. It isn't one of the checks a trusted module can turn off. */
 WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice d, WGPUShaderModuleDescriptor const *desc) {
     NEED(d, "device");
-    return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS);
+    return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS | BGN_TRANSLATE_ZERO_WORKGROUP);
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice d, WGPUShaderModuleDescriptor const *desc, WGPUShaderRuntimeChecks checks) {
     NEED(d, "device");
-    uint32_t c = (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
+    uint32_t c = BGN_TRANSLATE_ZERO_WORKGROUP;
+    c |= (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
     return module_new(d, "wgpuDeviceCreateShaderModuleTrusted", desc, c);
 }
 

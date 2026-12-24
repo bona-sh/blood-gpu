@@ -15,7 +15,12 @@ var<workgroup> box: Box;
 @compute @workgroup_size(16, 16)
 fn cull_lights(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u, @builtin(local_invocation_index) li: u32,
                @builtin(num_workgroups) tiles: vec3u) {
-    if (li == 0u) { atomicStore(&near_bits, 0xffffffffu); }
+    // not every implementation clears workgroup memory
+    if (li == 0u) {
+        atomicStore(&near_bits, 0xffffffffu);
+        atomicStore(&far_bits, 0u);
+    }
+    if (li < 32u) { atomicStore(&found[li], 0u); }
     workgroupBarrier();
     let size = vec2u(frame.size);
     if (all(id.xy < size)) {
@@ -29,7 +34,7 @@ fn cull_lights(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
     workgroupBarrier();
     if (li == 0u) {
         let far = atomicLoad(&far_bits);
-        if (far == 0u) { box.empty = 1u; }
+        if (far == 0u) { box = Box(vec3f(), vec3f(), 1u); }
         else {
             let d0 = bitcast<f32>(atomicLoad(&near_bits));
             let d1 = bitcast<f32>(far);
