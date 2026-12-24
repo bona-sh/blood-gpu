@@ -3201,6 +3201,7 @@ priv fn validate_ep_bindings(
     ep_res_opt: Option<view EntryPointResources>,
     analysis: FunctionAnalysis,
     options: Options,
+    needs_buffer_sizes: bool,
 ) -> Option<EntryPointError> {
     if options.fake_missing_bindings {
         return .None
@@ -3258,7 +3259,7 @@ priv fn validate_ep_bindings(
         }
         g_i += 1
     }
-    if analysis.needs_buffer_sizes {
+    if needs_buffer_sizes {
         let has_sz = match ep_res_opt {
             .Some(res) => res.sizes_buffer.is_some()
             .None => false
@@ -3452,6 +3453,7 @@ priv fn emit_ep_global_params(
     analysis: FunctionAnalysis,
     options: Options,
     ep_res_opt: Option<view EntryPointResources>,
+    needs_buffer_sizes: bool,
     first_param_in: bool,
     mut inline_sampler_globals: Vec<(u32, u8)>,
 ) fails { MslError } {
@@ -3540,7 +3542,7 @@ priv fn emit_ep_global_params(
         g_i += 1
     }
 
-    if analysis.needs_buffer_sizes {
+    if needs_buffer_sizes {
         let sz_slot_opt: Option<u8> = match ep_res_opt {
             .Some(r) => r.sizes_buffer
             .None => .None
@@ -3615,7 +3617,9 @@ priv fn write_entry_points_into(
         let origin = FunctionOrigin.EntryPoint { index: ep_idx }
 
         let ep_res_opt = get_entry_point_resources_view(options, ep.name)
-        if validate_ep_bindings(module, ep_res_opt, analysis, options) is .Some(ep_err) {
+        let pulls = ep.stage == .Vertex && pulls_vertices(pipeline_options)
+        let needs_buffer_sizes = analysis.needs_buffer_sizes || pulls
+        if validate_ep_bindings(module, ep_res_opt, analysis, options, needs_buffer_sizes) is .Some(ep_err) {
             ep_names.push(EntryPointNameResult.Err { err: ep_err })
             idx_pos += 1
             continue
@@ -3647,7 +3651,7 @@ priv fn write_entry_points_into(
                     let member = members[m_i]
                     let raw_mname = name_table_member(w.names, arg.ty.index, m_i.to_u32()).to_owned()
                     let fresh_name = match member.binding {
-                        .Some(mb) if binding_is_varying(mb) => namer_call(mut w.varyings_namer, raw_mname)
+                        .Some(mb) if binding_is_varying(mb) && !pulls => namer_call(mut w.varyings_namer, raw_mname)
                         _ => namer_call(mut w.namer, raw_mname)
                     }
                     let n_idx = flat_names.len().to_u32()
@@ -3666,7 +3670,7 @@ priv fn write_entry_points_into(
                 let n_idx = flat_names.len().to_u32()
                 let arg_name = name_table_ep_arg(w.names, ep_idx, a_i.to_u32()).to_owned()
                 // A member of a struct argument can have the same name, and both go in `stage_in`.
-                if arg.binding is .Some(ab) && binding_is_varying(ab) { arg_name = namer_call(mut w.varyings_namer, arg_name) }
+                if arg.binding is .Some(ab) && binding_is_varying(ab) && !pulls { arg_name = namer_call(mut w.varyings_namer, arg_name) }
                 flat_names.push(arg_name)
                 flat_args.push(FlattenedArg {
                     is_struct_member: false,
@@ -3682,7 +3686,7 @@ priv fn write_entry_points_into(
 
         // Emit `<ep>Input` stage_in struct only when Location varyings exist
         let has_varyings: bool = for fa in flat_args {
-            if fa.binding is .Some(fb) && binding_is_varying(fb) {
+            if fa.binding is .Some(fb) && binding_is_varying(fb) && !pulls {
                 break true
             }
         } else {
@@ -3743,12 +3747,16 @@ priv fn write_entry_points_into(
         }
 
         let local_invoc_idx_slot: Option<u32> = .None
+        let vertex_id = ""
+        let instance_id = ""
         for fa in flat_args {
             if fa.binding is .Some(b) {
                 if !binding_is_varying(b) && b is naga_ir_core.Binding.BuiltIn { builtin } {
                     if builtin == naga_ir_core.BuiltIn.LocalInvocationIndex {
                         local_invoc_idx_slot = .Some(fa.name_idx)
                     }
+                    if pulls && builtin == .VertexIndex { vertex_id = flat_names[fa.name_idx.to_u64()].clone() }
+                    if pulls && builtin == .InstanceIndex { instance_id = flat_names[fa.name_idx.to_u64()].clone() }
                     let resolved = resolve_local_binding(options, b, in_mode, false)?
                     if first_param {
                         w.out.push_byte(32)
@@ -3778,9 +3786,44 @@ priv fn write_entry_points_into(
             emit(mut w.out, "uint __local_invocation_index [[thread_index_in_threadgroup]]\n")
         }
 
-        emit_ep_global_params(mut w, module, ep, analysis, options, ep_res_opt, first_param, mut inline_sampler_globals)?
+        let vertex_buffers: Vec<str> = []
+        if pulls {
+            if vertex_id.is_empty() {
+                vertex_id = namer_call(mut w.namer, "v_id")
+                w.out.push_str("${if first_param { "  " } else { ", " }}uint $vertex_id [[vertex_id]]\n")
+                first_param = false
+            }
+            if instance_id.is_empty() {
+                instance_id = namer_call(mut w.namer, "i_id")
+                w.out.push_str(", uint $instance_id [[instance_id]]\n")
+            }
+            for b in pipeline_options.vertex_buffer_mappings {
+                let name = namer_call(mut w.namer, "vb_${b.id}_in")
+                w.out.push_str(", const device uint* $name [[buffer(${b.id})]]\n")
+                vertex_buffers.push(name)
+            }
+        }
+        emit_ep_global_params(mut w, module, ep, analysis, options, ep_res_opt, needs_buffer_sizes, first_param, mut inline_sampler_globals)?
 
         emit(mut w.out, ") {\n")
+
+        if pulls {
+            let inputs: Vec<PulledInput> = []
+            for fa in flat_args {
+                if fa.binding is .Some(.Location { location, .. }) {
+                    let (components, scalar) = match module.types[fa.ty.to_u64()].inner {
+                        naga_ir_core.TypeInner.Scalar { scalar } => (1u32, scalar)
+                        naga_ir_core.TypeInner.Vector { size, scalar } => (vector_size_count(size), scalar)
+                        _ => fail no_vector_input()
+                    }
+                    let type_name = std.bytes.Bytes.new()
+                    put_type_name(mut type_name, module, w.names, fa.ty, 0, false)?
+                    let name = flat_names[fa.name_idx.to_u64()].clone()
+                    inputs.push(PulledInput { location, name, type_name: type_name.into_str_lossy(), components, width: scalar.width.to_u32() })
+                }
+            }
+            w.out.push_str(vertex_pulling(mut w.namer, pipeline_options.vertex_buffer_mappings, inputs, vertex_id, instance_id, vertex_buffers)?)
+        }
 
         // Private globals as entry-point locals
         let pg_i: u64 = 0

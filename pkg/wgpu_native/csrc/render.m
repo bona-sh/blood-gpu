@@ -451,16 +451,14 @@ static __attribute__((noinline)) bool prepare(WGPURenderPassEncoder p, BgnRec *r
             if (!same && unlikely(g->has_arrays)) use_arrays(e, g);
             b->applied[i] = g;
         }
-        if (dirty & (DIRTY_GROUPS | DIRTY_PIPE)) {
-            bgn_put_sizes(e, BGN_STAGE_VERTEX, &p->s[0], &q->vs, b);
-            bgn_put_sizes(e, BGN_STAGE_FRAGMENT, &p->s[1], &q->fs, b);
-        }
+        if (dirty & (DIRTY_GROUPS | DIRTY_PIPE)) bgn_put_sizes(e, BGN_STAGE_FRAGMENT, &p->s[1], &q->fs, b, NULL);
         if (dirty & DIRTY_IMM && l->immediates) {
             if (q->vs.uses_immediates) bgn_put_bytes(e, BGN_STAGE_VERTEX, &p->s[0], 0, b->imm, l->immediates);
             if (q->fs.uses_immediates) bgn_put_bytes(e, BGN_STAGE_FRAGMENT, &p->s[1], 0, b->imm, l->immediates);
         }
     }
     if (dirty & DIRTY_VB && !vertex_limits(p, r, fn, q)) return false;
+    if (likely(e != nil)) bgn_put_sizes(e, BGN_STAGE_VERTEX, &p->s[0], &q->vs, b, p->vb);
     b->dirty = 0;
     return true;
 }

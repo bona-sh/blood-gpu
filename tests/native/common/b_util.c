@@ -28,7 +28,7 @@ WGPUPipelineLayout b_pipeline_layout(Bt *bt, const WGPUBindGroupLayout *l, size_
 static double g_slowest;
 static void report_slowest(void) { fprintf(stderr, "slowest submission: %.1f ms\n", g_slowest); }
 
-void b_submit(Bt *bt, WGPUCommandEncoder enc) {
+double b_submit(Bt *bt, WGPUCommandEncoder enc) {
     static WGPUSubmissionIndex ring[3];
     static uint64_t count;
     static int timing = -1;
@@ -37,17 +37,21 @@ void b_submit(Bt *bt, WGPUCommandEncoder enc) {
         timing = v && *v == '1';
         if (timing) atexit(report_slowest);
     }
+    double t0 = bt_now_ms();
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
-    double t = bt_now_ms();
+    double t = bt_now_ms(), cpu = t - t0;
     if (count >= B_COUNT(ring)) wgpuDevicePoll(bt->device, true, &ring[count % B_COUNT(ring)]);
+    t0 = bt_now_ms();
     ring[count++ % B_COUNT(ring)] = wgpuQueueSubmitForIndex(bt->queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
+    cpu += bt_now_ms() - t0;
     if (timing) {
         bt_wait(bt);
         t = bt_now_ms() - t;
         if (t > g_slowest) g_slowest = t;
     }
+    return cpu;
 }
 
 WGPUTexture b_texture3d(Bt *bt, const char *label, uint32_t w, uint32_t h, uint32_t d, WGPUTextureFormat f, WGPUTextureUsage usage) {

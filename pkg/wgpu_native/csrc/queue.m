@@ -25,6 +25,13 @@ static void submission_done(WGPUDevice d, BgnSubmission *s) {
     }
     os_unfair_lock_unlock(&d->life);
     if (!upto) return;
+    /* First the release of what they used, so that waiting for the GPU also waits for that. */
+    for (BgnSubmission *x = finished; x; x = x->next)
+        while (x->recs) {
+            BgnRec *r = x->recs;
+            x->recs = r->next;
+            bgn_rec_recycle(d, r);
+        }
     pthread_mutex_lock(&d->done_lock);
     /* Two handlers can get here in either order. */
     if (upto > atomic_load(&d->completed)) atomic_store(&d->completed, upto);
@@ -33,11 +40,6 @@ static void submission_done(WGPUDevice d, BgnSubmission *s) {
     while (finished) {
         BgnSubmission *x = finished;
         finished = x->next;
-        while (x->recs) {
-            BgnRec *r = x->recs;
-            x->recs = r->next;
-            bgn_rec_recycle(d, r);
-        }
         free(x);
         bgn_device_unref_inner(d);
     }

@@ -135,13 +135,20 @@ typedef struct {
  *      (unused slots 0xffffffff; a binding array takes only a buffer slot, for an argument buffer
  *      of array_count resource IDs),
  * then C * { key_off, key_len, value_lo, value_hi }   value is an f64 bit pattern; the key is an
- *      override's @id in decimal if it has one, otherwise its name. */
+ *      override's @id in decimal if it has one, otherwise its name.
+ * With BGN_TRANSLATE_VERTEX_PULLING the rest, one per vertex buffer:
+ *      { buffer_slot, stride, step (0 constant, 1 vertex, 2 instance), attribute count A },
+ *      A * { location, offset, WGPUVertexFormat }.
+ *      Strides, offsets of attributes of 4 bytes or more, and the buffer's bound offset must be multiples of 4;
+ *      a constant buffer's stride is its size and may be any. */
 enum {
     BGN_TRANSLATE_BOUNDS_CHECKS = 1,       /* what wgpu does by default: indexing, buffers
                                               and image loads clamp to the last element */
     BGN_TRANSLATE_LOOP_BOUNDS = 2,
     BGN_TRANSLATE_ZERO_WORKGROUP = 4,
-    BGN_TRANSLATE_POINT_SIZE = 8           /* vertex stage of a point-list pipeline */
+    BGN_TRANSLATE_POINT_SIZE = 8,          /* vertex stage of a point-list pipeline */
+    BGN_TRANSLATE_VERTEX_PULLING = 16      /* the function reads the vertex buffers itself, as wgpu's
+                                              do; indices past the end give zeros, not [[stage_in]] */
 };
 uint64_t bgn_translate(uint64_t module,
                        const uint8_t *entry, size_t entry_len,
@@ -152,6 +159,7 @@ uint64_t bgn_translate(uint64_t module,
  * [4] sizes count Z   [5] threadgroup memory count T   [6] flags (BGN_OUT_*)   [7] reserved
  * then Z * { group, binding }: what the runtime writes in the sizes buffer, one u32 byte size
  *      each, in this order; a group of 0xffffffff is a variable the shader doesn't use, any size,
+ *      and 0xfffffffe the vertex buffer in slot `binding`,
  * then T * { byte size }: for setThreadgroupMemoryLength at index 0..T-1, already 16-aligned,
  * then the function name bytes padded to a word. */
 enum { BGN_OUT_NEEDS_SIZES = 1, BGN_OUT_USES_IMMEDIATES = 2 };
