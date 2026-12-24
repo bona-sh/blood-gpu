@@ -134,6 +134,11 @@ uint32_t bgn_format_flags(WGPUDevice d, WGPUTextureFormat f) {
     return r;
 }
 
+/* WebGPU knows 1 and 4; others are an adapter-specific format feature. */
+bool bgn_samples_ok(WGPUDevice d, uint32_t count) {
+    return count == 1 || count == 4 || (bgn_feature(d, WGPUNativeFeature_TextureAdapterSpecificFormatFeatures) && [d->mtl supportsTextureSampleCount:count]);
+}
+
 WGPUTextureFormat bgn_format_srgb_flip(WGPUTextureFormat f) {
     const BgnFormat *t = bgn_format(f);
     if (!t) return f;

@@ -17,6 +17,7 @@ bool bgn_check_timestamps(BgnRec *r, const char *fn, WGPUDevice d, const WGPUPas
 }
 
 WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, WGPUComputePassDescriptor const *desc) {
+    NEED(e, "command encoder");
     const char *fn = "wgpuCommandEncoderBeginComputePass";
     WGPUDevice d = e->obj.device;
     WGPUComputePassEncoder p = bgn_new(sizeof *p, BGN_COMPUTE_PASS, d, desc ? desc->label : (WGPUStringView){0});
@@ -54,6 +55,7 @@ WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, 
 
 /* NULL when the call must be ignored. */
 static inline BgnRec *begin(WGPUComputePassEncoder p, const char *fn) {
+    if (unlikely(!p)) bgn_panic("%s: invalid compute pass encoder (NULL)", fn);
     BgnRec *r = p->rec;
     if (unlikely(!r)) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended");
@@ -75,6 +77,7 @@ static void close_pass(WGPUComputePassEncoder p) {
 }
 
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
+    NEED(p, "compute pass encoder");
     const char *fn = "wgpuComputePassEncoderEnd";
     if (!p->rec) {
         if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended");
@@ -97,6 +100,7 @@ void bgn_compute_pass_free(WGPUComputePassEncoder p) {
 void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipeline pipe) {
     const char *fn = "wgpuComputePassEncoderSetPipeline";
     BgnRec *r = begin(p, fn);
+    NEED(pipe, "compute pipeline");
     if (!r || p->pipe == pipe || !bgn_check(r, fn, pipe)) return;
     bgn_rec_use(r, pipe);
     [p->enc setComputePipelineState:pipe->pso];
@@ -173,7 +177,20 @@ void wgpuComputePassEncoderDispatchWorkgroupsIndirect(WGPUComputePassEncoder p, 
     if (!r || !bgn_use_buffer(r, fn, b, WGPUBufferUsage_Indirect, "INDIRECT") || !prepare(p, r, fn, b)) return;
     if (offset % 4) { bgn_rec_error(r, fn, NULL, "Indirect buffer offset %llu is not a multiple of 4", offset); return; }
     if (offset > b->size || b->size - offset < 12) { bgn_rec_error(r, fn, NULL, "Indirect buffer uses bytes %llu..%llu which overruns indirect buffer of size %llu", offset, offset + 12, b->size); return; }
-    [p->enc dispatchThreadgroupsWithIndirectBuffer:b->mtl indirectBufferOffset:offset threadsPerThreadgroup:p->pipe->wg];
+    id<MTLBuffer> args = b->mtl;
+    if (p->obj.device->instance->check_indirect) {
+        offset = bgn_args_dispatch(r, p->enc, b, offset);
+        args = r->args;
+        [p->enc setComputePipelineState:p->pipe->pso];
+        p->s.buf[29] = p->s.buf[30] = NULL;
+        if (p->pipe->layout->sizes_slot[BGN_STAGE_COMPUTE] >= 29) { /* the shader's own buffers were there */
+            memset(p->b.applied, 0, sizeof p->b.applied);
+            p->b.dirty |= DIRTY_GROUPS;
+            p->s.nsizes = 0;
+            if (!prepare(p, r, fn, b)) return;
+        }
+    }
+    [p->enc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:offset threadsPerThreadgroup:p->pipe->wg];
 }
 
 static NSString *text(WGPUStringView s) {

@@ -53,6 +53,7 @@ void *bgn_realloc(void *p, size_t size);
 /* ---- Text, logging, fatal errors (error.m) ------------------------------------------------- */
 /* What the official library does on API misuse it cannot report: message, then abort. */
 _Noreturn void bgn_panic(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define NEED(x, what) do { if (unlikely(!(x))) bgn_panic("%s: invalid %s (NULL)", __func__, what); } while (0)
 void bgn_log(WGPULogLevel level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static inline size_t bgn_sv_len(WGPUStringView s) {
     return !s.data ? 0 : s.length == WGPU_STRLEN ? strlen(s.data) : s.length;
@@ -126,6 +127,7 @@ typedef struct {
 const BgnFormat *bgn_format(WGPUTextureFormat f); /* NULL when unknown */
 const char *bgn_format_name(WGPUTextureFormat f);
 uint32_t bgn_format_flags(WGPUDevice d, WGPUTextureFormat f); /* FMT_* with the device's features */
+bool bgn_samples_ok(WGPUDevice d, uint32_t count);            /* with a multisampled format */
 WGPUTextureFormat bgn_format_srgb_flip(WGPUTextureFormat f);  /* the other member of an sRGB pair */
 static inline bool bgn_format_compressed(const BgnFormat *f) { return f->bw > 1 || f->bh > 1; }
 /* Bytes per block when copying one aspect; 0 when that aspect cannot be copied. */
@@ -138,6 +140,7 @@ struct WGPUInstanceImpl {
     os_unfair_lock lock;
     WGPUDevice devices;    /* linked through device->next_in_instance */
     bool metal;            /* false when the caller excluded the Metal backend */
+    bool check_indirect;   /* see indirect.m */
 };
 void bgn_instance_unref(WGPUInstance i);
 
@@ -168,6 +171,12 @@ typedef struct BgnRec {
     BgnObj **used; uint32_t nused, cused;
     BgnInit *inits; uint32_t ninits, cinits;
     BgnInit *discards; uint32_t ndiscards, cdiscards; /* attachments dropped, not cleared again yet */
+    __strong NSMutableArray<id<MTLCommandBuffer>> *before; /* run in front of cb; the last one is still open */
+    __strong NSMutableArray<NSString *> *groups;      /* open debug groups of cb */
+    __strong id<MTLComputeCommandEncoder> check;      /* in the last of `before` */
+    __strong id<MTLBuffer> args; uint32_t nargs, cargs; /* checked indirect arguments */
+    __unsafe_unretained id<MTLBuffer> run_src; uint32_t run_first, run; /* arguments not given to `check` yet */
+    bool wrote_indirect;   /* since the last split, some buffer with INDIRECT usage */
     char *err;             /* first validation error, reported by wgpuCommandEncoderFinish */
     struct BgnRec *next;
 } BgnRec;
@@ -248,6 +257,7 @@ struct WGPUDeviceImpl {
     WGPUBindGroupLayout layouts; /* weak, linked through next */
     __strong NSMutableDictionary *samplers, *depth_states, *libraries;
     __strong id<MTLDepthStencilState> no_depth;
+    __strong id<MTLComputePipelineState> check; /* indirect.m */
 };
 void bgn_device_unref_inner(WGPUDevice d);
 static inline bool bgn_feature(WGPUDevice d, uint32_t f) { return bgn_has(&d->features, f); }
@@ -274,6 +284,12 @@ void bgn_rec_recycle(WGPUDevice d, BgnRec *r);
 void bgn_rec_close(BgnRec *r);                /* ends any open blit or compute encoder */
 id<MTLBlitCommandEncoder> bgn_rec_blit(BgnRec *r);
 void bgn_rec_use_slow(BgnRec *r, BgnObj *o);
+/* indirect.m. Both return the offset in r->args of what the call must read instead. */
+uint64_t bgn_args_dispatch(BgnRec *r, id<MTLComputeCommandEncoder> e, WGPUBuffer b, uint64_t offset); /* replaces the pipeline and buffers 29 and 30 */
+uint64_t bgn_args_draw(BgnRec *r, WGPUBuffer b, uint64_t offset, bool indexed, uint64_t first, uint64_t instances);
+void bgn_args_flush(BgnRec *r);
+void bgn_args_end(BgnRec *r);
+void bgn_rec_split(BgnRec *r);                /* continues in a new Metal command buffer */
 static inline void bgn_rec_use(BgnRec *r, void *obj) {
     BgnObj *o = obj;
     if (atomic_load_explicit(&o->mark, memory_order_relaxed) != r->serial) bgn_rec_use_slow(r, o);
@@ -329,6 +345,7 @@ struct WGPUTextureImpl {
     __strong id<CAMetalDrawable> drawable;
     _Atomic bool rendered;
 };
+static inline void bgn_rec_wrote(BgnRec *r, WGPUBuffer b) { if (b->usage & WGPUBufferUsage_Indirect) r->wrote_indirect = true; }
 static inline uint32_t bgn_layers(WGPUTexture t) { return t->dim == WGPUTextureDimension_3D ? 1 : t->size.depthOrArrayLayers; }
 static inline uint32_t bgn_mip(uint32_t v, uint32_t mip) { return MAX2(v >> mip, 1u); }
 
@@ -402,7 +419,7 @@ struct WGPUBindGroupImpl {
     BgnTexUse *tex_uses; uint32_t ntex_uses;   /* referenced */
     BgnBufUse *buf_uses; uint32_t nbuf_uses;   /* referenced */
     WGPUSampler *smp_uses; uint32_t nsmp_uses; /* referenced */
-    bool writes, has_arrays;
+    bool writes, writes_indirect, has_arrays;
     __strong NSMutableArray *arrays;  /* argument buffers */
 };
 enum { /* what a pass does with a resource */
