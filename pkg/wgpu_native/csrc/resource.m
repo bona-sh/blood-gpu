@@ -584,7 +584,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
             if (*label) m.label = ns_label(label);
             NSError *e = nil;
             q->samples = [d->mtl newCounterSampleBufferWithDescriptor:m error:&e];
-            q->written = bgn_calloc(q->count, sizeof *q->written);
         }
         if (!q->buf && !q->samples) { bgn_error_typed(d, WGPUErrorType_OutOfMemory, fn, label, "Metal could not create the query set"); return q; }
     }
@@ -595,7 +594,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
 void bgn_query_set_free(WGPUQuerySet q) {
     q->buf = nil;
     q->samples = nil;
-    free(q->written);
     free(q);
 }
 

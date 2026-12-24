@@ -393,7 +393,7 @@ void bgn_device_unref_inner(WGPUDevice d) {
         bgn_queue_free(d);
         d->samplers = d->depth_states = d->libraries = nil;
         d->no_depth = nil;
-        d->check = nil;
+        d->check = d->unwritten = nil;
         d->zeros = d->scratch = nil;
         d->mq = nil;
         d->mtl = nil;

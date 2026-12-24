@@ -136,7 +136,8 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
     if (e->vis & ~(WGPUShaderStage)7) return bgn_format_text("Binding %u: invalid visibility 0x%llx", e->binding, (unsigned long long)e->vis);
     if (e->count) {
         if (e->dynamic) return bgn_format_text("Binding %u entry is invalid: arrays of bindings can't have dynamic offsets", e->binding);
-        uint32_t need = buf ? WGPUNativeFeature_BufferBindingArray : sto ? WGPUNativeFeature_StorageResourceBindingArray : WGPUNativeFeature_TextureBindingArray;
+        uint32_t need = buf ? WGPUNativeFeature_BufferBindingArray : WGPUNativeFeature_TextureBindingArray;
+        if (sto && bgn_feature(d, need)) need = WGPUNativeFeature_StorageResourceBindingArray; /* both */
         if (!bgn_feature(d, need)) return bgn_format_text("Binding %u entry is invalid: arrays of this binding type need feature 0x%x, which is not enabled on the device", e->binding, need);
     }
     bool writes = e->kind == BGN_KIND_STORAGE_READ_WRITE || (sto && e->access != WGPUStorageTextureAccess_ReadOnly);

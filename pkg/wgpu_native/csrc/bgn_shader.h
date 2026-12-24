@@ -73,8 +73,8 @@ void     bgn_result_release(uint64_t result);
 /* ---- Module reflection words ---------------------------------------------------------------
  * [0] version (1)            [1] entry count E       [2] global count G   [3] override count O
  * [4] io count I             [5] use count U         [6] string byte count S
- * [7] flags (reserved, 0)
- * then E*BgnEntry, G*BgnGlobal, O*BgnOverride, I*BgnIo, U*u32 (index into globals),
+ * [7] pair count P
+ * then E*BgnEntry, G*BgnGlobal, O*BgnOverride, I*BgnIo, U*u32 (index into globals), P*BgnPair,
  * then S string bytes padded to a word. String offsets are byte offsets into that blob. */
 #define BGN_REFLECT_VERSION 1u
 #define BGN_REFLECT_HEADER_WORDS 8u
@@ -126,6 +126,8 @@ typedef struct {
     uint32_t sampling;               /* 0 default/center, 1 centroid, 2 sample, 3 first, 4 either */
     uint32_t blend_src;              /* 0 or 1; 0xffffffff when absent */
 } BgnIo;
+
+typedef struct { uint32_t entry, texture, sampler; } BgnPair; /* the entry point samples this global with that one */
 
 /* ---- Translation to Metal ------------------------------------------------------------------
  * `req` is a word stream:
