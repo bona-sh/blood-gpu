@@ -14,8 +14,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#pragma GCC visibility push(default) /* wgpu.h does not mark its functions */
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#pragma GCC visibility pop
 #include "bgn_shader.h"
 
 #define BGN_VERSION 0x1d000101u /* wgpu-native v29.0.1.1 */

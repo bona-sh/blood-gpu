@@ -34,14 +34,14 @@ void wgpuInstanceProcessEvents(WGPUInstance i) {
     uint32_t n = 0;
     os_unfair_lock_lock(&i->lock);
     for (WGPUDevice d = i->devices; d && n < MAX; d = d->next_in_instance) {
-        uint32_t r = atomic_load(&d->refs);
-        while (r && !atomic_compare_exchange_weak(&d->refs, &r, r + 1)) {}
+        uint32_t r = atomic_load(&d->inner);
+        while (r && !atomic_compare_exchange_weak(&d->inner, &r, r + 1)) {}
         if (r) list[n++] = d;
     }
     os_unfair_lock_unlock(&i->lock);
     for (uint32_t k = 0; k < n; k++) {
         bgn_deliver(list[k]);
-        wgpuDeviceRelease(list[k]);
+        bgn_device_unref_inner(list[k]);
     }
 }
 
@@ -352,16 +352,16 @@ void wgpuDeviceRelease(WGPUDevice d) {
     if (atomic_fetch_sub(&d->refs, 1) != 1) return;
     bgn_wait_for(d, atomic_load(&d->submitted));
     bgn_deliver(d);
-    WGPUInstance i = d->instance;
-    os_unfair_lock_lock(&i->lock);
-    for (WGPUDevice *p = &i->devices; *p; p = &(*p)->next_in_instance)
-        if (*p == d) { *p = d->next_in_instance; break; }
-    os_unfair_lock_unlock(&i->lock);
     bgn_device_unref_inner(d);
 }
 
 void bgn_device_unref_inner(WGPUDevice d) {
     if (atomic_fetch_sub(&d->inner, 1) != 1) return;
+    WGPUInstance i = d->instance;
+    os_unfair_lock_lock(&i->lock);
+    for (WGPUDevice *p = &i->devices; *p; p = &(*p)->next_in_instance)
+        if (*p == d) { *p = d->next_in_instance; break; }
+    os_unfair_lock_unlock(&i->lock);
     @autoreleasepool {
         bgn_queue_free(d);
         d->samplers = d->depth_states = d->libraries = nil;
@@ -380,7 +380,6 @@ void bgn_device_unref_inner(WGPUDevice d) {
     pthread_cond_destroy(&d->done_cond);
     atomic_fetch_sub(&bgn_live[BGN_DEVICE], 1);
     atomic_fetch_sub(&bgn_live[BGN_QUEUE], 1);
-    WGPUInstance i = d->instance;
     free(d);
     bgn_instance_unref(i);
 }

@@ -285,12 +285,6 @@ static uint32_t slot_of(WGPUPipelineLayout l, const BgnGlobal *g, uint32_t k, ui
     return n;
 }
 
-static MTLLanguageVersion language(void) {
-    if (@available(macOS 15.0, *)) return MTLLanguageVersion3_2;
-    if (@available(macOS 14.0, *)) return MTLLanguageVersion3_1;
-    return MTLLanguageVersion3_0;
-}
-
 static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, BgnStageInfo *info, char **why, WGPUErrorType *type) {
     WGPUShaderModule m = s->m;
     size_t text = 0;
@@ -330,7 +324,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
     uint32_t sizes = l->sizes_slot[s->stage];
     req[0] = s->stage;
     req[1] = flags | m->checks;
-    req[2] = (uint32_t)(language() >> 16 << 8 | (language() & 0xffff));
+    req[2] = 3 << 8 | 2; /* Metal 3.2 */
     req[3] = sizes < free_from ? sizes : BGN_NONE;
     req[4] = l->immediates ? 0 : BGN_NONE;
     req[5] = bindings;
@@ -374,7 +368,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         os_unfair_lock_unlock(&d->cache_lock);
         if (!lib) {
             MTLCompileOptions *o = [MTLCompileOptions new];
-            o.languageVersion = language();
+            o.languageVersion = MTLLanguageVersion3_2;
             o.preserveInvariance = YES;
             NSError *e = nil;
             lib = [d->mtl newLibraryWithSource:code options:o error:&e];
