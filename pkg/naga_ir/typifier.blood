@@ -90,42 +90,81 @@ pub enum ResolveError {
     InvalidHandle { handle: Handle }
 }
 
-/// Canonicalize `Pointer` to `Scalar`/`Vector` into `ValuePointer` with zero clones.
-@inline
-priv fn canonical_resolved(r: ResolvedType, types: UniqueArena<Type>) -> ResolvedType {
-    match r {
-        .Handle { handle } => {
-            let idx = handle.index.to_u64()
-            if idx >= types.data.len() {
-                return r
-            }
-            match types.data[idx].inner {
-                .Scalar { scalar } => .Scalar { scalar }
-                .Vector { size, scalar } => .Vector { size, scalar }
-                .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar }
-                .CooperativeMatrix { columns, rows, scalar, role } => {
-                    .CooperativeMatrix { columns, rows, scalar, role }
-                }
-                .Pointer { base, space } => canonical_resolved(.Pointer { base, space }, types)
-                .ValuePointer { size, scalar, space } => .ValuePointer { size, scalar, space }
-                .Array { base, size, stride } => .Array { base, size, stride }
-                _ => r
-            }
+/// The type behind a handle, unless only the arena can hold it (structs, images, samplers, ...).
+pub fn ResolvedType.expand(r: ResolvedType, types: UniqueArena<Type>) -> ResolvedType {
+    let .Handle { handle } = r else { return r }
+    match types.data[handle.index.to_u64()].inner {
+        .Scalar { scalar } => .Scalar { scalar }
+        .Vector { size, scalar } => .Vector { size, scalar }
+        .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar }
+        .CooperativeMatrix { columns, rows, scalar, role } => {
+            .CooperativeMatrix { columns, rows, scalar, role }
         }
-        .Pointer { base, space } => {
-            let idx = base.index.to_u64()
-            if idx < types.data.len() {
-                match types.data[idx].inner {
-                    .Scalar { scalar } => .ValuePointer { size: .None, scalar, space }
-                    .Vector { size, scalar } => .ValuePointer { size: .Some(size), scalar, space }
-                    _ => r
-                }
-            } else {
-                r
-            }
-        }
+        .Pointer { base, space } => .Pointer { base, space }
+        .ValuePointer { size, scalar, space } => .ValuePointer { size, scalar, space }
+        .Array { base, size, stride } => .Array { base, size, stride }
         _ => r
     }
+}
+
+/// `expand`, with pointers to scalars and vectors as `ValuePointer`.
+pub fn ResolvedType.canonical(r: ResolvedType, types: UniqueArena<Type>) -> ResolvedType {
+    let e = r.expand(types)
+    if e is .Pointer { base, space } {
+        return match types.data[base.index.to_u64()].inner {
+            .Scalar { scalar } => .ValuePointer { size: .None, scalar, space }
+            .Vector { size, scalar } => .ValuePointer { size: .Some(size), scalar, space }
+            _ => e
+        }
+    }
+    e
+}
+
+pub fn ResolvedType.scalar(r: ResolvedType, types: UniqueArena<Type>) -> Option<Scalar> {
+    resolved_scalar(r, types)
+}
+
+/// Size (`None` for a scalar) and component type of a scalar or vector.
+pub fn ResolvedType.vector_parts(r: ResolvedType, types: UniqueArena<Type>) -> Option<(Option<VectorSize>, Scalar)> {
+    resolved_vec_size_and_scalar(r, types)
+}
+
+pub fn ResolvedType.is_abstract(r: ResolvedType, types: UniqueArena<Type>) -> bool {
+    match r {
+        .Array { base, .. } => types.data[base.index.to_u64()].inner.is_abstract(types)
+        _ => resolved_is_abstract(r, types)
+    }
+}
+
+pub fn ResolvedType.pointer_space(r: ResolvedType, types: UniqueArena<Type>) -> Option<AddressSpace> {
+    match r.expand(types) {
+        .Pointer { space, .. } | .ValuePointer { space, .. } => .Some(space)
+        _ => .None
+    }
+}
+
+pub fn ResolvedType.pointer_base(r: ResolvedType, types: UniqueArena<Type>) -> Option<ResolvedType> {
+    match r.expand(types) {
+        .Pointer { base, .. } => .Some(.Handle { handle: base })
+        .ValuePointer { size: .Some(size), scalar, .. } => .Some(.Vector { size, scalar })
+        .ValuePointer { size: .None, scalar, .. } => .Some(.Scalar { scalar })
+        _ => .None
+    }
+}
+
+/// Component type of a scalar, vector or matrix, or of an array of them.
+pub fn ResolvedType.leaf_scalar(r: ResolvedType, types: UniqueArena<Type>) -> Option<Scalar> {
+    match r.expand(types) {
+        .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => .Some(scalar)
+        .Array { base, .. } => ResolvedType.Handle { handle: base }.leaf_scalar(types)
+        _ => .None
+    }
+}
+
+/// The type in the arena, added without a name if it only exists as a value.
+pub fn ResolvedType.register(r: ResolvedType, mut types: UniqueArena<Type>) -> Handle {
+    if r is .Handle { handle } { return handle }
+    types.insert(Type { name: .None, inner: r.to_type_resolution().inner_with(types) }, SPAN_UNDEFINED)
 }
 
 /// Zero-clone comparison of two `ResolvedType` values matching `naga::proc::compare_types`.
@@ -140,8 +179,8 @@ pub fn compare_resolved_types(lhs: ResolvedType, rhs: ResolvedType, types: Uniqu
             }
         }
     }
-    let cl = canonical_resolved(lhs, types)
-    let cr = canonical_resolved(rhs, types)
+    let cl = lhs.canonical(types)
+    let cr = rhs.canonical(types)
     if cl == cr {
         return true
     }
@@ -329,7 +368,7 @@ priv fn resolve_math_fast(
     fast: Vec<ResolvedType>,
     module: Module,
 ) -> ResolvedType fails { ResolveError } {
-    let r0 = lookup_fast(fast, arg)?
+    let r0 = lookup_fast(fast, arg)?.expand(module.types)
     match fun {
         // Packing -> U32
         .Pack4x8snorm
@@ -454,7 +493,7 @@ priv fn resolve_math_fast(
         .Min | .Max | .Atan2 | .Pow | .Step | .Reflect | .Cross => match arg1 {
             .Some(h1) => {
                 let r1 = lookup_fast(fast, h1)?
-                prefer_concrete_fast(r0, r1, module.types)
+                prefer_concrete_fast(r0, r1.expand(module.types), module.types)
             }
             .None => r0
         }
@@ -566,8 +605,8 @@ priv fn resolve_expr_fast(
             .Multiply => {
                 let rl = lookup_fast(fast, left)?
                 let rr = lookup_fast(fast, right)?
-                let cl = canonical_resolved(rl, types)
-                let cr = canonical_resolved(rr, types)
+                let cl = rl.canonical(types)
+                let cr = rr.canonical(types)
                 match cl {
                     .Matrix { rows, scalar, .. } => match cr {
                         .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
@@ -605,7 +644,7 @@ priv fn resolve_expr_fast(
             }
         }
         .As { expr: inner_e, kind, convert } => {
-            let ri = canonical_resolved(lookup_fast(fast, inner_e)?, types)
+            let ri = lookup_fast(fast, inner_e)?.canonical(types)
             let .Some(from) = resolved_scalar(ri, types) else {
                 fail ResolveError.IncompatibleOperands { detail: "As cast" }
             }
@@ -657,7 +696,7 @@ priv fn resolve_expr_fast(
             }
         }
         .Access { base, .. } => {
-            let br = canonical_resolved(lookup_fast(fast, base)?, types)
+            let br = lookup_fast(fast, base)?.canonical(types)
             match br {
                 .Array { base: elem_ty, .. } => .Handle { handle: elem_ty }
                 .Matrix { rows, scalar, .. } => .Vector { size: rows, scalar }
@@ -694,7 +733,7 @@ priv fn resolve_expr_fast(
             }
         }
         .AccessIndex { base, index } => {
-            let br = canonical_resolved(lookup_fast(fast, base)?, types)
+            let br = lookup_fast(fast, base)?.canonical(types)
             match br {
                 .Vector { size, scalar } => {
                     if index >= size.count() {
@@ -871,7 +910,7 @@ priv fn resolve_expr_fast(
         }
         .SubgroupBallotResult => .Vector { size: .Quad, scalar: SCALAR_U32 }
         .CooperativeLoad { columns, rows, role, data } => {
-            let pr = canonical_resolved(lookup_fast(fast, data.pointer)?, types)
+            let pr = lookup_fast(fast, data.pointer)?.canonical(types)
             let base_scalar: Option<Scalar> = match pr {
                 .Pointer { base, .. } => {
                     if base.index.to_u64() < types.data.len() {
@@ -915,151 +954,29 @@ pub fn Typifier.resolve_all_global(mut t: Typifier, module: Module) fails { Reso
     }
 }
 
-/// Resolve all expressions in `func.expressions` with an L1-tight inline hot path
-/// for common SSA expressions and a `@cold` fallback for rare/error cases.
+/// Resolve all expressions in `func.expressions`.
 pub fn Typifier.resolve_all_function(
     mut t: Typifier,
     module: Module,
     func: Function,
 ) fails { ResolveError } {
     t.fast.clear()
-    let exprs: [Expression] = func.expressions.data
-    let n = exprs.len()
-    if n == 0 {
-        return
+    if func.expressions.len() > 0 {
+        t.grow(Handle.new(func.expressions.len() - 1), func.expressions, module, func.arguments, func.local_variables)?
     }
-    t.fast.reserve(n)
-    let fargs: [FunctionArgument] = func.arguments
-    let types_slice: [Type] = module.types.data
-    for i in 0..n {
-        let cur_len = i
-        let r: ResolvedType = match exprs[i] {
-            .Literal { value } => .Scalar { scalar: value.scalar() }
-            .FunctionArgument { index } => {
-                let idx = index.to_u64()
-                if idx < fargs.len() {
-                    .Handle { handle: fargs[idx].ty }
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .Unary { expr: e, .. } | .Derivative { expr: e, .. } => {
-                let idx = e.index.to_u64()
-                if idx < cur_len {
-                    t.fast[idx]
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .Splat { size, value } => {
-                let idx = value.index.to_u64()
-                if idx < cur_len {
-                    match t.fast[idx] {
-                        .Scalar { scalar } => .Vector { size, scalar }
-                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                    }
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .Swizzle { size, vector, .. } => {
-                let idx = vector.index.to_u64()
-                if idx < cur_len {
-                    match t.fast[idx] {
-                        .Vector { scalar, .. } => .Vector { size, scalar }
-                        .Handle { handle: vh } if vh.index.to_u64() < types_slice.len() => {
-                            match types_slice[vh.index.to_u64()].inner {
-                                .Vector { scalar, .. } => .Vector { size, scalar }
-                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                            }
-                        }
-                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                    }
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .Binary { op, left, right } => {
-                let li = left.index.to_u64()
-                let ri = right.index.to_u64()
-                if li < cur_len && ri < cur_len {
-                    let rl = t.fast[li]
-                    let rr = t.fast[ri]
-                    match op {
-                        .Add | .Subtract | .Divide | .Modulo => match rl {
-                            .Scalar { scalar } if !scalar.is_abstract() => rl
-                            .Vector { scalar, .. } if !scalar.is_abstract() => rl
-                            .Matrix { scalar, .. } if !scalar.is_abstract() => rl
-                            .Handle { handle: lh } if lh.index.to_u64() < types_slice.len() => {
-                                match types_slice[lh.index.to_u64()].inner {
-                                    .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. }
-                                        if !scalar.is_abstract() => rl
-                                    _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                                }
-                            }
-                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                        }
-                        .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight => rl
-                        .Multiply => match rl {
-                            .Vector { scalar, .. } if !scalar.is_abstract() => match rr {
-                                .Vector { .. } | .Scalar { .. } => rl
-                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                            }
-                            .Scalar { scalar } if !scalar.is_abstract() => rr
-                            .Matrix { rows, scalar, .. } => match rr {
-                                .Vector { .. } => .Vector { size: rows, scalar }
-                                .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
-                                .Scalar { .. } => rl
-                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                            }
-                            .Handle { handle: lh } if lh.index.to_u64() < types_slice.len() => {
-                                match types_slice[lh.index.to_u64()].inner {
-                                    .Matrix { rows, scalar, .. } => match rr {
-                                        .Vector { .. } => .Vector { size: rows, scalar }
-                                        .Handle { handle: rh } if rh.index.to_u64() < types_slice.len() => {
-                                            match types_slice[rh.index.to_u64()].inner {
-                                                .Vector { .. } => .Vector { size: rows, scalar }
-                                                .Matrix { columns, .. } => .Matrix { columns, rows, scalar }
-                                                _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                                            }
-                                        }
-                                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                                    }
-                                    _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                                }
-                            }
-                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                        }
-                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                    }
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .Math { fun, arg, arg1, .. } => {
-                let ai = arg.index.to_u64()
-                if ai < cur_len {
-                    let ra = t.fast[ai]
-                    match fun {
-                        .Normalize | .Abs | .Sign | .Saturate | .Floor | .Ceil | .Round | .Trunc
-                        | .Fract | .Sqrt | .InverseSqrt | .Sin | .Cos | .Tan | .Exp | .Exp2
-                        | .Log | .Log2 | .Clamp | .Fma | .Mix | .SmoothStep => ra
-                        .Dot | .Length | .Distance => match ra {
-                            .Vector { scalar, .. } if !scalar.is_abstract() => {
-                                let _ = arg1
-                                .Scalar { scalar }
-                            }
-                            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                        }
-                        _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                    }
-                } else {
-                    resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-                }
-            }
-            .ZeroValue { ty } | .Compose { ty, .. } => .Handle { handle: ty }
-            _ => resolve_expr_fast(exprs[i], t.fast, module, true, fargs, func.local_variables)?
-        }
+}
+
+/// Resolve the types of `exprs` up to `target`, the expressions of a function with these arguments and variables.
+pub fn Typifier.grow(
+    mut t: Typifier,
+    target: Handle,
+    exprs: Arena<Expression>,
+    module: Module,
+    arguments: [FunctionArgument],
+    locals: Arena<LocalVariable>,
+) fails { ResolveError } {
+    for i in t.fast.len()..target.index.to_u64() + 1 {
+        let r = resolve_expr_fast(exprs.data[i], t.fast, module, true, arguments, locals)?
         t.fast.push(r)
     }
 }
