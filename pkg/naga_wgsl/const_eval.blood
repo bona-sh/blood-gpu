@@ -1,0 +1,587 @@
+/// Compile-time constants bigger than a vector, and the calls and operators that work on them.
+///
+/// A scalar or vector `ConstVal` carries its own lanes. A matrix, array or struct has `lanes == 0`,
+/// its type in `v2`, and `pad` says how its value is kept: `CV_ZERO` is the zero value, and
+/// `CV_COMPOSE` lists its parts in `Lowerer.const_parts` (`v1` of them from `v0`; `v3` counts the
+/// scalars inside).
+///
+/// Module constants, function constants and constant expressions inside functions all go through
+/// here, so one expression has one value wherever it is written.
+namespace naga_wgsl
+
+const CV_COMPOSE: u8 = 1
+const CV_ZERO: u8 = 2
+
+/// Constants this big are refused: every use would write all of it.
+const MAX_CONST_SCALARS: u64 = 1048576
+
+/// naga's own limit for one type.
+const MAX_TYPE_SIZE: u64 = 0x40000000
+
+@inline
+priv fn cv_is_composite(v: ConstVal) -> bool { v.pad != 0 }
+
+@inline
+priv fn cv_type(mut lw: Lowerer, v: ConstVal) -> naga_ir_core.Handle {
+    if v.pad != 0 { naga_ir_core.Handle { index: v.v2.to_u32() } } else { intern_type_for_const(mut lw, v) }
+}
+
+priv fn cv_zero(lw: Lowerer, ty: naga_ir_core.Handle) -> ConstVal {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind == TD_SCALAR || d.kind == TD_VEC {
+        return ConstVal { scalar: scalar_from_slot(d.scalar), lanes: d.cols, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+    }
+    ConstVal { scalar: SCALAR_BOOL, lanes: 0, pad: CV_ZERO, v0: 0, v1: 0, v2: ty.index.to_u64(), v3: 0 }
+}
+
+priv fn cv_compose(mut lw: Lowerer, ty: naga_ir_core.Handle, parts: [ConstVal], span: Span) -> ConstVal fails { WgslError } {
+    let scalars: u64 = 0
+    for p in parts { scalars += if p.pad == CV_COMPOSE { p.v3 } else if p.pad == 0 { p.lanes.to_u64() } else { 1 } }
+    if scalars > MAX_CONST_SCALARS { fail wgsl_error(.ConstEvalFailed, span, "constant is too large") }
+    let start = lw.const_parts.len()
+    for p in parts { lw.const_parts.push(p) }
+    ConstVal { scalar: SCALAR_BOOL, lanes: 0, pad: CV_COMPOSE, v0: start, v1: parts.len(), v2: ty.index.to_u64(), v3: scalars }
+}
+
+/// Members of a struct, elements of a sized array, columns of a matrix or lanes of a vector.
+priv fn type_part_count(lw: Lowerer, ty: naga_ir_core.Handle) -> u32 {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind == TD_VEC || d.kind == TD_MAT { return d.cols.to_u32() }
+    if d.kind == TD_STRUCT { return lw.struct_meta_range[ty.index.to_u64()].len }
+    match lw.module.types[ty.index.to_u64()].inner {
+        .Array { size: .Some(n), .. } => n
+        _ => 0
+    }
+}
+
+/// The type of part `i`, which must exist.
+priv fn type_part(mut lw: Lowerer, ty: naga_ir_core.Handle, i: u32) -> naga_ir_core.Handle {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind == TD_VEC { return intern_scalar(mut lw, scalar_from_slot(d.scalar)) }
+    if d.kind == TD_MAT { return intern_vector(mut lw, vector_size_from_len(d.rows.to_u32()) ?? .Quad, scalar_from_slot(d.scalar)) }
+    if d.kind == TD_STRUCT { return lw.struct_meta_pool[(lw.struct_meta_range[ty.index.to_u64()].start + i).to_u64()].ty }
+    naga_ir_core.Handle { index: d.base }
+}
+
+priv fn cv_part_count(lw: Lowerer, v: ConstVal) -> u32 {
+    if v.pad == 0 { v.lanes.to_u32() } else { type_part_count(lw, naga_ir_core.Handle { index: v.v2.to_u32() }) }
+}
+
+/// Part `i` of a constant, which must exist.
+priv fn cv_part(mut lw: Lowerer, v: ConstVal, i: u32) -> ConstVal {
+    if v.pad == 0 { return cv_scalar(v.scalar, cv_lane(v, i)) }
+    if v.pad == CV_COMPOSE { return lw.const_parts[v.v0 + i.to_u64()] }
+    let ty = type_part(mut lw, naga_ir_core.Handle { index: v.v2.to_u32() }, i)
+    cv_zero(lw, ty)
+}
+
+/// The scalar a type is made of, looking through arrays. Structs, handles and pointers have none.
+priv fn leaf_scalar(lw: Lowerer, ty: naga_ir_core.Handle) -> Option<naga_ir_core.Scalar> {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind <= TD_MAT { return .Some(scalar_from_slot(d.scalar)) }
+    if d.kind == TD_ARRAY { return leaf_scalar(lw, naga_ir_core.Handle { index: d.base }) }
+    .None
+}
+
+/// `ty` with its scalars replaced by `scalar`.
+priv fn with_leaf_scalar(mut lw: Lowerer, ty: naga_ir_core.Handle, scalar: naga_ir_core.Scalar, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind == TD_SCALAR { return intern_scalar(mut lw, scalar) }
+    if d.kind == TD_VEC { return intern_vector(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, scalar) }
+    if d.kind == TD_MAT {
+        return intern_matrix(mut lw, vector_size_from_len(d.cols.to_u32()) ?? .Quad, vector_size_from_len(d.rows.to_u32()) ?? .Quad, scalar)
+    }
+    let .Array { size, .. } = lw.module.types[ty.index.to_u64()].inner else { return ty }
+    let base = with_leaf_scalar(mut lw, naga_ir_core.Handle { index: d.base }, scalar, span)?
+    intern_array(mut lw, base, size, span)?
+}
+
+/// The type a value of an abstract type takes when nothing asks for another.
+priv fn concrete_type(mut lw: Lowerer, ty: naga_ir_core.Handle, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    let .Some(sc) = leaf_scalar(lw, ty) else { return ty }
+    if !scalar_is_abstract(sc) { return ty }
+    with_leaf_scalar(mut lw, ty, scalar_concretize(sc), span)?
+}
+
+priv fn intern_array(mut lw: Lowerer, base: naga_ir_core.Handle, size: Option<u32>, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    let bl = compute_type_layout(lw.module.types, base)
+    let stride = round_up(bl.size, bl.align)
+    let total = stride.to_u64() * (size ?? 1).to_u64()
+    if total > MAX_TYPE_SIZE { fail wgsl_error(.InvalidArraySize, span, "array is too large: $total bytes, and the most is $MAX_TYPE_SIZE") }
+    intern_other_type(mut lw, .Array { base, size, stride })
+}
+
+/// Whether a constructor or a constant can produce a value of this type.
+priv fn is_constructible(lw: Lowerer, ty: naga_ir_core.Handle) -> bool {
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind <= TD_MAT { return true }
+    if d.kind == TD_ARRAY {
+        let .Array { size, .. } = lw.module.types[ty.index.to_u64()].inner else { return false }
+        return size.is_some() && !lw.open_arrays.contains(ty.index) && is_constructible(lw, naga_ir_core.Handle { index: d.base })
+    }
+    if d.kind != TD_STRUCT { return false }
+    let meta = lw.struct_meta_range[ty.index.to_u64()]
+    let i = meta.start.to_u64()
+    while i < (meta.start + meta.len).to_u64() {
+        if !is_constructible(lw, lw.struct_meta_pool[i].ty) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn type_label(lw: Lowerer, ty: naga_ir_core.Handle) -> str {
+    let d = lw.type_descs[ty.index.to_u64()]
+    let sc = scalar_name(scalar_from_slot(d.scalar))
+    if d.kind == TD_SCALAR { return sc }
+    if d.kind == TD_VEC { return "vec${d.cols}<$sc>" }
+    if d.kind == TD_MAT { return "mat${d.cols}x${d.rows}<$sc>" }
+    if lw.module.types[ty.index.to_u64()].name is .Some(n) { return n.clone() }
+    match lw.module.types[ty.index.to_u64()].inner {
+        .Array { base, size, .. } => {
+            let b = type_label(lw, base)
+            if size is .Some(n) { "array<$b, $n>" } else { "array<$b>" }
+        }
+        .Pointer { base, .. } => "ptr<${type_label(lw, base)}>"
+        .Atomic { .. } => "atomic<$sc>"
+        .Image { .. } => "texture"
+        .Sampler { .. } => "sampler"
+        .BindingArray { .. } => "binding_array"
+        _ => "struct"
+    }
+}
+
+/// Convert one lane as `T(x)` does, refusing an abstract value that `T` can't hold.
+priv fn cast_lane_checked(from: naga_ir_core.Scalar, bits: u64, to: naga_ir_core.Scalar, span: Span) -> u64 fails { WgslError } {
+    if from == to { return bits }
+    if from.kind is .AbstractInt {
+        let v = bits.to_i64()
+        let fits = match to.kind {
+            .Sint => (to.width == 8) || (to.width == 4 && v == v.to_i32().to_i64()) || (to.width == 2 && v == v.to_i16().to_i64())
+            .Uint => v >= 0 && (to.width == 8 || (to.width == 4 && v <= 4294967295) || (to.width == 2 && v <= 65535))
+            _ => true
+        }
+        if !fits { fail wgsl_error(.ConstEvalFailed, span, "the value $v doesn't fit in ${scalar_name(to)}") }
+    }
+    let out = cast_lane(from, bits, to)
+    if scalar_is_float(to) && !std.f64.from_bits(out).is_finite() {
+        fail wgsl_error(.ConstEvalFailed, span, "the value ${lane_as_f64(from, bits)} doesn't fit in ${scalar_name(to)}")
+    }
+    out
+}
+
+/// Convert a scalar or vector as `T(x)` does.
+priv fn cv_cast(v: ConstVal, to: naga_ir_core.Scalar, span: Span) -> ConstVal fails { WgslError } {
+    if v.scalar == to { return v }
+    let out = ConstVal { scalar: to, lanes: v.lanes, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+    let i: u32 = 0
+    while i < v.lanes.to_u32() {
+        out = cv_with_lane(out, i, cast_lane_checked(v.scalar, cv_lane(v, i), to, span)?)
+        i += 1
+    }
+    out
+}
+
+/// Convert a constant to `goal` as WGSL's automatic conversions allow.
+priv fn cv_convert(mut lw: Lowerer, v: ConstVal, goal: naga_ir_core.Handle, span: Span) -> ConstVal fails { WgslError } {
+    let from = cv_type(mut lw, v)
+    if types_compatible_fast(lw.type_descs, lw.module.types, from, goal) {
+        return if v.pad != 0 { ConstVal { v2: goal.index.to_u64(), ..v } } else { v }
+    }
+    let fd = lw.type_descs[from.index.to_u64()]
+    let gd = lw.type_descs[goal.index.to_u64()]
+    let same_shape = fd.kind == gd.kind && match fd.kind {
+        TD_SCALAR => true
+        TD_VEC => fd.cols == gd.cols
+        TD_MAT => fd.cols == gd.cols && fd.rows == gd.rows
+        TD_ARRAY => type_part_count(lw, from) == type_part_count(lw, goal)
+        _ => false
+    }
+    let from_sc = leaf_scalar(lw, from) ?? SCALAR_BOOL
+    let goal_sc = leaf_scalar(lw, goal) ?? SCALAR_BOOL
+    if !same_shape || !scalar_auto_converts_to(from_sc, goal_sc) {
+        let kind: ErrorKind = if same_shape && scalar_is_abstract(from_sc) { .AutoConversionFailed } else { .TypeMismatch }
+        fail wgsl_error(kind, span, "type mismatch: expected ${type_label(lw, goal)}, found ${type_label(lw, from)}")
+    }
+    if v.pad == 0 { return cv_cast(v, goal_sc, span)? }
+    let n = type_part_count(lw, goal)
+    if v.pad == CV_ZERO {
+        if n > 0 {
+            let part_goal = type_part(mut lw, goal, 0)
+            let part = cv_part(mut lw, v, 0)
+            let _ = cv_convert(mut lw, part, part_goal, span)?
+        }
+        return cv_zero(lw, goal)
+    }
+    let key = (v.v0 << 32) | goal.index.to_u64()
+    if lw.const_converted.lookup(key) is .Some(done) { return done }
+    let parts = Vec.with_capacity<ConstVal>(n.to_u64())
+    let i: u32 = 0
+    while i < n {
+        let part_goal = type_part(mut lw, goal, i)
+        let part = cv_part(mut lw, v, i)
+        parts.push(cv_convert(mut lw, part, part_goal, span)?)
+        i += 1
+    }
+    let out = cv_compose(mut lw, goal, parts, span)?
+    lw.const_converted.insert(key, out)
+    out
+}
+
+/// Convert the scalars of a scalar, vector or matrix.
+priv fn cv_with_scalar(mut lw: Lowerer, v: ConstVal, to: naga_ir_core.Scalar, explicit: bool, span: Span) -> ConstVal fails { WgslError } {
+    if v.pad == 0 { return cv_cast(v, to, span)? }
+    let ty = cv_type(mut lw, v)
+    let goal = with_leaf_scalar(mut lw, ty, to, span)?
+    if v.pad == CV_ZERO { return cv_zero(lw, goal) }
+    if !explicit { return cv_convert(mut lw, v, goal, span)? }
+    let parts: Vec<ConstVal> = []
+    for i in 0..cv_part_count(lw, v) {
+        let part = cv_part(mut lw, v, i)
+        parts.push(cv_with_scalar(mut lw, part, to, true, span)?)
+    }
+    cv_compose(mut lw, goal, parts, span)?
+}
+
+priv fn const_unary(mut lw: Lowerer, op: naga_ir_core.UnaryOperator, v: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    if v.pad == 0 { return fold_unary(op, v, span)? }
+    let ty = cv_type(mut lw, v)
+    if lw.type_descs[ty.index.to_u64()].kind != TD_MAT || !(op is .Negate) {
+        fail wgsl_error(.InvalidOperator, span, "unary operator isn't defined for ${type_label(lw, ty)}")
+    }
+    let parts: Vec<ConstVal> = []
+    for i in 0..cv_part_count(lw, v) {
+        let col = cv_part(mut lw, v, i)
+        parts.push(fold_unary(op, col, span)?)
+    }
+    cv_compose(mut lw, ty, parts, span)?
+}
+
+/// `a[0] * b[0] + a[1] * b[1] + ..`, rounding every step to the operands' type.
+priv fn const_dot(a: ConstVal, b: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    let prod = fold_binary(.Multiply, a, b, span)?
+    let sum = cv_scalar(prod.scalar, prod.v0)
+    let i: u32 = 1
+    while i < prod.lanes.to_u32() {
+        sum = fold_binary(.Add, sum, cv_scalar(prod.scalar, cv_lane(prod, i)), span)?
+        i += 1
+    }
+    sum
+}
+
+priv fn const_mat_vec(mut lw: Lowerer, m: ConstVal, v: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    let first = cv_part(mut lw, m, 0)
+    let sum = fold_binary(.Multiply, first, cv_scalar(v.scalar, v.v0), span)?
+    let i: u32 = 1
+    while i < v.lanes.to_u32() {
+        let col = cv_part(mut lw, m, i)
+        sum = fold_binary(.Add, sum, fold_binary(.Multiply, col, cv_scalar(v.scalar, cv_lane(v, i)), span)?, span)?
+        i += 1
+    }
+    sum
+}
+
+priv fn const_binary(mut lw: Lowerer, op: naga_ir_core.BinaryOperator, lhs: ConstVal, rhs: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    if lhs.pad == 0 && rhs.pad == 0 { return fold_binary(op, lhs, rhs, span)? }
+    let lty = cv_type(mut lw, lhs)
+    let rty = cv_type(mut lw, rhs)
+    let ld = lw.type_descs[lty.index.to_u64()]
+    let rd = lw.type_descs[rty.index.to_u64()]
+    if ld.kind > TD_MAT || rd.kind > TD_MAT {
+        fail wgsl_error(.InvalidOperator, span, "binary operator not supported for ${type_label(lw, lty)} and ${type_label(lw, rty)}")
+    }
+    let .Some(sc) = scalar_auto_combine(scalar_from_slot(ld.scalar), scalar_from_slot(rd.scalar)) else {
+        fail wgsl_error(.TypeMismatch, span, "incompatible binary operand types: ${type_label(lw, lty)} and ${type_label(lw, rty)}")
+    }
+    let a = cv_with_scalar(mut lw, lhs, sc, false, span)?
+    let b = cv_with_scalar(mut lw, rhs, sc, false, span)?
+    let parts: Vec<ConstVal> = []
+    if op is .Add || op is .Subtract {
+        if ld.kind != rd.kind || ld.cols != rd.cols || ld.rows != rd.rows { fail wgsl_error(.TypeMismatch, span, "matrix dimensions must match for +/-") }
+        for i in 0..ld.cols.to_u32() {
+            let x = cv_part(mut lw, a, i)
+            let y = cv_part(mut lw, b, i)
+            parts.push(fold_binary(op, x, y, span)?)
+        }
+        let ty = cv_type(mut lw, a)
+        return cv_compose(mut lw, ty, parts, span)?
+    }
+    if !(op is .Multiply) { fail wgsl_error(.InvalidOperator, span, "unsupported matrix binary operator") }
+    if ld.kind == TD_SCALAR || rd.kind == TD_SCALAR {
+        let (m, k) = if ld.kind == TD_SCALAR { (b, a) } else { (a, b) }
+        for i in 0..cv_part_count(lw, m) {
+            let x = cv_part(mut lw, m, i)
+            parts.push(fold_binary(op, x, k, span)?)
+        }
+        let ty = cv_type(mut lw, m)
+        return cv_compose(mut lw, ty, parts, span)?
+    }
+    if rd.kind == TD_VEC {
+        if ld.cols != rd.cols { fail wgsl_error(.TypeMismatch, span, "invalid matrix-vector operation") }
+        return const_mat_vec(mut lw, a, b, span)?
+    }
+    if ld.kind == TD_VEC {
+        if ld.cols != rd.rows { fail wgsl_error(.TypeMismatch, span, "invalid vector-matrix operation") }
+        let out = ConstVal { scalar: sc, lanes: rd.cols, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+        for i in 0..rd.cols.to_u32() {
+            let col = cv_part(mut lw, b, i)
+            out = cv_with_lane(out, i, const_dot(a, col, span)?.v0)
+        }
+        return out
+    }
+    if ld.cols != rd.rows { fail wgsl_error(.TypeMismatch, span, "incompatible matrix dimensions for multiplication") }
+    for i in 0..rd.cols.to_u32() {
+        let col = cv_part(mut lw, b, i)
+        parts.push(const_mat_vec(mut lw, a, col, span)?)
+    }
+    let ty = intern_matrix(mut lw, vector_size_from_len(rd.cols.to_u32()) ?? .Quad, vector_size_from_len(ld.rows.to_u32()) ?? .Quad, sc)
+    cv_compose(mut lw, ty, parts, span)?
+}
+
+priv fn const_member(source: str, mut lw: Lowerer, v: ConstVal, field_sym: u32, field_span: Span) -> ConstVal fails { WgslError } {
+    let name: view str = sym_text(source, lw.tu.syms, field_sym)
+    if v.pad == 0 && v.lanes > 1 {
+        let sw = parse_swizzle(name, v.lanes.to_u32(), field_span)?
+        if sw.count == 1 { return cv_scalar(v.scalar, cv_lane(v, sw.c0.to_u32())) }
+        return ConstVal {
+            scalar: v.scalar, lanes: sw.count, pad: 0,
+            v0: cv_lane(v, sw.c0.to_u32()), v1: cv_lane(v, sw.c1.to_u32()),
+            v2: if sw.count >= 3 { cv_lane(v, sw.c2.to_u32()) } else { 0 },
+            v3: if sw.count >= 4 { cv_lane(v, sw.c3.to_u32()) } else { 0 },
+        }
+    }
+    let ty = cv_type(mut lw, v)
+    if lw.type_descs[ty.index.to_u64()].kind == TD_STRUCT {
+        let meta = lw.struct_meta_range[ty.index.to_u64()]
+        for i in 0..meta.len {
+            if lw.struct_meta_pool[(meta.start + i).to_u64()].sym == field_sym { return cv_part(mut lw, v, i) }
+        }
+    }
+    fail wgsl_error(.UnknownMember, field_span, "${type_label(lw, ty)} has no member '$name'")
+}
+
+priv fn const_index(mut lw: Lowerer, v: ConstVal, index: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    let ty = cv_type(mut lw, v)
+    let d = lw.type_descs[ty.index.to_u64()]
+    if d.kind != TD_VEC && d.kind != TD_MAT && d.kind != TD_ARRAY {
+        fail wgsl_error(.InvalidIndex, span, "cannot index into ${type_label(lw, ty)}")
+    }
+    let i = const_val_as_u32(index, span)?
+    let n = cv_part_count(lw, v)
+    if i >= n { fail wgsl_error(.InvalidIndex, span, "index $i is out of bounds for ${type_label(lw, ty)}") }
+    cv_part(mut lw, v, i)
+}
+
+/// What a predeclared type name without template arguments constructs.
+@derive(Copy)
+priv enum InferredCtor {
+    Vector { size: naga_ir_core.VectorSize }
+    Matrix { columns: naga_ir_core.VectorSize, rows: naga_ir_core.VectorSize }
+    Array
+}
+
+priv fn inferred_ctor(pt: u8) -> Option<InferredCtor> {
+    if pt == PT_GEN_VEC2 { return .Some(.Vector { size: .Bi }) }
+    if pt == PT_GEN_VEC3 { return .Some(.Vector { size: .Tri }) }
+    if pt == PT_GEN_VEC4 { return .Some(.Vector { size: .Quad }) }
+    if pt == PT_GEN_ARRAY { return .Some(.Array) }
+    if pt < PT_GEN_MAT2X2 || pt > PT_GEN_MAT4X4 { return .None }
+    let m = pt - PT_GEN_MAT2X2
+    let sizes: [naga_ir_core.VectorSize; 3] = [.Bi, .Tri, .Quad]
+    .Some(.Matrix { columns: sizes[(m / 3).to_u64()], rows: sizes[(m % 3).to_u64()] })
+}
+
+/// The one scalar type that every argument converts to. Arguments start at `mark` in
+/// `call_tys_scratch`.
+priv fn common_leaf_scalar(lw: Lowerer, mark: u64, argc: u64, span: Span) -> naga_ir_core.Scalar fails { WgslError } {
+    let acc: Option<naga_ir_core.Scalar> = .None
+    for i in 0..argc {
+        let ty = lw.call_tys_scratch[mark + i]
+        let .Some(sc) = leaf_scalar(lw, ty) else { fail wgsl_error(.InvalidConstructor, span, "${type_label(lw, ty)} isn't a valid constructor argument here") }
+        acc = .Some(if acc is .Some(a) {
+            scalar_auto_combine(a, sc) ?? (fail wgsl_error(.TypeMismatch, span, "constructor arguments have no common type: ${scalar_name(a)} and ${scalar_name(sc)}"))
+        } else { sc })
+    }
+    acc ?? SCALAR_ABSTRACT_INT
+}
+
+/// The type built by `vec3(..)`, `mat2x2(..)` or `array(..)`, from the argument types at `mark` in
+/// `call_tys_scratch`.
+priv fn inferred_ctor_type(mut lw: Lowerer, ctor: InferredCtor, mark: u64, argc: u64, span: Span) -> naga_ir_core.Handle fails { WgslError } {
+    match ctor {
+        .Vector { size } => {
+            let sc = common_leaf_scalar(lw, mark, argc, span)?
+            intern_vector(mut lw, size, sc)
+        }
+        .Matrix { columns, rows } => {
+            if argc == 0 { fail wgsl_error(.TypeNotInferable, span, "cannot infer matrix element type with 0 arguments") }
+            let sc = common_leaf_scalar(lw, mark, argc, span)?
+            if sc.kind is .AbstractInt { sc = SCALAR_ABSTRACT_FLOAT }
+            if !scalar_is_float(sc) { fail wgsl_error(.InvalidConstructor, span, "matrix elements must be floating point, not ${scalar_name(sc)}") }
+            intern_matrix(mut lw, columns, rows, sc)
+        }
+        .Array => {
+            if argc == 0 { fail wgsl_error(.TypeNotInferable, span, "cannot infer array element type with 0 arguments") }
+            let elem = lw.call_tys_scratch[mark]
+            if leaf_scalar(lw, elem).is_some() {
+                let sc = common_leaf_scalar(lw, mark, argc, span)?
+                elem = with_leaf_scalar(mut lw, elem, sc, span)?
+            }
+            intern_array(mut lw, elem, .Some(argc.to_u32()), span)?
+        }
+    }
+}
+
+/// `T(..)` with constant arguments, which start at `cmark` in `call_consts_scratch`.
+@inline(never)
+priv fn const_construct(source: str, mut lw: Lowerer, ident: TemplateIdent, cmark: u64, argc: u64, span: Span) -> ConstVal fails { WgslError } {
+    let is_user = lw.global_kind[ident.sym.to_u64()] == GK_TYPE
+    let ctor: Option<InferredCtor> = if is_user || ident.targs.len > 0 { .None } else { inferred_ctor(lw.tu.syms.entries[ident.sym.to_u64()].predecl_ty) }
+    let ty = if ctor is .Some(c) {
+        let tmark = lw.call_tys_scratch.len()
+        for i in 0..argc {
+            let aty = cv_type(mut lw, lw.call_consts_scratch[cmark + i])
+            lw.call_tys_scratch.push(aty)
+        }
+        let t = inferred_ctor_type(mut lw, c, tmark, argc, span)?
+        lw.call_tys_scratch.truncate(tmark)
+        t
+    } else { resolve_type_spec(source, mut lw, ident)? }
+    if !is_constructible(lw, ty) { fail wgsl_error(.InvalidConstructor, span, "${type_label(lw, ty)} is not constructible") }
+    if argc == 0 { return cv_zero(lw, ty) }
+
+    let d = lw.type_descs[ty.index.to_u64()]
+    let sc = scalar_from_slot(d.scalar)
+    let first = lw.call_consts_scratch[cmark]
+    let first_ty = cv_type(mut lw, first)
+    let fd = lw.type_descs[first_ty.index.to_u64()]
+    if d.kind == TD_SCALAR {
+        if argc != 1 { fail wgsl_error(.WrongArgumentCount, span, "scalar constructor expects 0 or 1 argument") }
+        if fd.kind != TD_SCALAR { fail wgsl_error(.InvalidConstructor, span, "scalar constructor requires a scalar argument") }
+        return cv_cast(first, sc, span)?
+    }
+    // A single vector or matrix of the same shape converts, whatever its scalar type is.
+    if argc == 1 && fd.kind == d.kind && d.kind <= TD_MAT && fd.cols == d.cols && fd.rows == d.rows {
+        return cv_with_scalar(mut lw, first, sc, true, span)?
+    }
+    if d.kind == TD_VEC {
+        let want = d.cols.to_u32()
+        let sc_ty = intern_scalar(mut lw, sc)
+        if argc == 1 && fd.kind == TD_SCALAR {
+            let x = cv_convert(mut lw, first, sc_ty, span)?.v0
+            return ConstVal { scalar: sc, lanes: d.cols, pad: 0, v0: x, v1: x, v2: if want > 2 { x } else { 0 }, v3: if want > 3 { x } else { 0 } }
+        }
+        let out = ConstVal { scalar: sc, lanes: d.cols, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+        let n: u32 = 0
+        for i in 0..argc {
+            let a = lw.call_consts_scratch[cmark + i]
+            if a.pad != 0 || !scalar_auto_converts_to(a.scalar, sc) {
+                let kind: ErrorKind = if a.pad == 0 && scalar_is_abstract(a.scalar) { .AutoConversionFailed } else { .InvalidConstructor }
+                fail wgsl_error(kind, span, "invalid component type in ${type_label(lw, ty)} constructor")
+            }
+            let conv = cv_cast(a, sc, span)?
+            for l in 0..conv.lanes.to_u32() {
+                if n < want { out = cv_with_lane(out, n, cv_lane(conv, l)) }
+                n += 1
+            }
+        }
+        if n != want { fail wgsl_error(.InvalidConstructor, span, "vector constructor expected $want components, got $n") }
+        return out
+    }
+    let parts = Vec.with_capacity<ConstVal>(argc)
+    if d.kind == TD_MAT && argc == d.cols.to_u64() * d.rows.to_u64() {
+        let sc_ty = intern_scalar(mut lw, sc)
+        for c in 0..d.cols.to_u64() {
+            let col = ConstVal { scalar: sc, lanes: d.rows, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+            for r in 0..d.rows.to_u32() {
+                let a = lw.call_consts_scratch[cmark + c * d.rows.to_u64() + r.to_u64()]
+                col = cv_with_lane(col, r, cv_convert(mut lw, a, sc_ty, span)?.v0)
+            }
+            parts.push(col)
+        }
+        return cv_compose(mut lw, ty, parts, span)?
+    }
+    let want = type_part_count(lw, ty)
+    if argc != want.to_u64() { fail wgsl_error(.InvalidConstructor, span, "${type_label(lw, ty)} constructor expected $want arguments, got $argc") }
+    for i in 0..argc {
+        let part_ty = type_part(mut lw, ty, i.to_u32())
+        let a = lw.call_consts_scratch[cmark + i]
+        parts.push(cv_convert(mut lw, a, part_ty, span)?)
+    }
+    cv_compose(mut lw, ty, parts, span)?
+}
+
+priv fn const_select(mut lw: Lowerer, reject: ConstVal, accept: ConstVal, cond: ConstVal, span: Span) -> ConstVal fails { WgslError } {
+    if cond.pad != 0 || !(cond.scalar.kind is .Bool) { fail wgsl_error(.WrongArgumentType, span, "select condition must be bool or vec<bool>") }
+    if reject.pad != 0 || accept.pad != 0 || reject.lanes != accept.lanes || (cond.lanes != 1 && cond.lanes != reject.lanes) {
+        fail wgsl_error(.WrongArgumentType, span, "select requires two scalars or vectors of one type, and a condition of the same size")
+    }
+    let .Some(sc) = scalar_auto_combine(reject.scalar, accept.scalar) else { fail wgsl_error(.TypeMismatch, span, "select branch types do not match") }
+    let f = cv_cast(reject, sc, span)?
+    let t = cv_cast(accept, sc, span)?
+    let out = f
+    for i in 0..f.lanes.to_u32() {
+        if cv_lane(cond, if cond.lanes == 1 { 0 } else { i }) != 0 { out = cv_with_lane(out, i, cv_lane(t, i)) }
+    }
+    out
+}
+
+/// `bitcast<ty>(v)` between 32-bit scalars and vectors, or `None` for the forms not done here.
+priv fn const_bitcast(mut lw: Lowerer, ty: naga_ir_core.Handle, v: ConstVal, span: Span) -> Option<ConstVal> fails { WgslError } {
+    let d = lw.type_descs[ty.index.to_u64()]
+    let to = scalar_from_slot(d.scalar)
+    if v.pad != 0 || d.kind > TD_VEC || d.cols != v.lanes || to.width != 4 || !scalar_is_numeric(to) { return .None }
+    let from = cv_cast(v, scalar_concretize(v.scalar), span)?
+    if from.scalar.width != 4 || !scalar_is_numeric(from.scalar) { return .None }
+    let out = ConstVal { scalar: to, ..from }
+    for i in 0..from.lanes.to_u32() {
+        let raw = if from.scalar.kind is .Float { std.f64.from_bits(cv_lane(from, i)).to_f32().to_bits() } else { cv_lane(from, i).to_u32() }
+        let bits: u64 = match to.kind {
+            .Sint => raw.to_i32().to_i64().to_u64()
+            .Uint => raw.to_u64()
+            _ => {
+                let f = std.f32.from_bits(raw)
+                if !f.is_finite() { fail wgsl_error(.ConstEvalFailed, span, "bitcast produces a value that isn't finite") }
+                f.to_f64().to_bits()
+            }
+        }
+        out = cv_with_lane(out, i, bits)
+    }
+    .Some(out)
+}
+
+/// A built-in call with constant arguments, or `None` if it isn't one that can be evaluated.
+/// The arguments start at `cmark` in `call_consts_scratch`, and `overload` was picked for them.
+priv fn const_builtin(source: str, mut lw: Lowerer, sym: u32, bid: u8, cmark: u64, argc: u64, overload: FastBuiltinOverload, span: Span) -> Option<ConstVal> fails { WgslError } {
+    let name: view str = sym_text(source, lw.tu.syms, sym)
+    if argc == 0 || argc > 4 || overload.barrier_flags != 0 { return .None }
+    let args: [ConstVal; 4] = [cv_bool(false), cv_bool(false), cv_bool(false), cv_bool(false)]
+    for i in 0..argc { args[i] = lw.call_consts_scratch[cmark + i] }
+    if bid == BI_BOOL_REDUCE {
+        let n: u32 = 0
+        for i in 0..args[0].lanes.to_u32() { if cv_lane(args[0], i) != 0 { n += 1 } }
+        return .Some(cv_bool(if name == "all" { n == args[0].lanes.to_u32() } else { n > 0 }))
+    }
+    if bid == BI_TRANSPOSE {
+        let ty = cv_type(mut lw, args[0])
+        let d = lw.type_descs[ty.index.to_u64()]
+        let parts: Vec<ConstVal> = []
+        for r in 0..d.rows.to_u32() {
+            let row = ConstVal { scalar: scalar_from_slot(d.scalar), lanes: d.cols, pad: 0, v0: 0, v1: 0, v2: 0, v3: 0 }
+            for c in 0..d.cols.to_u32() {
+                let col = cv_part(mut lw, args[0], c)
+                row = cv_with_lane(row, c, cv_lane(col, r))
+            }
+            parts.push(row)
+        }
+        let out = intern_matrix(mut lw, vector_size_from_len(d.rows.to_u32()) ?? .Quad, vector_size_from_len(d.cols.to_u32()) ?? .Quad, scalar_from_slot(d.scalar))
+        return .Some(cv_compose(mut lw, out, parts, span)?)
+    }
+    if !overload.has_consensus { return .None }
+    let sc = scalar_from_slot(overload.consensus_slot)
+    if bid == BI_INT_1 { sc = scalar_concretize(sc) }
+    for i in 0..argc {
+        if args[i].pad != 0 { return .None }
+        args[i] = cv_cast(args[i], sc, span)?
+    }
+    fold_math(name, bid, args[0..argc], span)?
+}

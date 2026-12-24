@@ -1,0 +1,122 @@
+/// The service below its exported functions, which Blood code can't call. `tests/native` covers those,
+/// with threads, Apple's compiler and the GPU.
+namespace wgpu_native
+
+/// Translate compute entry point `main` with buffer 0 at (0, 0) and the sizes buffer at slot 30.
+priv fn translate_main(module: u64, flags: u32, key: str, value: f64) -> CompileResult needs { Threads } {
+    let bits = std.f64.to_bits(value)
+    let req: Vec<u32> = [2, flags, 0x301, 30, NONE_WORD, 1, 0, 0, 0, 0, NONE_WORD, NONE_WORD, 1, 0]
+    if key != "" {
+        req[6] = 1
+        req.push(0)
+        req.push(key.len().to_u32())
+        req.push((bits & 0xffffffff).to_u32())
+        req.push((bits >> 32).to_u32())
+    }
+    translate_result(module, "main", req, key)
+}
+
+priv const DOUBLE: str = "
+@id(7) override size: u32;
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+var<workgroup> cells: array<u32, size>;
+@compute @workgroup_size(size) fn main(@builtin(local_invocation_index) i: u32) {
+    cells[i] = data[i];
+    data[i] = cells[i] * 2u;
+}
+"
+
+priv const EMPTY: str = "@compute @workgroup_size(1) fn main() {}"
+
+test "module reflection words" {
+    let m = compile(SOURCE_WGSL, 0, DOUBLE)
+    assert m.ok
+    assert m.text == ""
+    let header: Vec<u32> = [1, 1, 1, 1, 0, 1, 12, 0]
+    // Name, compute, open first axis, no I/O, one global.
+    let entry: Vec<u32> = [4, 4, 2, 0, 1, 1, 0, 0, 0, 1, 0]
+    // Name, (0, 0), read-write storage, 4 bytes, runtime array.
+    let global: Vec<u32> = [0, 4, 0, 0, 3, 4, 1, 0, 0, 0, 0, 0, 0, 0]
+    // Name, @id(7), u32, no default.
+    let size: Vec<u32> = [8, 4, 7, 2, 0]
+    assert m.words[0..8] == header[..]
+    assert m.words[8..19] == entry[..]
+    assert m.words[19..33] == global[..]
+    assert m.words[33..38] == size[..]
+}
+
+test "translation words and text" {
+    provide { Threads } {
+        let m = store_result(compile(SOURCE_WGSL, 0, DOUBLE))
+        let t = translate_main(m, 7, "7", 6.0)
+        assert t.ok
+        assert t.text.contains("[[buffer(0)]]")
+        assert t.text.contains("[[buffer(30)]]")
+        assert t.text.contains("metal::min(")
+        // A name of 5 bytes, 6x1x1, one size, one threadgroup block of 24 bytes rounded to 32.
+        let words: Vec<u32> = [5, 6, 1, 1, 1, 1, 1, 0, 0, 0, 32]
+        assert t.words[0..11] == words[..]
+        assert t.words.len() == 13
+
+        let unchecked = translate_main(m, 0, "7", 6.0)
+        assert unchecked.ok
+        assert !unchecked.text.contains("metal::min(")
+        release_result(m)
+    }
+}
+
+test "override errors read like naga's" {
+    provide { Threads } {
+        let m = store_result(compile(SOURCE_WGSL, 0, DOUBLE))
+        let missing = translate_main(m, 7, "", 0.0)
+        assert !missing.ok
+        assert missing.text == "Missing value for pipeline-overridable constant with identifier string: '7'"
+        let by_name = translate_main(m, 7, "size", 4.0)
+        assert by_name.text == "pipeline-overridable constant 'size' not found in the shader"
+        let negative = translate_main(m, 7, "7", -1.0)
+        assert negative.text == "Source f64 value doesn't fit in destination"
+        release_result(m)
+    }
+}
+
+test "shader errors show the source line" {
+    let m = compile(SOURCE_WGSL, 0, "fn main() {\n    let x = missing;\n}\n")
+    assert !m.ok
+    assert m.words.len() == 0
+    assert m.text.starts_with("Shader parsing error: ")
+    assert m.text.contains("wgsl:2:13")
+    assert m.text.contains("let x = missing;")
+}
+
+test "stale handles" {
+    provide { Threads } {
+        let m = store_result(compile(SOURCE_WGSL, 0, EMPTY))
+        assert translate_main(m, 7, "", 0.0).ok
+        release_result(m)
+        release_result(m)
+        for h in [m, 0, 1, std.u64.MAX] {
+            assert with_result(h, 5, { r => r.words.len() }) == 5
+            assert translate_main(h, 7, "", 0.0).text == "The shader module handle is invalid or was released"
+        }
+    }
+}
+
+test "bad translation requests" {
+    provide { Threads } {
+        let m = store_result(compile(SOURCE_WGSL, 0, EMPTY))
+        let requests: Vec<Vec<u32>> = [
+            [],
+            [2, 7],
+            [9, 7, 0x301, 30, 29, 0, 0],
+            [2, 16, 0x301, 30, 29, 0, 0],
+            [2, 7, 0x301, 30, 256, 0, 0],
+            [2, 7, 0x301, 30, 29, 1, 0],
+        ]
+        for req in requests {
+            let t = translate_result(m, "main", req, "")
+            assert !t.ok
+            assert t.text.starts_with("Invalid translation request: ")
+        }
+        release_result(m)
+    }
+}

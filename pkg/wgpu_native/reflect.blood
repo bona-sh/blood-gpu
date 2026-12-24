@@ -1,0 +1,384 @@
+/// Module reflection in the word layout of `csrc/bgn_shader.h`.
+namespace wgpu_native
+
+priv const REFLECT_VERSION: u32 = 1
+priv const NONE_WORD: u32 = 0xffff_ffff
+
+priv const KIND_UNIFORM: u32 = 1
+priv const KIND_STORAGE_READ: u32 = 2
+priv const KIND_STORAGE_READ_WRITE: u32 = 3
+priv const KIND_TEXTURE: u32 = 4
+priv const KIND_STORAGE_TEXTURE: u32 = 5
+priv const KIND_SAMPLER: u32 = 6
+priv const KIND_COMPARISON_SAMPLER: u32 = 7
+priv const KIND_IMMEDIATES: u32 = 8
+
+priv const GLOBAL_SAMPLED_WITH_FILTERING: u32 = 1
+
+priv const ENTRY_WRITES_DEPTH: u32 = 1
+priv const ENTRY_WRITES_SAMPLE_MASK: u32 = 2
+priv const ENTRY_USES_IMMEDIATES: u32 = 4
+
+/// `WGPUTextureFormat` for each `naga_ir_core` storage format code, 0 where WebGPU has none.
+priv const STORAGE_FORMATS: [u32; 41] = [
+    0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+    0x0f, 0x10, 0x0e, 0x13, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b,
+    0x1d, 0x1e, 0x1f, 0x00, 0x22, 0x23, 0x21, 0x26, 0x27, 0x28, 0x2a,
+    0x2b, 0x29, 0x05, 0x06, 0x11, 0x12, 0x24, 0x25,
+]
+
+/// Words being built, with the strings they point at.
+priv struct Reflection {
+    entries: Vec<u32>
+    globals: Vec<u32>
+    overrides: Vec<u32>
+    ios: Vec<u32>
+    uses: Vec<u32>
+    strings: std.bytes.Bytes
+}
+
+priv fn push_name(mut words: Vec<u32>, mut strings: std.bytes.Bytes, name: str) {
+    words.push(strings.len().to_u32())
+    words.push(name.len().to_u32())
+    strings.push_str(name)
+}
+
+/// Append `bytes` as little-endian words, padded with zeros.
+priv fn push_padded(mut words: Vec<u32>, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let w: u32 = 0
+        for k in 0u64..4 {
+            if i + k < bytes.len() { w |= bytes[i + k].to_u32() << (8 * k.to_u32()) }
+        }
+        words.push(w)
+        i += 4
+    }
+}
+
+priv fn view_dimension(dim: naga_ir_core.ImageDimension, arrayed: bool) -> u32 {
+    match dim {
+        .D1 => 1
+        .D2 => if arrayed { 3 } else { 2 }
+        .D3 => 6
+        .Cube => if arrayed { 5 } else { 4 }
+    }
+}
+
+priv fn stage_word(stage: naga_ir_core.ShaderStage) -> u32 {
+    match stage {
+        .Vertex => 0
+        .Fragment => 1
+        .Compute => 2
+    }
+}
+
+/// The binding array an indexed resource comes from, or the resource itself.
+priv fn resource_root(fun: naga_ir_core.Function, expr: u32) -> u64 {
+    let at = expr
+    loop {
+        match fun.expressions[at.to_u64()] {
+            .Access { base, .. } => at = base.index
+            .AccessIndex { base, .. } => at = base.index
+            _ => return at.to_u64()
+        }
+    }
+}
+
+/// Mark the texture globals (and texture parameters) each function samples through a sampler.
+///
+/// `params` holds one flag per function parameter, from `offsets[function]`.
+priv fn mark_sampled(
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    own_params: u64,
+    offsets: Vec<u64>,
+    mut params: Vec<bool>,
+    mut globals: Vec<bool>,
+    stmts: Vec<naga_ir_core.Statement>,
+) -> bool {
+    let changed = false
+    for s in stmts {
+        match s {
+            .Block { body } => changed = mark_sampled(module, fun, own_params, offsets, mut params, mut globals, body) || changed
+            .If { accept, reject, .. } => {
+                changed = mark_sampled(module, fun, own_params, offsets, mut params, mut globals, accept) || changed
+                changed = mark_sampled(module, fun, own_params, offsets, mut params, mut globals, reject) || changed
+            }
+            .Loop { body, continuing, .. } => {
+                changed = mark_sampled(module, fun, own_params, offsets, mut params, mut globals, body) || changed
+                changed = mark_sampled(module, fun, own_params, offsets, mut params, mut globals, continuing) || changed
+            }
+            .Call { function, arguments, .. } => {
+                let f = function.index.to_u64()
+                for a in 0..arguments.len() {
+                    if params[offsets[f] + a] {
+                        match fun.expressions[resource_root(fun, arguments[a].index)] {
+                            .GlobalVariable { handle } => if !globals[handle.index.to_u64()] {
+                                globals[handle.index.to_u64()] = true
+                                changed = true
+                            }
+                            .FunctionArgument { index } => if own_params != std.u64.MAX && !params[own_params + index.to_u64()] {
+                                params[own_params + index.to_u64()] = true
+                                changed = true
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+priv fn is_image(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> bool {
+    module.types[ty.index.to_u64()].inner is .Image { .. }
+}
+
+/// Which globals are textures some function samples (rather than only loads from).
+priv fn sampled_globals(module: naga_ir_core.Module) -> Vec<bool> {
+    let globals: Vec<bool> = []
+    for _ in module.global_variables { globals.push(false) }
+    let offsets: Vec<u64> = []
+    let params: Vec<bool> = []
+    for f in module.functions {
+        offsets.push(params.len())
+        let samples = match naga_ir_core.wgsl_builtin_name(f) {
+            .Some(name) => name.starts_with("textureSample") || name.starts_with("textureGather")
+            .None => false
+        }
+        for a in f.arguments { params.push(samples && is_image(module, a.ty)) }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..module.functions.len() {
+            let f = module.functions[i]
+            changed = mark_sampled(module, f, offsets[i], offsets, mut params, mut globals, f.body) || changed
+        }
+        for ep in module.entry_points {
+            changed = mark_sampled(module, ep.function, std.u64.MAX, offsets, mut params, mut globals, ep.function.body) || changed
+        }
+    }
+    globals
+}
+
+/// Interpolation words: type, then sampling.
+priv fn interpolation_words(i: naga_ir_core.Interpolation, kind: naga_ir_core.ScalarKind) -> (u32, u32) {
+    match i {
+        .Default => if kind == .Float { (0, 0) } else { (2, 0) }
+        .Flat => (2, 0)
+        .Linear => (1, 0)
+        .LinearCentroid => (1, 1)
+        .LinearSample => (1, 2)
+        .PerspectiveCentroid => (0, 1)
+        .PerspectiveSample => (0, 2)
+    }
+}
+
+/// Append the user-defined inputs or outputs in one argument, result or struct member.
+/// Returns the `BGN_ENTRY_*` flags its built-ins set.
+priv fn push_io(
+    module: naga_ir_core.Module,
+    ty: naga_ir_core.Handle,
+    binding: Option<naga_ir_core.Binding>,
+    is_output: bool,
+    mut ios: Vec<u32>,
+) -> u32 {
+    let inner = module.types[ty.index.to_u64()].inner
+    let .Some(b) = binding else {
+        let flags: u32 = 0
+        if inner is .Struct { members, .. } {
+            for m in members {
+                if m.binding.is_some() { flags |= push_io(module, m.ty, m.binding, is_output, mut ios) }
+            }
+        }
+        return flags
+    }
+    match b {
+        .BuiltIn { builtin } => {
+            if is_output && builtin == .FragDepth { return ENTRY_WRITES_DEPTH }
+            if is_output && builtin == .SampleMask { return ENTRY_WRITES_SAMPLE_MASK }
+        }
+        .Location { location, interpolation, blend_src } => {
+            let (scalar, components) = match inner {
+                .Scalar { scalar } => (scalar, 1u32)
+                .Vector { size, scalar } => (scalar, naga_msl.vector_size_count(size))
+                _ => return 0
+            }
+            ios.push(if is_output { 1 } else { 0 })
+            ios.push(location)
+            ios.push(match scalar.kind {
+                .Sint => 1
+                .Uint => 2
+                _ => 3
+            })
+            ios.push(components)
+            let (kind, sampling) = interpolation_words(interpolation, scalar.kind)
+            ios.push(kind)
+            ios.push(sampling)
+            ios.push(blend_src ?? NONE_WORD)
+        }
+    }
+    0
+}
+
+/// The type a binding holds: the element type of a `binding_array`, else the type itself.
+priv fn bound_type(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    if module.types[ty.index.to_u64()].inner is .BindingArray { base, .. } { base } else { ty }
+}
+
+/// The kind word of a global a pipeline layout binds, or `.None` for one internal to the shader.
+priv fn global_kind(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable) -> Option<u32> {
+    match gv.space {
+        .Uniform => .Some(KIND_UNIFORM)
+        .Storage { access } => if (access & (naga_ir_core.STORAGE_ACCESS_STORE | naga_ir_core.STORAGE_ACCESS_ATOMIC)) != 0 {
+            .Some(KIND_STORAGE_READ_WRITE)
+        } else {
+            .Some(KIND_STORAGE_READ)
+        }
+        .PushConstant => .Some(KIND_IMMEDIATES)
+        .Handle => match module.types[bound_type(module, gv.ty).index.to_u64()].inner {
+            .Image { class, .. } => if class is .Storage { .. } { .Some(KIND_STORAGE_TEXTURE) } else { .Some(KIND_TEXTURE) }
+            .Sampler { comparison } => if comparison { .Some(KIND_COMPARISON_SAMPLER) } else { .Some(KIND_SAMPLER) }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn push_global(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable, kind: u32, sampled: bool, mut r: Reflection) {
+    let ty = bound_type(module, gv.ty)
+    push_name(mut r.globals, mut r.strings, gv.name ?? "")
+    match gv.binding {
+        .Some(b) => {
+            r.globals.push(b.group)
+            r.globals.push(b.binding)
+        }
+        .None => {
+            r.globals.push(NONE_WORD)
+            r.globals.push(NONE_WORD)
+        }
+    }
+    r.globals.push(kind)
+    let is_buffer = kind == KIND_UNIFORM || kind == KIND_STORAGE_READ || kind == KIND_STORAGE_READ_WRITE || kind == KIND_IMMEDIATES
+    r.globals.push(if is_buffer { naga_msl.type_byte_size(module, ty.index) } else { 0 })
+    r.globals.push(if is_buffer && naga_msl.type_needs_buffer_size(module, ty.index) { 1 } else { 0 })
+    if module.types[ty.index.to_u64()].inner is .Image { dim, arrayed, class } {
+        r.globals.push(view_dimension(dim, arrayed))
+        match class {
+            .Sampled { kind: k, multi } => {
+                r.globals.push(match k {
+                    .Sint => 5
+                    .Uint => 6
+                    _ => 2
+                })
+                r.globals.push(if multi { 1 } else { 0 })
+                r.globals.push(0)
+                r.globals.push(0)
+            }
+            .Depth { multi } => {
+                r.globals.push(4)
+                r.globals.push(if multi { 1 } else { 0 })
+                r.globals.push(0)
+                r.globals.push(0)
+            }
+            .Storage { format, access } => {
+                r.globals.push(0)
+                r.globals.push(0)
+                r.globals.push(if format.to_u64() < STORAGE_FORMATS.len() { STORAGE_FORMATS[format.to_u64()] } else { 0 })
+                let reads = (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
+                let writes = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
+                r.globals.push(if reads && writes { 4 } else if reads { 3 } else { 2 })
+            }
+        }
+    } else {
+        for _ in 0u64..5 { r.globals.push(0) }
+    }
+    r.globals.push(match module.types[gv.ty.index.to_u64()].inner {
+        .BindingArray { size, .. } => size ?? NONE_WORD
+        _ => 0
+    })
+    r.globals.push(if sampled { GLOBAL_SAMPLED_WITH_FILTERING } else { 0 })
+}
+
+priv fn override_type_word(s: naga_ir_core.Scalar) -> u32 {
+    match s.kind {
+        .Bool => 0
+        .Sint => 1
+        .Uint => 2
+        _ => if s.width == 2 { 4 } else { 3 }
+    }
+}
+
+/// `open_axes` holds, per entry point, the `workgroup_size` components that depend on an override.
+priv fn reflect_module(
+    module: naga_ir_core.Module,
+    overrides: Vec<naga_wgsl.OverrideInfo>,
+    open_axes: Vec<u8>,
+) -> Vec<u32> {
+    let r = Reflection { entries: [], globals: [], overrides: [], ios: [], uses: [], strings: std.bytes.Bytes.new() }
+    let sampled = sampled_globals(module)
+    // Position of each module global in the reflected list.
+    let slot: Vec<u32> = []
+    let global_count: u32 = 0
+    for g in 0..module.global_variables.len() {
+        let gv = module.global_variables[g]
+        match global_kind(module, gv) {
+            .Some(kind) => {
+                push_global(module, gv, kind, sampled[g], mut r)
+                slot.push(global_count)
+                global_count += 1
+            }
+            .None => slot.push(NONE_WORD)
+        }
+    }
+    let analysis = naga_msl.analyze_module(module, naga_msl.default_bounds_check_policies())
+    let io_count: u32 = 0
+    for e in 0..module.entry_points.len() {
+        let ep = module.entry_points[e]
+        push_name(mut r.entries, mut r.strings, ep.name)
+        r.entries.push(stage_word(ep.stage))
+        let open: u8 = if e < open_axes.len() { open_axes[e] } else { 0 }
+        let compute = ep.stage == .Compute
+        r.entries.push(if compute && (open & 1) == 0 { ep.workgroup_size_x } else { 0 })
+        r.entries.push(if compute && (open & 2) == 0 { ep.workgroup_size_y } else { 0 })
+        r.entries.push(if compute && (open & 4) == 0 { ep.workgroup_size_z } else { 0 })
+        let flags: u32 = 0
+        for a in ep.function.arguments { flags |= push_io(module, a.ty, a.binding, false, mut r.ios) }
+        if ep.function.result is .Some(res) { flags |= push_io(module, res.ty, res.binding, true, mut r.ios) }
+        let io_end = (r.ios.len() / 7).to_u32()
+        r.entries.push(io_count)
+        r.entries.push(io_end - io_count)
+        io_count = io_end
+        let first_use = r.uses.len().to_u32()
+        for g in 0..slot.len() {
+            if slot[g] != NONE_WORD && analysis.entry_points[e].global_uses[g] != 0 {
+                r.uses.push(slot[g])
+                if module.global_variables[g].space == .PushConstant { flags |= ENTRY_USES_IMMEDIATES }
+            }
+        }
+        r.entries.push(first_use)
+        r.entries.push(r.uses.len().to_u32() - first_use)
+        r.entries.push(flags)
+    }
+    for o in overrides {
+        push_name(mut r.overrides, mut r.strings, o.name)
+        r.overrides.push(o.id ?? NONE_WORD)
+        r.overrides.push(override_type_word(o.scalar))
+        r.overrides.push(if o.has_default { 1 } else { 0 })
+    }
+    let words: Vec<u32> = [
+        REFLECT_VERSION, module.entry_points.len().to_u32(), global_count, overrides.len().to_u32(),
+        io_count, r.uses.len().to_u32(), r.strings.len().to_u32(), 0,
+    ]
+    words.append_copy(r.entries)
+    words.append_copy(r.globals)
+    words.append_copy(r.overrides)
+    words.append_copy(r.ios)
+    words.append_copy(r.uses)
+    push_padded(mut words, r.strings.view_of())
+    words
+}

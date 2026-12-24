@@ -7,14 +7,14 @@ pub struct Handle {
     pub index: u32
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum ShaderStage {
     Vertex
     Fragment
     Compute
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum ScalarKind {
     Sint
     Uint
@@ -37,7 +37,7 @@ pub enum VectorSize {
     Quad
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum AddressSpace {
     Function
     Private
@@ -58,7 +58,7 @@ pub struct ResourceBinding {
     pub binding: u32
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum BuiltIn {
     Position
     VertexIndex
@@ -74,12 +74,20 @@ pub enum BuiltIn {
     NumWorkGroups
     SubgroupSize
     SubgroupInvocationId
+    NumSubgroups
+    SubgroupId
+    PrimitiveIndex
+    ViewIndex
+    DrawIndex
+    Barycentric { perspective: bool }
+    ClipDistance
 }
 
 @derive(Copy, Eq, Hash)
 pub enum Binding {
     BuiltIn { builtin: BuiltIn }
-    Location { location: u32, interpolation: Interpolation = .Default }
+    /// `blend_src` tells the two outputs of a dual-source blending shader apart.
+    Location { location: u32, interpolation: Interpolation = .Default, blend_src: Option<u32> = .None }
 }
 
 /// How a value passed from the vertex to the fragment stage is interpolated.
@@ -95,7 +103,7 @@ pub enum Interpolation {
     PerspectiveSample
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum ImageDimension {
     D1
     D2
@@ -121,6 +129,9 @@ pub enum TypeInner {
     Struct { members: Vec<StructMember>, span: u32 }
     Image { dim: ImageDimension, arrayed: bool, class: ImageClass }
     Sampler { comparison: bool }
+    /// An array of resources, each with its own binding slot. `.None` when the shader leaves the
+    /// length to the bind group layout.
+    BindingArray { base: Handle, size: Option<u32> }
 }
 
 pub struct StructMember {
@@ -144,16 +155,18 @@ pub enum Literal {
     U64 { v: u64 }
     I64 { v: i64 }
     Bool { v: bool }
+    /// A half float, kept as the bits of the `f32` with the same value.
+    F16 { v: u32 }
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum UnaryOperator {
     Negate
     LogicalNot
     BitwiseNot
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, Show)
 pub enum BinaryOperator {
     Add
     Subtract
@@ -250,11 +263,20 @@ pub struct EntryPoint {
     pub function: Function
 }
 
+/// A value known at compile time. `init` is a `Literal`, a `ZeroValue`, or a `Compose` whose
+/// components index `Module.constants` rather than a function's expressions.
+pub struct Constant {
+    pub name: Option<str>
+    pub ty: Handle
+    pub init: Expression
+}
+
 pub struct Module {
     pub types: Vec<Type>
     pub global_variables: Vec<GlobalVariable>
     pub functions: Vec<Function>
     pub entry_points: Vec<EntryPoint>
+    pub constants: Vec<Constant> = []
 }
 
 pub fn empty_module() -> Module {
@@ -289,6 +311,68 @@ pub fn first_wgsl_builtin(module: Module) -> Option<str> {
         if wgsl_builtin_name(f) is .Some(n) { return .Some(n) }
     }
     .None
+}
+
+/// `module` with every use of a module constant written out in the function that uses it, for
+/// backends that have no module-level constants. The parts are appended to the expression arena,
+/// so existing handles stay valid but a `Compose` can point forward.
+pub fn with_inline_constants(module: Module) -> Module {
+    let out = module.clone()
+    for f in mut out.functions { inline_constants(module.constants, mut f) }
+    for ep in mut out.entry_points { inline_constants(module.constants, mut ep.function) }
+    out.constants.clear()
+    out
+}
+
+priv fn inline_constants(constants: Vec<Constant>, mut f: Function) {
+    // Grows while constants are being expanded.
+    let i: u64 = 0
+    while i < f.expressions.len() {
+        if f.expressions[i] is .Constant { handle } {
+            let init = constants[handle.index.to_u64()].init.clone()
+            if init is .Compose { ty, components } {
+                let first = f.expressions.len().to_u32()
+                for c in components { f.expressions.push(.Constant { handle: c }) }
+                let parts: Vec<Handle> = []
+                for k in 0..components.len().to_u32() { parts.push(Handle { index: first + k }) }
+                f.expressions[i] = .Compose { ty, components: parts }
+            } else {
+                f.expressions[i] = init
+            }
+        }
+        i += 1
+    }
+}
+
+/// The first thing in `module` that only the Metal backend can write. The others reject on `.Some`.
+pub fn metal_only_feature(module: Module) -> Option<str> {
+    for t in module.types {
+        match t.inner {
+            .BindingArray { .. } => return .Some("binding_array")
+            .Struct { members, .. } => for m in members {
+                if binding_is_metal_only(m.binding) { return .Some("a built-in value or @blend_src") }
+            }
+            _ => {}
+        }
+    }
+    for ep in module.entry_points {
+        for a in ep.function.arguments {
+            if binding_is_metal_only(a.binding) { return .Some("a built-in value") }
+        }
+        if ep.function.result is .Some(r) && binding_is_metal_only(r.binding) {
+            return .Some("a built-in value or @blend_src")
+        }
+    }
+    .None
+}
+
+priv fn binding_is_metal_only(b: Option<Binding>) -> bool {
+    match b {
+        .Some(.BuiltIn { builtin }) => builtin is .NumSubgroups | .SubgroupId | .PrimitiveIndex | .ViewIndex
+            | .DrawIndex | .Barycentric { .. } | .ClipDistance
+        .Some(.Location { blend_src, .. }) => blend_src.is_some()
+        .None => false
+    }
 }
 
 test "naga_ir_smoke" {
