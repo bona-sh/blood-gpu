@@ -1,0 +1,1229 @@
+/// Instructions inside the functions of a SPIR-V module.
+namespace naga_spv
+
+/// Which operand decides whether the operation is signed.
+@derive(Copy, Eq)
+enum SignAnchor {
+    Result
+    Operand
+}
+
+// Expressions ----------------------------------------------------------------------------------------------------------
+
+/// End the run of expressions that are evaluated here: a statement follows.
+fn ModuleReader.flush(mut r: ModuleReader) {
+    if r.f.emitted != r.f.expressions.len() {
+        r.f.block.push(.Emit { range: r.f.expressions.range_from(r.f.emitted) }, r.span)
+    }
+}
+
+/// Start the next run after expressions that are not evaluated.
+fn ModuleReader.resume(mut r: ModuleReader) {
+    r.f.emitted = r.f.expressions.len()
+}
+
+fn ModuleReader.append(mut r: ModuleReader, move e: naga_ir.Expression) -> naga_ir.Handle {
+    r.f.expressions.append(move e, r.span)
+}
+
+fn ModuleReader.push(mut r: ModuleReader, move s: naga_ir.Statement) {
+    r.flush()
+    r.f.block.push(move s, r.span)
+    r.resume()
+}
+
+fn ModuleReader.define(mut r: ModuleReader, id: u32, type_id: u32, handle: naga_ir.Handle) {
+    r.f.values.insert(id, ExprRef { handle, type_id, block: r.f.label })
+}
+
+fn ModuleReader.lookup(r: ModuleReader, id: u32) -> ExprRef fails { ModuleError } {
+    r.f.values.lookup(id) ?? { fail bad_id(id) }
+}
+
+/// A value as this block can use it. One made in a block that is not around this one goes through a variable.
+fn ModuleReader.usable(mut r: ModuleReader, id: u32, e: ExprRef) -> naga_ir.Handle fails { ModuleError } {
+    if r.f.is_inside(r.f.body, r.f.body_of.lookup(e.block) ?? 0) { return e.handle }
+    let local = r.f.new_local(.None, r.type_ref(e.type_id)?.handle)
+    r.flush()
+    let pointer = r.append(.LocalVariable { handle: local })
+    r.resume()
+    let value = r.append(.Load { pointer })
+    r.f.phis.push(Phi { local, sources: [PhiSource { value: id, predecessor: e.block }] })
+    value
+}
+
+fn ModuleReader.value(mut r: ModuleReader, id: u32) -> naga_ir.Handle fails { ModuleError } {
+    r.usable(id, r.lookup(id)?)?
+}
+
+fn ModuleReader.next_value(mut r: ModuleReader) -> naga_ir.Handle fails { ModuleError } {
+    let id = r.next()?
+    r.value(id)?
+}
+
+fn ModuleReader.type_of(r: ModuleReader, e: ExprRef) -> naga_ir.Handle fails { ModuleError } {
+    r.type_ref(e.type_id)?.handle
+}
+
+fn ModuleReader.scalar_kind_of(r: ModuleReader, type_id: u32) -> naga_ir.ScalarKind fails { ModuleError } {
+    r.inner(r.type_ref(type_id)?.handle).scalar_kind() ?? { fail wrong("invalid type %$type_id") }
+}
+
+fn ModuleReader.vector_count(r: ModuleReader, type_id: u32) -> u32 fails { ModuleError } {
+    if r.inner(r.type_ref(type_id)?.handle) is .Vector { size, .. } { return size.count() }
+    fail wrong("invalid vector type %$type_id")
+}
+
+fn ModuleReader.reinterpret(mut r: ModuleReader, e: naga_ir.Handle, from: naga_ir.ScalarKind, to: naga_ir.ScalarKind) -> naga_ir.Handle {
+    if from == to { return e }
+    r.append(.As { expr: e, kind: to, convert: .None })
+}
+
+fn ModuleReader.math(mut r: ModuleReader, fun: naga_ir.MathFunction, args: [naga_ir.Handle]) -> naga_ir.Handle {
+    r.append(.Math {
+        fun,
+        arg: args[0],
+        arg1: if args.len() > 1 { .Some(args[1]) } else { .None },
+        arg2: if args.len() > 2 { .Some(args[2]) } else { .None },
+        arg3: if args.len() > 3 { .Some(args[3]) } else { .None },
+    })
+}
+
+fn binary_operator(op: u32) -> Option<naga_ir.BinaryOperator> {
+    match op {
+        128 | 129 => .Some(.Add)
+        130 | 131 => .Some(.Subtract)
+        132 | 133 | 142 | 143 | 144 | 145 | 146 => .Some(.Multiply)
+        134 | 135 | 136 => .Some(.Divide)
+        137 | 138 | 140 => .Some(.Modulo)
+        164 | 170 | 180 | 181 => .Some(.Equal)
+        165 | 171 | 182 | 183 => .Some(.NotEqual)
+        166 => .Some(.LogicalOr)
+        167 => .Some(.LogicalAnd)
+        172 | 173 | 186 | 187 => .Some(.Greater)
+        174 | 175 | 190 | 191 => .Some(.GreaterEqual)
+        176 | 177 | 184 | 185 => .Some(.Less)
+        178 | 179 | 188 | 189 => .Some(.LessEqual)
+        194 | 195 => .Some(.ShiftRight)
+        196 => .Some(.ShiftLeft)
+        197 => .Some(.InclusiveOr)
+        198 => .Some(.ExclusiveOr)
+        199 => .Some(.And)
+        _ => .None
+    }
+}
+
+fn ModuleReader.binary(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let (a, b) = (r.next()?, r.next()?)
+    let (x, y) = (r.lookup(a)?, r.lookup(b)?)
+    let left = r.usable(a, x)?
+    let right = r.usable(b, y)?
+    let .Some(op) = binary_operator(inst.op) else { fail unsupported(inst.op) }
+    match inst.op {
+        // Integer operations whose operands may differ in signedness from the result.
+        128 | 130 | 132 | 135 | 138 | 197 | 198 | 199 => {
+            if x.type_id != ty || y.type_id != ty {
+                let kind = r.scalar_kind_of(ty)?
+                if x.type_id != ty { left = r.append(.As { expr: left, kind, convert: .None }) }
+                if y.type_id != ty { right = r.append(.As { expr: right, kind, convert: .None }) }
+            }
+        }
+        // OpIEqual, OpINotEqual
+        170 | 171 => {
+            if y.type_id != x.type_id {
+                right = r.append(.As { expr: right, kind: r.scalar_kind_of(x.type_id)?, convert: .None })
+            }
+        }
+        172 | 173 | 174 | 175 | 176 | 177 | 178 | 179 => {
+            let kind: naga_ir.ScalarKind = if inst.op % 2 == 1 { .Sint } else { .Uint }
+            left = r.reinterpret(left, r.scalar_kind_of(x.type_id)?, kind)
+            right = r.reinterpret(right, r.scalar_kind_of(y.type_id)?, kind)
+        }
+        194 | 195 | 196 => right = r.append(.As { expr: right, kind: .Uint, convert: .None })
+        _ => {}
+    }
+    r.define(id, ty, r.append(.Binary { op, left, right }))
+}
+
+fn ModuleReader.unary(mut r: ModuleReader, inst: Inst, op: naga_ir.UnaryOperator) fails { ModuleError } {
+    inst.expect(4)?
+    let ty = r.next()?
+    let id = r.next()?
+    let a = r.next()?
+    let x = r.lookup(a)?
+    let value = r.usable(a, x)?
+    if x.type_id != ty { value = r.append(.As { expr: value, kind: r.scalar_kind_of(ty)?, convert: .None }) }
+    r.define(id, ty, r.append(.Unary { op, expr: value }))
+}
+
+/// `a - b * floor(a / b)`, whose sign is that of `b`.
+fn ModuleReader.floored_modulo(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let left = r.next_value()?
+    let right = r.next_value()?
+    if inst.op == OP_F_MOD {
+        let quotient = r.append(.Binary { op: .Divide, left, right })
+        let floor = r.math(.Floor, [quotient])
+        let whole = r.append(.Binary { op: .Multiply, left: floor, right })
+        r.define(id, ty, r.append(.Binary { op: .Subtract, left, right: whole }))
+        return
+    }
+    // OpSMod. naga divides floats here, which is inexact over 24 bits and wrong for vectors. The remainder has the sign
+    // of `a`: it is off by `b` if it isn't zero and that sign differs from the one of `b`.
+    let result = r.type_ref(ty)?.handle
+    if r.scalar_kind_of(ty)? != .Sint { fail wrong("unsupported type for instruction ${inst.op}") }
+    let rest = r.append(.Binary { op: .Modulo, left, right })
+    let zero = r.constant_expression(.ZeroValue { ty: result })
+    let signs = r.append(.Binary { op: .ExclusiveOr, left: rest, right })
+    let differ = r.append(.Binary { op: .Less, left: signs, right: zero })
+    let some = r.append(.Binary { op: .NotEqual, left: rest, right: zero })
+    let fix = r.append(.Binary { op: .And, left: differ, right: some })
+    let moved = r.append(.Binary { op: .Add, left: rest, right })
+    r.define(id, ty, r.append(.Select { condition: fix, accept: moved, reject: rest }))
+}
+
+/// Append an expression that needs no evaluation.
+fn ModuleReader.constant_expression(mut r: ModuleReader, move e: naga_ir.Expression) -> naga_ir.Handle {
+    r.flush()
+    let h = r.append(move e)
+    r.resume()
+    h
+}
+
+/// An index with the type of `kind`.
+fn ModuleReader.index_literal(mut r: ModuleReader, index: u32, kind: Option<naga_ir.ScalarKind>) -> naga_ir.Handle fails { ModuleError } {
+    let value: naga_ir.Literal = match kind {
+        .Some(.Uint) => .U32 { v: index }
+        .Some(.Sint) => .I32 { v: index.to_i32() }
+        _ => fail wrong("invalid index type")
+    }
+    r.constant_expression(.Literal { value })
+}
+
+fn ModuleReader.extract_dynamic(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let (vector_id, index_id) = (r.next()?, r.next()?)
+    let (v, i) = (r.lookup(vector_id)?, r.lookup(index_id)?)
+    let base = r.usable(vector_id, v)?
+    let index = r.usable(index_id, i)?
+    let kind = r.inner(r.type_of(i)?).scalar_kind()
+    let count = r.vector_count(v.type_id)?
+    let first = r.index_literal(0, kind)?
+    let value = r.append(.Access { base, index: first })
+    for k in 1..count {
+        let at = r.index_literal(k, kind)?
+        let accept = r.append(.Access { base, index: at })
+        let condition = r.append(.Binary { op: .Equal, left: at, right: index })
+        value = r.append(.Select { condition, accept, reject: value })
+    }
+    r.define(id, ty, value)
+}
+
+fn ModuleReader.insert_dynamic(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(6)?
+    let ty = r.next()?
+    let id = r.next()?
+    let (vector_id, object_id, index_id) = (r.next()?, r.next()?, r.next()?)
+    let accept = r.value(object_id)?
+    let (v, i) = (r.lookup(vector_id)?, r.lookup(index_id)?)
+    let base = r.usable(vector_id, v)?
+    let index = r.usable(index_id, i)?
+    let kind = r.inner(r.type_of(i)?).scalar_kind()
+    let components: Vec<naga_ir.Handle> = []
+    for k in 0..r.vector_count(v.type_id)? {
+        let at = r.index_literal(k, kind)?
+        let reject = r.append(.Access { base, index: at })
+        let condition = r.append(.Binary { op: .Equal, left: at, right: index })
+        components.push(r.append(.Select { condition, accept, reject }))
+    }
+    r.define(id, ty, r.append(.Compose { ty: r.type_of(v)?, components: move components }))
+}
+
+/// The part `index` of a composite, if it has one.
+fn ModuleReader.member(r: ModuleReader, type_id: u32, index: u32) -> MemberRef fails { ModuleError } {
+    let t = r.type_ref(type_id)?
+    if r.inner(t.handle) is .Struct { .. } {
+        return r.members.lookup(MemberKey { owner: t.handle.index, index }) ?? { fail wrong("invalid access type %$type_id") }
+    }
+    if !(r.inner(t.handle) is .Array { .. } | .Vector { .. } | .Matrix { .. }) { fail wrong("unsupported type %$type_id") }
+    if r.inner(t.handle).components() is .Some(n) { if index >= n { fail wrong("invalid access index %$index") } }
+    MemberRef { type_id: t.base ?? { fail wrong("invalid access type %$type_id") }, row_major: false }
+}
+
+/// A member as the shader sees it from the one in memory, or the other way around.
+fn ModuleReader.flip(mut r: ModuleReader, m: MemberRef, value: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
+    if !m.row_major { return value }
+    if !(r.inner(r.type_ref(m.type_id)?.handle) is .Matrix { .. }) {
+        fail wrong("copying a whole array of row-major matrices is not supported")
+    }
+    r.math(.Transpose, [value])
+}
+
+fn ModuleReader.composite_extract(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let ty = r.next()?
+    let id = r.next()?
+    let base_id = r.next()?
+    let base = r.lookup(base_id)?
+    let value = r.usable(base_id, base)?
+    let type_id = base.type_id
+    while r.at < r.end {
+        let index = r.next()?
+        let m = r.member(type_id, index)?
+        type_id = m.type_id
+        value = r.flip(m, r.append(.AccessIndex { base: value, index }))?
+    }
+    r.define(id, ty, value)
+}
+
+/// A composite taken apart to replace one of its parts.
+struct Layer {
+    ty: naga_ir.Handle
+    parts: Vec<naga_ir.Handle>
+    selection: u32
+    member: MemberRef
+}
+
+fn ModuleReader.composite_insert(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let value = r.next_value()?
+    let root = r.next_value()?
+    let layers: Vec<Layer> = []
+    let type_id = ty
+    let copied: u32 = 0
+    while r.at < r.end {
+        let selection = r.next()?
+        let member = r.member(type_id, selection)?
+        let owner = r.type_ref(type_id)?.handle
+        let count = r.inner(owner).components() ?? { fail wrong("invalid access type %$type_id") }
+        if count > MAX_COPIED_MEMBERS || copied > MAX_COPIED_MEMBERS { fail wrong("inserting into a composite of $count parts is not supported") }
+        copied += count
+        let parts: Vec<naga_ir.Handle> = []
+        for index in 0..count { parts.push(r.append(.AccessIndex { base: root, index })) }
+        root = r.flip(member, parts[selection.to_u64()])?
+        layers.push(Layer { ty: owner, parts: move parts, selection, member })
+        type_id = member.type_id
+    }
+    layers.reverse()
+    for layer in move layers {
+        layer.parts[layer.selection.to_u64()] = r.flip(layer.member, value)?
+        value = r.append(.Compose { ty: layer.ty, components: move layer.parts })
+    }
+    r.define(id, ty, value)
+}
+
+fn ModuleReader.composite_construct(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let type_id = r.next()?
+    let id = r.next()?
+    let components: Vec<naga_ir.Handle> = []
+    let same = true
+    while r.at < r.end {
+        let c = r.next_value()?
+        components.push(c)
+        same = same && c == components[0]
+    }
+    let ty = r.type_ref(type_id)?.handle
+    if r.inner(ty) is .Struct { .. } {
+        for i in 0..components.len() { components[i] = r.flip(r.member(type_id, i.to_u32())?, components[i])? }
+        same = false
+    }
+    if same {
+        if r.inner(ty) is .Vector { size, .. } {
+            if size.count().to_u64() == components.len() {
+                r.define(id, type_id, r.append(.Splat { size, value: components[0] }))
+                return
+            }
+        }
+    }
+    r.define(id, type_id, r.append(.Compose { ty, components: move components }))
+}
+
+fn ModuleReader.vector_shuffle(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let (a, b) = (r.next()?, r.next()?)
+    let (x, y) = (r.lookup(a)?, r.lookup(b)?)
+    let left = r.usable(a, x)?
+    let n1 = r.vector_count(x.type_id)?
+    let right = r.usable(b, y)?
+    let n2 = r.vector_count(y.type_id)?
+    let picks: Vec<u32> = []
+    let only_first = true
+    while r.at < r.end {
+        let i = r.next()?
+        // No component in particular.
+        if i == std.u32.MAX { i = 0 }
+        if i >= n1 + n2 { fail wrong("invalid access index %$i") }
+        if i >= n1 { only_first = false }
+        picks.push(i)
+    }
+    let size = vector_size(picks.len().to_u32())?
+    if only_first {
+        let pattern: [naga_ir.SwizzleComponent; 4] = [.X, .X, .X, .X]
+        for k in 0..picks.len() {
+            pattern[k] = match picks[k] {
+                0 => .X
+                1 => .Y
+                2 => .Z
+                _ => .W
+            }
+        }
+        r.define(id, ty, r.append(.Swizzle { size, vector: left, pattern }))
+        return
+    }
+    let components: Vec<naga_ir.Handle> = []
+    for i in picks {
+        components.push(r.append(if i < n1 { .AccessIndex { base: left, index: i } } else { .AccessIndex { base: right, index: i - n1 } }))
+    }
+    r.define(id, ty, r.append(.Compose { ty: r.type_ref(ty)?.handle, components: move components }))
+}
+
+fn ModuleReader.bit_field(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    let insert = inst.op == OP_BIT_FIELD_INSERT
+    inst.expect(if insert { 7 } else { 6 })?
+    let ty = r.next()?
+    let id = r.next()?
+    let args: Vec<naga_ir.Handle> = [r.next_value()?]
+    if insert { args.push(r.next_value()?) }
+    for _ in 0u32..2 {
+        let a = r.next()?
+        let e = r.lookup(a)?
+        let v = r.usable(a, e)?
+        args.push(r.reinterpret(v, r.scalar_kind_of(e.type_id)?, .Uint))
+    }
+    let fun: naga_ir.MathFunction = if insert { .InsertBits } else { .ExtractBits }
+    r.define(id, ty, r.math(fun, args))
+}
+
+fn ModuleReader.convert(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(4)?
+    let ty = r.next()?
+    let id = r.next()?
+    let expr = r.next_value()?
+    let .Some(scalar) = r.inner(r.type_ref(ty)?.handle).scalar() else { fail wrong("invalid as type %$ty") }
+    let convert: Option<u8> = if scalar.kind != .Bool && inst.op == OP_BITCAST { .None } else { .Some(scalar.width) }
+    r.define(id, ty, r.append(.As { expr, kind: scalar.kind, convert }))
+}
+
+fn glsl_function(inst: u32) -> Option<naga_ir.MathFunction> {
+    match inst {
+        1 | 2 => .Some(.Round)
+        3 => .Some(.Trunc)
+        4 | 5 => .Some(.Abs)
+        6 | 7 => .Some(.Sign)
+        8 => .Some(.Floor)
+        9 => .Some(.Ceil)
+        10 => .Some(.Fract)
+        11 => .Some(.Radians)
+        12 => .Some(.Degrees)
+        13 => .Some(.Sin)
+        14 => .Some(.Cos)
+        15 => .Some(.Tan)
+        16 => .Some(.Asin)
+        17 => .Some(.Acos)
+        18 => .Some(.Atan)
+        19 => .Some(.Sinh)
+        20 => .Some(.Cosh)
+        21 => .Some(.Tanh)
+        22 => .Some(.Asinh)
+        23 => .Some(.Acosh)
+        24 => .Some(.Atanh)
+        25 => .Some(.Atan2)
+        26 => .Some(.Pow)
+        27 => .Some(.Exp)
+        28 => .Some(.Log)
+        29 => .Some(.Exp2)
+        30 => .Some(.Log2)
+        31 => .Some(.Sqrt)
+        32 => .Some(.InverseSqrt)
+        33 => .Some(.Determinant)
+        34 => .Some(.Inverse)
+        36 => .Some(.Modf)
+        37 | 38 | 39 | 79 => .Some(.Min)
+        40 | 41 | 42 | 80 => .Some(.Max)
+        43 | 44 | 45 | 81 => .Some(.Clamp)
+        46 => .Some(.Mix)
+        48 => .Some(.Step)
+        49 => .Some(.SmoothStep)
+        50 => .Some(.Fma)
+        52 => .Some(.Frexp)
+        53 => .Some(.Ldexp)
+        54 => .Some(.Pack4x8snorm)
+        55 => .Some(.Pack4x8unorm)
+        56 => .Some(.Pack2x16snorm)
+        57 => .Some(.Pack2x16unorm)
+        58 => .Some(.Pack2x16float)
+        60 => .Some(.Unpack2x16snorm)
+        61 => .Some(.Unpack2x16unorm)
+        62 => .Some(.Unpack2x16float)
+        63 => .Some(.Unpack4x8snorm)
+        64 => .Some(.Unpack4x8unorm)
+        66 => .Some(.Length)
+        67 => .Some(.Distance)
+        68 => .Some(.Cross)
+        69 => .Some(.Normalize)
+        70 => .Some(.FaceForward)
+        71 => .Some(.Reflect)
+        72 => .Some(.Refract)
+        73 => .Some(.FirstTrailingBit)
+        74 | 75 => .Some(.FirstLeadingBit)
+        _ => .None
+    }
+}
+
+fn ModuleReader.extended_instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let set = r.next()?
+    if r.debug_set == .Some(set) {
+        r.skip_rest()
+        return
+    }
+    if r.glsl_set != .Some(set) { fail wrong("unsupported extension instantiation set %$set") }
+    let which = r.next()?
+    let .Some(fun) = glsl_function(which) else { fail wrong("unsupported extension instantiation %$which") }
+    inst.expect(5 + fun.argument_count())?
+    let args: Vec<naga_ir.Handle> = []
+    while r.at < r.end { args.push(r.next_value()?) }
+    r.define(id, ty, r.math(fun, args))
+}
+
+// Memory ---------------------------------------------------------------------------------------------------------------
+
+fn ModuleReader.index_into(mut r: ModuleReader, base: naga_ir.Handle, index: naga_ir.Handle, known: Option<u32>) -> naga_ir.Handle {
+    r.append(if known is .Some(k) { .AccessIndex { base, index: k } } else { .Access { base, index } })
+}
+
+fn ModuleReader.access_chain(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let ty = r.next()?
+    let id = r.next()?
+    let base_id = r.next()?
+    let e = r.lookup(base_id)?
+    let type_id = if r.inner(r.type_of(e)?) is .BindingArray { .. } { e.type_id } else { r.base_id(e.type_id)? }
+    let base = r.usable(base_id, e)?
+    let part = r.f.row_major.lookup(base_id)
+    while r.at < r.end {
+        let index_id = r.next()?
+        let i = r.lookup(index_id)?
+        let index = r.usable(index_id, i)?
+        let known: Option<u32> = .None
+        if r.f.expressions.data[i.handle.index.to_u64()] is .Constant { handle } {
+            let init = r.m.constants.data[handle.index.to_u64()].init
+            let .Value(v) = r.m.const_u32(init, r.m.global_expressions) else { fail wrong("invalid access with the index %$index_id") }
+            known = .Some(v)
+        }
+        let t = r.type_ref(type_id)?
+        if r.inner(t.handle) is .Struct { members, .. } {
+            let .Some(k) = known else { fail wrong("invalid access with the index %$index_id") }
+            let m = r.members.lookup(MemberKey { owner: t.handle.index, index: k }) ?? { fail wrong("invalid access type %$type_id") }
+            if members[k.to_u64()].binding is .Some(.BuiltIn { builtin }) { let _ = r.used_builtins.insert(builtin) }
+            base = r.append(.AccessIndex { base, index: k })
+            type_id = m.type_id
+            part = if m.row_major { .Some(.Whole) } else { .None }
+            continue
+        }
+        let element = t.base ?? { fail wrong("invalid access type %$type_id") }
+        let matrix = r.inner(t.handle) is .Matrix { .. }
+        match part {
+            .Some(.Whole) => {
+                // A column is spread over the vectors in memory, so `base` stays at the matrix.
+                if matrix { part = .Some(.Column { index, known }) } else { base = r.append(.Access { base, index }) }
+            }
+            .Some(.Column { index: column, known: known_column }) => {
+                base = r.index_into(r.index_into(base, index, known), column, known_column)
+                part = .None
+            }
+            .None => base = if matrix { r.index_into(base, index, known) } else { r.append(.Access { base, index }) }
+        }
+        type_id = element
+    }
+    if part is .Some(p) { r.f.row_major.insert(id, p) }
+    r.define(id, ty, base)
+}
+
+/// Rows of the matrix, or vectors it has in memory, that a column pointer goes through.
+fn ModuleReader.column_length(r: ModuleReader, pointer: ExprRef) -> u32 fails { ModuleError } {
+    r.vector_count(r.base_id(pointer.type_id)?)?
+}
+
+/// What a load through `pointer` gives.
+fn ModuleReader.loaded(mut r: ModuleReader, pointer: u32) -> naga_ir.Handle fails { ModuleError } {
+    let e = r.lookup(pointer)?
+    let base = r.usable(pointer, e)?
+    if r.inner(r.type_of(e)?) is .Image { .. } | .Sampler { .. } { return base }
+    match r.f.row_major.lookup(pointer) {
+        .None => r.append(.Load { pointer: base })
+        .Some(.Whole) => {
+            let whole = r.append(.Load { pointer: base })
+            r.flip(MemberRef { type_id: r.base_id(e.type_id)?, row_major: true }, whole)?
+        }
+        .Some(.Column { index, known }) => {
+            let components: Vec<naga_ir.Handle> = []
+            for row in 0..r.column_length(e)? {
+                let at = r.index_into(r.append(.AccessIndex { base, index: row }), index, known)
+                components.push(r.append(.Load { pointer: at }))
+            }
+            r.append(.Compose { ty: r.type_ref(r.base_id(e.type_id)?)?.handle, components: move components })
+        }
+    }
+}
+
+fn ModuleReader.store(mut r: ModuleReader, pointer: u32, value: naga_ir.Handle) fails { ModuleError } {
+    let e = r.lookup(pointer)?
+    let base = r.usable(pointer, e)?
+    match r.f.row_major.lookup(pointer) {
+        .None => r.push(.Store { pointer: base, value })
+        .Some(.Whole) => {
+            let whole = r.flip(MemberRef { type_id: r.base_id(e.type_id)?, row_major: true }, value)?
+            r.push(.Store { pointer: base, value: whole })
+        }
+        .Some(.Column { index, known }) => {
+            for row in 0..r.column_length(e)? {
+                let at = r.index_into(r.append(.AccessIndex { base, index: row }), index, known)
+                let part = r.append(.AccessIndex { base: value, index: row })
+                r.push(.Store { pointer: at, value: part })
+            }
+        }
+    }
+}
+
+fn ModuleReader.local_variable(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let type_id = r.next()?
+    let id = r.next()?
+    let _ = r.next()?
+    r.flush()
+    let init: Option<naga_ir.Handle> = .None
+    if inst.words > 4 {
+        inst.expect(5)?
+        let c = r.constant_ref(r.next()?)?
+        init = .Some(r.append(c.expression()))
+    }
+    let handle = r.type_ref(type_id)?.handle
+    let ty = if r.inner(handle) is .Pointer { base, .. } { base } else { handle }
+    let v = r.f.locals.append(naga_ir.LocalVariable { name: r.take_name(id), ty, init }, r.span)
+    let pointer = r.append(.LocalVariable { handle: v })
+    r.define(id, type_id, pointer)
+    r.resume()
+}
+
+fn ModuleReader.phi(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(3)?
+    let type_id = r.next()?
+    let id = r.next()?
+    if inst.words % 2 == 0 { fail wrong("invalid operand count ${inst.words} for instruction ${inst.op}") }
+    let sources: Vec<PhiSource> = []
+    while r.at < r.end { sources.push(PhiSource { value: r.next()?, predecessor: r.next()? }) }
+    let local = r.f.new_local(.Some("phi_$id"), r.type_ref(type_id)?.handle)
+    let pointer = r.constant_expression(.LocalVariable { handle: local })
+    r.f.phis.push(Phi { local, sources: move sources })
+    r.define(id, type_id, r.append(.Load { pointer }))
+}
+
+// Statements with results ----------------------------------------------------------------------------------------------
+
+/// Append the result of the statement that follows it.
+fn ModuleReader.result(mut r: ModuleReader, id: u32, type_id: u32, move e: naga_ir.Expression) -> naga_ir.Handle {
+    let h = r.constant_expression(move e)
+    r.define(id, type_id, h)
+    h
+}
+
+fn ModuleReader.call(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let ty = r.next()?
+    let id = r.next()?
+    let callee = r.next()?
+    let arguments: Vec<naga_ir.Handle> = []
+    while r.at < r.end {
+        let a = r.next()?
+        if r.f.row_major.contains(a) { fail wrong("passing a pointer to a row-major matrix is not supported") }
+        arguments.push(r.value(a)?)
+    }
+    let .Some(index) = r.function_order.lookup(callee) else { fail bad_id(callee) }
+    let function = naga_ir.Handle { index }
+    let result: Option<naga_ir.Handle> = if r.void_type == .Some(ty) { .None } else { .Some(r.result(id, ty, .CallResult { function })) }
+    r.f.calls.push(CallSite { callee, arguments: arguments.clone() })
+    r.push(.Call { function, arguments: move arguments, result })
+}
+
+/// Memory semantics as barrier flags.
+fn barrier_flags(semantics: u32) -> u32 {
+    let flags: u32 = 0
+    if (semantics & 0x40) != 0 { flags |= naga_ir.BARRIER_STORAGE }
+    if (semantics & 0x80) != 0 { flags |= naga_ir.BARRIER_SUB_GROUP }
+    if (semantics & 0x100) != 0 { flags |= naga_ir.BARRIER_WORK_GROUP }
+    if (semantics & 0x800) != 0 { flags |= naga_ir.BARRIER_TEXTURE }
+    flags
+}
+
+fn ModuleReader.next_constant(mut r: ModuleReader, what: str) -> u32 fails { ModuleError } {
+    let id = r.next()?
+    r.constant_u32(id)? ?? { fail wrong("invalid $what %$id") }
+}
+
+fn ModuleReader.control_barrier(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(4)?
+    let scope = r.next_constant("barrier scope")?
+    let _ = r.next()?
+    let semantics = r.next_constant("barrier memory semantics")?
+    // Workgroup or Subgroup. naga drops the others with a warning.
+    if scope != 2 && scope != 3 { fail wrong("unsupported barrier execution scope $scope") }
+    r.push(.ControlBarrier { flags: barrier_flags(semantics) })
+}
+
+fn ModuleReader.memory_barrier(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(3)?
+    let _ = r.next_constant("barrier scope")?
+    let semantics = r.next_constant("barrier memory semantics")?
+    r.push(.MemoryBarrier { flags: barrier_flags(semantics) })
+}
+
+/// Subgroup instructions only work on whole subgroups.
+fn ModuleReader.subgroup_scope(mut r: ModuleReader) fails { ModuleError } {
+    let id = r.next()?
+    if r.constant_u32(id)? != .Some(3) { fail wrong("invalid barrier scope %$id") }
+}
+
+fn ModuleReader.subgroup_ballot(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    r.subgroup_scope()?
+    let predicate_id = r.next()?
+    let always = false
+    if r.constants.lookup(predicate_id) is .Some(c) {
+        if !c.is_override {
+            always = r.m.const_literal(c.handle_init(r.m), r.m.global_expressions) == .Some(.Bool { v: true })
+        }
+    }
+    let predicate: Option<naga_ir.Handle> = if always { .None } else { .Some(r.value(predicate_id)?) }
+    let result = r.result(id, ty, .SubgroupBallotResult)
+    r.push(.SubgroupBallot { result, predicate })
+}
+
+fn ConstantRef.handle_init(c: ConstantRef, m: naga_ir.Module) -> naga_ir.Handle {
+    m.constants.data[c.handle.index.to_u64()].init
+}
+
+fn ModuleReader.subgroup_operation(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    let vote = inst.op == OP_GROUP_NON_UNIFORM_ALL || inst.op == OP_GROUP_NON_UNIFORM_ANY
+    inst.expect(if vote { 5 } else { 6 })?
+    let ty = r.next()?
+    let id = r.next()?
+    r.subgroup_scope()?
+    let collective_op: naga_ir.CollectiveOperation = .Reduce
+    if !vote {
+        let group = r.next()?
+        collective_op = match group {
+            0 => .Reduce
+            1 => .InclusiveScan
+            2 => .ExclusiveScan
+            _ => fail wrong("unsupported group operation %$group")
+        }
+    }
+    let argument = r.next_value()?
+    let op: naga_ir.SubgroupOperation = match inst.op {
+        334 => .All
+        335 => .Any
+        349 | 350 => .Add
+        351 | 352 => .Mul
+        353 | 354 | 355 => .Min
+        356 | 357 | 358 => .Max
+        359 | 362 => .And
+        360 | 363 => .Or
+        _ => .Xor
+    }
+    let result = r.result(id, ty, .SubgroupOperationResult { ty: r.type_ref(ty)?.handle })
+    r.push(.SubgroupCollectiveOperation { op, collective_op, argument, result })
+}
+
+fn ModuleReader.subgroup_gather(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(if inst.op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST { 5 } else { 6 })?
+    let ty = r.next()?
+    let id = r.next()?
+    r.subgroup_scope()?
+    let argument = r.next_value()?
+    let mode: naga_ir.GatherMode = match inst.op {
+        337 => .Broadcast { index: r.next_value()? }
+        338 => .BroadcastFirst
+        345 => .Shuffle { index: r.next_value()? }
+        346 => .ShuffleXor { index: r.next_value()? }
+        347 => .ShuffleUp { index: r.next_value()? }
+        348 => .ShuffleDown { index: r.next_value()? }
+        365 => .QuadBroadcast { index: r.next_value()? }
+        _ => {
+            let direction = r.next_constant("direction of a quad swap")?
+            match direction {
+                0 => .QuadSwap { direction: .X }
+                1 => .QuadSwap { direction: .Y }
+                2 => .QuadSwap { direction: .Diagonal }
+                _ => fail wrong("invalid direction $direction of a quad swap")
+            }
+        }
+    }
+    let result = r.result(id, ty, .SubgroupOperationResult { ty: r.type_ref(ty)?.handle })
+    r.push(.SubgroupGather { mode, argument, result })
+}
+
+/// The expression and pointee type of the pointer of an atomic instruction, whose scope and semantics are skipped.
+fn ModuleReader.atomic_pointer(mut r: ModuleReader, skipped: u32) -> (naga_ir.Handle, naga_ir.Handle) fails { ModuleError } {
+    let id = r.next()?
+    let e = r.lookup(id)?
+    for _ in 0..skipped { let _ = r.next()? }
+    let pointer = r.usable(id, e)?
+    let _ = r.record_atomic(pointer)?
+    (pointer, r.type_ref(r.base_id(e.type_id)?)?.handle)
+}
+
+fn ModuleReader.atomic(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect(match inst.op {
+        228 => 5
+        227 | 232 | 233 => 6
+        230 => 9
+        _ => 7
+    })?
+    if inst.op == OP_ATOMIC_STORE {
+        let (pointer, _) = r.atomic_pointer(2)?
+        let value = r.next_value()?
+        r.push(.Store { pointer, value })
+        return
+    }
+    let ty = r.next()?
+    let id = r.next()?
+    let (pointer, pointee) = r.atomic_pointer(if inst.op == OP_ATOMIC_COMPARE_EXCHANGE { 3 } else { 2 })?
+    if inst.op == OP_ATOMIC_LOAD {
+        r.define(id, ty, r.append(.Load { pointer }))
+        return
+    }
+    if inst.op == OP_ATOMIC_COMPARE_EXCHANGE {
+        let value = r.next_value()?
+        let compare = r.next_value()?
+        let .Scalar { scalar } = r.inner(pointee) else { fail wrong("atomic upgrade error: compare exchange of something that is no scalar") }
+        let pair = r.m.generate_predeclared_type(.AtomicCompareExchangeWeakResult { scalar })
+        let result = r.constant_expression(.AtomicResult { ty: pair, comparison: true })
+        r.push(.Atomic { pointer, fun: .Exchange { compare: .Some(compare) }, value, result: .Some(result) })
+        r.define(id, ty, r.append(.AccessIndex { base: result, index: 0 }))
+        return
+    }
+    let fun: naga_ir.AtomicFunction = match inst.op {
+        229 => .Exchange { compare: .None }
+        232 | 234 | 6035 => .Add
+        233 | 235 => .Subtract
+        236 | 237 => .Min
+        238 | 239 => .Max
+        240 => .And
+        241 => .InclusiveOr
+        242 => .ExclusiveOr
+        _ => fail unsupported(inst.op)
+    }
+    let value = if inst.op == OP_ATOMIC_I_INCREMENT || inst.op == OP_ATOMIC_I_DECREMENT {
+        r.index_literal(1, r.inner(pointee).scalar_kind())?
+    } else {
+        r.next_value()?
+    }
+    let result = r.result(id, ty, .AtomicResult { ty: pointee, comparison: false })
+    r.push(.Atomic { pointer, fun, value, result: .Some(result) })
+}
+
+// Control flow ---------------------------------------------------------------------------------------------------------
+
+/// What a branch to `target` is if that is a merge block. Leaving the body is enough at the end of a selection.
+///
+/// `Break` and `Continue` belong to the innermost loop or switch, so a branch has to mean that one.
+fn FunctionReader.merge_branch(f: FunctionReader, target: u32, kind: MergeKind) -> Option<Fragment> fails { ModuleError } {
+    let at = f.body
+    loop {
+        match f.bodies[at].kind {
+            .Plain => {}
+            .Loop { merge, continuing } => {
+                if target == merge { return .Some(.Break) }
+                if target == continuing { return .Some(.Continue) }
+                if kind != .SelectionMerge { fail wrong("unsupported control flow: a branch to %$target leaves more than one loop") }
+            }
+            .Case { merge } => {
+                if target == merge { return .Some(.Break) }
+                if kind == .LoopMerge { fail wrong("unsupported control flow: a branch to %$target leaves a loop from inside a switch") }
+            }
+        }
+        if at == 0 { break }
+        at = f.bodies[at].parent
+    }
+    if kind == .SelectionMerge { return .None }
+    fail wrong("unsupported control flow: the branch to %$target leaves no loop or switch")
+}
+
+/// End the block: what was read becomes the next part of its body.
+fn ModuleReader.end_block(mut r: ModuleReader, last: Option<naga_ir.Statement>) {
+    r.flush()
+    let block = std.mem.replace(mut r.f.block, naga_ir.Block.new())
+    if last is .Some(s) { block.push(s.clone(), naga_ir.SPAN_UNDEFINED) }
+    let index = r.f.blocks.len()
+    r.f.blocks.push(move block)
+    r.f.block_of.insert(r.f.label, index)
+    r.f.bodies[r.f.body].fragments.push(.Statements { block: index })
+}
+
+fn ModuleReader.home(mut r: ModuleReader, label: u32, body: u64) {
+    if !r.f.body_of.contains(label) { r.f.body_of.insert(label, body) }
+}
+
+/// A body for the target of a branch, or what the branch does if that is a merge block.
+fn ModuleReader.branch_body(mut r: ModuleReader, target: u32) -> u64 fails { ModuleError } {
+    let body = r.f.add_body(r.f.body, .Plain)?
+    match r.f.mergers.lookup(target) {
+        .Some(kind) => { if r.f.merge_branch(target, kind)? is .Some(x) { r.f.bodies[body].fragments.push(x) } }
+        .None => r.f.body_of.insert(target, body)
+    }
+    body
+}
+
+fn ModuleReader.branch_conditional(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let condition = r.next_value()?
+    let on_true = r.next()?
+    let on_false = r.next()?
+    r.skip_rest()
+    // The last branch of a `continuing` block, back to the start of the loop or out of it, is a `break if`.
+    let outer = r.f.bodies[r.f.bodies[r.f.body].parent].parent
+    let last = r.f.bodies[outer].fragments.len()
+    if last > 0 {
+        if r.f.bodies[outer].fragments[last - 1] is .Loop { body, continuing, break_if: .None } {
+            if continuing == r.f.body {
+                let exits = r.f.leaves_loop(on_true, on_false, body)
+                if exits || r.f.leaves_loop(on_false, on_true, body) {
+                    let stop = if exits { condition } else { r.append(.Unary { op: .LogicalNot, expr: condition }) }
+                    r.f.bodies[outer].fragments[last - 1] = .Loop { body, continuing, break_if: .Some(stop) }
+                    r.end_block(.None)
+                    return
+                }
+            }
+        }
+    }
+    r.end_block(.None)
+    let body = r.f.body
+    if on_true == on_false {
+        match r.f.mergers.lookup(on_true) {
+            .Some(kind) => { if r.f.merge_branch(on_true, kind)? is .Some(x) { r.f.bodies[body].fragments.push(x) } }
+            .None => r.f.body_of.insert(on_true, body)
+        }
+        return
+    }
+    let accept = r.branch_body(on_true)?
+    let reject = r.branch_body(on_false)?
+    r.f.bodies[body].fragments.push(.If { condition, accept, reject })
+}
+
+/// Whether `exit` leaves the loop with this body and `again` starts it anew.
+fn FunctionReader.leaves_loop(f: FunctionReader, exit: u32, again: u32, body: u64) -> bool {
+    f.mergers.lookup(exit) == .Some(.LoopMerge) && f.mergers.lookup(again).is_none() && f.body_of.lookup(again) == .Some(body)
+}
+
+/// Give a case its block, or what branching there means.
+fn ModuleReader.leave_case(mut r: ModuleReader, body: u64, target: u32) fails { ModuleError } {
+    if r.f.mergers.lookup(target) is .Some(kind) {
+        let outer = r.f.body
+        r.f.body = body
+        if r.f.merge_branch(target, kind)? is .Some(x) { r.f.bodies[body].fragments.push(x) }
+        r.f.body = outer
+    }
+    r.home(target, body)
+}
+
+fn ModuleReader.switch(mut r: ModuleReader, inst: Inst, merge: Option<u32>) fails { ModuleError } {
+    inst.expect_at_least(3)?
+    let selector_id = r.next()?
+    let default_label = r.next()?
+    let .Some(merge) = merge else { fail wrong("unsupported control flow: a switch without a merge block") }
+    r.f.mergers.insert(merge, .SwitchMerge)
+    let body = r.f.body
+    let default = r.f.add_body(body, .Case { merge })?
+    r.leave_case(default, default_label)?
+    let e = r.lookup(selector_id)?
+    let selector = r.usable(selector_id, e)?
+    let .Scalar { scalar } = r.inner(r.type_of(e)?) else { fail wrong("the selector %$selector_id of a switch is no integer") }
+    if scalar.width != 4 { fail wrong("switches over ${scalar.width.to_u32() * 8}-bit integers are not supported") }
+    match scalar.kind {
+        .Uint => selector = r.append(.As { expr: selector, kind: .Sint, convert: .None })
+        .Sint => {}
+        _ => fail wrong("the selector %$selector_id of a switch is no integer")
+    }
+    if inst.words % 2 == 0 { fail wrong("invalid operand count ${inst.words} for instruction ${inst.op}") }
+    let bodies: Vec<u64> = []
+    let literals: Vec<Vec<i32>> = []
+    let of_target: Map<u32, u64> = Map.new()
+    while r.at < r.end {
+        let literal = r.next()?.to_i32()
+        let target = r.next()?
+        if of_target.lookup(target) is .Some(at) {
+            literals[at].push(literal)
+            continue
+        }
+        // A case with the block of the default falls through to it, as the last one.
+        let case_body = r.f.add_body(body, .Case { merge })?
+        r.leave_case(case_body, target)?
+        of_target.insert(target, bodies.len())
+        bodies.push(case_body)
+        literals.push([literal])
+    }
+    let cases: Vec<(i32, u64)> = []
+    for i in 0..bodies.len() {
+        // The first literal comes last, with the statements; the others fall through to it.
+        for k in 1..literals[i].len() { cases.push((literals[i][k], r.f.add_body(body, .Case { merge })?)) }
+        cases.push((literals[i][0], bodies[i]))
+    }
+    r.end_block(.None)
+    r.f.bodies[body].fragments.push(.Switch { index: r.f.switches.len() })
+    r.f.switches.push(SwitchParts { selector, cases: move cases, default })
+}
+
+fn ModuleReader.basic_block(mut r: ModuleReader, label: u32) fails { ModuleError } {
+    r.home(label, 0)
+    r.f.label = label
+    r.f.body = r.f.body_of.lookup(label) ?? 0
+    r.f.block = naga_ir.Block.new()
+    r.resume()
+    let selection_merge: Option<u32> = .None
+    loop {
+        let inst = r.next_inst()?
+        match inst.op {
+            // OpBranch
+            249 => {
+                inst.expect(2)?
+                let target = r.next()?
+                r.end_block(.None)
+                match r.f.mergers.lookup(target) {
+                    .Some(kind) => { if r.f.merge_branch(target, kind)? is .Some(x) { r.f.bodies[r.f.body].fragments.push(x) } }
+                    .None => r.home(target, r.f.body)
+                }
+                return
+            }
+            // OpBranchConditional, OpSwitch
+            250 => return r.branch_conditional(inst)?
+            251 => return r.switch(inst, selection_merge)?
+            // OpKill, OpReturn, OpReturnValue, OpUnreachable
+            252 => {
+                inst.expect(1)?
+                return r.end_block(.Some(.Kill))
+            }
+            253 => {
+                inst.expect(1)?
+                return r.end_block(.Some(.Return { value: .None }))
+            }
+            254 => {
+                inst.expect(2)?
+                let value = r.next_value()?
+                return r.end_block(.Some(.Return { value: .Some(value) }))
+            }
+            255 => {
+                inst.expect(1)?
+                return r.end_block(.None)
+            }
+            // OpSelectionMerge
+            247 => {
+                inst.expect(3)?
+                let merge = r.next()?
+                r.skip_rest()
+                r.home(merge, r.f.body)
+                r.f.mergers.insert(merge, .SelectionMerge)
+                selection_merge = .Some(merge)
+            }
+            // OpLoopMerge
+            246 => {
+                inst.expect_at_least(4)?
+                let merge = r.next()?
+                let continuing = r.next()?
+                r.skip_rest()
+                r.home(merge, r.f.body)
+                r.f.mergers.insert(merge, .LoopMerge)
+                let inner = r.f.add_body(r.f.body, .Loop { merge, continuing })?
+                let after = r.f.add_body(inner, .Plain)?
+                r.home(continuing, after)
+                r.f.mergers.insert(continuing, .LoopContinue)
+                r.f.body_of.insert(label, inner)
+                r.f.bodies[r.f.body].fragments.push(.Loop { body: inner, continuing: after, break_if: .None })
+                r.f.body = inner
+            }
+            _ => r.instruction(inst)?
+        }
+    }
+}
+
+fn derivative(op: u32) -> (naga_ir.DerivativeAxis, naga_ir.DerivativeControl) {
+    let ctrl: naga_ir.DerivativeControl = match (op - 207) / 3 {
+        0 => .None
+        1 => .Fine
+        _ => .Coarse
+    }
+    let axis: naga_ir.DerivativeAxis = match (op - 207) % 3 {
+        0 => .X
+        1 => .Y
+        _ => .Width
+    }
+    (axis, ctrl)
+}
+
+/// An instruction that doesn't end the block.
+fn ModuleReader.instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    match inst.op {
+        // OpLine, OpNoLine
+        8 | 317 => r.skip_rest()
+        // OpUndef
+        1 => {
+            inst.expect(3)?
+            let type_id = r.next()?
+            let id = r.next()?
+            r.define(id, type_id, r.constant_expression(.ZeroValue { ty: r.type_ref(type_id)?.handle }))
+        }
+        59 => r.local_variable(inst)?
+        245 => r.phi(inst)?
+        // OpAccessChain, OpInBoundsAccessChain
+        65 | 66 => r.access_chain(inst)?
+        // OpLoad
+        61 => {
+            inst.expect_at_least(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let pointer = r.next()?
+            if inst.words != 4 { inst.expect(5)? }
+            r.skip_rest()
+            r.define(id, ty, r.loaded(pointer)?)
+        }
+        // OpStore
+        62 => {
+            inst.expect_at_least(3)?
+            let pointer = r.next()?
+            let value = r.next_value()?
+            if inst.words != 3 { inst.expect(4)? }
+            r.skip_rest()
+            r.store(pointer, value)?
+        }
+        // OpCopyMemory
+        63 => {
+            inst.expect_at_least(3)?
+            let target = r.next()?
+            let source = r.next()?
+            if inst.words != 3 { inst.expect(4)? }
+            r.skip_rest()
+            r.store(target, r.loaded(source)?)?
+        }
+        // OpCopyObject
+        83 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let operand = r.next()?
+            if r.f.sampled_images.lookup(operand) is .Some(s) {
+                r.f.sampled_images.insert(id, s)
+            } else {
+                r.define(id, ty, r.value(operand)?)
+                if r.f.row_major.lookup(operand) is .Some(p) { r.f.row_major.insert(id, p) }
+            }
+        }
+        // OpArrayLength
+        68 => {
+            inst.expect(5)?
+            let ty = r.next()?
+            let id = r.next()?
+            let base = r.next_value()?
+            let member = r.append(.AccessIndex { base, index: r.next()? })
+            r.define(id, ty, r.append(.ArrayLength { array: member }))
+        }
+        77 => r.extract_dynamic(inst)?
+        78 => r.insert_dynamic(inst)?
+        79 => r.vector_shuffle(inst)?
+        80 => r.composite_construct(inst)?
+        81 => r.composite_extract(inst)?
+        82 => r.composite_insert(inst)?
+        // OpSNegate, OpFNegate, OpLogicalNot, OpNot
+        126 | 127 => r.unary(inst, .Negate)?
+        168 => r.unary(inst, .LogicalNot)?
+        200 => r.unary(inst, .BitwiseNot)?
+        139 | 141 => r.floored_modulo(inst)?
+        128 | 129 | 130 | 131 | 132 | 133 | 134 | 135 | 136 | 137 | 138 | 140 | 142 | 143 | 144 | 145 | 146
+        | 164 | 165 | 166 | 167 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 179 | 180 | 181 | 182
+        | 183 | 184 | 185 | 186 | 187 | 188 | 189 | 190 | 191 | 194 | 195 | 196 | 197 | 198 | 199 => r.binary(inst)?
+        // OpConvert*, Op*Convert, OpBitcast
+        109 | 110 | 111 | 112 | 113 | 114 | 115 | 124 => r.convert(inst)?
+        // OpTranspose, OpOuterProduct, OpDot, OpBitReverse, OpBitCount
+        84 | 204 | 205 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let a = r.next_value()?
+            let fun: naga_ir.MathFunction = match inst.op {
+                84 => .Transpose
+                204 => .ReverseBits
+                _ => .CountOneBits
+            }
+            r.define(id, ty, r.math(fun, [a]))
+        }
+        147 | 148 => {
+            inst.expect(5)?
+            let ty = r.next()?
+            let id = r.next()?
+            let a = r.next_value()?
+            let b = r.next_value()?
+            let fun: naga_ir.MathFunction = if inst.op == 147 { .Outer } else { .Dot }
+            r.define(id, ty, r.math(fun, [a, b]))
+        }
+        201 | 202 | 203 => r.bit_field(inst)?
+        // OpSelect
+        169 => {
+            inst.expect(6)?
+            let ty = r.next()?
+            let id = r.next()?
+            let condition = r.next_value()?
+            let accept = r.next_value()?
+            let reject = r.next_value()?
+            r.define(id, ty, r.append(.Select { condition, accept, reject }))
+        }
+        // OpAny, OpAll, OpIsNan, OpIsInf
+        154 | 155 | 156 | 157 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let argument = r.next_value()?
+            let fun: naga_ir.RelationalFunction = match inst.op {
+                154 => .Any
+                155 => .All
+                156 => .IsNan
+                _ => .IsInf
+            }
+            r.define(id, ty, r.append(.Relational { fun, argument }))
+        }
+        207 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let expr = r.next_value()?
+            let (axis, ctrl) = derivative(inst.op)
+            r.define(id, ty, r.append(.Derivative { axis, ctrl, expr }))
+        }
+        12 => r.extended_instruction(inst)?
+        57 => r.call(inst)?
+        224 => r.control_barrier(inst)?
+        225 => r.memory_barrier(inst)?
+        227 | 228 | 229 | 230 | 232 | 233 | 234 | 235 | 236 | 237 | 238 | 239 | 240 | 241 | 242 | 6035 => r.atomic(inst)?
+        339 => r.subgroup_ballot(inst)?
+        334 | 335 | 349 | 350 | 351 | 352 | 353 | 354 | 355 | 356 | 357 | 358 | 359 | 360 | 361 | 362 | 363
+        | 364 => r.subgroup_operation(inst)?
+        337 | 338 | 345 | 346 | 347 | 348 | 365 | 366 => r.subgroup_gather(inst)?
+        86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 104 | 105
+        | 106 | 107 => r.image_instruction(inst)?
+        _ => fail unsupported(inst.op)
+    }
+}
