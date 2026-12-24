@@ -1,0 +1,579 @@
+/// Memory in HLSL and GLSL. A buffer is an array of words and everything in it is found by address, since neither
+/// language's own layout rules are those of WGSL. Other variables are variables.
+namespace naga_hlsl_glsl
+
+struct Step {
+    index: str
+    stride: u32
+}
+
+/// Something in a buffer: `offset` bytes into it and as many strides as the indices say.
+struct Place {
+    global: naga_ir.Handle
+    offset: u32
+    steps: Vec<Step>
+}
+
+fn Place.at(p: Place, offset: u32) -> Place {
+    Place { global: p.global, offset: p.offset + offset, steps: p.steps.clone() }
+}
+
+fn Place.step(p: Place, index: str, stride: u32) -> Place {
+    let out = p.at(0)
+    out.steps.push(Step { index: index.clone(), stride })
+    out
+}
+
+/// Largest of 16, 4, 2 and 1 that divides every address the place can have.
+fn Place.unit(p: Place) -> u32 {
+    let bits = p.offset | 16
+    for s in p.steps { bits = bits | s.stride }
+    if bits & 15 == 0 { 16 } else if bits & 3 == 0 { 4 } else if bits & 1 == 0 { 2 } else { 1 }
+}
+
+fn column_stride(rows: naga_ir.VectorSize, s: naga_ir.Scalar) -> u32 {
+    (if rows is .Bi { 2 } else { 4 }) * s.width.to_u32()
+}
+
+fn TextWriter.in_buffer(w: TextWriter, space: naga_ir.AddressSpace) -> bool {
+    match space {
+        .Uniform | .Storage { .. } => true
+        .Immediate => w.lang == .Hlsl
+        _ => false
+    }
+}
+
+/// Whether the words of a global are bytes that `Load` addresses. The others are `uint4`s or `uint`s in an array.
+fn TextWriter.is_raw(w: TextWriter, cx: TextContext, p: Place) -> bool {
+    w.lang == .Hlsl && cx.module.global_variables.data[p.global.index.to_u64()].space is .Storage { .. }
+}
+
+fn TextWriter.is_uniform(w: TextWriter, cx: TextContext, p: Place) -> bool {
+    !(cx.module.global_variables.data[p.global.index.to_u64()].space is .Storage { .. })
+}
+
+/// Where a pointer points, if that is in a buffer.
+fn TextWriter.place_of(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> Option<Place> fails { Refusal } {
+    match cx.at(h) {
+        .GlobalVariable { handle } => {
+            if !w.in_buffer(cx.module.global_variables.data[handle.index.to_u64()].space) { return .None }
+            .Some(Place { global: handle, offset: 0, steps: [] })
+        }
+        .Access { base, index } => {
+            let .Some(p) = w.place_of(cx, base)? else { return .None }
+            let limit: Option<u32> = .None
+            let stride: u32 = match cx.pointee(base) {
+                .Vector { size, scalar } => {
+                    limit = .Some(size.count())
+                    scalar.width.to_u32()
+                }
+                .Matrix { columns, rows, scalar } => {
+                    limit = .Some(columns.count())
+                    column_stride(rows, scalar)
+                }
+                .Array { size, stride, .. } => {
+                    if size is .Constant { count } { limit = .Some(count) }
+                    stride
+                }
+                _ => fail refuse("a type without elements is indexed")
+            }
+            if cx.module.const_u32(index, cx.exprs) is .Value(v) {
+                let last: u32 = if limit is .Some(n) { n - 1 } else { v }
+                let at = std.num.min(v, last).to_u64() * stride.to_u64()
+                if at < 1 << 31 { return .Some(p.at(at.to_u32())) }
+            }
+            let i = w.index_text(cx, index, limit)?
+            if w.lang == .Glsl && limit.is_none() && w.clamp_indices {
+                // Outside of the buffer, desktop GL may do anything.
+                i = "min($i, ${w.length_text(p, stride)?} - 1u)"
+            }
+            .Some(p.step(i, stride))
+        }
+        .AccessIndex { base, index } => {
+            let .Some(p) = w.place_of(cx, base)? else { return .None }
+            let offset: u32 = match cx.pointee(base) {
+                .Vector { scalar, .. } => index * scalar.width.to_u32()
+                .Matrix { rows, scalar, .. } => index * column_stride(rows, scalar)
+                .Array { stride, .. } => index * stride
+                .Handle { handle } => match cx.inner(handle) {
+                    .Struct { members, .. } => members[index.to_u64()].offset
+                    _ => fail refuse("an array of buffers isn't supported")
+                }
+                _ => fail refuse("a type without members is accessed")
+            }
+            .Some(p.at(offset))
+        }
+        _ => .None
+    }
+}
+
+/// The address `extra` bytes into a place, in units that divide it.
+fn TextWriter.address(w: TextWriter, p: Place, extra: u32, unit: u32) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    let dynamic: view str = w.dynamic_offsets[p.global.index.to_u64()]
+    if !dynamic.is_empty() {
+        out.push_str(if unit == 1 { "$dynamic" } else { "$dynamic / ${unit}u" })
+        first = false
+    }
+    for s in p.steps {
+        if !first { out.push_str(" + ") }
+        first = false
+        let simple = !s.index.contains(" ")
+        if s.stride == unit {
+            out.push_str(s.index)
+        } else if simple || s.index.ends_with(")") && s.index.starts_with("min(") {
+            out.push_str("${s.index} * ${s.stride / unit}u")
+        } else {
+            out.push_str("(${s.index}) * ${s.stride / unit}u")
+        }
+    }
+    let fixed = (p.offset + extra) / unit
+    if first { return "${fixed}u" }
+    if fixed != 0 { out.push_str(" + ${fixed}u") }
+    out.finish()
+}
+
+/// `count` words of a buffer as unsigned integers.
+fn TextWriter.words_text(mut w: TextWriter, cx: TextContext, p: Place, extra: u32, count: u32) -> str fails { Refusal } {
+    let g = p.global.index.to_u64()
+    let n: str = if count == 1 { "" } else { "$count" }
+    if w.is_raw(cx, p) { return "${w.globals[g]}.Load$n(${w.address(p, extra, 1)})" }
+    let words = w.words[g].clone()
+    if w.is_uniform(cx, p) {
+        let inside = (p.offset + extra) % 16 / 4
+        let strides: u32 = 0
+        for s in p.steps { strides = strides | s.stride }
+        if strides % 16 == 0 && inside + count <= 4 {
+            let row = "$words[${w.address(Place { global: p.global, offset: p.offset + extra - inside * 4, steps: p.steps.clone() }, 0, 16)}]"
+            if count == 4 { return row }
+            return "$row.${"xyzw"[inside.to_u64()..(inside + count).to_u64()]}"
+        }
+    } else if count == 1 {
+        return "$words[${w.address(p, extra, 4)}]"
+    }
+    let key = "words/$g/$count"
+    let at = w.address(p, extra, 4)
+    if w.helper(key) is .Some(made) { return "$made($at)" }
+    let made = w.new_helper(key, "load_words")
+    let o = w.offset_name.clone()
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let a = if i == 0 { o.clone() } else { "$o + ${i}u" }
+        parts.push(if !w.is_uniform(cx, p) {
+            "$words[$a]"
+        } else if i == 0 {
+            "$words[$a >> 2u][$a & 3u]"
+        } else {
+            "$words[($a) >> 2u][($a) & 3u]"
+        })
+    }
+    let ty = w.vector_name(vector_size(count), naga_ir.SCALAR_U32)?
+    let value = if count == 1 { parts[0].clone() } else { "$ty(${std.text.join(parts, ", ")})" }
+    w.add_helper("$ty $made(uint $o) {\n    return $value;\n}\n\n")
+    "$made($at)"
+}
+
+fn vector_size(count: u32) -> Option<naga_ir.VectorSize> {
+    naga_ir.VectorSize.from_u32(count)
+}
+
+/// Two bytes of a buffer in the low half of an unsigned integer.
+fn TextWriter.half_text(mut w: TextWriter, p: Place, extra: u32) -> str fails { Refusal } {
+    let g = p.global.index.to_u64()
+    let key = "half/$g"
+    let at = w.address(p, extra, 2)
+    if w.helper(key) is .Some(made) { return "$made($at)" }
+    let made = w.new_helper(key, "load_half")
+    let o = w.offset_name.clone()
+    w.add_helper("uint $made(uint $o) {\n    return (${w.words[g]}[$o >> 3u][($o >> 1u) & 3u] >> (($o & 1u) << 4u)) & 65535u;\n}\n\n")
+    "$made($at)"
+}
+
+/// A scalar or a vector in a buffer.
+fn TextWriter.load_parts(
+    mut w: TextWriter,
+    cx: TextContext,
+    p: Place,
+    size: Option<naga_ir.VectorSize>,
+    s: naga_ir.Scalar,
+) -> str fails { Refusal } {
+    let count: u32 = if size is .Some(n) { n.count() } else { 1 }
+    let name = w.vector_name(size, s)?
+    if s.width == 4 {
+        let words = w.words_text(cx, p, 0, count)?
+        return match s.kind {
+            .Uint => words
+            .Sint => if w.lang == .Hlsl { "asint($words)" } else { "$name($words)" }
+            .Float => if w.lang == .Hlsl { "asfloat($words)" } else { "uintBitsToFloat($words)" }
+            _ => fail refuse("a bool can't be in a buffer")
+        }
+    }
+    if s.width == 2 && w.is_raw(cx, p) { return "${w.globals[p.global.index.to_u64()]}.Load<$name>(${w.address(p, 0, 1)})" }
+    let one = w.vector_name(.None, s)?
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let at = i * s.width.to_u32()
+        parts.push(if s.width == 2 {
+            let half = w.half_text(p, at)?
+            if s.kind is .Float { "$one(f16tof32($half))" } else { "$one($half)" }
+        } else if s.kind is .Float {
+            if w.lang == .Hlsl {
+                "asdouble(${w.words_text(cx, p, at, 1)?}, ${w.words_text(cx, p, at + 4, 1)?})"
+            } else {
+                "packDouble2x32(${w.words_text(cx, p, at, 2)?})"
+            }
+        } else {
+            "$one(uint64_t(${w.words_text(cx, p, at, 1)?}) | (uint64_t(${w.words_text(cx, p, at + 4, 1)?}) << 32u))"
+        })
+    }
+    if count == 1 { parts[0].clone() } else { "$name(${std.text.join(parts, ", ")})" }
+}
+
+/// What a pointer points to.
+fn TextWriter.load_text(mut w: TextWriter, cx: TextContext, pointer: naga_ir.Handle) -> str fails { Refusal } {
+    let atomic = cx.is_atomic_pointer(pointer)
+    let .Some(p) = w.place_of(cx, pointer)? else {
+        let of = w.text(cx, pointer, false)?
+        if !atomic || w.lang == .Hlsl { return of }
+        return "atomicOr($of, ${scalar_zero(cx.atomic_scalar(pointer)?)})"
+    }
+    if atomic && w.lang == .Glsl {
+        let s = cx.atomic_scalar(pointer)?
+        return "${w.vector_name(.None, s)?}(atomicOr(${w.words_text(cx, p, 0, 1)?}, 0u))"
+    }
+    match cx.pointee(pointer) {
+        .Scalar { scalar } => w.load_parts(cx, p, .None, scalar)?
+        .Vector { size, scalar } => w.load_parts(cx, p, .Some(size), scalar)?
+        ty => w.load_type(cx, p, cx.handle_of(ty)?)?
+    }
+}
+
+/// Scalar of the atomic a pointer points to.
+fn TextContext.atomic_scalar(cx: TextContext, pointer: naga_ir.Handle) -> naga_ir.Scalar fails { Refusal } {
+    if cx.ty(pointer) is .Pointer { base, .. } && cx.inner(base) is .Atomic { scalar } { return scalar }
+    fail refuse("expected a pointer to an atomic")
+}
+
+/// A value of any type in a buffer; a function puts the larger ones together.
+fn TextWriter.load_type(mut w: TextWriter, cx: TextContext, p: Place, ty: naga_ir.Handle) -> str fails { Refusal } {
+    match cx.inner(ty) {
+        .Scalar { scalar } | .Atomic { scalar } => return w.load_parts(cx, p, .None, scalar)?
+        .Vector { size, scalar } => return w.load_parts(cx, p, .Some(size), scalar)?
+        _ => {}
+    }
+    let unit = if w.is_raw(cx, p) { 1 } else { p.unit() }
+    let key = "load/${p.global.index}/${ty.index}/$unit"
+    let at = w.address(p, 0, unit)
+    if w.helper(key) is .Some(made) { return "$made($at)" }
+    let made = w.new_helper(key, "load_value")
+    let o = w.offset_name.clone()
+    let v = w.value_name.clone()
+    let i = w.index_name.clone()
+    let here = Place { global: p.global, offset: 0, steps: [Step { index: o.clone(), stride: unit }] }
+    let name = w.type_name(cx.module, ty)?
+    let body = std.text.Builder.new()
+    match cx.inner(ty) {
+        .Matrix { columns, rows, scalar } => {
+            for c in 0..columns.count() {
+                body.push_str("    $v[$c] = ${w.load_parts(cx, here.at(c * column_stride(rows, scalar)), .Some(rows), scalar)?};\n")
+            }
+        }
+        .Struct { members, .. } => {
+            for j in 0..members.len() {
+                body.push_str("    $v.${w.members[ty.index.to_u64()][j]} = ${w.load_type(cx, here.at(members[j].offset), members[j].ty)?};\n")
+            }
+        }
+        .Array { base, size, stride } => {
+            let element = w.load_type(cx, here.step(i, stride), base)?
+            body.push_str("    for (uint $i = 0u; $i < ${array_count(size)?}u; $i++) { $v[$i] = $element; }\n")
+        }
+        _ => fail refuse("a type can't be read from a buffer")
+    }
+    // The helper of a buffer with an offset of its own already added it.
+    w.add_helper("$name $made(uint $o) {\n    $name $v;\n${body.finish()}    return $v;\n}\n\n")
+    "$made($at)"
+}
+
+/// Statement that writes one or more words given as unsigned integers.
+fn TextWriter.store_words(mut w: TextWriter, cx: TextContext, p: Place, extra: u32, count: u32, words: str) -> str fails { Refusal } {
+    let g = p.global.index.to_u64()
+    let n: str = if count == 1 { "" } else { "$count" }
+    if w.is_raw(cx, p) { return "${w.globals[g]}.Store$n(${w.address(p, extra, 1)}, $words);" }
+    let at = w.address(p, extra, 4)
+    let data = w.words[g].clone()
+    if count == 1 { return "$data[$at] = $words;" }
+    let key = "store/$g/$count"
+    if w.helper(key) is .Some(made) { return "$made($at, $words);" }
+    let made = w.new_helper(key, "store_words")
+    let o = w.offset_name.clone()
+    let v = w.value_name.clone()
+    let body = std.text.Builder.new()
+    for i in 0..count { body.push_str("    $data[$o + ${i}u] = $v.${COMPONENTS[i.to_u64()]};\n") }
+    w.add_helper("void $made(uint $o, uvec$count $v) {\n${body.finish()}}\n\n")
+    "$made($at, $words);"
+}
+
+fn TextWriter.store_parts(
+    mut w: TextWriter,
+    cx: TextContext,
+    p: Place,
+    size: Option<naga_ir.VectorSize>,
+    s: naga_ir.Scalar,
+    value: str,
+) -> str fails { Refusal } {
+    let count: u32 = if size is .Some(n) { n.count() } else { 1 }
+    if s.width == 4 {
+        let words: str = match s.kind {
+            .Uint => value.clone()
+            .Sint => if w.lang == .Hlsl { "asuint($value)" } else { "${w.vector_name(size, naga_ir.SCALAR_U32)?}($value)" }
+            .Float => if w.lang == .Hlsl { "asuint($value)" } else { "floatBitsToUint($value)" }
+            _ => fail refuse("a bool can't be in a buffer")
+        }
+        return w.store_words(cx, p, 0, count, words)?
+    }
+    let name = w.vector_name(size, s)?
+    if w.lang == .Hlsl {
+        if s.width == 8 { w.need_model(.V6_2, "writing a 64-bit value to a buffer")? }
+        return "${w.globals[p.global.index.to_u64()]}.Store<$name>(${w.address(p, 0, 1)}, $value);"
+    }
+    if count == 1 { return w.store_words(cx, p, 0, 2, "unpackDouble2x32($value)")? }
+    let made = w.storer(cx, p, "$name", "$name", 4)?
+    if made.1 {
+        let v = w.value_name.clone()
+        let here = w.store_here(p, 4)
+        let body = std.text.Builder.new()
+        for i in 0..count {
+            body.push_str("    ${w.store_words(cx, here.at(i * 8), 0, 2, "unpackDouble2x32($v.${COMPONENTS[i.to_u64()]})")?}\n")
+        }
+        w.add_helper("void ${made.0}(uint ${w.offset_name}, $name $v) {\n${body.finish()}}\n\n")
+    }
+    "${made.0}(${w.address(p, 0, 4)}, $value);"
+}
+
+/// The function that stores a type in a buffer, and whether it is still to be written.
+fn TextWriter.storer(mut w: TextWriter, cx: TextContext, p: Place, ty: str, name: str, unit: u32) -> (str, bool) fails { Refusal } {
+    let _ = cx
+    let _ = name
+    let key = "store/${p.global.index}/$ty/$unit"
+    if w.helper(key) is .Some(made) { return (made, false) }
+    (w.new_helper(key, "store_value"), true)
+}
+
+fn TextWriter.store_here(w: TextWriter, p: Place, unit: u32) -> Place {
+    Place { global: p.global, offset: 0, steps: [Step { index: w.offset_name.clone(), stride: unit }] }
+}
+
+/// Statement that writes a value of any type to a buffer.
+fn TextWriter.store_type(mut w: TextWriter, cx: TextContext, p: Place, ty: naga_ir.Handle, value: str) -> str fails { Refusal } {
+    match cx.inner(ty) {
+        .Scalar { scalar } | .Atomic { scalar } => return w.store_parts(cx, p, .None, scalar, value)?
+        .Vector { size, scalar } => return w.store_parts(cx, p, .Some(size), scalar, value)?
+        _ => {}
+    }
+    let unit: u32 = if w.is_raw(cx, p) { 1 } else { 4 }
+    let made = w.storer(cx, p, "t${ty.index}", "", unit)?
+    if made.1 {
+        let here = w.store_here(p, unit)
+        let v = w.value_name.clone()
+        let i = w.index_name.clone()
+        let body = std.text.Builder.new()
+        match cx.inner(ty) {
+            .Matrix { columns, rows, scalar } => {
+                for c in 0..columns.count() {
+                    body.push_str("    ${w.store_parts(cx, here.at(c * column_stride(rows, scalar)), .Some(rows), scalar, "$v[$c]")?}\n")
+                }
+            }
+            .Struct { members, .. } => {
+                for j in 0..members.len() {
+                    let member = "$v.${w.members[ty.index.to_u64()][j]}"
+                    body.push_str("    ${w.store_type(cx, here.at(members[j].offset), members[j].ty, member)?}\n")
+                }
+            }
+            .Array { base, size, stride } => {
+                let element = w.store_type(cx, here.step(i, stride), base, "$v[$i]")?
+                body.push_str("    for (uint $i = 0u; $i < ${array_count(size)?}u; $i++) { $element }\n")
+            }
+            _ => fail refuse("a type can't be written to a buffer")
+        }
+        w.add_helper("void ${made.0}(uint ${w.offset_name}, ${w.type_name(cx.module, ty)?} $v) {\n${body.finish()}}\n\n")
+    }
+    "${made.0}(${w.address(p, 0, unit)}, $value);"
+}
+
+fn TextWriter.put_store(
+    mut w: TextWriter,
+    cx: TextContext,
+    pointer: naga_ir.Handle,
+    value: naga_ir.Handle,
+    level: u32,
+) fails { Refusal } {
+    let v = w.text(cx, value, true)?
+    let atomic = cx.is_atomic_pointer(pointer)
+    let .Some(p) = w.place_of(cx, pointer)? else {
+        let to = w.text(cx, pointer, true)?
+        w.line(level, if atomic && w.lang == .Glsl { "atomicExchange($to, $v);" } else { "$to = $v;" })
+        return
+    }
+    if atomic && w.lang == .Glsl {
+        w.line(level, "atomicExchange(${w.words_text(cx, p, 0, 1)?}, ${w.unsigned_text(cx, value)?});")
+        return
+    }
+    let text: str = match cx.pointee(pointer) {
+        .Scalar { scalar } => w.store_parts(cx, p, .None, scalar, v)?
+        .Vector { size, scalar } => w.store_parts(cx, p, .Some(size), scalar, v)?
+        ty => w.store_type(cx, p, cx.handle_of(ty)?, v)?
+    }
+    w.line(level, text)
+}
+
+// Array lengths -------------------------------------------------------------------------------------------------------
+
+/// How many elements fit from a place to the end of its buffer.
+fn TextWriter.length_text(mut w: TextWriter, p: Place, stride: u32) -> str fails { Refusal } {
+    let g = p.global.index.to_u64()
+    if !p.steps.is_empty() { fail refuse("only the last member of a buffer has an unknown length") }
+    if w.lang == .Glsl {
+        let words = "uint(${w.words[g]}.length())"
+        let rest = if p.offset == 0 { words } else { "($words - ${p.offset / 4}u)" }
+        return if stride == 4 { rest } else { "($rest / ${stride / 4}u)" }
+    }
+    let key = "size/$g"
+    let made: str = if w.helper(key) is .Some(made) {
+        made
+    } else {
+        let made = w.new_helper(key, "buffer_size")
+        let v = w.value_name.clone()
+        w.add_helper("uint $made() {\n    uint $v;\n    ${w.globals[g]}.GetDimensions($v);\n    return $v;\n}\n\n")
+        made
+    }
+    let rest = if p.offset == 0 { "$made()" } else { "($made() - ${p.offset}u)" }
+    "($rest / ${stride}u)"
+}
+
+fn TextWriter.array_length_text(mut w: TextWriter, cx: TextContext, array: naga_ir.Handle) -> str fails { Refusal } {
+    let .Some(p) = w.place_of(cx, array)? else { fail refuse("only an array in a buffer has an unknown length") }
+    let .Array { stride, .. } = cx.pointee(array) else { fail refuse("expected an array") }
+    w.length_text(p, stride)?
+}
+
+// Atomics -------------------------------------------------------------------------------------------------------------
+
+fn atomic_name(lang: Language, fun: naga_ir.AtomicFunction) -> str {
+    let hlsl = lang == .Hlsl
+    match fun {
+        .Add | .Subtract => if hlsl { "InterlockedAdd" } else { "Add" }
+        .And => if hlsl { "InterlockedAnd" } else { "And" }
+        .ExclusiveOr => if hlsl { "InterlockedXor" } else { "Xor" }
+        .InclusiveOr => if hlsl { "InterlockedOr" } else { "Or" }
+        .Min => if hlsl { "InterlockedMin" } else { "Min" }
+        .Max => if hlsl { "InterlockedMax" } else { "Max" }
+        .Exchange { compare: .None } => if hlsl { "InterlockedExchange" } else { "Exchange" }
+        .Exchange { .. } => if hlsl { "InterlockedCompareExchange" } else { "CompSwap" }
+    }
+}
+
+/// The value of an atomic operation; subtracting is adding the negative.
+fn TextWriter.atomic_value(
+    mut w: TextWriter,
+    cx: TextContext,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    s: naga_ir.Scalar,
+) -> str fails { Refusal } {
+    let v = w.text(cx, value, true)?
+    if !(fun is .Subtract) { return v }
+    if s.kind is .Uint { "0u - ($v)" } else { "-($v)" }
+}
+
+fn TextWriter.put_atomic(
+    mut w: TextWriter,
+    cx: TextContext,
+    pointer: naga_ir.Handle,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    result: Option<naga_ir.Handle>,
+    level: u32,
+) fails { Refusal } {
+    let s = cx.atomic_scalar(pointer)?
+    if s.kind is .Float { fail refuse("atomic floats aren't supported") }
+    if s.width == 8 {
+        if w.lang == .Glsl { fail refuse("GLSL has no 64-bit atomics") }
+        w.need_model(.V6_6, "a 64-bit atomic")?
+    }
+    let v = w.atomic_value(cx, fun, value, s)?
+    let compare: Option<str> = .None
+    if fun is .Exchange { compare: .Some(c) } { compare = .Some(w.text(cx, c, true)?) }
+    let place = w.place_of(cx, pointer)?
+    // The first member holds the old value, the second whether it was exchanged.
+    let members: (str, str) = ("", "")
+    if compare.is_some() && result is .Some(r) { members = w.result_members(cx, r)? }
+    if w.lang == .Hlsl {
+        let old: str = match result {
+            .Some(r) => w.declare_result(cx, r, level)?
+            .None => {
+                let unused = w.namer.call("unused")
+                w.line(level, "${w.vector_name(.None, s)?} $unused;")
+                unused
+            }
+        }
+        if !members.0.is_empty() { old = "$old.${members.0}" }
+        let compared: str = if compare is .Some(c) { "$c, " } else { "" }
+        let name = atomic_name(w.lang, fun)
+        w.line(level, if place is .Some(p) {
+            let wide = if s.width == 8 { "64" } else { "" }
+            "${w.globals[p.global.index.to_u64()]}.$name$wide(${w.address(p, 0, 1)}, $compared$v, $old);"
+        } else {
+            "$name(${w.text(cx, pointer, true)?}, $compared$v, $old);"
+        })
+        if compare is .Some(c) && result is .Some(r) {
+            w.line(level, "_e${r.index}.${members.1} = ($old == $c);")
+        }
+        return
+    }
+    let ty = w.vector_name(.None, s)?
+    let call: str = match place {
+        .Some(p) => {
+            // The words of a buffer are unsigned.
+            let word = w.words_text(cx, p, 0, 1)?
+            if s.kind is .Sint && fun is .Min | .Max {
+                let g = p.global.index.to_u64()
+                "${w.signed_atomic(g, fun)?}(${w.address(p, 0, 4)}, $v)"
+            } else {
+                let cast = if s.kind is .Sint { "uint" } else { "" }
+                let compared: str = if compare is .Some(c) { "$cast($c), " } else { "" }
+                "$ty(atomic${atomic_name(w.lang, fun)}($word, $compared$cast($v)))"
+            }
+        }
+        .None => {
+            let compared: str = if compare is .Some(c) { "$c, " } else { "" }
+            "atomic${atomic_name(w.lang, fun)}(${w.text(cx, pointer, true)?}, $compared$v)"
+        }
+    }
+    let .Some(r) = result else {
+        w.line(level, "$call;")
+        return
+    }
+    if compare is .Some(c) {
+        let name = w.declare_result(cx, r, level)?
+        w.line(level, "$name.${members.0} = $call;")
+        w.line(level, "$name.${members.1} = ($name.${members.0} == $c);")
+        return
+    }
+    w.start_result(cx, r, level)?
+    w.emit("$call;\n")
+}
+
+/// The smaller or larger of two signed integers, in a buffer of unsigned ones.
+fn TextWriter.signed_atomic(mut w: TextWriter, g: u64, fun: naga_ir.AtomicFunction) -> str fails { Refusal } {
+    let least = fun is .Min
+    let key = "atomic/$g/$least"
+    if w.helper(key) is .Some(made) { return made }
+    let made = w.new_helper(key, if least { "atomic_min" } else { "atomic_max" })
+    let o = w.offset_name.clone()
+    let v = w.value_name.clone()
+    let word = "${w.words[g]}[$o]"
+    let pick = if least { "min" } else { "max" }
+    w.add_helper("int $made(uint $o, int $v) {\n    uint seen = atomicOr($word, 0u);\n    while (true) {\n        uint old = atomicCompSwap($word, seen, uint($pick(int(seen), $v)));\n        if (old == seen) { return int(old); }\n        seen = old;\n    }\n    return 0;\n}\n\n")
+    made
+}

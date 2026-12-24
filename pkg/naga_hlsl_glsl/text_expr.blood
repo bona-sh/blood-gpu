@@ -1,0 +1,748 @@
+/// Expressions of a `naga_ir.Module` in HLSL and GLSL.
+namespace naga_hlsl_glsl
+
+const COMPONENTS: [str; 4] = ["x", "y", "z", "w"]
+
+/// `scoped` is whether the surrounding text already keeps operators apart.
+fn TextWriter.put_expression(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, scoped: bool) fails { Refusal } {
+    if !(cx.scope is .Module) {
+        if w.named[h.index.to_u64()] is .Some(name) {
+            w.out.push_str(name)
+            return
+        }
+    }
+    w.nesting += 1
+    if w.nesting > MAX_TEXT_NESTING { fail refuse("expressions are nested too deeply") }
+    w.put_unnamed(cx, h, scoped)?
+    w.nesting -= 1
+}
+
+fn TextWriter.put_unnamed(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, scoped: bool) fails { Refusal } {
+    let written: str = match cx.at(h) {
+        .Literal { value } => w.literal(value)?
+        .Constant { handle } => {
+            let constant: view naga_ir.Constant = cx.module.constants.data[handle.index.to_u64()]
+            if constant.name.is_none() { return w.put_expression(constant_context(cx.module, cx.info), constant.init, scoped)? }
+            w.constants[handle.index.to_u64()].clone()
+        }
+        .ZeroValue { ty } => w.zero(cx, ty)?
+        .Compose { ty, components } => w.compose_text(cx, ty, components)?
+        .Splat { value, .. } => {
+            let name = w.value_type(cx, h)?
+            let v = w.text(cx, value, true)?
+            if w.lang == .Hlsl { "(($name)($v))" } else { "$name($v)" }
+        }
+        .Override { .. } => fail refuse("an override has no value")
+        .Access { base, index } => {
+            let limit: Option<u32> = match cx.pointee(base) {
+                .Vector { size, .. } => .Some(size.count())
+                .Matrix { columns, .. } => .Some(columns.count())
+                .Array { size, .. } => .Some(array_count(size)?)
+                .Handle { handle } => match cx.inner(handle) {
+                    .BindingArray { .. } => .None
+                    _ => fail refuse("a type without elements is indexed")
+                }
+                _ => fail refuse("a type without elements is indexed")
+            }
+            let i = w.index_text(cx, index, limit)?
+            let of = w.text(cx, base, false)?
+            if limit.is_none() {
+                if w.lang == .Glsl { fail refuse("GLSL has no arrays of resources with bindings of their own") }
+                "$of[NonUniformResourceIndex($i)]"
+            } else {
+                "$of[$i]"
+            }
+        }
+        .AccessIndex { base, index } => {
+            let of = w.text(cx, base, false)?
+            match cx.pointee(base) {
+                .Vector { .. } => "$of.${COMPONENTS[index.to_u64()]}"
+                .Handle { handle } if cx.inner(handle) is .Struct { .. } => {
+                    "$of.${w.members[handle.index.to_u64()][index.to_u64()]}"
+                }
+                .Handle { .. } if w.lang == .Glsl => fail refuse("GLSL has no arrays of resources with bindings of their own")
+                _ => "$of[$index]"
+            }
+        }
+        .Swizzle { size, vector, pattern } => {
+            let out = std.text.Builder.new()
+            out.push_str(w.text(cx, vector, false)?)
+            out.push_str(".")
+            for i in 0..size.count().to_u64() { out.push_str(COMPONENTS[pattern[i].index().to_u64()]) }
+            out.finish()
+        }
+        .FunctionArgument { index } => w.local_names(cx.scope).arguments[index.to_u64()].clone()
+        .GlobalVariable { handle } => {
+            if w.in_buffer(cx.module.global_variables.data[handle.index.to_u64()].space) {
+                fail refuse("a buffer can't be used as a value")
+            }
+            w.globals[handle.index.to_u64()].clone()
+        }
+        .LocalVariable { handle } => w.local_names(cx.scope).locals[handle.index.to_u64()].clone()
+        .Load { pointer } => w.load_text(cx, pointer)?
+        .ImageSample { .. } => w.sample_text(cx, h)?
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            w.image_load_text(cx, image, coordinate, array_index, sample, level)?
+        }
+        .ImageQuery { image, query } => w.image_query_text(cx, image, query)?
+        .Unary { op, expr } => {
+            let of = w.text(cx, expr, false)?
+            match op {
+                .Negate if w.lang == .Hlsl && cx.is_signed(expr) => "asint(0u - ${w.unsigned_text(cx, expr)?})"
+                .Negate => "-($of)"
+                .LogicalNot => if w.lang == .Glsl && cx.ty(expr) is .Vector { .. } { "not($of)" } else { "!($of)" }
+                .BitwiseNot => "~($of)"
+            }
+        }
+        .Binary { op, left, right } => {
+            let text = w.binary_text(cx, h, op, left, right)?
+            if scoped || text.0 { text.1 } else { "(${text.1})" }
+        }
+        .Select { condition, accept, reject } => {
+            if w.lang == .Glsl && cx.ty(condition) is .Vector { .. } {
+                w.call(cx, "mix", [reject, accept, condition])?
+            } else {
+                "(${w.text(cx, condition, false)?} ? ${w.text(cx, accept, false)?} : ${w.text(cx, reject, false)?})"
+            }
+        }
+        .Derivative { axis, ctrl, expr } => w.derivative_text(cx, axis, ctrl, expr)?
+        .Relational { fun, argument } => w.call(cx, match fun {
+            .Any => "any"
+            .All => "all"
+            .IsNan => "isnan"
+            .IsInf => "isinf"
+        }, [argument])?
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            let arguments: Vec<naga_ir.Handle> = [arg]
+            for a in [arg1, arg2, arg3] {
+                if a is .Some(a) { arguments.push(a) }
+            }
+            w.math_text(cx, h, fun, arguments)?
+        }
+        .As { expr, kind, convert } => w.cast_text(cx, h, expr, kind, convert)?
+        .ArrayLength { array } => w.array_length_text(cx, array)?
+        .CallResult { .. }
+        | .AtomicResult { .. }
+        | .WorkGroupUniformLoadResult { .. }
+        | .SubgroupBallotResult
+        | .SubgroupOperationResult { .. } => fail refuse("the result of a statement is used before it")
+        .RayQueryVertexPositions { .. }
+        | .RayQueryProceedResult
+        | .RayQueryGetIntersection { .. }
+        | .HitObjectQuery { .. } => fail refuse("ray tracing isn't supported")
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail refuse("cooperative matrices aren't supported")
+    }
+    w.emit(written)
+}
+
+fn TextContext.is_signed(cx: TextContext, h: naga_ir.Handle) -> bool {
+    cx.types[h.index.to_u64()].scalar(cx.module.types) is .Some(s) && s.kind is .Sint && s.width == 4
+}
+
+fn TextContext.is_integer(cx: TextContext, h: naga_ir.Handle) -> bool {
+    cx.types[h.index.to_u64()].scalar(cx.module.types) is .Some(s) && s.kind is .Sint | .Uint
+}
+
+/// A 32-bit integer expression as unsigned bits.
+fn TextWriter.unsigned_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let p = cx.parts(h)?
+    let text = w.text(cx, h, true)?
+    if p.1.kind is .Uint { return if text.contains(" ") { "($text)" } else { text } }
+    if w.lang == .Hlsl { "asuint($text)" } else { "${w.vector_name(p.0, naga_ir.SCALAR_U32)?}($text)" }
+}
+
+/// An index as an unsigned integer, not above the last one if there is a limit.
+fn TextWriter.index_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, limit: Option<u32>) -> str fails { Refusal } {
+    if cx.module.const_u32(h, cx.exprs) is .Value(v) {
+        if limit is .Some(n) && v >= n { return "${n - 1}u" }
+        return "${v}u"
+    }
+    let index = w.text(cx, h, true)?
+    let unsigned = if cx.parts(h)?.1.kind is .Uint { index } else { "uint($index)" }
+    if limit is .Some(n) && w.clamp_indices { "min($unsigned, ${n - 1}u)" } else { unsigned }
+}
+
+fn TextWriter.compose_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    ty: naga_ir.Handle,
+    components: [naga_ir.Handle],
+) -> str fails { Refusal } {
+    let name = w.type_name(cx.module, ty)?
+    match cx.inner(ty) {
+        .Vector { .. } | .Matrix { .. } => return w.call(cx, name, components)?
+        .Scalar { .. } => return w.call(cx, name, components)?
+        .Array { .. } | .Struct { .. } => {}
+        _ => fail refuse("a type can't be composed")
+    }
+    if w.lang == .Glsl { return w.call(cx, name, components)? }
+    if cx.scope is .Module { fail refuse("HLSL can't make an array inside a constant expression") }
+    let key = "make/$name"
+    let made: str = if w.helper(key) is .Some(made) { made } else { w.constructor(cx, ty, key, name)? }
+    w.call(cx, made, components)?
+}
+
+/// HLSL has initializer lists only for declarations, so a function makes the arrays and structs.
+fn TextWriter.constructor(mut w: TextWriter, cx: TextContext, ty: naga_ir.Handle, key: str, name: str) -> str fails { Refusal } {
+    let made = w.new_helper(key, "make_$name")
+    let v = w.value_name.clone()
+    let parameters: Vec<str> = []
+    let body = std.text.Builder.new()
+    match cx.inner(ty) {
+        .Struct { members, .. } => {
+            for i in 0..members.len() {
+                parameters.push("${w.type_name(cx.module, members[i].ty)?} ${v}_$i")
+                body.push_str("    $v.${w.members[ty.index.to_u64()][i]} = ${v}_$i;\n")
+            }
+        }
+        .Array { base, size, .. } => {
+            let element = w.type_name(cx.module, base)?
+            for i in 0..array_count(size)? {
+                parameters.push("$element ${v}_$i")
+                body.push_str("    $v[$i] = ${v}_$i;\n")
+            }
+        }
+        _ => {}
+    }
+    w.add_helper("$name $made(${std.text.join(parameters, ", ")}) {\n    $name $v;\n${body.finish()}    return $v;\n}\n\n")
+    made
+}
+
+// Operators -----------------------------------------------------------------------------------------------------------
+
+fn operator_text(op: naga_ir.BinaryOperator) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Modulo => "%"
+        .Equal => "=="
+        .NotEqual => "!="
+        .Less => "<"
+        .LessEqual => "<="
+        .Greater => ">"
+        .GreaterEqual => ">="
+        .And => "&"
+        .ExclusiveOr => "^"
+        .InclusiveOr => "|"
+        .LogicalAnd => "&&"
+        .LogicalOr => "||"
+        .ShiftLeft => "<<"
+        .ShiftRight => ">>"
+    }
+}
+
+/// The text, and whether nothing around it can take it apart.
+fn TextWriter.binary_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    h: naga_ir.Handle,
+    op: naga_ir.BinaryOperator,
+    left: naga_ir.Handle,
+    right: naga_ir.Handle,
+) -> (bool, str) fails { Refusal } {
+    let matrices = cx.ty(left) is .Matrix { .. } || cx.ty(right) is .Matrix { .. }
+    if matrices {
+        if op is .Multiply && w.lang == .Hlsl && !(cx.ty(left) is .Scalar { .. }) && !(cx.ty(right) is .Scalar { .. }) {
+            // Our columns are its rows.
+            return (true, w.call(cx, "mul", [right, left])?)
+        }
+        return (false, "${w.text(cx, left, false)?} ${operator_text(op)} ${w.text(cx, right, false)?}")
+    }
+    let lp = cx.parts(left)?
+    let rp = cx.parts(right)?
+    let size: Option<naga_ir.VectorSize> = if lp.0.is_some() { lp.0 } else { rp.0 }
+    let kind = lp.1.kind
+    let vector = size.is_some()
+    if kind is .Bool {
+        if vector {
+            if op is .Equal || op is .NotEqual {
+                if w.lang == .Glsl { return (true, w.call(cx, if op is .Equal { "equal" } else { "notEqual" }, [left, right])?) }
+            } else {
+                let bits = w.vector_name(size, naga_ir.SCALAR_U32)?
+                let sign = match op {
+                    .And | .LogicalAnd => "&"
+                    .InclusiveOr | .LogicalOr => "|"
+                    _ => "^"
+                }
+                let name = w.vector_name(size, naga_ir.SCALAR_BOOL)?
+                return (true, "$name($bits(${w.text(cx, left, true)?}) $sign $bits(${w.text(cx, right, true)?}))")
+            }
+        }
+        let sign = match op {
+            .And => "&&"
+            .InclusiveOr => "||"
+            .ExclusiveOr => "!="
+            _ => operator_text(op)
+        }
+        return (false, "${w.text(cx, left, false)?} $sign ${w.text(cx, right, false)?}")
+    }
+    let compared: str = match op {
+        .Equal => "equal"
+        .NotEqual => "notEqual"
+        .Less => "lessThan"
+        .LessEqual => "lessThanEqual"
+        .Greater => "greaterThan"
+        .GreaterEqual => "greaterThanEqual"
+        _ => ""
+    }
+    if !compared.is_empty() && vector && w.lang == .Glsl { return (true, w.call(cx, compared, [left, right])?) }
+    let integer = kind is .Sint | .Uint
+    if op is .Divide | .Modulo && (integer || op is .Modulo) {
+        let name = w.division(op, size, lp.1)?
+        // A scalar operand of a vector operation counts for every component.
+        let a = w.widened(cx, left, size)?
+        let b = w.widened(cx, right, size)?
+        return (true, "$name($a, $b)")
+    }
+    if op is .ShiftLeft | .ShiftRight && w.lang == .Glsl {
+        // Shifting by the width or more is undefined; WGSL wraps the amount around.
+        let amount: str = match cx.module.const_u32(right, cx.exprs) {
+            .Value(v) if v < 32 => "${v}u"
+            _ => "(${w.text(cx, right, false)?} & 31u)"
+        }
+        return (false, "${w.text(cx, left, false)?} ${operator_text(op)} $amount")
+    }
+    // Signed overflow is undefined for the compiler of Direct3D.
+    if w.lang == .Hlsl && kind is .Sint && lp.1.width == 4 && op is .Add | .Subtract | .Multiply {
+        return (true, "asint(${w.unsigned_text(cx, left)?} ${operator_text(op)} ${w.unsigned_text(cx, right)?})")
+    }
+    let _ = h
+    (false, "${w.text(cx, left, false)?} ${operator_text(op)} ${w.text(cx, right, false)?}")
+}
+
+fn TextWriter.widened(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, size: Option<naga_ir.VectorSize>) -> str fails { Refusal } {
+    let p = cx.parts(h)?
+    let text = w.text(cx, h, true)?
+    if size.is_none() || p.0.is_some() { return text }
+    let name = w.vector_name(size, p.1)?
+    if w.lang == .Hlsl { "($name)($text)" } else { "$name($text)" }
+}
+
+/// Division and remainder as WGSL defines them: by zero, and of the lowest integer by -1, the dividend comes back.
+fn TextWriter.division(
+    mut w: TextWriter,
+    op: naga_ir.BinaryOperator,
+    size: Option<naga_ir.VectorSize>,
+    s: naga_ir.Scalar,
+) -> str fails { Refusal } {
+    let remainder = op is .Modulo
+    let name = w.vector_name(size, s)?
+    let key = "${if remainder { "mod" } else { "div" }}/$name"
+    if w.helper(key) is .Some(made) { return made }
+    if size is .Some(n) {
+        // One component at a time.
+        let one = w.division(op, .None, s)?
+        let made = w.new_helper(key, if remainder { "naga_mod" } else { "naga_div" })
+        let parts: Vec<str> = []
+        for i in 0..n.count().to_u64() { parts.push("$one(a.${COMPONENTS[i]}, b.${COMPONENTS[i]})") }
+        w.add_helper("$name $made($name a, $name b) {\n    return $name(${std.text.join(parts, ", ")});\n}\n\n")
+        return made
+    }
+    let made = w.new_helper(key, if remainder { "naga_mod" } else { "naga_div" })
+    let body: str = if s.kind is .Float {
+        if w.lang == .Hlsl { "    return fmod(a, b);\n" } else { "    return a - b * trunc(a / b);\n" }
+    } else {
+        let lowest: str = match (s.kind, s.width) {
+            (.Uint, _) => ""
+            (_, 8) => " || (a == ${w.literal(.I64 { v: std.i64.MIN })?} && b == -1)"
+            (_, 2) => " || (a == -32768 && b == -1)"
+            _ => " || (a == ${int_text(w.lang, std.i32.MIN)} && b == -1)"
+        }
+        let result = if remainder { "a - b * (a / b)" } else { "a / b" }
+        let one = if w.lang == .Glsl && s.kind is .Uint { "1u" } else { "$name(1)" }
+        let zero = if w.lang == .Glsl && s.kind is .Uint { "0u" } else { "$name(0)" }
+        "    b = (b == $zero$lowest) ? $one : b;\n    return $result;\n"
+    }
+    w.add_helper("$name $made($name a, $name b) {\n$body}\n\n")
+    made
+}
+
+fn TextWriter.cast_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    h: naga_ir.Handle,
+    expr: naga_ir.Handle,
+    kind: naga_ir.ScalarKind,
+    convert: Option<u8>,
+) -> str fails { Refusal } {
+    let of = w.text(cx, expr, true)?
+    let name = w.value_type(cx, h)?
+    if cx.ty(expr) is .Matrix { .. } { return "$name($of)" }
+    let p = cx.parts(expr)?
+    let target = naga_ir.Scalar { kind, width: convert ?? p.1.width }
+    if convert.is_none() { return w.bitcast_text(of, name, p.0, p.1, kind)? }
+    if p.1.kind is .Float && kind is .Sint | .Uint { return "${w.float_to_int(p.0, p.1, target)?}($of)" }
+    "$name($of)"
+}
+
+fn TextWriter.bitcast_text(
+    w: TextWriter,
+    of: str,
+    name: str,
+    size: Option<naga_ir.VectorSize>,
+    from: naga_ir.Scalar,
+    kind: naga_ir.ScalarKind,
+) -> str fails { Refusal } {
+    if from.kind == kind { return "($of)" }
+    if from.kind is .Bool || kind is .Bool { fail refuse("a bool has no bits to cast") }
+    let floats = from.kind is .Float || kind is .Float
+    if w.lang == .Hlsl {
+        if from.width == 8 && floats { fail refuse("HLSL can't cast the bits of a 64-bit float") }
+        if from.width == 8 { return "$name($of)" }
+        let suffix = if from.width == 2 { "16" } else { "" }
+        return match kind {
+            .Float => "asfloat$suffix($of)"
+            .Sint => "asint$suffix($of)"
+            _ => "asuint$suffix($of)"
+        }
+    }
+    let _ = size
+    match (from.kind, kind) {
+        (.Float, .Sint) => "floatBitsToInt($of)"
+        (.Float, _) => "floatBitsToUint($of)"
+        (.Sint, .Float) => "intBitsToFloat($of)"
+        (_, .Float) => "uintBitsToFloat($of)"
+        _ => "$name($of)"
+    }
+}
+
+/// Converts a float to an integer, or to the nearest one there is.
+fn TextWriter.float_to_int(
+    mut w: TextWriter,
+    size: Option<naga_ir.VectorSize>,
+    from: naga_ir.Scalar,
+    to: naga_ir.Scalar,
+) -> str fails { Refusal } {
+    let source = w.vector_name(size, from)?
+    let target = w.vector_name(size, to)?
+    let key = "convert/$source/$target"
+    if w.helper(key) is .Some(made) { return made }
+    let made = w.new_helper(key, "naga_to_$target")
+    let low = w.literal(naga_ir.Literal.from_f64(from, naga_ir.min_float_representable_by(from, to)))?
+    let high = w.literal(naga_ir.Literal.from_f64(from, naga_ir.max_float_representable_by(from, to)))?
+    // The comparisons are false for NaN, which has to become some integer.
+    w.add_helper("$target $made($source v) {\n    return $target(clamp(v, $source($low), $source($high)));\n}\n\n".replace("$source($low)", splat(source, low, size)).replace("$source($high)", splat(source, high, size)))
+    made
+}
+
+fn splat(name: str, value: str, size: Option<naga_ir.VectorSize>) -> str {
+    match size {
+        .Some(n) => {
+            let parts: Vec<str> = []
+            for _ in 0..n.count() { parts.push(value.clone()) }
+            "$name(${std.text.join(parts, ", ")})"
+        }
+        .None => value.clone()
+    }
+}
+
+// Built-in functions --------------------------------------------------------------------------------------------------
+
+fn TextWriter.derivative_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    axis: naga_ir.DerivativeAxis,
+    ctrl: naga_ir.DerivativeControl,
+    expr: naga_ir.Handle,
+) -> str fails { Refusal } {
+    let of = w.text(cx, expr, true)?
+    if w.lang == .Hlsl {
+        let suffix = match ctrl {
+            .Coarse => "_coarse"
+            .Fine => "_fine"
+            .None => ""
+        }
+        return match axis {
+            .X => "ddx$suffix($of)"
+            .Y => "ddy$suffix($of)"
+            .Width if ctrl is .None => "fwidth($of)"
+            .Width => "(abs(ddx$suffix($of)) + abs(ddy$suffix($of)))"
+        }
+    }
+    let suffix = match ctrl {
+        .Coarse => "Coarse"
+        .Fine => "Fine"
+        .None => ""
+    }
+    // Without the extension, which one the driver takes is its choice; OpenGL ES never has it.
+    if !suffix.is_empty() { w.need_version(450, 1000, "GL_ARB_derivative_control", "a coarse or fine derivative")? }
+    match axis {
+        .X => "dFdx$suffix($of)"
+        .Y => "dFdy$suffix($of)"
+        .Width => "fwidth$suffix($of)"
+    }
+}
+
+/// Function with the same meaning in both languages or in one, `""` for those written out.
+fn math_name(lang: Language, fun: naga_ir.MathFunction) -> str {
+    let hlsl = lang == .Hlsl
+    match fun {
+        .Abs => "abs"
+        .Min => "min"
+        .Max => "max"
+        .Clamp => "clamp"
+        .Saturate if hlsl => "saturate"
+        .Cos => "cos"
+        .Cosh => "cosh"
+        .Sin => "sin"
+        .Sinh => "sinh"
+        .Tan => "tan"
+        .Tanh => "tanh"
+        .Acos => "acos"
+        .Asin => "asin"
+        .Atan => "atan"
+        .Atan2 => if hlsl { "atan2" } else { "atan" }
+        .Asinh if !hlsl => "asinh"
+        .Acosh if !hlsl => "acosh"
+        .Atanh if !hlsl => "atanh"
+        .Radians => "radians"
+        .Degrees => "degrees"
+        .Ceil => "ceil"
+        .Floor => "floor"
+        .Round => if hlsl { "round" } else { "roundEven" }
+        .Fract => if hlsl { "frac" } else { "fract" }
+        .Trunc => "trunc"
+        .Exp => "exp"
+        .Exp2 => "exp2"
+        .Log => "log"
+        .Log2 => "log2"
+        .Pow => "pow"
+        .Outer if !hlsl => "outerProduct"
+        .Cross => "cross"
+        .Distance => "distance"
+        .Length => "length"
+        .Normalize => "normalize"
+        .FaceForward => "faceforward"
+        .Reflect => "reflect"
+        .Refract => "refract"
+        .Step => "step"
+        .SmoothStep => "smoothstep"
+        .Sqrt => "sqrt"
+        .InverseSqrt => if hlsl { "rsqrt" } else { "inversesqrt" }
+        .Inverse if !hlsl => "inverse"
+        .Transpose => "transpose"
+        .Determinant => "determinant"
+        .Mix => if hlsl { "lerp" } else { "mix" }
+        .Pack4x8snorm if !hlsl => "packSnorm4x8"
+        .Pack4x8unorm if !hlsl => "packUnorm4x8"
+        .Pack2x16snorm if !hlsl => "packSnorm2x16"
+        .Pack2x16unorm if !hlsl => "packUnorm2x16"
+        .Pack2x16float if !hlsl => "packHalf2x16"
+        .Unpack4x8snorm if !hlsl => "unpackSnorm4x8"
+        .Unpack4x8unorm if !hlsl => "unpackUnorm4x8"
+        .Unpack2x16snorm if !hlsl => "unpackSnorm2x16"
+        .Unpack2x16unorm if !hlsl => "unpackUnorm2x16"
+        .Unpack2x16float if !hlsl => "unpackHalf2x16"
+        _ => ""
+    }
+}
+
+fn TextWriter.math_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    h: naga_ir.Handle,
+    fun: naga_ir.MathFunction,
+    a: [naga_ir.Handle],
+) -> str fails { Refusal } {
+    let hlsl = w.lang == .Hlsl
+    let first = w.text(cx, a[0], true)?
+    let result = w.value_type(cx, h)?
+    if !hlsl {
+        match fun {
+            .Pack4x8snorm | .Pack4x8unorm | .Unpack4x8snorm | .Unpack4x8unorm | .Pack2x16snorm | .Unpack2x16snorm => {
+                w.need_version(420, 310, "GL_ARB_shading_language_packing", "packing")?
+            }
+            .Pack2x16unorm | .Unpack2x16unorm | .Pack2x16float | .Unpack2x16float => {
+                w.need_version(420, 300, "GL_ARB_shading_language_packing", "packing")?
+            }
+            .Frexp | .Ldexp | .CountOneBits | .ReverseBits | .FirstTrailingBit | .FirstLeadingBit | .CountTrailingZeros
+            | .CountLeadingZeros => w.need_version(400, 310, "GL_ARB_gpu_shader5", "a bit function")?
+            _ => {}
+        }
+    }
+    let plain = math_name(w.lang, fun)
+    let p = cx.ty(a[0]).vector_parts(cx.module.types)
+    if fun is .Abs && hlsl && cx.is_signed(a[0]) {
+        // `abs` of the lowest integer is undefined.
+        let bits = w.unsigned_text(cx, a[0])?
+        return "asint(($first) < 0 ? 0u - $bits : $bits)"
+    }
+    if !plain.is_empty() {
+        if fun is .Clamp && !hlsl && cx.is_integer(a[0]) {
+            // `clamp` is undefined when the limits cross; WGSL has min(max(e, low), high).
+            return "min(max($first, ${w.text(cx, a[1], true)?}), ${w.text(cx, a[2], true)?})"
+        }
+        if p is .Some(parts) && parts.0.is_none() && parts.1.width == 8 { refuse_wide_math(fun)? }
+        return w.call(cx, plain, a)?
+    }
+    let .Some(parts) = p else { fail refuse("a built-in function doesn't take this type") }
+    let size = parts.0
+    let scalar = parts.1
+    match fun {
+        .Saturate => "clamp($first, 0.0, 1.0)"
+        .Fma => {
+            if hlsl { return w.call(cx, "mad", a)? }
+            if w.version.number() >= (if w.version.is_es() { 320 } else { 400 }) { return w.call(cx, "fma", a)? }
+            "(${w.text(cx, a[0], false)?} * ${w.text(cx, a[1], false)?} + ${w.text(cx, a[2], false)?})"
+        }
+        .Sign => if hlsl { "$result(sign($first))" } else { "sign($first)" }
+        .Ldexp => {
+            let e = w.text(cx, a[1], true)?
+            if hlsl { "ldexp($first, ${w.vector_name(size, scalar)?}($e))" } else { "ldexp($first, $e)" }
+        }
+        .Dot if scalar.kind is .Float || hlsl => w.call(cx, "dot", a)?
+        .QuantizeToF16 if hlsl => "f16tof32(f32tof16($first))"
+        _ => {
+            if scalar.width != 4 { fail refuse("a bit function only takes 32-bit values") }
+            let name = w.math_helper(cx, h, fun, size, scalar, result)?
+            w.call(cx, name, a)?
+        }
+    }
+}
+
+fn refuse_wide_math(fun: naga_ir.MathFunction) fails { Refusal } {
+    match fun {
+        .Abs | .Min | .Max | .Clamp | .Floor | .Ceil | .Round | .Trunc | .Fract | .Sqrt | .Mix | .Step => {}
+        _ => fail refuse("a built-in function doesn't take 64-bit values")
+    }
+}
+
+/// `$` stands for a component of the arguments in `one`; vectors are put together from scalars.
+fn by_component(size: Option<naga_ir.VectorSize>, result: str, one: str) -> str {
+    let .Some(n) = size else { return one.replace("#", "") }
+    let parts: Vec<str> = []
+    for i in 0..n.count().to_u64() { parts.push(one.replace("#", ".${COMPONENTS[i]}")) }
+    "$result(${std.text.join(parts, ", ")})"
+}
+
+/// A function for a built-in the language doesn't have.
+fn TextWriter.math_helper(
+    mut w: TextWriter,
+    cx: TextContext,
+    h: naga_ir.Handle,
+    fun: naga_ir.MathFunction,
+    size: Option<naga_ir.VectorSize>,
+    scalar: naga_ir.Scalar,
+    result: str,
+) -> str fails { Refusal } {
+    let hlsl = w.lang == .Hlsl
+    let t = w.vector_name(size, scalar)?
+    let key = "math/${std.text.show(fun)}/$t"
+    if w.helper(key) is .Some(made) { return made }
+    let signed = scalar.kind is .Sint
+    let u = w.vector_name(size, naga_ir.SCALAR_U32)?
+    // A value of type T from unsigned bits, and the other way round.
+    let bits = if signed { "$u(v)" } else { "v" }
+    let back = if signed { result.clone() } else { "" }
+    let low_bit = if hlsl { "firstbitlow($bits)" } else { "$u(findLSB(v))" }
+    let high_bit = if hlsl { "firstbithigh($bits)" } else { "$u(findMSB($bits))" }
+    let parameters: str = match fun {
+        .Dot | .Dot4I8Packed | .Dot4U8Packed => "$t v, $t b"
+        .ExtractBits => "$t v, uint offset, uint count"
+        .InsertBits => "$t v, $t bits, uint offset, uint count"
+        _ => "$t v"
+    }
+    let lanes = if size is .Some(n) { n.count() } else { 1 }
+    let body: str = match fun {
+        .Asinh => "return log(v + sqrt(v * v + 1.0));"
+        .Acosh => "return log(v + sqrt(v * v - 1.0));"
+        .Atanh => "return 0.5 * log((1.0 + v) / (1.0 - v));"
+        .Modf => {
+            let names = w.result_members(cx, h)?
+            if hlsl {
+                "$result r;\n    r.${names.0} = modf(v, r.${names.1});\n    return r;"
+            } else {
+                "$t whole;\n    $t part = modf(v, whole);\n    return $result(part, whole);"
+            }
+        }
+        .Frexp => {
+            let names = w.result_members(cx, h)?
+            let e = w.vector_name(size, naga_ir.SCALAR_I32)?
+            if hlsl {
+                // `frexp` drops the sign.
+                "$t power;\n    $result r;\n    r.${names.0} = sign(v) * frexp(v, power);\n    r.${names.1} = $e(power);\n    return r;"
+            } else {
+                "$e power;\n    $t part = frexp(v, power);\n    return $result(part, power);"
+            }
+        }
+        .Dot => {
+            let parts: Vec<str> = []
+            for i in 0..lanes.to_u64() { parts.push("v.${COMPONENTS[i]} * b.${COMPONENTS[i]}") }
+            "return ${std.text.join(parts, " + ")};"
+        }
+        .Dot4I8Packed | .Dot4U8Packed => {
+            let packed_signed = fun is .Dot4I8Packed
+            let parts: Vec<str> = []
+            for i in 0..4 {
+                let up = 24 - 8 * i
+                parts.push(if packed_signed {
+                    "(int(v << ${up}u) >> 24u) * (int(b << ${up}u) >> 24u)"
+                } else {
+                    "((v >> ${8 * i}u) & 255u) * ((b >> ${8 * i}u) & 255u)"
+                })
+            }
+            "return ${std.text.join(parts, " + ")};"
+        }
+        .QuantizeToF16 => "return ${by_component(size, t, "unpackHalf2x16(packHalf2x16(vec2(v#, 0.0))).x")};"
+        .CountTrailingZeros => "return $back(min($low_bit, ${splat(u, "32u", size)}));"
+        .CountLeadingZeros => "return $back(${splat(u, "31u", size)} - $high_bit);"
+        .CountOneBits => if hlsl { "return $back(countbits($bits));" } else { "return $result(bitCount(v));" }
+        .ReverseBits => if hlsl { "return $back(reversebits($bits));" } else { "return bitfieldReverse(v);" }
+        .FirstTrailingBit => if hlsl { "return $back(firstbitlow($bits));" } else { "return $result(findLSB(v));" }
+        .FirstLeadingBit => if hlsl { "return $result(firstbithigh(v));" } else { "return $result(findMSB(v));" }
+        .ExtractBits => {
+            // Shifting all bits out is undefined, so nothing to extract is a case of its own.
+            "uint o = min(offset, 32u);\n    uint c = min(count, 32u - o);\n    if (c == 0u) { return ${splat(t, if signed { "0" } else { "0u" }, size)}; }\n    return (v << (32u - c - o)) >> (32u - c);"
+        }
+        .InsertBits => {
+            let mask = "(4294967295u >> (32u - c)) << o"
+            "uint o = min(offset, 32u);\n    uint c = min(count, 32u - o);\n    if (c == 0u) { return v; }\n    uint m = $mask;\n    return $t(($u(v) & ~m) | (($u(bits) << o) & m));"
+        }
+        .Pack4x8snorm | .Pack4x8unorm | .Pack2x16snorm | .Pack2x16unorm => {
+            let wide = fun is .Pack4x8snorm | .Pack4x8unorm
+            let below_zero = fun is .Pack4x8snorm | .Pack2x16snorm
+            let scale = if wide { if below_zero { "127.0" } else { "255.0" } } else if below_zero { "32767.0" } else { "65535.0" }
+            let low = if below_zero { "-1.0" } else { "0.0" }
+            let integer = "${if below_zero { "int" } else { "uint" }}$lanes"
+            "uint$lanes p = uint$lanes($integer(round(clamp(v, $low, 1.0) * $scale)));\n    return ${packed("p", wide)};"
+        }
+        .Pack2x16float => "return f32tof16(v.x) | (f32tof16(v.y) << 16u);"
+        .Unpack2x16float => "return float2(f16tof32(v & 65535u), f16tof32(v >> 16u));"
+        .Unpack4x8snorm => "return max(float4(int4(v << 24u, v << 16u, v << 8u, v) >> 24u) / 127.0, -1.0);"
+        .Unpack2x16snorm => "return max(float2(int2(v << 16u, v) >> 16u) / 32767.0, -1.0);"
+        .Unpack4x8unorm => "return float4(v & 255u, (v >> 8u) & 255u, (v >> 16u) & 255u, v >> 24u) / 255.0;"
+        .Unpack2x16unorm => "return float2(v & 65535u, v >> 16u) / 65535.0;"
+        .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp => {
+            let clamped = match fun {
+                .Pack4xI8Clamp => "clamp(v, ${splat(t, "-128", size)}, ${splat(t, "127", size)})"
+                .Pack4xU8Clamp => "min(v, ${splat(t, "255u", size)})"
+                _ => "v"
+            }
+            "$u p = $u($clamped);\n    return ${packed("p", true)};"
+        }
+        .Unpack4xI8 => "return $result(${if hlsl { "" } else { "" }}int(v << 24u) >> 24u, int(v << 16u) >> 24u, int(v << 8u) >> 24u, int(v) >> 24u);"
+        .Unpack4xU8 => "return $result(v & 255u, (v >> 8u) & 255u, (v >> 16u) & 255u, v >> 24u);"
+        _ => fail refuse("${if hlsl { "HLSL" } else { "GLSL" }} has no `${std.text.show(fun)}`")
+    }
+    let made = w.new_helper(key, "naga_${std.text.show(fun).replace(".", "_")}")
+    w.add_helper("$result $made($parameters) {\n    $body\n}\n\n")
+    made
+}
+
+/// The low bytes, or the low halves, of the components of an unsigned vector in one word.
+fn packed(p: str, wide: bool) -> str {
+    if wide {
+        "($p.x & 255u) | (($p.y & 255u) << 8u) | (($p.z & 255u) << 16u) | ($p.w << 24u)"
+    } else {
+        "($p.x & 65535u) | ($p.y << 16u)"
+    }
+}
+
+/// Names of the two members of what `modf` and `frexp` return.
+fn TextWriter.result_members(w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> (str, str) fails { Refusal } {
+    let names: view Vec<str> = w.members[cx.handle_of(cx.types[h.index.to_u64()])?.index.to_u64()]
+    if names.len() != 2 { fail refuse("a built-in function has the wrong result type") }
+    (names[0].clone(), names[1].clone())
+}

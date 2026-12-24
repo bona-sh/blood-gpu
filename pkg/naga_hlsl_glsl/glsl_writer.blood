@@ -1,11 +1,11 @@
-/// High-speed, zero-alloc-buffer-reusing GLSL 330..460 (Core) and GLSL ES 300..320 backend
-/// mirroring `naga-31.0.1/src/back/glsl/`.
+/// GLSL 330 to 460 core and GLSL ES 300 to 320: options, declarations and entry points.
 namespace naga_hlsl_glsl
 
+/// Turn the clip space of WebGPU into that of OpenGL: y up, depth from -1.
 pub const GLSL_FLAG_ADJUST_COORDINATE_SPACE: u32 = 1
-pub const GLSL_FLAG_TEXTURE_SHADOW_LOD: u32 = 2
+/// Take the first instance from `gl_BaseInstance` instead of the uniform `naga_vs_first_instance`.
 pub const GLSL_FLAG_DRAW_PARAMETERS: u32 = 4
-pub const GLSL_FLAG_INCLUDE_UNUSED_ITEMS: u32 = 16
+/// Set `gl_PointSize` to 1, which OpenGL ES needs to draw points.
 pub const GLSL_FLAG_FORCE_POINT_SIZE: u32 = 32
 
 @derive(Copy, Eq, Hash)
@@ -26,55 +26,39 @@ pub fn GlslVersion.webgl(number: u16) -> GlslVersion {
     .Embedded { number, is_webgl: true }
 }
 
-@inline
 pub fn GlslVersion.is_es(v: GlslVersion) -> bool {
-    match v {
-        .Embedded { .. } => true,
-        .Desktop { .. } => false,
-    }
+    v is .Embedded { .. }
 }
 
-@inline
-pub fn GlslVersion.is_webgl(v: GlslVersion) -> bool {
-    match v {
-        .Embedded { is_webgl, .. } => is_webgl,
-        .Desktop { .. } => false,
-    }
-}
-
-@inline
 pub fn GlslVersion.number(v: GlslVersion) -> u16 {
     match v {
-        .Desktop { number } => number,
-        .Embedded { number, .. } => number,
+        .Desktop { number } | .Embedded { number, .. } => number
     }
 }
 
 pub fn GlslVersion.is_supported(v: GlslVersion) -> bool {
     match v {
-        .Desktop { number } => number == 330 || number == 400 || number == 410 || number == 420 || number == 430 || number == 440 || number == 450 || number == 460,
-        .Embedded { number, .. } => number == 300 || number == 310 || number == 320,
+        .Desktop { number } => number == 330 || (number >= 400 && number <= 460 && number % 10 == 0)
+        .Embedded { number, .. } => number == 300 || number == 310 || number == 320
     }
 }
 
-@inline
+/// Whether `layout(binding)` exists. Without it the host has to look the names up.
 pub fn GlslVersion.supports_explicit_binding(v: GlslVersion) -> bool {
-    match v {
-        .Desktop { number } => number >= 420,
-        .Embedded { number, .. } => number >= 310,
-    }
+    v.number() >= (if v.is_es() { 310 } else { 420 })
 }
 
 pub fn GlslVersion.header_str(v: GlslVersion) -> str {
     match v {
-        .Desktop { number } => "${number} core",
-        .Embedded { number, .. } => "${number} es",
+        .Desktop { number } => "$number core"
+        .Embedded { number, .. } => "$number es"
     }
 }
 
 pub struct GlslOptions {
     pub version: GlslVersion
     pub writer_flags: u32
+    /// Slots of buffers and textures. A resource without one keeps its binding number if that is free.
     pub binding_map: Map<naga_ir_core.ResourceBinding, u8>
     pub zero_initialize_workgroup_memory: bool
     pub bounds_check_policy: BoundsCheckPolicy
@@ -86,7 +70,7 @@ pub fn GlslOptions.default() -> GlslOptions {
         writer_flags: GLSL_FLAG_ADJUST_COORDINATE_SPACE,
         binding_map: Map.new(),
         zero_initialize_workgroup_memory: true,
-        bounds_check_policy: .Unchecked,
+        bounds_check_policy: .Restrict,
     }
 }
 
@@ -95,1866 +79,464 @@ pub struct GlslPipelineOptions {
     pub entry_point: str
 }
 
-@derive(Copy)
-pub struct GlslReflectionInfo {
-    pub varying_count: u32
-    pub uniform_count: u32
-    pub storage_count: u32
-    pub needs_first_instance_uniform: bool
-}
-
 pub enum GlslError {
     VersionNotSupported
     EntryPointNotFound { name: str }
-    UnsupportedScalar { kind: naga_ir_core.ScalarKind, width: u8 }
-    UnsupportedBuiltIn { builtin: naga_ir_core.BuiltIn }
-    UnsupportedFeature { message: str }
-    InvalidHandle { kind: str, index: u32 }
-    Custom { message: str }
+    Unsupported { message: str }
 }
 
-@derive(Copy, Eq, Hash)
-pub struct GlslBuiltInOptions {
-    pub is_output: bool
-    pub draw_parameters: bool
-}
-
-@inline
-pub fn glsl_scalar_prefix(scalar: naga_ir_core.Scalar) -> str fails { GlslError } {
-    match scalar.kind {
-        .Sint => match scalar.width {
-            2 => "i16",
-            4 => "i",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
-        }
-        .Uint => match scalar.width {
-            2 => "u16",
-            4 => "u",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
-        }
-        .Float => match scalar.width {
-            4 => "",
-            8 => "d",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
-        }
-        .Bool => "b",
-        .AbstractInt | .AbstractFloat => {
-            fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width }
-        }
+pub fn GlslError.message(e: GlslError) -> str {
+    match e {
+        .VersionNotSupported => "this version of GLSL isn't supported"
+        .EntryPointNotFound { name } => "no entry point '$name' of that stage"
+        .Unsupported { message } => message.clone()
     }
 }
 
-@inline
-pub fn glsl_scalar_full(scalar: naga_ir_core.Scalar) -> str fails { GlslError } {
-    match scalar.kind {
-        .Sint => match scalar.width {
-            2 => "int16_t",
-            4 => "int",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
+/// Where a resource of the module ended up.
+pub struct GlslResource {
+    pub group: u32
+    pub binding: u32
+    /// Name of the block or the sampler.
+    pub name: str
+    pub slot: u32
+    /// The sampler a texture is used with, which GLSL has no variable for.
+    pub sampler: Option<naga_ir_core.ResourceBinding>
+}
+
+pub struct GlslOutput {
+    pub source: str
+    pub resources: Vec<GlslResource>
+    /// The host has to set the uniform `naga_vs_first_instance` before every draw.
+    pub needs_first_instance_uniform: bool
+}
+
+/// Write one entry point of a validated module without overrides as `main`.
+pub fn write_module_glsl(m: naga_ir.Module, options: GlslOptions, pipeline: GlslPipelineOptions) -> GlslOutput fails { GlslError } {
+    if !options.version.is_supported() { fail .VersionNotSupported }
+    let stage = naga_ir.stage_from_core(pipeline.shader_stage)
+    for i in 0..m.entry_points.len() {
+        if m.entry_points[i].stage == stage && m.entry_points[i].name == pipeline.entry_point {
+            return glsl_module(m, i, options) catch { Refusal { reason } => fail .Unsupported { message: reason } }
         }
-        .Uint => match scalar.width {
-            2 => "uint16_t",
-            4 => "uint",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
-        }
-        .Float => match scalar.width {
-            4 => "float",
-            8 => "double",
-            _ => fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width },
-        }
-        .Bool => "bool",
-        .AbstractInt | .AbstractFloat => {
-            fail .UnsupportedScalar { kind: scalar.kind, width: scalar.width }
+    }
+    fail .EntryPointNotFound { name: pipeline.entry_point.clone() }
+}
+
+/// Write an entry point of a module of the core IR.
+pub fn write_glsl(module: naga_ir_core.Module, options: GlslOptions, pipeline: GlslPipelineOptions) -> str fails { GlslError } {
+    let m = full_module(module) catch { Refusal { reason } => fail .Unsupported { message: reason } }
+    let out = write_module_glsl(m, options, pipeline)?
+    move out.source
+}
+
+fn mark_called(m: naga_ir.Module, b: naga_ir.Block, mut used: Vec<bool>) {
+    let called: Vec<naga_ir.Handle> = []
+    b.calls(mut called)
+    for h in called {
+        if !used[h.index.to_u64()] {
+            used[h.index.to_u64()] = true
+            mark_called(m, m.functions.data[h.index.to_u64()].body, mut used)
         }
     }
 }
 
-@inline
-pub fn glsl_builtin_str(builtin: naga_ir_core.BuiltIn, opts: GlslBuiltInOptions) -> str {
-    match builtin {
-        .Position => if opts.is_output { "gl_Position" } else { "gl_FragCoord" },
-        .VertexIndex => "uint(gl_VertexID)",
-        .InstanceIndex => {
-            if opts.draw_parameters {
-                "(uint(gl_InstanceID) + uint(gl_BaseInstanceARB))"
-            } else {
-                "(uint(gl_InstanceID) + naga_vs_first_instance)"
-            }
+fn glsl_module(m: naga_ir.Module, index: u64, options: GlslOptions) -> GlslOutput fails { Refusal } {
+    let info = module_info(m)?
+    let ep: view naga_ir.EntryPoint = m.entry_points[index]
+    let w = new_text_writer(.Glsl, m)
+    w.version = options.version
+    w.set_policy(options.bounds_check_policy)?
+    w.shadows = glsl_textures(m, ep)?
+    match ep.stage {
+        .Vertex | .Fragment => {}
+        .Compute => w.need_version(430, 310, "GL_ARB_compute_shader", "a compute shader")?
+        .Task | .Mesh => fail refuse("mesh shaders aren't supported")
+        _ => fail refuse("ray tracing isn't supported")
+    }
+    let used: Vec<bool> = []
+    for _ in 0..m.functions.data.len() { used.push(false) }
+    mark_called(m, ep.function.body, mut used)
+    w.put_types(m)?
+    w.emit("\n")
+    w.put_constants(m, info)?
+    let out = GlslOutput { source: "", resources: [], needs_first_instance_uniform: false }
+    w.put_glsl_globals(m, info.entry_points[index], options, mut out)?
+    let declarations = w.take()
+    for i in 0..m.functions.data.len() {
+        if used[i] { w.put_function(function_context(m, info, .Function { handle: naga_ir.Handle.from_u64(i) }), m.functions.data[i])? }
+    }
+    let functions = w.take()
+    w.put_glsl_entry_point(m, info, index, options, mut out)?
+    let entry = w.take()
+    let interface = std.mem.replace(mut w.interface, std.bytes.Bytes.new())
+    let text = std.text.Builder.new()
+    text.push_str("#version ${options.version.header_str()}\n")
+    for e in w.extensions { text.push_str("#extension $e : require\n") }
+    if options.version.is_es() { text.push_str("precision highp float;\nprecision highp int;\n") }
+    text.push_str("\n")
+    text.push_str(finish_text(interface)?)
+    text.push_str(finish_text(declarations)?)
+    text.push_str("\n")
+    text.push_str(finish_text(std.mem.replace(mut w.helpers, std.bytes.Bytes.new()))?)
+    text.push_str(finish_text(functions)?)
+    text.push_str(finish_text(entry)?)
+    out.source = text.finish()
+    out
+}
+
+/// Kinds of resources that number their slots apart.
+@derive(Copy, Eq)
+enum SlotClass {
+    Uniform
+    Storage
+    Texture
+    Image
+}
+
+/// A slot for each resource: the one in the map, its own binding number if that is free, or the next free one.
+fn choose_slots(m: naga_ir.Module, fi: naga_ir.FunctionInfo, options: GlslOptions) -> Vec<u32> {
+    let taken: Vec<(SlotClass, u32)> = []
+    let slots: Vec<u32> = []
+    for g in m.global_variables.data {
+        slots.push(0)
+        if g.binding is .Some(b) && options.binding_map.lookup(naga_ir_core.ResourceBinding { group: b.group, binding: b.binding }) is .Some(s) {
+            taken.push((slot_class(m, g), s.to_u32()))
         }
-        .FrontFacing => "gl_FrontFacing",
-        .FragDepth => "gl_FragDepth",
-        .SampleIndex => "uint(gl_SampleID)",
-        .SampleMask => if opts.is_output { "gl_SampleMask[0]" } else { "gl_SampleMaskIn[0]" },
-        .GlobalInvocationId => "gl_GlobalInvocationID",
-        .LocalInvocationId => "gl_LocalInvocationID",
-        .LocalInvocationIndex => "gl_LocalInvocationIndex",
-        .WorkGroupId => "gl_WorkGroupID",
-        .NumWorkGroups => "gl_NumWorkGroups",
-        .SubgroupSize => "gl_SubgroupSize",
-        .SubgroupInvocationId => "gl_SubgroupInvocationID",
-        .NumSubgroups => "gl_NumSubgroups",
-        .SubgroupId => "gl_SubgroupID",
-        .PrimitiveIndex => "gl_PrimitiveID",
-        .ViewIndex => "gl_ViewIndex",
-        .DrawIndex => "gl_DrawID",
-        .Barycentric { perspective } => if perspective { "gl_BaryCoordEXT" } else { "gl_BaryCoordNoPerspEXT" }
-        .ClipDistance => "gl_ClipDistance",
+    }
+    for i in 0..m.global_variables.data.len() {
+        let g: view naga_ir.GlobalVariable = m.global_variables.data[i]
+        let .Some(b) = g.binding else { continue }
+        if fi.globals[i] == 0 { continue }
+        if options.binding_map.lookup(naga_ir_core.ResourceBinding { group: b.group, binding: b.binding }) is .Some(s) {
+            slots[i] = s.to_u32()
+            continue
+        }
+        let class = slot_class(m, g)
+        let slot = b.binding
+        if taken.contains((class, slot)) {
+            slot = 0
+            while taken.contains((class, slot)) { slot += 1 }
+        }
+        taken.push((class, slot))
+        slots[i] = slot
+    }
+    slots
+}
+
+fn slot_class(m: naga_ir.Module, g: naga_ir.GlobalVariable) -> SlotClass {
+    match g.space {
+        .Uniform => .Uniform
+        .Storage { .. } => .Storage
+        _ => if m.types.data[g.ty.index.to_u64()].inner is .Image { class: .Storage { .. }, .. } { .Image } else { .Texture }
     }
 }
 
-@inline
-pub fn glsl_dim_str(dim: naga_ir_core.ImageDimension) -> str {
-    match dim {
-        .D1 => "1D",
-        .D2 => "2D",
-        .D3 => "3D",
-        .Cube => "Cube",
-    }
-}
-
-pub fn glsl_storage_format_str(format: u32) -> str {
-    match format {
-        0 => "r8",
-        1 => "r8_snorm",
-        2 => "r8ui",
-        3 => "r8i",
-        4 => "r16ui",
-        5 => "r16i",
-        6 => "r16f",
-        7 => "rg8",
-        8 => "rg8_snorm",
-        9 => "rg8ui",
-        10 => "rg8i",
-        11 => "r32ui",
-        12 => "r32i",
-        13 => "r32f",
-        14 => "rg16ui",
-        15 => "rg16i",
-        16 => "rg16f",
-        17 => "rgba8",
-        18 => "rgba8_snorm",
-        19 => "rgba8ui",
-        20 => "rgba8i",
-        22 => "rgb10_a2ui",
-        23 => "rgb10_a2",
-        24 => "r11f_g11f_b10f",
-        25 => "r64ui",
-        26 => "rg32ui",
-        27 => "rg32i",
-        28 => "rg32f",
-        29 => "rgba16ui",
-        30 => "rgba16i",
-        31 => "rgba16f",
-        32 => "rgba32ui",
-        33 => "rgba32i",
-        34 => "rgba32f",
-        35 => "r16",
-        36 => "r16_snorm",
-        37 => "rg16",
-        38 => "rg16_snorm",
-        39 => "rgba16",
-        40 => "rgba16_snorm",
-        _ => "rgba8",
-    }
-}
-
-@inline
-priv fn glsl_push_varying_name(mut out: std.bytes.Bytes, stage: naga_ir_core.ShaderStage, is_output: bool, location: u32) {
-    match stage {
-        .Vertex => out.push_str(if is_output { "_vs2fs_location" } else { "_p2vs_location" }),
-        .Fragment => out.push_str(if is_output { "_fs2p_location" } else { "_vs2fs_location" }),
-        .Compute => out.push_str("_cs_location"),
-    }
-    out.push_u64(location.to_u64())
-}
-
-@inline
-priv fn glsl_stage_suffix(stage: naga_ir_core.ShaderStage) -> str {
-    match stage {
-        .Vertex => "vs",
-        .Fragment => "fs",
-        .Compute => "cs",
-    }
-}
-
-@derive(Copy)
-priv struct GlslRequiredFeatures {
-    pub has_ssbo: bool
-    pub has_compute: bool
-    pub has_explicit_bindings: bool
-    pub has_instance_index: bool
-    pub has_subgroups: bool
-    pub has_f64: bool
-    pub has_int16: bool
-}
-
-priv fn glsl_collect_features(module: naga_ir_core.Module, ep: naga_ir_core.EntryPoint) -> GlslRequiredFeatures {
-    let f = GlslRequiredFeatures {
-        has_ssbo: false,
-        has_compute: ep.stage == .Compute,
-        has_explicit_bindings: false,
-        has_instance_index: false,
-        has_subgroups: false,
-        has_f64: false,
-        has_int16: false,
-    }
-    for i in 0..module.types.len() {
-        match module.types[i].inner {
-            .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => {
-                if scalar.kind == .Float && scalar.width == 8 { f.has_f64 = true }
-                if (scalar.kind == .Sint || scalar.kind == .Uint) && scalar.width == 2 { f.has_int16 = true }
-            }
-            _ => {}
-        }
-    }
-    for i in 0..module.global_variables.len() {
-        let g = module.global_variables[i]
-        if g.space is .Storage { .. } {
-            f.has_ssbo = true
-        }
-        if g.binding.is_some() {
-            f.has_explicit_bindings = true
-        }
-    }
-    for ai in 0..ep.function.arguments.len() {
-        let a = ep.function.arguments[ai]
-        if a.binding is .Some(.BuiltIn { builtin }) {
-            if builtin == .InstanceIndex { f.has_instance_index = true }
-            if builtin == .SubgroupSize || builtin == .SubgroupInvocationId { f.has_subgroups = true }
-        }
-        let ti = a.ty.index.to_u64()
-        if ti < module.types.len() {
-            if module.types[ti].inner is .Struct { members, .. } {
-                for mi in 0..members.len() {
-                    if members[mi].binding is .Some(.BuiltIn { builtin }) {
-                        if builtin == .InstanceIndex { f.has_instance_index = true }
-                        if builtin == .SubgroupSize || builtin == .SubgroupInvocationId { f.has_subgroups = true }
-                    }
-                }
-            }
-        }
-    }
-    f
-}
-
-@derive(Copy)
-priv struct GlslFnMode {
-    pub is_entry_point: bool
-    pub stage: naga_ir_core.ShaderStage
-}
-
-/// Reusable zero-allocation GLSL emitter holding all scratch buffers across shader compiles.
-pub struct GlslWriter {
-    pub out: std.bytes.Bytes
-    pub namer: GlslNamer
-    pub local_namer: GlslNamer
-    pub type_names: Vec<str>
-    pub member_base: Vec<u32>
-    pub member_names: Vec<str>
-    pub global_names: Vec<str>
-    pub global_is_block_wrapped: Vec<bool>
-    pub func_names: Vec<str>
-    pub arg_names: Vec<str>
-    pub local_names: Vec<str>
-    pub temps: Vec<u8>
-    pub block_counter: u32
-    pub loop_counter: u32
-}
-
-pub fn GlslWriter.new() -> GlslWriter {
-    GlslWriter {
-        out: std.bytes.Bytes.with_capacity(4096),
-        namer: GlslNamer.new(),
-        local_namer: GlslNamer.new(),
-        type_names: Vec.with_capacity(32),
-        member_base: Vec.with_capacity(32),
-        member_names: Vec.with_capacity(64),
-        global_names: Vec.with_capacity(16),
-        global_is_block_wrapped: Vec.with_capacity(16),
-        func_names: Vec.with_capacity(16),
-        arg_names: Vec.with_capacity(16),
-        local_names: Vec.with_capacity(16),
-        temps: Vec.with_capacity(64),
-        block_counter: 0,
-        loop_counter: 0,
-    }
-}
-
-priv fn GlslWriter.reset(mut w: GlslWriter, module: naga_ir_core.Module) {
-    w.out.clear()
-    w.namer.clear()
-    w.type_names.clear()
-    w.member_base.clear()
-    w.member_names.clear()
-    w.global_names.clear()
-    w.global_is_block_wrapped.clear()
-    w.func_names.clear()
-    w.block_counter = 0
-    w.loop_counter = 0
-
-    for i in 0..module.types.len() {
-        let t = module.types[i]
-        w.member_base.push(w.member_names.len().to_u32())
-        match t.inner {
-            .Struct { members, .. } => {
-                let raw = match t.name {
-                    .Some(n) => n,
-                    .None => "type_${i}",
-                }
-                w.type_names.push(w.namer.call(raw))
-                w.local_namer.clear()
-                for mi in 0..members.len() {
-                    let m = members[mi]
-                    let mraw = match m.name {
-                        .Some(mn) => mn,
-                        .None => "member_${mi}",
-                    }
-                    w.member_names.push(w.local_namer.call(mraw))
-                }
-            }
-            _ => w.type_names.push(""),
-        }
-    }
-
-    for i in 0..module.global_variables.len() {
-        let g = module.global_variables[i]
-        let raw = match g.name {
-            .Some(n) => n,
-            .None => "global_${i}",
-        }
-        w.global_names.push(w.namer.call(raw))
-        w.global_is_block_wrapped.push(false)
-    }
-
-    for i in 0..module.functions.len() {
-        let f = module.functions[i]
-        let raw = match f.name {
-            .Some(n) => n,
-            .None => "function_${i}",
-        }
-        w.func_names.push(w.namer.call(raw))
-    }
-}
-
-@inline
-priv fn GlslWriter.push_member_name(w: GlslWriter, mut out: std.bytes.Bytes, ty_idx: u32, mem_idx: u32) {
-    let ti = ty_idx.to_u64()
-    if ti < w.member_base.len() {
-        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
-        if pos < w.member_names.len() {
-            out.push_str(w.member_names[pos])
-            return
-        }
-    }
-    out.push_str("member_")
-    out.push_u64(mem_idx.to_u64())
-}
-
-@inline
-priv fn GlslWriter.member_name(w: GlslWriter, ty_idx: u32, mem_idx: u32) -> str {
-    let ti = ty_idx.to_u64()
-    if ti < w.member_base.len() {
-        let pos = w.member_base[ti].to_u64() + mem_idx.to_u64()
-        if pos < w.member_names.len() {
-            return w.member_names[pos].clone()
-        }
-    }
-    "member_${mem_idx}"
-}
-
-priv fn glsl_push_type(
-    module: naga_ir_core.Module,
-    w: GlslWriter,
-    mut out: std.bytes.Bytes,
-    ty: naga_ir_core.Handle,
-) fails { GlslError } {
-    let idx = ty.index.to_u64()
-    if idx >= module.types.len() {
-        fail .InvalidHandle { kind: "Type", index: ty.index }
-    }
-    match module.types[idx].inner {
-        .Scalar { scalar } => {
-            if scalar.width == 4 {
-                match scalar.kind {
-                    .Float => { out.push_u32_le(0x616F6C66u32); out.push_byte(116u8); return } // "float"
-                    .Uint => { out.push_u32_le(0x746E6975u32); return } // "uint"
-                    .Sint => { out.push_u16_le(0x6E69u16); out.push_byte(116u8); return } // "int"
-                    _ => {}
-                }
-            } else if scalar.kind == .Bool {
-                out.push_u32_le(0x6C6F6F62u32) // "bool"
-                return
-            }
-            out.push_str(glsl_scalar_full(scalar)?)
-        }
-        .Vector { size, scalar } => {
-            if scalar.width == 4 {
-                match (size, scalar.kind) {
-                    (.Bi, .Float) => { out.push_u32_le(0x32636576u32); return } // "vec2"
-                    (.Tri, .Float) => { out.push_u32_le(0x33636576u32); return } // "vec3"
-                    (.Quad, .Float) => { out.push_u32_le(0x34636576u32); return } // "vec4"
-                    (.Bi, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x32636576u32); return } // "uvec2"
-                    (.Tri, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x33636576u32); return } // "uvec3"
-                    (.Quad, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x34636576u32); return } // "uvec4"
-                    (.Bi, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x32636576u32); return } // "ivec2"
-                    (.Tri, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x33636576u32); return } // "ivec3"
-                    (.Quad, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x34636576u32); return } // "ivec4"
-                    _ => {}
-                }
-            }
-            out.push_str(glsl_scalar_prefix(scalar)?)
-            out.push_str("vec")
-            out.push_str(vector_size_str(size))
-        }
-        .Matrix { columns, rows, scalar } => {
-            if scalar.kind == .Float && scalar.width == 4 {
-                match (columns, rows) {
-                    (.Quad, .Quad) => { out.push_u32_le(0x3474616Du32); return } // "mat4"
-                    (.Tri, .Tri) => { out.push_u32_le(0x3374616Du32); return } // "mat3"
-                    (.Bi, .Bi) => { out.push_u32_le(0x3274616Du32); return } // "mat2"
-                    _ => {}
-                }
-            }
-            out.push_str(glsl_scalar_prefix(scalar)?)
-            out.push_str("mat")
-            let c = vector_size_str(columns)
-            let r = vector_size_str(rows)
-            out.push_str(c)
-            if c != r {
-                out.push_byte(120)
-                out.push_str(r)
-            }
-        }
-        .Atomic { scalar } => out.push_str(glsl_scalar_full(scalar)?),
-        .Pointer { base, .. } => glsl_push_type(module, w, mut out, base)?,
-        .ValuePointer { size, scalar, .. } => match size {
-            .Some(sz) => {
-                out.push_str(glsl_scalar_prefix(scalar)?)
-                out.push_str("vec")
-                out.push_str(vector_size_str(sz))
-            }
-            .None => out.push_str(glsl_scalar_full(scalar)?),
-        }
-        .Array { base, .. } => glsl_push_type(module, w, mut out, base)?,
-        .Struct { .. } => out.push_str(w.type_names[idx]),
-        .Image { dim, arrayed, class } => {
-            match class {
-                .Sampled { kind, multi } => {
-                    match kind {
-                        .Sint => out.push_byte(105),
-                        .Uint => out.push_byte(117),
-                        _ => {}
-                    }
-                    out.push_str("sampler")
-                    out.push_str(glsl_dim_str(dim))
-                    if multi { out.push_str("MS") }
-                    if arrayed { out.push_str("Array") }
-                }
-                .Depth { multi } => {
-                    out.push_str("sampler")
-                    out.push_str(glsl_dim_str(dim))
-                    if multi { out.push_str("MS") }
-                    if arrayed { out.push_str("Array") }
-                    out.push_str("Shadow")
-                }
-                .Storage { format, .. } => {
-                    match format {
-                        2 | 4 | 9 | 11 | 14 | 19 | 22 | 25 | 26 | 29 | 32 => out.push_byte(117),
-                        3 | 5 | 10 | 12 | 15 | 20 | 27 | 30 | 33 => out.push_byte(105),
-                        _ => {}
-                    }
-                    out.push_str("image")
-                    out.push_str(glsl_dim_str(dim))
-                    if arrayed { out.push_str("Array") }
-                }
-            }
-        }
-        .Sampler { comparison } => {
-            out.push_str(if comparison { "samplerShadow" } else { "sampler" })
-        }
-        .BindingArray { .. } => fail .UnsupportedFeature { message: "the GLSL backend can't write binding_array yet" }
-    }
-}
-
-priv fn glsl_push_array_suffix(module: naga_ir_core.Module, mut out: std.bytes.Bytes, ty: naga_ir_core.Handle) {
-    let cur = ty
-    while true {
-        let idx = cur.index.to_u64()
-        if idx >= module.types.len() {
-            break
-        }
-        match module.types[idx].inner {
-            .Array { base, size, .. } => {
-                out.push_byte(91)
-                if size is .Some(n) {
-                    out.push_u64(n.to_u64())
-                }
-                out.push_byte(93)
-                cur = base
-            }
-            _ => break,
-        }
-    }
-}
-
-priv fn glsl_push_resolved_type(
-    module: naga_ir_core.Module,
-    w: GlslWriter,
-    mut out: std.bytes.Bytes,
-    rt: ResolvedType,
-) fails { GlslError } {
-    match rt {
-        .Scalar { scalar } => {
-            if scalar.width == 4 {
-                match scalar.kind {
-                    .Float => { out.push_u32_le(0x616F6C66u32); out.push_byte(116u8); return } // "float"
-                    .Uint => { out.push_u32_le(0x746E6975u32); return } // "uint"
-                    .Sint => { out.push_u16_le(0x6E69u16); out.push_byte(116u8); return } // "int"
-                    _ => {}
-                }
-            } else if scalar.kind == .Bool {
-                out.push_u32_le(0x6C6F6F62u32) // "bool"
-                return
-            }
-            out.push_str(glsl_scalar_full(scalar)?)
-        }
-        .Vector { size, scalar } => {
-            if scalar.width == 4 {
-                match (size, scalar.kind) {
-                    (.Bi, .Float) => { out.push_u32_le(0x32636576u32); return } // "vec2"
-                    (.Tri, .Float) => { out.push_u32_le(0x33636576u32); return } // "vec3"
-                    (.Quad, .Float) => { out.push_u32_le(0x34636576u32); return } // "vec4"
-                    (.Bi, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x32636576u32); return } // "uvec2"
-                    (.Tri, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x33636576u32); return } // "uvec3"
-                    (.Quad, .Uint) => { out.push_byte(117u8); out.push_u32_le(0x34636576u32); return } // "uvec4"
-                    (.Bi, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x32636576u32); return } // "ivec2"
-                    (.Tri, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x33636576u32); return } // "ivec3"
-                    (.Quad, .Sint) => { out.push_byte(105u8); out.push_u32_le(0x34636576u32); return } // "ivec4"
-                    _ => {}
-                }
-            }
-            out.push_str(glsl_scalar_prefix(scalar)?)
-            out.push_str("vec")
-            out.push_str(vector_size_str(size))
-        }
-        .Matrix { columns, rows, scalar } => {
-            if scalar.kind == .Float && scalar.width == 4 {
-                match (columns, rows) {
-                    (.Quad, .Quad) => { out.push_u32_le(0x3474616Du32); return } // "mat4"
-                    (.Tri, .Tri) => { out.push_u32_le(0x3374616Du32); return } // "mat3"
-                    (.Bi, .Bi) => { out.push_u32_le(0x3274616Du32); return } // "mat2"
-                    _ => {}
-                }
-            }
-            out.push_str(glsl_scalar_prefix(scalar)?)
-            out.push_str("mat")
-            let c = vector_size_str(columns)
-            let r = vector_size_str(rows)
-            out.push_str(c)
-            if c != r {
-                out.push_byte(120)
-                out.push_str(r)
-            }
-        }
-        .Handle { ty } => glsl_push_type(module, w, mut out, ty)?,
-        .Unknown => out.push_str("float"),
-    }
-}
-
-priv fn glsl_resolve_binding(options: GlslOptions, binding: Option<naga_ir_core.ResourceBinding>, fallback: u32) -> u32 {
-    match binding {
-        .Some(rb) => {
-            if options.binding_map.lookup(rb) is .Some(b) {
-                b.to_u32()
-            } else {
-                rb.binding
-            }
-        }
-        .None => fallback,
-    }
-}
-
-priv fn glsl_struct_has_runtime_array(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> bool {
-    let idx = ty.index.to_u64()
-    if idx >= module.types.len() {
-        return false
-    }
-    match module.types[idx].inner {
-        .Array { size, .. } => size.is_none(),
-        .Struct { members, .. } => {
-            for i in 0..members.len() {
-                if glsl_struct_has_runtime_array(module, members[i].ty) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-priv fn glsl_write_structs(module: naga_ir_core.Module, w: GlslWriter, mut out: std.bytes.Bytes) fails { GlslError } {
-    for i in 0..module.types.len() {
-        let t = module.types[i]
-        match t.inner {
-            .Struct { members, .. } => {
-                if glsl_struct_has_runtime_array(module, naga_ir_core.Handle { index: i.to_u32() }) {
-                    continue
-                }
-                out.push_str("struct ")
-                out.push_str(w.type_names[i])
-                out.push_str(" {\n")
-                for mi in 0..members.len() {
-                    let m = members[mi]
-                    out.push_str("    ")
-                    glsl_push_type(module, w, mut out, m.ty)?
-                    out.push_byte(32)
-                    w.push_member_name(mut out, i.to_u32(), mi.to_u32())
-                    glsl_push_array_suffix(module, mut out, m.ty)
-                    out.push_str(";\n")
-                }
-                out.push_str("};\n\n")
-            }
-            _ => {}
-        }
-    }
-}
-
-priv fn glsl_write_globals(
-    module: naga_ir_core.Module,
+fn TextWriter.put_glsl_globals(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    fi: naga_ir.FunctionInfo,
     options: GlslOptions,
-    stage: naga_ir_core.ShaderStage,
-    mut w: GlslWriter,
-    mut out: std.bytes.Bytes,
-) -> (u32, u32) fails { GlslError } {
-    let stage_suf = glsl_stage_suffix(stage)
-    let explicit_binding = options.version.supports_explicit_binding()
-    let uniform_count: u32 = 0
-    let storage_count: u32 = 0
-
-    for i in 0..module.global_variables.len() {
-        let g = module.global_variables[i]
-        let gname = w.global_names[i].clone()
-        let bnum = glsl_resolve_binding(options, g.binding, i.to_u32())
-        let t_idx = g.ty.index.to_u64()
-        if t_idx >= module.types.len() {
-            fail .InvalidHandle { kind: "Type", index: g.ty.index }
-        }
+    mut out: GlslOutput,
+) fails { Refusal } {
+    let slots = choose_slots(m, fi, options)
+    let explicit = options.version.supports_explicit_binding()
+    for i in 0..m.global_variables.data.len() {
+        if fi.globals[i] == 0 { continue }
+        let g: view naga_ir.GlobalVariable = m.global_variables.data[i]
+        let name = w.globals[i].clone()
+        let slot = if explicit { "binding = ${slots[i]}" } else { "" }
+        let more = if explicit { ", $slot" } else { "" }
+        let inner: view naga_ir.TypeInner = m.types.data[g.ty.index.to_u64()].inner
+        let sampler: Option<naga_ir_core.ResourceBinding> = .None
         match g.space {
             .Uniform => {
-                uniform_count += 1
-                let bid = w.block_counter
-                w.block_counter += 1
-                if explicit_binding {
-                    out.push_str("layout(std140, binding = ")
-                    out.push_u64(bnum.to_u64())
-                    out.push_str(") uniform ")
-                } else {
-                    out.push_str("layout(std140) uniform ")
-                }
-                out.push_str(gname)
-                out.push_str("_block_")
-                out.push_u64(bid.to_u64())
-                out.push_str(stage_suf)
-                out.push_str(" {\n")
-                match module.types[t_idx].inner {
-                    .Struct { members, .. } => {
-                        for mi in 0..members.len() {
-                            let m = members[mi]
-                            out.push_str("    ")
-                            glsl_push_type(module, w, mut out, m.ty)?
-                            out.push_byte(32)
-                            w.push_member_name(mut out, g.ty.index, mi.to_u32())
-                            glsl_push_array_suffix(module, mut out, m.ty)
-                            out.push_str(";\n")
-                        }
-                    }
-                    _ => {
-                        out.push_str("    ")
-                        glsl_push_type(module, w, mut out, g.ty)?
-                        out.push_str(" _inner")
-                        glsl_push_array_suffix(module, mut out, g.ty)
-                        out.push_str(";\n")
-                        w.global_is_block_wrapped[i] = true
-                    }
-                }
-                out.push_str("} ")
-                out.push_str(gname)
-                out.push_str(";\n\n")
+                let words = (uniform_size(m, inner)? + 15) / 16
+                w.emit("layout(std140$more) uniform ${name}_block { uvec4 data[$words]; } $name;\n")
             }
             .Storage { access } => {
-                storage_count += 1
-                let bid = w.block_counter
-                w.block_counter += 1
-                let load = (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
-                let store = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
-                if explicit_binding {
-                    out.push_str("layout(std430, binding = ")
-                    out.push_u64(bnum.to_u64())
-                    out.push_str(") ")
-                } else {
-                    out.push_str("layout(std430) ")
+                w.need_version(430, 310, "GL_ARB_shader_storage_buffer_object", "a storage buffer")?
+                if inner is .BindingArray { .. } { fail refuse("an array of buffers isn't supported") }
+                let writes = access & (naga_ir.STORAGE_ACCESS_STORE | naga_ir.STORAGE_ACCESS_ATOMIC) != 0
+                let coherent = if g.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT != 0 { "coherent " } else { "" }
+                let memory = if writes { coherent } else { "readonly " }
+                w.emit("layout(std430$more) ${memory}buffer ${name}_block { uint data[]; } $name;\n")
+            }
+            .Handle => match inner {
+                .Image { class: .Storage { format, .. }, .. } => {
+                    w.need_version(420, 310, "", "a storage texture")?
+                    w.emit("layout(${w.glsl_format(format)?}$more) uniform ${w.glsl_image_type(inner, false)?} $name;\n")
                 }
-                if load && !store {
-                    out.push_str("readonly ")
-                } else if store && !load {
-                    out.push_str("writeonly ")
-                }
-                out.push_str("buffer ")
-                out.push_str(gname)
-                out.push_str("_block_")
-                out.push_u64(bid.to_u64())
-                out.push_str(stage_suf)
-                out.push_str(" {\n")
-                match module.types[t_idx].inner {
-                    .Struct { members, .. } => {
-                        for mi in 0..members.len() {
-                            let m = members[mi]
-                            out.push_str("    ")
-                            glsl_push_type(module, w, mut out, m.ty)?
-                            out.push_byte(32)
-                            w.push_member_name(mut out, g.ty.index, mi.to_u32())
-                            glsl_push_array_suffix(module, mut out, m.ty)
-                            out.push_str(";\n")
+                .Image { .. } => {
+                    let layout = if explicit { "layout($slot) " } else { "" }
+                    w.emit("${layout}uniform ${w.glsl_image_type(inner, w.shadows.globals[i])?} $name;\n")
+                    for p in w.shadows.pairs[0] {
+                        if p.image == (Resource.Global { index: i }) && p.sampler is .Global { index } {
+                            if m.global_variables.data[index].binding is .Some(b) {
+                                sampler = .Some(naga_ir_core.ResourceBinding { group: b.group, binding: b.binding })
+                            }
                         }
                     }
-                    _ => {
-                        out.push_str("    ")
-                        glsl_push_type(module, w, mut out, g.ty)?
-                        out.push_str(" _inner")
-                        glsl_push_array_suffix(module, mut out, g.ty)
-                        out.push_str(";\n")
-                        w.global_is_block_wrapped[i] = true
-                    }
                 }
-                out.push_str("} ")
-                out.push_str(gname)
-                out.push_str(";\n\n")
+                // Part of the texture it is used with.
+                .Sampler { .. } => continue
+                .AccelerationStructure { .. } => fail refuse("ray tracing isn't supported")
+                _ => fail refuse("GLSL has no arrays of resources with bindings of their own")
             }
-            .PushConstant => {
-                uniform_count += 1
-                out.push_str("uniform ")
-                glsl_push_type(module, w, mut out, g.ty)?
-                out.push_byte(32)
-                out.push_str(gname)
-                glsl_push_array_suffix(module, mut out, g.ty)
-                out.push_str(";\n\n")
-            }
-            .WorkGroup => {
-                out.push_str("shared ")
-                glsl_push_type(module, w, mut out, g.ty)?
-                out.push_byte(32)
-                out.push_str(gname)
-                glsl_push_array_suffix(module, mut out, g.ty)
-                out.push_str(";\n")
-            }
+            .Immediate => w.emit("uniform ${w.type_name(m, g.ty)?} $name;\n")
             .Private => {
-                glsl_push_type(module, w, mut out, g.ty)?
-                out.push_byte(32)
-                out.push_str(gname)
-                glsl_push_array_suffix(module, mut out, g.ty)
-                out.push_str(";\n")
+                w.emit("${w.type_name(m, g.ty)?} $name = ")
+                w.put_global_value(m, g)?
+                w.emit(";\n")
             }
-            .Handle => {
-                match module.types[t_idx].inner {
-                    .Image { class, .. } => match class {
-                        .Storage { format, access } => {
-                            let fmt_s = glsl_storage_format_str(format)
-                            let load = (access & naga_ir_core.STORAGE_ACCESS_LOAD) != 0
-                            let store = (access & naga_ir_core.STORAGE_ACCESS_STORE) != 0
-                            out.push_str("layout(")
-                            if explicit_binding {
-                                out.push_str("binding = ")
-                                out.push_u64(bnum.to_u64())
-                                out.push_str(", ")
-                            }
-                            out.push_str(fmt_s)
-                            out.push_str(") ")
-                            if load && !store {
-                                out.push_str("readonly ")
-                            } else if store && !load {
-                                out.push_str("writeonly ")
-                            }
-                            out.push_str("uniform ")
-                            glsl_push_type(module, w, mut out, g.ty)?
-                            out.push_byte(32)
-                            out.push_str(gname)
-                            out.push_str(";\n")
-                        }
-                        _ => {
-                            if explicit_binding {
-                                out.push_str("layout(binding = ")
-                                out.push_u64(bnum.to_u64())
-                                out.push_str(") ")
-                            }
-                            out.push_str("uniform ")
-                            glsl_push_type(module, w, mut out, g.ty)?
-                            out.push_byte(32)
-                            out.push_str(gname)
-                            out.push_str(";\n")
-                        }
-                    }
-                    .Sampler { .. } => {
-                        if !options.version.is_es() {
-                            if explicit_binding {
-                                out.push_str("layout(binding = ")
-                                out.push_u64(bnum.to_u64())
-                                out.push_str(") ")
-                            }
-                            out.push_str("uniform ")
-                            glsl_push_type(module, w, mut out, g.ty)?
-                            out.push_byte(32)
-                            out.push_str(gname)
-                            out.push_str(";\n")
-                        }
-                    }
-                    _ => {
-                        out.push_str("uniform ")
-                        glsl_push_type(module, w, mut out, g.ty)?
-                        out.push_byte(32)
-                        out.push_str(gname)
-                        out.push_str(";\n")
-                    }
-                }
-            }
-            .Function => {}
+            .WorkGroup => w.emit("shared ${w.type_name(m, g.ty)?} $name;\n")
+            .Function => fail refuse("a global variable can't be in function memory")
+            .TaskPayload => fail refuse("mesh shaders aren't supported")
+            .RayPayload | .IncomingRayPayload => fail refuse("ray tracing isn't supported")
+        }
+        if g.binding is .Some(b) {
+            let block = if inner is .Image { .. } { name } else { "${name}_block" }
+            out.resources.push(GlslResource { group: b.group, binding: b.binding, name: block, slot: slots[i], sampler })
         }
     }
-    (uniform_count, storage_count)
 }
 
-priv fn GlslWriter.prepare_func_ctx(mut w: GlslWriter, module: naga_ir_core.Module, func: naga_ir_core.Function) {
-    w.local_namer.clear()
-    w.arg_names.clear()
-    w.local_names.clear()
-    reset_temps(mut w.temps, func)
-    for i in 0..func.arguments.len() {
-        let a = func.arguments[i]
-        let raw = match a.name {
-            .Some(n) => if (a.binding is .Some(.BuiltIn { .. })) && n.starts_with("gl_") {
-                "naga_b${i}"
+// Entry points --------------------------------------------------------------------------------------------------------
+
+fn glsl_modifiers(interpolation: Option<naga_ir.Interpolation>, sampling: Option<naga_ir.Sampling>) -> (str, str) fails { Refusal } {
+    let how: str = match interpolation {
+        .Some(.Linear) => "noperspective "
+        .Some(.Flat) => "flat "
+        .Some(.PerVertex) => fail refuse("per-vertex inputs aren't supported")
+        _ => ""
+    }
+    let at: str = match sampling {
+        .Some(.Centroid) => "centroid "
+        .Some(.Sample) => "sample "
+        _ => ""
+    }
+    (how, at)
+}
+
+/// Declare a variable between stages and return its name.
+fn TextWriter.glsl_varying(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    stage: naga_ir.ShaderStage,
+    f: IoField,
+    output: bool,
+) -> str fails { Refusal } {
+    let .Location { location, interpolation, sampling, blend_src, .. } = f.binding else { fail refuse("expected a location") }
+    let vertex = stage is .Vertex
+    let between = vertex == output
+    let prefix = if between { "_vs2fs" } else if vertex { "_p2vs" } else { "_fs2p" }
+    let second = blend_src is .Some(1)
+    let name = if second { "${prefix}_location${location}_1" } else { "${prefix}_location$location" }
+    let modifiers = ("", "")
+    if between {
+        modifiers = glsl_modifiers(interpolation, sampling)?
+        if modifiers.0 == "noperspective " && w.version.is_es() { fail refuse("OpenGL ES has no linear interpolation") }
+        if modifiers.1 == "sample " { w.need_version(400, 320, "", "interpolation per sample")? }
+    }
+    // Between stages, older versions match the names.
+    let layout: str = if between && w.version.number() < (if w.version.is_es() { 310 } else { 410 }) {
+        ""
+    } else if blend_src is .Some(source) {
+        if w.version.is_es() { w.need_extension("GL_EXT_blend_func_extended") }
+        "layout(location = $location, index = $source) "
+    } else {
+        "layout(location = $location) "
+    }
+    let direction = if output { "out" } else { "in" }
+    w.interface.push_str("$layout${modifiers.0}${modifiers.1}$direction ${w.type_name(m, f.ty)?} $name;\n")
+    name
+}
+
+fn TextWriter.glsl_input(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    ep: naga_ir.EntryPoint,
+    f: IoField,
+    options: GlslOptions,
+    mut out: GlslOutput,
+) -> str fails { Refusal } {
+    let .BuiltIn { builtin } = f.binding else { return w.glsl_varying(m, ep.stage, f, false)? }
+    match builtin {
+        .Position { invariant } => {
+            if invariant { w.interface.push_str("invariant gl_FragCoord;\n") }
+            "gl_FragCoord"
+        }
+        .VertexIndex => "uint(gl_VertexID)"
+        .InstanceIndex => {
+            let base: str = if options.writer_flags & GLSL_FLAG_DRAW_PARAMETERS != 0 {
+                w.need_version(460, 10000, "GL_ARB_shader_draw_parameters", "the first instance")?
+                if w.version.number() >= 460 { "gl_BaseInstance" } else { "gl_BaseInstanceARB" }
             } else {
-                n
+                if !out.needs_first_instance_uniform { w.interface.push_str("uniform uint naga_vs_first_instance;\n") }
+                out.needs_first_instance_uniform = true
+                "naga_vs_first_instance"
             }
-            .None => "arg_${i}",
+            "(uint(gl_InstanceID) + uint($base))"
         }
-        w.arg_names.push(w.local_namer.call(raw))
-    }
-    for i in 0..func.local_variables.len() {
-        let lv = func.local_variables[i]
-        let raw = match lv.name {
-            .Some(n) => n,
-            .None => "local_${i}",
+        .FrontFacing => "gl_FrontFacing"
+        .SampleIndex => {
+            w.need_version(400, 320, "GL_ARB_sample_shading", "the sample index")?
+            "uint(gl_SampleID)"
         }
-        w.local_names.push(w.local_namer.call(raw))
+        .SampleMask => {
+            w.need_version(400, 320, "GL_ARB_gpu_shader5", "the sample mask")?
+            "uint(gl_SampleMaskIn[0])"
+        }
+        .PrimitiveIndex => {
+            w.need_version(150, 320, "", "the primitive index")?
+            "uint(gl_PrimitiveID)"
+        }
+        .Barycentric { perspective } => {
+            w.need_version(10000, 10000, "GL_EXT_fragment_shader_barycentric", "barycentric coordinates")?
+            if perspective { "gl_BaryCoordEXT" } else { "gl_BaryCoordNoPerspEXT" }
+        }
+        .GlobalInvocationId => "gl_GlobalInvocationID"
+        .LocalInvocationId => "gl_LocalInvocationID"
+        .LocalInvocationIndex => "gl_LocalInvocationIndex"
+        .WorkGroupId => "gl_WorkGroupID"
+        .NumWorkGroups => "gl_NumWorkGroups"
+        .SubgroupSize | .SubgroupInvocationId | .NumSubgroups | .SubgroupId => {
+            w.need_subgroups("basic")?
+            match builtin {
+                .SubgroupSize => "gl_SubgroupSize"
+                .SubgroupInvocationId => "gl_SubgroupInvocationID"
+                .NumSubgroups => "gl_NumSubgroups"
+                _ => "gl_SubgroupID"
+            }
+        }
+        _ => fail unsupported_builtin(builtin)
     }
 }
 
-@inline
-priv fn glsl_push_literal(mut out: std.bytes.Bytes, lit: naga_ir_core.Literal) {
-    match lit {
-        .F64 { v } => { push_f64_bits(mut out, v); out.push_str("lf") }
-        .F32 { v } => push_f32_bits(mut out, v),
-        .U32 { v } => { out.push_u64(v.to_u64()); out.push_byte(117) }
-        .I32 { v } => {
-            if v == -2147483648i32 {
-                out.push_str("(-2147483647 - 1)")
-            } else {
-                out.push_i64(v.to_i64())
-            }
-        }
-        .U64 { v } => { out.push_u64(v); out.push_str("ul") }
-        .I64 { v } => { out.push_i64(v); out.push_byte(108) }
-        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
-        .F16 { v } => { push_f32_bits(mut out, v); out.push_str("hf") }
-    }
-}
-
-priv fn glsl_push_zero_value(
-    module: naga_ir_core.Module,
-    w: GlslWriter,
-    mut out: std.bytes.Bytes,
-    ty: naga_ir_core.Handle,
-) fails { GlslError } {
-    let idx = ty.index.to_u64()
-    if idx >= module.types.len() {
-        fail .InvalidHandle { kind: "Type", index: ty.index }
-    }
-    match module.types[idx].inner {
-        .Scalar { scalar } => match scalar.kind {
-            .Float => out.push_str(if scalar.width == 8 { "0.0lf" } else { "0.0" }),
-            .Sint => out.push_byte(48),
-            .Uint => out.push_str("0u"),
-            .Bool => out.push_str("false"),
-            _ => out.push_byte(48),
-        }
-        .Atomic { scalar } => out.push_str(if scalar.kind == .Uint { "0u" } else { "0" }),
-        .Vector { .. } | .Matrix { .. } => {
-            glsl_push_type(module, w, mut out, ty)?
-            out.push_str("(0)")
-        }
-        .Struct { members, .. } => {
-            out.push_str(w.type_names[idx])
-            out.push_byte(40)
-            for mi in 0..members.len() {
-                if mi > 0 { out.push_str(", ") }
-                glsl_push_zero_value(module, w, mut out, members[mi].ty)?
-            }
-            out.push_byte(41)
-        }
-        .Array { base, size, .. } => {
-            glsl_push_type(module, w, mut out, base)?
-            match size {
-                .Some(n) => {
-                    out.push_byte(91)
-                    out.push_u64(n.to_u64())
-                    out.push_str("](")
-                    for ai in 0..n {
-                        if ai > 0 { out.push_str(", ") }
-                        glsl_push_zero_value(module, w, mut out, base)?
-                    }
-                    out.push_byte(41)
-                }
-                .None => out.push_str("(0)"),
-            }
-        }
-        _ => out.push_byte(48),
-    }
-}
-
-priv fn glsl_vector_rel_fn(op: naga_ir_core.BinaryOperator) -> Option<str> {
-    match op {
-        .Equal => .Some("equal"),
-        .NotEqual => .Some("notEqual"),
-        .Less => .Some("lessThan"),
-        .LessEqual => .Some("lessThanEqual"),
-        .Greater => .Some("greaterThan"),
-        .GreaterEqual => .Some("greaterThanEqual"),
-        _ => .None,
-    }
-}
-
-priv fn glsl_write_expr(
-    module: naga_ir_core.Module,
+fn TextWriter.put_glsl_entry_point(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    info: naga_ir.ModuleInfo,
+    index: u64,
     options: GlslOptions,
-    w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-    expr_handle: naga_ir_core.Handle,
-) fails { GlslError } {
-    let idx = expr_handle.index.to_u64()
-    if idx >= func.expressions.len() {
-        fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
+    mut out: GlslOutput,
+) fails { Refusal } {
+    let ep: view naga_ir.EntryPoint = m.entry_points[index]
+    let f: view naga_ir.Function = ep.function
+    let cx = function_context(m, info, .EntryPoint { index })
+    let names = w.entry_points[index].clone()
+    if ep.stage is .Compute {
+        let n = ep.workgroup_size
+        w.interface.push_str("layout(local_size_x = ${n[0]}, local_size_y = ${n[1]}, local_size_z = ${n[2]}) in;\n")
     }
-    if idx < w.temps.len() && w.temps[idx] == TEMP_SET {
-        push_temp_ident(mut out, expr_handle.index)
-        return
+    match ep.early_depth_test {
+        .Some(.Force) => {
+            w.need_version(420, 310, "GL_ARB_shader_image_load_store", "early depth tests")?
+            w.interface.push_str("layout(early_fragment_tests) in;\n")
+        }
+        // Only a hint, which older versions can't take.
+        .Some(.Allow { conservative }) if w.version.number() >= 420 && !w.version.is_es() => {
+            let how = match conservative {
+                .GreaterEqual => "greater"
+                .LessEqual => "less"
+                .Unchanged => "unchanged"
+            }
+            w.interface.push_str("layout(depth_$how) out float gl_FragDepth;\n")
+        }
+        _ => {}
     }
-    match func.expressions[idx] {
-        .Literal { value } => glsl_push_literal(mut out, value),
-        .Constant { handle } => glsl_write_expr(module, options, w, func, fctx, mut out, handle)?,
-        .ZeroValue { ty } => glsl_push_zero_value(module, w, mut out, ty)?,
-        .Compose { ty, components } => {
-            glsl_push_type(module, w, mut out, ty)?
-            glsl_push_array_suffix(module, mut out, ty)
-            out.push_byte(40)
-            for ci in 0..components.len() {
-                if ci > 0 { push_comma_sp(mut out) }
-                glsl_write_expr(module, options, w, func, fctx, mut out, components[ci])?
-            }
-            out.push_byte(41)
+    w.choose_baked(cx)
+    w.adjust_position = options.writer_flags & GLSL_FLAG_ADJUST_COORDINATE_SPACE != 0
+    if f.result is .Some(r) { w.declare_glsl_outputs(m, ep, r)? }
+    w.emit("void main() {\n")
+    let first = true
+    if ep.stage is .Compute && options.zero_initialize_workgroup_memory {
+        for i in 0..m.global_variables.data.len() {
+            if !(m.global_variables.data[i].space is .WorkGroup) || info.entry_points[index].globals[i] == 0 { continue }
+            if first { w.line(1, "if (gl_LocalInvocationIndex == 0u) {") }
+            first = false
+            w.line(2, "${w.globals[i]} = ${w.zero(cx, m.global_variables.data[i].ty)?};")
         }
-        .Access { base, index } => {
-            let fixed_len: Option<u32> = if options.bounds_check_policy != .Unchecked {
-                match resolve_expr_type(module, func, base) {
-                    .Vector { size, .. } => .Some(vector_size_u32(size)),
-                    .Matrix { columns, .. } => .Some(vector_size_u32(columns)),
-                    .Handle { ty } => {
-                        let ti = ty.index.to_u64()
-                        if ti < module.types.len() {
-                            match module.types[ti].inner {
-                                .Array { size, .. } => size,
-                                _ => .None,
-                            }
-                        } else {
-                            .None
-                        }
+        if !first {
+            w.line(1, "}")
+            w.line(1, "memoryBarrierShared();")
+            w.line(1, "barrier();")
+        }
+    }
+    if ep.stage is .Vertex && options.writer_flags & GLSL_FLAG_FORCE_POINT_SIZE != 0 { w.line(1, "gl_PointSize = 1.0;") }
+    for i in 0..f.arguments.len() {
+        let a: view naga_ir.FunctionArgument = f.arguments[i]
+        let parts: Vec<str> = []
+        for field in io_fields(m, a.ty, a.binding)? { parts.push(w.glsl_input(m, ep, field, options, mut out)?) }
+        let ty = w.type_name(m, a.ty)?
+        let value = if a.binding.is_some() { parts[0].clone() } else { "$ty(${std.text.join(parts, ", ")})" }
+        w.line(1, "$ty ${names.arguments[i]} = $value;")
+    }
+    w.put_locals(cx, f)?
+    w.put_block(cx, f, f.body, 1)?
+    w.emit("}\n\n")
+}
+
+/// Declare the outputs of an entry point; `glsl_outputs` holds the name of each.
+fn TextWriter.declare_glsl_outputs(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    ep: naga_ir.EntryPoint,
+    r: naga_ir.FunctionResult,
+) fails { Refusal } {
+    for f in io_fields(m, r.ty, r.binding)? {
+        let name: str = match f.binding {
+            .Location { .. } => w.glsl_varying(m, ep.stage, f, true)?
+            .BuiltIn { builtin } => match builtin {
+                .Position { invariant } => {
+                    if invariant { w.interface.push_str("invariant gl_Position;\n") }
+                    "gl_Position"
+                }
+                .FragDepth => "gl_FragDepth"
+                .SampleMask => {
+                    w.need_version(400, 320, "GL_ARB_gpu_shader5", "the sample mask")?
+                    "gl_SampleMask"
+                }
+                .ClipDistances => {
+                    if w.version.is_es() { w.need_extension("GL_EXT_clip_cull_distance") }
+                    let .Array { size, .. } = m.types.data[f.ty.index.to_u64()].inner else {
+                        fail refuse("clip distances have to be an array")
                     }
-                    _ => .None,
+                    w.interface.push_str("out float gl_ClipDistance[${array_count(size)?}];\n")
+                    "gl_ClipDistance"
                 }
-            } else {
-                .None
-            }
-            match (options.bounds_check_policy, fixed_len) {
-                (.Restrict, .Some(n)) => {
-                    glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                    out.push_str("[min(uint(")
-                    glsl_write_expr(module, options, w, func, fctx, mut out, index)?
-                    out.push_str("), ")
-                    out.push_u64((n - 1).to_u64())
-                    out.push_str("u)]")
-                }
-                _ => {
-                    glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                    out.push_byte(91)
-                    glsl_write_expr(module, options, w, func, fctx, mut out, index)?
-                    out.push_byte(93)
-                }
+                _ => fail unsupported_builtin(builtin)
             }
         }
-        .AccessIndex { base, index } => {
-            let base_ty = resolve_expr_type(module, func, base)
-            match base_ty {
-                .Vector { .. } => {
-                    glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                    out.push_byte(46)
-                    out.push_byte(vector_component_byte(index))
-                }
-                .Handle { ty } => {
-                    let ti = ty.index.to_u64()
-                    if ti < module.types.len() {
-                        match module.types[ti].inner {
-                            .Struct { .. } => {
-                                glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                                out.push_byte(46)
-                                w.push_member_name(mut out, ty.index, index)
-                            }
-                            _ => {
-                                glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                                out.push_byte(91)
-                                out.push_u64(index.to_u64())
-                                out.push_byte(93)
-                            }
-                        }
-                    } else {
-                        glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                        out.push_byte(91)
-                        out.push_u64(index.to_u64())
-                        out.push_byte(93)
-                    }
-                }
-                _ => {
-                    glsl_write_expr(module, options, w, func, fctx, mut out, base)?
-                    out.push_byte(91)
-                    out.push_u64(index.to_u64())
-                    out.push_byte(93)
-                }
-            }
-        }
-        .FunctionArgument { index } => {
-            let ai = index.to_u64()
-            if ai >= w.arg_names.len() {
-                fail .InvalidHandle { kind: "FunctionArgument", index }
-            }
-            out.push_str(w.arg_names[ai])
-        }
-        .GlobalVariable { handle } => {
-            let gi = handle.index.to_u64()
-            if gi >= w.global_names.len() {
-                fail .InvalidHandle { kind: "GlobalVariable", index: handle.index }
-            }
-            out.push_str(w.global_names[gi])
-            if w.global_is_block_wrapped[gi] {
-                out.push_str("._inner")
-            }
-        }
-        .LocalVariable { handle } => {
-            let li = handle.index.to_u64()
-            if li >= w.local_names.len() {
-                fail .InvalidHandle { kind: "LocalVariable", index: handle.index }
-            }
-            out.push_str(w.local_names[li])
-        }
-        .Load { pointer } => glsl_write_expr(module, options, w, func, fctx, mut out, pointer)?,
-        .Unary { op, expr } => {
-            if op == .LogicalNot && is_vector_resolved(resolve_expr_type(module, func, expr)) {
-                out.push_str("not(")
-                glsl_write_expr(module, options, w, func, fctx, mut out, expr)?
-                out.push_byte(41)
-            } else {
-                out.push_byte(40)
-                match op {
-                    .Negate => out.push_str("-("),
-                    .LogicalNot => out.push_str("!("),
-                    .BitwiseNot => out.push_str("~("),
-                }
-                glsl_write_expr(module, options, w, func, fctx, mut out, expr)?
-                out.push_str("))")
-            }
-        }
-        .Binary { op, left, right } => {
-            // Naga GLSL parity: vector comparisons MUST use equal/notEqual/lessThan/greaterThan/etc.
-            if glsl_vector_rel_fn(op) is .Some(vfn) {
-                if is_vector_resolved(resolve_expr_type(module, func, left)) {
-                    out.push_str(vfn)
-                    out.push_byte(40)
-                    glsl_write_expr(module, options, w, func, fctx, mut out, left)?
-                    push_comma_sp(mut out)
-                    glsl_write_expr(module, options, w, func, fctx, mut out, right)?
-                    out.push_byte(41)
-                    return
-                }
-            }
-            out.push_byte(40)
-            glsl_write_expr(module, options, w, func, fctx, mut out, left)?
-            push_binary_op(mut out, op)
-            glsl_write_expr(module, options, w, func, fctx, mut out, right)?
-            out.push_byte(41)
-        }
-        .Select { condition, accept, reject } => {
-            if is_vector_resolved(resolve_expr_type(module, func, condition)) {
-                out.push_str("mix(")
-                glsl_write_expr(module, options, w, func, fctx, mut out, reject)?
-                out.push_str(", ")
-                glsl_write_expr(module, options, w, func, fctx, mut out, accept)?
-                out.push_str(", ")
-                glsl_write_expr(module, options, w, func, fctx, mut out, condition)?
-                out.push_byte(41)
-            } else {
-                out.push_byte(40)
-                glsl_write_expr(module, options, w, func, fctx, mut out, condition)?
-                out.push_str(" ? ")
-                glsl_write_expr(module, options, w, func, fctx, mut out, accept)?
-                out.push_str(" : ")
-                glsl_write_expr(module, options, w, func, fctx, mut out, reject)?
-                out.push_byte(41)
-            }
-        }
-        .As { expr, kind, convert } => {
-            let src = resolve_expr_type(module, func, expr)
-            match convert {
-                .Some(width) => {
-                    let dst_sc = naga_ir_core.Scalar { kind, width }
-                    let dst_rt: ResolvedType = match src {
-                        .Vector { size, .. } => .Vector { size, scalar: dst_sc },
-                        _ => .Scalar { scalar: dst_sc },
-                    }
-                    glsl_push_resolved_type(module, w, mut out, dst_rt)?
-                    out.push_byte(40)
-                    glsl_write_expr(module, options, w, func, fctx, mut out, expr)?
-                    out.push_byte(41)
-                }
-                .None => {
-                    let src_kind = match resolved_scalar(src) {
-                        .Some(sc) => sc.kind,
-                        .None => naga_ir_core.ScalarKind.Float,
-                    }
-                    let bc = match (src_kind, kind) {
-                        (.Float, .Sint) => "floatBitsToInt",
-                        (.Float, .Uint) => "floatBitsToUint",
-                        (.Sint, .Float) => "intBitsToFloat",
-                        (.Uint, .Float) => "uintBitsToFloat",
-                        (_, .Uint) => "uint",
-                        (_, .Sint) => "int",
-                        _ => "float",
-                    }
-                    out.push_str(bc)
-                    out.push_byte(40)
-                    glsl_write_expr(module, options, w, func, fctx, mut out, expr)?
-                    out.push_byte(41)
-                }
-            }
-        }
-        .CallResult { .. } => {
-            out.push_str("_e")
-            out.push_u64(expr_handle.index.to_u64())
-        }
+        w.outputs.push(name)
     }
 }
 
-/// Write `T _eN`, the declaration of a temporary.
-priv fn glsl_push_temp_decl(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    w: GlslWriter,
-    func: naga_ir_core.Function,
-    mut out: std.bytes.Bytes,
-    index: u32,
-) fails { GlslError } {
-    let rt = resolve_expr_type(module, func, naga_ir_core.Handle { index })
-    glsl_push_resolved_type(module, w, mut out, rt)?
-    out.push_byte(32)
-    push_temp_ident(mut out, index)
-    if rt is .Handle { ty } { glsl_push_array_suffix(module, mut out, ty) }
-}
-
-priv fn glsl_write_emit(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    mut w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-    start: u32,
-    end: u32,
-    indent: u32,
-) fails { GlslError } {
-    for e in start..end {
-        let i = e.to_u64()
-        if i >= func.expressions.len() { fail .InvalidHandle { kind: "Expression", index: e } }
-        if load_needs_temp(module, func, i) {
-            push_indent_bytes(mut out, indent)
-            let declared = w.temps[i] != TEMP_NONE
-            if declared { push_temp_ident(mut out, e) } else { glsl_push_temp_decl(module, options, w, func, mut out, e)? }
-            push_eq_sp(mut out)
-            // Print the load itself, not the name it is about to get.
-            w.temps[i] = TEMP_NONE
-            glsl_write_expr(module, options, w, func, fctx, mut out, naga_ir_core.Handle { index: e })?
-            out.push_str(";\n")
-            w.temps[i] = TEMP_SET
-        }
-    }
-}
-
-priv fn glsl_write_block(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    mut w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-    stmts: [naga_ir_core.Statement],
-    indent: u32,
-) fails { GlslError } {
-    for i in 0..stmts.len() {
-        glsl_write_stmt(module, options, mut w, func, fctx, mut out, stmts[i], indent)?
-    }
-}
-
-priv fn glsl_write_ep_return(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-    indent: u32,
-    value: Option<naga_ir_core.Handle>,
-) fails { GlslError } {
-    let draw_params = (options.writer_flags & GLSL_FLAG_DRAW_PARAMETERS) != 0
-    let adjust_coords = (options.writer_flags & GLSL_FLAG_ADJUST_COORDINATE_SPACE) != 0
-    let force_pt = (options.writer_flags & GLSL_FLAG_FORCE_POINT_SIZE) != 0
-
-    if value is .Some(val_h) {
-        if func.result is .Some(res) {
-            let r_idx = res.ty.index.to_u64()
-            if r_idx < module.types.len() {
-                match module.types[r_idx].inner {
-                    .Struct { members, .. } => {
-                        push_indent_bytes(mut out, indent)
-                        out.push_str(w.type_names[r_idx])
-                        out.push_str(" _ret_val = ")
-                        glsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
-                        out.push_str(";\n")
-                        let wrote_pos = false
-                        for mi in 0..members.len() {
-                            let m = members[mi]
-                            if m.binding is .Some(b) {
-                                push_indent_bytes(mut out, indent)
-                                match b {
-                                    .BuiltIn { builtin } => {
-                                        out.push_str(glsl_builtin_str(builtin, GlslBuiltInOptions { is_output: true, draw_parameters: draw_params }))
-                                        out.push_str(" = _ret_val.")
-                                        w.push_member_name(mut out, res.ty.index, mi.to_u32())
-                                        out.push_str(";\n")
-                                        if builtin == .Position { wrote_pos = true }
-                                    }
-                                    .Location { location } => {
-                                        glsl_push_varying_name(mut out, fctx.stage, true, location)
-                                        out.push_str(" = _ret_val.")
-                                        w.push_member_name(mut out, res.ty.index, mi.to_u32())
-                                        out.push_str(";\n")
-                                    }
-                                }
-                            }
-                        }
-                        if fctx.stage == .Vertex && wrote_pos && adjust_coords {
-                            push_indent_bytes(mut out, indent)
-                            out.push_str("gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n")
-                        }
-                        if fctx.stage == .Vertex && force_pt {
-                            push_indent_bytes(mut out, indent)
-                            out.push_str("gl_PointSize = 1.0;\n")
-                        }
-                    }
-                    _ => {
-                        if res.binding is .Some(b) {
-                            let wrote_pos = false
-                            push_indent_bytes(mut out, indent)
-                            match b {
-                                .BuiltIn { builtin } => {
-                                    out.push_str(glsl_builtin_str(builtin, GlslBuiltInOptions { is_output: true, draw_parameters: draw_params }))
-                                    out.push_str(" = ")
-                                    glsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
-                                    out.push_str(";\n")
-                                    if builtin == .Position { wrote_pos = true }
-                                }
-                                .Location { location } => {
-                                    glsl_push_varying_name(mut out, fctx.stage, true, location)
-                                    out.push_str(" = ")
-                                    glsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
-                                    out.push_str(";\n")
-                                }
-                            }
-                            if fctx.stage == .Vertex && wrote_pos && adjust_coords {
-                                push_indent_bytes(mut out, indent)
-                                out.push_str("gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n")
-                            }
-                            if fctx.stage == .Vertex && force_pt {
-                                push_indent_bytes(mut out, indent)
-                                out.push_str("gl_PointSize = 1.0;\n")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    push_indent_bytes(mut out, indent)
-    out.push_str("return;\n")
-}
-
-priv fn glsl_write_stmt(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    mut w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-    stmt: naga_ir_core.Statement,
-    indent: u32,
-) fails { GlslError } {
-    match stmt {
-        .Emit { start, end } => glsl_write_emit(module, options, mut w, func, fctx, mut out, start, end, indent)?
-        .Block { body } => {
-            push_indent_bytes(mut out, indent)
-            out.push_str("{\n")
-            glsl_write_block(module, options, mut w, func, fctx, mut out, body, indent + 1)?
-            push_indent_bytes(mut out, indent)
-            out.push_str("}\n")
-        }
-        .If { condition, accept, reject } => {
-            push_indent_bytes(mut out, indent)
-            out.push_str("if (")
-            glsl_write_expr(module, options, w, func, fctx, mut out, condition)?
-            out.push_str(") {\n")
-            glsl_write_block(module, options, mut w, func, fctx, mut out, accept, indent + 1)?
-            if reject.len() > 0 {
-                push_indent_bytes(mut out, indent)
-                out.push_str("} else {\n")
-                glsl_write_block(module, options, mut w, func, fctx, mut out, reject, indent + 1)?
-            }
-            push_indent_bytes(mut out, indent)
-            out.push_str("}\n")
-        }
-        .Loop { body, continuing, break_if } => {
-            let lid = w.loop_counter
-            w.loop_counter += 1
-            let has_cont = continuing.len() > 0 || break_if.is_some()
-            if has_cont {
-                mark_continuing_temps(func, mut w.temps, continuing, break_if)
-                for e in 0..func.expressions.len() {
-                    if !take_continuing_temp(module, func, mut w.temps, e) { continue }
-                    push_indent_bytes(mut out, indent)
-                    glsl_push_temp_decl(module, options, w, func, mut out, e.to_u32())?
-                    out.push_str(";\n")
-                    // The continuing block comes first in the text, and has to print the name.
-                    w.temps[e] = TEMP_SET
-                }
-                push_indent_bytes(mut out, indent)
-                out.push_str("bool loop_init_")
-                out.push_u64(lid.to_u64())
-                out.push_str(" = true;\n")
-            }
-            push_indent_bytes(mut out, indent)
-            out.push_str("while(true) {\n")
-            if has_cont {
-                push_indent_bytes(mut out, indent + 1)
-                out.push_str("if (!loop_init_")
-                out.push_u64(lid.to_u64())
-                out.push_str(") {\n")
-                glsl_write_block(module, options, mut w, func, fctx, mut out, continuing, indent + 2)?
-                if break_if is .Some(cond) {
-                    push_indent_bytes(mut out, indent + 2)
-                    out.push_str("if (")
-                    glsl_write_expr(module, options, w, func, fctx, mut out, cond)?
-                    out.push_str(") {\n")
-                    push_indent_bytes(mut out, indent + 3)
-                    out.push_str("break;\n")
-                    push_indent_bytes(mut out, indent + 2)
-                    out.push_str("}\n")
-                }
-                push_indent_bytes(mut out, indent + 1)
-                out.push_str("}\n")
-                push_indent_bytes(mut out, indent + 1)
-                out.push_str("loop_init_")
-                out.push_u64(lid.to_u64())
-                out.push_str(" = false;\n")
-            }
-            glsl_write_block(module, options, mut w, func, fctx, mut out, body, indent + 1)?
-            push_indent_bytes(mut out, indent)
-            out.push_str("}\n")
-        }
-        .Break => {
-            push_indent_bytes(mut out, indent)
-            out.push_str("break;\n")
-        }
-        .Continue => {
-            push_indent_bytes(mut out, indent)
-            out.push_str("continue;\n")
-        }
-        .Return { value } => {
-            if fctx.is_entry_point {
-                glsl_write_ep_return(module, options, w, func, fctx, mut out, indent, value)?
-            } else {
-                push_indent_bytes(mut out, indent)
-                match value {
-                    .Some(val_h) => {
-                        out.push_str("return ")
-                        glsl_write_expr(module, options, w, func, fctx, mut out, val_h)?
-                        out.push_str(";\n")
-                    }
-                    .None => out.push_str("return;\n"),
-                }
-            }
-        }
-        .Kill => {
-            push_indent_bytes(mut out, indent)
-            out.push_str("discard;\n")
-        }
-        .Barrier { flags } => {
-            if (flags & BARRIER_STORAGE) != 0 {
-                push_indent_bytes(mut out, indent)
-                out.push_str("memoryBarrierBuffer();\n")
-            }
-            if (flags & BARRIER_WORK_GROUP) != 0 {
-                push_indent_bytes(mut out, indent)
-                out.push_str("memoryBarrierShared();\n")
-            }
-            if (flags & BARRIER_TEXTURE) != 0 {
-                push_indent_bytes(mut out, indent)
-                out.push_str("memoryBarrierImage();\n")
-            }
-            push_indent_bytes(mut out, indent)
-            out.push_str("barrier();\n")
-        }
-        .Store { pointer, value } => {
-            push_indent_bytes(mut out, indent)
-            glsl_write_expr(module, options, w, func, fctx, mut out, pointer)?
-            push_eq_sp(mut out)
-            glsl_write_expr(module, options, w, func, fctx, mut out, value)?
-            push_semi_nl(mut out)
-        }
-        .Call { function, arguments, result } => {
-            let fi = function.index.to_u64()
-            if fi >= w.func_names.len() {
-                fail .InvalidHandle { kind: "Function", index: function.index }
-            }
-            push_indent_bytes(mut out, indent)
-            if result is .Some(res_h) {
-                if w.temps[res_h.index.to_u64()] == TEMP_NONE {
-                    glsl_push_temp_decl(module, options, w, func, mut out, res_h.index)?
-                } else {
-                    push_temp_ident(mut out, res_h.index)
-                }
-                push_eq_sp(mut out)
-            }
-            out.push_str(w.func_names[fi])
-            out.push_byte(40)
-            for ai in 0..arguments.len() {
-                if ai > 0 { push_comma_sp(mut out) }
-                glsl_write_expr(module, options, w, func, fctx, mut out, arguments[ai])?
-            }
-            push_rparen_semi_nl(mut out)
-        }
-    }
-}
-
-priv fn glsl_write_locals(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    w: GlslWriter,
-    func: naga_ir_core.Function,
-    fctx: GlslFnMode,
-    mut out: std.bytes.Bytes,
-) fails { GlslError } {
-    for i in 0..func.local_variables.len() {
-        let lv = func.local_variables[i]
-        push_indent_bytes(mut out, 1)
-        glsl_push_type(module, w, mut out, lv.ty)?
-        out.push_byte(32)
-        out.push_str(w.local_names[i])
-        glsl_push_array_suffix(module, mut out, lv.ty)
-        push_eq_sp(mut out)
-        match lv.init {
-            .Some(init_h) => glsl_write_expr(module, options, w, func, fctx, mut out, init_h)?,
-            .None => glsl_push_zero_value(module, w, mut out, lv.ty)?,
-        }
-        push_semi_nl(mut out)
-    }
-}
-
-/// Qualifiers that GLSL and HLSL share. They differ in the name for flat.
-priv fn interpolation_qualifier(interpolation: naga_ir_core.Interpolation, flat: str) -> str {
-    match interpolation {
-        .Default => ""
-        .Flat => flat.clone()
-        .Linear => "noperspective "
-        .LinearCentroid => "noperspective centroid "
-        .LinearSample => "noperspective sample "
-        .PerspectiveCentroid => "centroid "
-        .PerspectiveSample => "sample "
-    }
-}
-
-priv fn glsl_write_varying_decl(
-    module: naga_ir_core.Module,
-    w: GlslWriter,
-    mut out: std.bytes.Bytes,
-    stage: naga_ir_core.ShaderStage,
-    is_output: bool,
-    location: u32,
-    interpolation: naga_ir_core.Interpolation,
-    ty: naga_ir_core.Handle,
-) fails { GlslError } {
-    out.push_str("layout(location = ")
-    out.push_u64(location.to_u64())
-    out.push_str(") ")
-    if (stage == .Vertex && is_output) || (stage == .Fragment && !is_output) {
-        // GLSL requires `flat` on integers passed between stages.
-        out.push_str(if is_integer_type(module, ty) { "flat " } else { interpolation_qualifier(interpolation, "flat ") })
-    }
-    out.push_str(if is_output { "out " } else { "in " })
-    glsl_push_type(module, w, mut out, ty)?
-    out.push_byte(32)
-    glsl_push_varying_name(mut out, stage, is_output, location)
-    out.push_str(";\n")
-}
-
-priv fn glsl_write_varyings(
-    module: naga_ir_core.Module,
-    ep: naga_ir_core.EntryPoint,
-    w: GlslWriter,
-    mut out: std.bytes.Bytes,
-) -> u32 fails { GlslError } {
-    let func = ep.function
-    let count: u32 = 0
-
-    for ai in 0..func.arguments.len() {
-        let a = func.arguments[ai]
-        let a_idx = a.ty.index.to_u64()
-        if a_idx < module.types.len() {
-            match module.types[a_idx].inner {
-                .Struct { members, .. } => {
-                    for mi in 0..members.len() {
-                        let m = members[mi]
-                        if m.binding is .Some(.Location { location, interpolation }) {
-                            glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, interpolation, m.ty)?
-                            count += 1
-                        }
-                    }
-                }
-                _ => {
-                    if a.binding is .Some(.Location { location, interpolation }) {
-                        glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, interpolation, a.ty)?
-                        count += 1
-                    }
-                }
-            }
-        }
-    }
-
-    if func.result is .Some(res) {
-        let r_idx = res.ty.index.to_u64()
-        if r_idx < module.types.len() {
-            match module.types[r_idx].inner {
-                .Struct { members, .. } => {
-                    for mi in 0..members.len() {
-                        let m = members[mi]
-                        if m.binding is .Some(.Location { location, interpolation }) {
-                            glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, interpolation, m.ty)?
-                            count += 1
-                        }
-                    }
-                }
-                _ => {
-                    if res.binding is .Some(.Location { location, interpolation }) {
-                        glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, interpolation, res.ty)?
-                        count += 1
-                    }
-                }
-            }
-        }
-    }
-
-    if count > 0 {
-        out.push_byte(10)
-    }
-    count
-}
-
-priv fn glsl_write_helper_functions(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    mut w: GlslWriter,
-    mut out: std.bytes.Bytes,
-) fails { GlslError } {
-    for i in 0..module.functions.len() {
-        let func = module.functions[i]
-        w.prepare_func_ctx(module, func)
-        let fctx = GlslFnMode { is_entry_point: false, stage: .Vertex }
-        match func.result {
-            .Some(res) => glsl_push_type(module, w, mut out, res.ty)?,
-            .None => out.push_str("void"),
-        }
-        out.push_byte(32)
-        out.push_str(w.func_names[i])
-        out.push_byte(40)
-        for ai in 0..func.arguments.len() {
-            if ai > 0 { out.push_str(", ") }
-            let a = func.arguments[ai]
-            let t_idx = a.ty.index.to_u64()
-            if t_idx < module.types.len() {
-                match module.types[t_idx].inner {
-                    .Pointer { .. } | .ValuePointer { .. } => out.push_str("inout "),
-                    _ => {}
-                }
-            }
-            glsl_push_type(module, w, mut out, a.ty)?
-            out.push_byte(32)
-            out.push_str(w.arg_names[ai])
-        }
-        out.push_str(") {\n")
-        glsl_write_locals(module, options, w, func, fctx, mut out)?
-        glsl_write_block(module, options, mut w, func, fctx, mut out, func.body, 1)?
-        out.push_str("}\n\n")
-    }
-}
-
-/// Emit GLSL into a caller-supplied reusable `std.bytes.Bytes` buffer, returning reflection info.
-pub fn GlslWriter.write_into(
-    mut w: GlslWriter,
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    pipeline: GlslPipelineOptions,
-    mut out: std.bytes.Bytes,
-) -> GlslReflectionInfo fails { GlslError } {
-    if !options.version.is_supported() {
-        fail .VersionNotSupported
-    }
-    if naga_ir_core.first_wgsl_builtin(module) is .Some(name) {
-        fail .UnsupportedFeature { message: "the GLSL backend can't translate the WGSL built-in '$name' yet" }
-    }
-    if module.constants.len() > 0 {
-        return w.write_into(naga_ir_core.with_inline_constants(module), options, pipeline, mut out)?
-    }
-    if naga_ir_core.metal_only_feature(module) is .Some(what) {
-        fail .UnsupportedFeature { message: "the GLSL backend can't write $what yet" }
-    }
-
-    let found_idx: Option<u64> = .None
-    for i in 0..module.entry_points.len() {
-        let ep = module.entry_points[i]
-        if ep.stage == pipeline.shader_stage && ep.name == pipeline.entry_point {
-            found_idx = .Some(i)
-            break
-        }
-    }
-    let ep_idx = match found_idx {
-        .Some(i) => i,
-        .None => fail .EntryPointNotFound { name: pipeline.entry_point.clone() },
-    }
-    let ep = module.entry_points[ep_idx]
-    let feats = glsl_collect_features(module, ep)
-    let ver_num = options.version.number()
-    let is_es = options.version.is_es()
-
-    // Validate ES version restrictions matching naga::back::glsl::features
-    if is_es && feats.has_f64 {
-        fail .UnsupportedScalar { kind: .Float, width: 8 }
-    }
-    if is_es && ver_num < 310 && feats.has_compute {
-        fail .UnsupportedFeature { message: "compute shaders require GLSL ES 310 or higher" }
-    }
-    if is_es && ver_num < 310 && feats.has_ssbo {
-        fail .UnsupportedFeature { message: "storage buffers require GLSL ES 310 or higher" }
-    }
-
-    w.reset(module)
-
-    // #version header
-    out.push_str("#version ")
-    out.push_u64(ver_num.to_u64())
-    out.push_str(if is_es { " es\n" } else { " core\n" })
-
-    // Required #extension directives
-    let draw_params = (options.writer_flags & GLSL_FLAG_DRAW_PARAMETERS) != 0
-    if !is_es {
-        if feats.has_compute && ver_num < 430 {
-            out.push_str("#extension GL_ARB_compute_shader : require\n")
-        }
-        if feats.has_ssbo && ver_num < 430 {
-            out.push_str("#extension GL_ARB_shader_storage_buffer_object : require\n")
-        }
-        if feats.has_explicit_bindings && ver_num < 420 {
-            out.push_str("#extension GL_ARB_shading_language_420pack : require\n")
-        }
-        if draw_params && ver_num < 460 {
-            out.push_str("#extension GL_ARB_shader_draw_parameters : require\n")
-        }
-        if feats.has_f64 && ver_num < 400 {
-            out.push_str("#extension GL_ARB_gpu_shader_fp64 : require\n")
-        }
-    }
-    if feats.has_subgroups {
-        out.push_str("#extension GL_KHR_shader_subgroup_basic : require\n")
-    }
-    if (options.writer_flags & GLSL_FLAG_TEXTURE_SHADOW_LOD) != 0 {
-        out.push_str("#extension GL_EXT_texture_shadow_lod : require\n")
-    }
-    out.push_byte(10)
-
-    if is_es {
-        out.push_str("precision highp float;\nprecision highp int;\n\n")
-    }
-
-    if ep.stage == .Compute {
-        out.push_str("layout(local_size_x = ")
-        out.push_u64(ep.workgroup_size_x.to_u64())
-        out.push_str(", local_size_y = ")
-        out.push_u64(ep.workgroup_size_y.to_u64())
-        out.push_str(", local_size_z = ")
-        out.push_u64(ep.workgroup_size_z.to_u64())
-        out.push_str(") in;\n\n")
-    }
-
-    let needs_first_inst = ep.stage == .Vertex && !draw_params && feats.has_instance_index
-    if needs_first_inst {
-        out.push_str("uniform uint naga_vs_first_instance;\n\n")
-    }
-
-    glsl_write_structs(module, w, mut out)?
-    let (uniform_count, storage_count) = glsl_write_globals(module, options, ep.stage, mut w, mut out)?
-    let varying_count = glsl_write_varyings(module, ep, w, mut out)?
-    glsl_write_helper_functions(module, options, mut w, mut out)?
-
-    let func = ep.function
-    w.prepare_func_ctx(module, func)
-    let fctx = GlslFnMode { is_entry_point: true, stage: ep.stage }
-
-    out.push_str("void main() {\n")
-    // Zero-init workgroup shared variables if requested
-    if ep.stage == .Compute && options.zero_initialize_workgroup_memory {
-        let has_wg = for gi in 0..module.global_variables.len() {
-            if module.global_variables[gi].space == .WorkGroup {
-                break true
-            }
+/// Set the outputs of the entry point from `value` and leave it.
+fn TextWriter.put_glsl_outputs(
+    mut w: TextWriter,
+    m: naga_ir.Module,
+    ep: naga_ir.EntryPoint,
+    r: naga_ir.FunctionResult,
+    value: str,
+    level: u32,
+) fails { Refusal } {
+    let fields = io_fields(m, r.ty, r.binding)?
+    for i in 0..fields.len() {
+        let part = w.io_member(r.ty, value, fields[i])
+        let name = w.outputs[i].clone()
+        if name == "gl_SampleMask" {
+            w.line(level, "gl_SampleMask[0] = int($part);")
+        } else if name == "gl_ClipDistance" {
+            let .Array { size, .. } = m.types.data[fields[i].ty.index.to_u64()].inner else { continue }
+            for j in 0..array_count(size)? { w.line(level, "gl_ClipDistance[$j] = $part[$j];") }
         } else {
-            false
+            w.line(level, "$name = $part;")
         }
-        if has_wg {
-            out.push_str("    if (gl_LocalInvocationIndex == 0u) {\n")
-            for gi in 0..module.global_variables.len() {
-                let g = module.global_variables[gi]
-                if g.space == .WorkGroup {
-                    out.push_str("        ")
-                    out.push_str(w.global_names[gi])
-                    out.push_str(" = ")
-                    glsl_push_zero_value(module, w, mut out, g.ty)?
-                    out.push_str(";\n")
-                }
-            }
-            out.push_str("    }\n    memoryBarrierShared();\n    barrier();\n")
+        if name == "gl_Position" && w.adjust_position {
+            w.line(level, "gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);")
         }
     }
-
-    for ai in 0..func.arguments.len() {
-        let a = func.arguments[ai]
-        let a_idx = a.ty.index.to_u64()
-        if a_idx < module.types.len() {
-            match module.types[a_idx].inner {
-                .Struct { members, .. } => {
-                    out.push_str("    ")
-                    out.push_str(w.type_names[a_idx])
-                    out.push_byte(32)
-                    out.push_str(w.arg_names[ai])
-                    out.push_str(" = ")
-                    out.push_str(w.type_names[a_idx])
-                    out.push_byte(40)
-                    for mi in 0..members.len() {
-                        if mi > 0 { out.push_str(", ") }
-                        let m = members[mi]
-                        match m.binding {
-                            .Some(b) => match b {
-                                .BuiltIn { builtin } => out.push_str(glsl_builtin_str(builtin, GlslBuiltInOptions { is_output: false, draw_parameters: draw_params })),
-                                .Location { location } => glsl_push_varying_name(mut out, ep.stage, false, location),
-                            }
-                            .None => glsl_push_zero_value(module, w, mut out, m.ty)?,
-                        }
-                    }
-                    out.push_str(");\n")
-                }
-                _ => {
-                    out.push_str("    ")
-                    glsl_push_type(module, w, mut out, a.ty)?
-                    out.push_byte(32)
-                    out.push_str(w.arg_names[ai])
-                    out.push_str(" = ")
-                    match a.binding {
-                        .Some(b) => match b {
-                            .BuiltIn { builtin } => out.push_str(glsl_builtin_str(builtin, GlslBuiltInOptions { is_output: false, draw_parameters: draw_params })),
-                            .Location { location } => glsl_push_varying_name(mut out, ep.stage, false, location),
-                        }
-                        .None => glsl_push_zero_value(module, w, mut out, a.ty)?,
-                    }
-                    out.push_str(";\n")
-                }
-            }
-        }
-    }
-
-    glsl_write_locals(module, options, w, func, fctx, mut out)?
-    glsl_write_block(module, options, mut w, func, fctx, mut out, func.body, 1)?
-    out.push_str("}\n")
-
-    GlslReflectionInfo {
-        varying_count,
-        uniform_count,
-        storage_count,
-        needs_first_instance_uniform: needs_first_inst,
-    }
-}
-
-/// Emit GLSL reusing internal buffers and returning an owned `str`.
-pub fn GlslWriter.write(
-    mut w: GlslWriter,
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    pipeline: GlslPipelineOptions,
-) -> str fails { GlslError } {
-    let buf = std.mem.replace(mut w.out, std.bytes.Bytes.new())
-    buf.clear()
-    let r = try w.write_into(module, options, pipeline, mut buf)
-    match r {
-        .Ok(_) => {
-            let res = buf.to_str() catch { std.Malformed { .. } => fail .Custom { message: "invalid utf-8 in GLSL output" } }
-            w.out = buf
-            res
-        }
-        .Err(e) => {
-            w.out = buf
-            fail e
-        }
-    }
-}
-
-/// One-shot convenience API: emit GLSL source code for a specific entry point in `module`.
-pub fn write_glsl(
-    module: naga_ir_core.Module,
-    options: GlslOptions,
-    pipeline: GlslPipelineOptions,
-) -> str fails { GlslError } {
-    let w = GlslWriter.new()
-    w.write(module, options, pipeline)?
+    let _ = ep
+    w.line(level, "return;")
 }
