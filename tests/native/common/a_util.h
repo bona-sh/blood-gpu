@@ -49,7 +49,7 @@ void a_mesh_free(AMesh *m);
 typedef struct { float p[3]; int16_t n[4], t[4]; float uv[2]; } APacked;
 extern const WGPUVertexBufferLayout A_VERTEX_LAYOUT;       /* locations 0..3 */
 APacked *a_mesh_pack(const AMesh *m);
-enum { A_MAX_SUBS = 64 };
+enum { A_MAX_SUBS = 320 };
 /* Many meshes in one vertex and one index buffer. */
 typedef struct { uint32_t first_index, index_count; int32_t base_vertex; float radius; } ASub;
 typedef struct { AMesh all; ASub sub[A_MAX_SUBS]; uint32_t count; WGPUBuffer vb, ib; } AGeo;
