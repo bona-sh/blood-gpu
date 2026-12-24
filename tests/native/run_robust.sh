@@ -26,7 +26,9 @@ case $mode in
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 OUT=${OUT:-$here/../../target/native-robust}/$mode
-mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
+mkdir -p "$OUT/lib" && OUT=$(cd "$OUT" && pwd) || exit 2
+# A copy, so that the library can be built again while this runs.
+cp "$LIB/libwgpu_native.dylib" "$OUT/lib/" && LIB=$OUT/lib || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 helpers=()
