@@ -248,7 +248,7 @@ From WGSL to MSL, a shader that Blood can't translate fails with a reason. The o
 
 `@early_depth_test` is accepted but has no effect in MSL.
 
-MSL output guards loops against running forever, but not in the way Rust `naga` does: Apple's compiler miscompiles `naga`'s guard in loops that contain `continue`.
+MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong.
 
 **Next:** find what makes two scenes slower, finish the SPIR-V, HLSL and GLSL output, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
 
