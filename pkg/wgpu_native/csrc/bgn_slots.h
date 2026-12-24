@@ -80,7 +80,7 @@ BGN_INLINE void bgn_put_group(id enc, int stage, BgnSlots *s, WGPUPipelineLayout
 BGN_INLINE void bgn_put_sizes(id enc, int stage, BgnSlots *s, const BgnStageInfo *info, const BgnBindings *b) {
     uint32_t v[BGN_BUFFER_SLOTS], n = info->nsizes;
     if (!n) return;
-    for (uint32_t k = 0; k < n; k++) v[k] = (uint32_t)MIN2(b->bg[info->sizes[k].group]->sizes[info->sizes[k].entry], 0xffffffffull);
+    for (uint32_t k = 0; k < n; k++) v[k] = info->sizes[k].group == BGN_NO_GROUP ? 0 : (uint32_t)MIN2(b->bg[info->sizes[k].group]->sizes[info->sizes[k].entry], 0xffffffffull);
     if (s->nsizes >= n && s->sizes_slot == info->sizes_slot && !memcmp(s->sizes, v, n * 4)) return;
     memcpy(s->sizes, v, n * 4);
     s->nsizes = n;

@@ -151,7 +151,7 @@ uint64_t bgn_translate(uint64_t module,
  * [0] function name length in bytes N   [1..3] workgroup size (after overrides)
  * [4] sizes count Z   [5] threadgroup memory count T   [6] flags (BGN_OUT_*)   [7] reserved
  * then Z * { group, binding }: what the runtime writes in the sizes buffer, one u32 byte size
- *      each, in this order,
+ *      each, in this order; a group of 0xffffffff is a variable the shader doesn't use, any size,
  * then T * { byte size }: for setThreadgroupMemoryLength at index 0..T-1, already 16-aligned,
  * then the function name bytes padded to a word. */
 enum { BGN_OUT_NEEDS_SIZES = 1, BGN_OUT_USES_IMMEDIATES = 2 };
