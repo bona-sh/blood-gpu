@@ -192,16 +192,19 @@ void bgn_bundle_free(WGPURenderBundle b) {
 
 /* ---- Replay ---------------------------------------------------------------------------------------------------------- */
 static void replay(WGPURenderPassEncoder p, WGPURenderBundle b) {
-    for (const BgnCmd *c = b->cmds, *end = c + b->ncmds; c < end; c++) switch (c->op) {
+    for (uint32_t i = 0; i < b->ncmds; i++) {
+        const BgnCmd *c = &b->cmds[i];
+        switch (c->op) {
         case OP_PIPELINE: wgpuRenderPassEncoderSetPipeline(p, c->obj); break;
-        case OP_GROUP: wgpuRenderPassEncoderSetBindGroup(p, c->a, c->obj, c->b, (const uint32_t *)(b->data + c->c)); break;
-        case OP_IMMEDIATES: wgpuRenderPassEncoderSetImmediates(p, c->a, b->data + c->c, c->b); break;
+        case OP_GROUP: wgpuRenderPassEncoderSetBindGroup(p, c->a, c->obj, c->b, c->b ? (const uint32_t *)(b->data + c->c) : NULL); break;
+        case OP_IMMEDIATES: wgpuRenderPassEncoderSetImmediates(p, c->a, c->b ? b->data + c->c : NULL, c->b); break;
         case OP_VERTEX: wgpuRenderPassEncoderSetVertexBuffer(p, c->a, c->obj, c->offset, c->size); break;
         case OP_INDEX: wgpuRenderPassEncoderSetIndexBuffer(p, c->obj, (WGPUIndexFormat)c->a, c->offset, c->size); break;
         case OP_DRAW: wgpuRenderPassEncoderDraw(p, c->a, c->b, c->c, c->d); break;
         case OP_DRAW_INDEXED: wgpuRenderPassEncoderDrawIndexed(p, c->a, c->b, c->c, (int32_t)c->d, c->e); break;
         case OP_DRAW_INDIRECT: wgpuRenderPassEncoderDrawIndirect(p, c->obj, c->offset); break;
         case OP_DRAW_INDEXED_INDIRECT: wgpuRenderPassEncoderDrawIndexedIndirect(p, c->obj, c->offset); break;
+        }
     }
 }
 

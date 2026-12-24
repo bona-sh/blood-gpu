@@ -19,7 +19,7 @@ mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 tarball=${TARBALL:-$OUT/wgpu-native-$tag.tar.gz}
-[ -f "$tarball" ] || curl -fsSL -o "$tarball" "https://github.com/gfx-rs/wgpu-native/archive/refs/tags/$tag.tar.gz" || { echo "download failed" >&2; exit 2; }
+[ -f "$tarball" ] || curl -fsSL --connect-timeout 30 --max-time 120 -o "$tarball" "https://github.com/gfx-rs/wgpu-native/archive/refs/tags/$tag.tar.gz" || { echo "download failed" >&2; exit 2; }
 [ "$(shasum -a 256 "$tarball" | cut -d' ' -f1)" = $sha256 ] || { echo "$tarball isn't the pinned release: wrong checksum" >&2; exit 2; }
 src=$OUT/src
 mkdir -p "$src" "$OUT/include/webgpu-headers" "$OUT/ref" "$OUT/test" || exit 2

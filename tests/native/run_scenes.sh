@@ -12,7 +12,7 @@ REF_LIB=$(cd "$REF_LIB" && pwd) || exit 2
 TEST_LIB=$(cd "$TEST_LIB" && pwd) || exit 2
 for d in "$REF_LIB" "$TEST_LIB"; do [ -f "$d/libwgpu_native.dylib" ] || { echo "no libwgpu_native.dylib in $d" >&2; exit 2; }; done
 OUT=${OUT:-$here/../../target/native-scenes}
-mkdir -p "$OUT/ref" "$OUT/test" && OUT=$(cd "$OUT" && pwd) || exit 2
+mkdir -p "$OUT/ref" "$OUT/test" "$OUT/again" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 # Allowed difference per scene: channel values over T count as different, P percent of the pixels may be, PSNR at
@@ -68,6 +68,21 @@ for s in "${scenes[@]}"; do
         read -r -a tol <<< "$(tolerance "$s")"
         verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${tol[@]+"${tol[@]}"} ${extras[@]+"${extras[@]}"})
         code=$?
+        if [ $code -eq 1 ] && [ -z "${tol[*]:-}" ] && [[ "$verdict" != *DIFFERS* ]]; then
+            # Some GPUs don't give the reference the same picture twice. Then the test library may differ from it
+            # by no more than twice what two runs of the reference differ by, while all extra buffers must still match.
+            render "$REF_LIB" again "$s" && own=$("$OUT/compare" "$OUT/ref/$s" "$OUT/again/$s" ${extras[@]+"${extras[@]}"})
+            case ${own:-ok} in
+                "FAIL max "*)
+                    if [[ "$own" != *DIFFERS* ]]; then
+                        read -r over percent <<< "$(echo "$own" | awk '{ n = split($3, c, ","); for (i = 1; i <= n; i++) if (c[i] > m) m = c[i]; print m, 2 * $5 }')"
+                        now=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" --over "$over" --percent "0" ${extras[@]+"${extras[@]}"})
+                        [ -n "$now" ] && awk -v a="$(echo "$verdict" | awk '{ print $5 + 0 }')" -v b="$percent" 'BEGIN { exit !(a <= b) }' \
+                            && case $now in ok*) verdict="$now (two runs of the reference: ${own#FAIL })"; code=0 ;; esac
+                    fi ;;
+            esac
+            own=
+        fi
         [ $code -eq 0 ] || case $verdict in FAIL*) ;; *) verdict="FAIL compare exited $code: $verdict" ;; esac
     fi
     case $verdict in ok*) ;; *) failed=$((failed + 1)) ;; esac
