@@ -20,6 +20,8 @@ static const char *current = "";
 /* A storage or uniform buffer at @group(0) @binding(binding). `data` is updated after the run. */
 typedef struct { uint32_t binding; void *data; uint32_t size; } Buf;
 typedef struct { uint32_t binding; id<MTLTexture> texture; } Tex;
+/* A binding array of textures or samplers. */
+typedef struct { uint32_t binding, count; NSArray *resources; } Arr;
 
 typedef struct {
     const char *entry;
@@ -27,6 +29,7 @@ typedef struct {
     const BgnConst *constants; uint32_t constant_count;
     Buf buffers[8]; uint32_t buffer_count;
     Tex textures[8]; uint32_t texture_count;
+    Arr arrays[4]; uint32_t array_count;
     uint32_t groups[3];
 } Run;
 
@@ -57,7 +60,19 @@ static bool run(const char *wgsl, Run r) {
         if (ep->name_len != strlen(r.entry) || memcmp(m.strings + ep->name_off, r.entry, ep->name_len)) continue;
         for (uint32_t u = 0; u < ep->use_count; u++) {
             const BgnGlobal *g = &m.globals[m.uses[ep->first_use + u]];
-            if (g->kind <= BGN_KIND_STORAGE_READ_WRITE) {
+            if (g->array_count) {
+                for (uint32_t a = 0; a < r.array_count; a++) {
+                    if (r.arrays[a].binding != g->binding) continue;
+                    MTLResourceID ids[16];
+                    for (uint32_t i = 0; i < r.arrays[a].count; i++) {
+                        id resource = r.arrays[a].resources[i];
+                        ids[i] = [resource gpuResourceID];
+                        if ([resource conformsToProtocol:@protocol(MTLTexture)]) [enc useResource:resource usage:MTLResourceUsageRead];
+                    }
+                    [enc setBytes:ids length:r.arrays[a].count * sizeof ids[0] atIndex:next_buffer];
+                }
+                next_buffer++;
+            } else if (g->kind <= BGN_KIND_STORAGE_READ_WRITE) {
                 for (uint32_t b = 0; b < r.buffer_count; b++) {
                     if (r.buffers[b].binding != g->binding) continue;
                     bound[b] = [device newBufferWithLength:r.buffers[b].size + 2 * GUARD options:MTLResourceStorageModeShared];
@@ -315,6 +330,80 @@ static void textures(void) {
     check_words(after, texels, 16);
 }
 
+static id<MTLSamplerState> sampler(MTLSamplerAddressMode address) {
+    MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+    d.sAddressMode = d.tAddressMode = address;
+    d.supportArgumentBuffers = YES;
+    return [device newSamplerStateWithDescriptor:d];
+}
+
+static void binding_arrays(void) {
+    current = "binding_arrays";
+    const char *wgsl =
+        "enable wgpu_binding_array;\n"
+        "@group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 3>;\n"
+        "@group(0) @binding(1) var samplers: binding_array<sampler, 2>;\n"
+        "@group(0) @binding(2) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  for (var i = 0u; i < 3u; i++) {\n"
+        "    out[i] = pack4x8unorm(textureLoad(textures[i], vec2<u32>(i, 1u), 0));\n"
+        "    out[3u + i] = pack4x8unorm(textureSampleLevel(textures[i], samplers[i % 2u], vec2<f32>(1.125, 0.125), 0.0));\n"
+        "  }\n"
+        "}\n";
+    uint32_t texels[3][16], out[6] = {0};
+    for (uint32_t t = 0; t < 3; t++) for (uint32_t i = 0; i < 16; i++) texels[t][i] = 0x01000000u * (t + 1) + i;
+    NSArray *textures = @[texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[0]), texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[1]), texture(MTLPixelFormatRGBA8Unorm, 4, 4, 0, 1, texels[2])];
+    NSArray *samplers = @[sampler(MTLSamplerAddressModeClampToEdge), sampler(MTLSamplerAddressModeRepeat)];
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 1, .buffers = {{2, out, sizeof out}},
+            .array_count = 2, .arrays = {{0, 3, textures}, {1, 2, samplers}}})) return;
+    check_words(out, (uint32_t[]){0x01000004, 0x02000005, 0x03000006, 0x01000003, 0x02000000, 0x03000003}, 6);
+}
+
+static void compare_exchange(void) {
+    current = "compare_exchange";
+    const char *wgsl =
+        "@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "var<workgroup> w: atomic<i32>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let miss = atomicCompareExchangeWeak(&a[0], 9u, 1u);\n"
+        "  out[0] = miss.old_value; out[1] = u32(miss.exchanged);\n"
+        "  for (var n = 0; n < 1000; n++) {\n"          /* a weak exchange may fail now and then */
+        "    let old = atomicLoad(&a[out[2]]);\n"            /* 100: clamped to 1 */
+        "    let r = atomicCompareExchangeWeak(&a[out[2]], old, old * 3u);\n"
+        "    if r.exchanged { out[3] = r.old_value; break; }\n"
+        "  }\n"
+        "  for (var n = 0; n < 1000; n++) { if atomicCompareExchangeWeak(&w, 0, -4).exchanged { break; } }\n"
+        "  out[4] = u32(-atomicLoad(&w));\n"
+        "}\n";
+    uint32_t a[2] = {5, 7}, out[5] = {0, 9, 100};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 2, .buffers = {{0, a, sizeof a}, {1, out, sizeof out}}})) return;
+    check_words(a, (uint32_t[]){5, 21}, 2);
+    check_words(out, (uint32_t[]){5, 0, 100, 7, 4}, 5);
+}
+
+static void half_floats(void) {
+    current = "half_floats";
+    const char *wgsl =
+        "enable f16;\n"
+        "struct P { a: vec3<f16>, b: f16, m: mat2x2<f16> }\n"
+        "@group(0) @binding(0) var<storage, read_write> d: array<P>;\n"
+        "override k: f16 = 2.0h;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  var p = d[1];\n"
+        "  p.a = p.a * k + vec3<f16>(0.5h);\n"
+        "  p.b = f16(f32(p.b) + 0.25) + dot(p.a, vec3<f16>(1.0h));\n"
+        "  p.m = p.m * p.m;\n"
+        "  d[1] = p;\n"
+        "}\n";
+    __fp16 d[16] = {0}, want[16] = {0};
+    memcpy(d + 8, (__fp16[]){1, 2, 3, 4, 1, 2, 3, 4}, 16);
+    memcpy(want + 8, (__fp16[]){3.5, 6.5, 9.5, 23.75, 7, 10, 15, 22}, 16);
+    BgnConst k = {"k", 3};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .constants = &k, .constant_count = 1, .buffer_count = 1, .buffers = {{0, d, sizeof d}}})) return;
+    check_words((uint32_t *)d, (uint32_t *)want, 8);
+}
+
 static void overrides(void) {
     current = "overrides";
     const char *wgsl =
@@ -385,6 +474,9 @@ int main(int argc, char **argv) {
         atomics();
         clamped_indexing();
         textures();
+        binding_arrays();
+        compare_exchange();
+        half_floats();
         overrides();
         zeroed_workgroup_memory();
         printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "ok", checks, failures);

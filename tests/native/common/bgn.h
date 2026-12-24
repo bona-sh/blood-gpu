@@ -106,7 +106,7 @@ static void bgn_module_free(BgnModule *m) {
 typedef struct { const char *key; double value; } BgnConst;
 
 /* One translated entry point. Slots are handed out in the order of the entry point's globals:
- * buffers, textures and samplers each count from 0. Sizes go to slot 30, immediates to 29. */
+ * buffers, textures and samplers each count from 0, and a binding array takes a buffer slot. Sizes go to slot 30, immediates to 29. */
 enum { BGN_TEST_SIZES_SLOT = 30, BGN_TEST_IMMEDIATES_SLOT = 29 };
 typedef struct {
     bool ok;
@@ -133,7 +133,7 @@ static BgnMsl bgn_msl(const BgnModule *m, const char *entry, uint32_t stage, uin
             b[2] = b[3] = b[4] = 0xffffffffu;
             b[5] = g->kind == BGN_KIND_STORAGE_READ_WRITE;
             b[6] = g->array_count;
-            if (g->kind <= BGN_KIND_STORAGE_READ_WRITE) b[2] = buffers++;
+            if (g->array_count || g->kind <= BGN_KIND_STORAGE_READ_WRITE) b[2] = buffers++;
             else if (g->kind <= BGN_KIND_STORAGE_TEXTURE) b[3] = textures++;
             else b[4] = samplers++;
             n += 7;
