@@ -407,6 +407,7 @@ void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y,
     if (w < 0 || h < 0 || w > max || h > max) { bgn_rec_error(r, fn, NULL, "Viewport size {w: %g, h: %g} greater than device's requested `max_texture_dimension_2d` limit %g, or less than zero", w, h, max); return; }
     if (x < -2 * max || y < -2 * max || x + w > 2 * max - 1 || y + h > 2 * max - 1) { bgn_rec_error(r, fn, NULL, "Viewport has invalid rect {x: %g, y: %g, w: %g, h: %g} for device's requested limits", x, y, w, h); return; }
     if (!(lo >= 0 && lo <= 1) || !(hi >= 0 && hi <= 1) || lo > hi) { bgn_rec_error(r, fn, NULL, "Viewport minDepth %g and/or maxDepth %g are not in [0, 1]", lo, hi); return; }
+    if (isnan(x + y + w + h)) return; /* wgpu-core has no error for it, and Metal doesn't take it */
     [p->enc setViewport:(MTLViewport){x, y, w, h, lo, hi}];
 }
 

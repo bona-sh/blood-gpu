@@ -217,7 +217,7 @@ static void handles(void) {
     }
     /* A malformed request is an error, not a crash. */
     m = bgn_wgsl("@compute @workgroup_size(1) fn main() {}");
-    const uint32_t reqs[][8] = {{2, 7, 0x301, ~0u, ~0u, 1, 0}, {9, 7, 0x301, ~0u, ~0u, 0, 0}, {2, 7, 0x301, 999, ~0u, 0, 0}, {2, 7, 0x301, ~0u, ~0u, ~0u, ~0u}, {2, 16, 0x301, ~0u, ~0u, 0, 0}};
+    const uint32_t reqs[][8] = {{2, 7, 0x301, ~0u, ~0u, 1, 0}, {9, 7, 0x301, ~0u, ~0u, 0, 0}, {2, 7, 0x301, 999, ~0u, 0, 0}, {2, 7, 0x301, ~0u, ~0u, ~0u, ~0u}, {2, 32, 0x301, ~0u, ~0u, 0, 0}};
     for (uint32_t i = 0; i < 5; i++) for (size_t n = 0; n <= 7; n++) {
         uint64_t t = bgn.translate(m.handle, (const uint8_t *)"main", 4, reqs[i], n, NULL, 0);
         CHECK(t && !bgn.ok(t) && bgn.text_len(t) > 0, "bad request %u of %zu words", i, n);

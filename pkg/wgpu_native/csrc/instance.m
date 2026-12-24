@@ -121,6 +121,9 @@ static void adapter_limits(id<MTLDevice> m, WGPULimits *l) {
     LIMITS(X)
 #undef X
     l->maxBufferSize = m.maxBufferLength;
+    l->maxUniformBufferBindingSize = MIN2(l->maxUniformBufferBindingSize, l->maxBufferSize);
+    l->maxStorageBufferBindingSize = MIN2(l->maxStorageBufferBindingSize, l->maxBufferSize);
+    if (![m supportsFamily:MTLGPUFamilyApple7]) l->maxColorAttachmentBytesPerSample = 64;
     MTLSize wg = m.maxThreadsPerThreadgroup;
     l->maxComputeWorkgroupSizeX = (uint32_t)wg.width;
     l->maxComputeWorkgroupSizeY = (uint32_t)wg.height;
@@ -135,7 +138,7 @@ static void default_limits(const WGPULimits *adapter, WGPULimits *l) {
 }
 
 #define NATIVE_LIMITS(X) X(maxNonSamplerBindings) X(maxBindingArrayElementsPerShaderStage) X(maxBindingArraySamplerElementsPerShaderStage) X(maxMultiviewViewCount)
-static const WGPUNativeLimits adapter_native = {.maxNonSamplerBindings = 4294967295u, .maxBindingArrayElementsPerShaderStage = 1000000, .maxBindingArraySamplerElementsPerShaderStage = 500000, .maxMultiviewViewCount = 0};
+static const WGPUNativeLimits adapter_native = {.maxNonSamplerBindings = 4294967295u, .maxBindingArrayElementsPerShaderStage = 1000000, .maxMultiviewViewCount = 0};
 static const WGPUNativeLimits default_native = {.maxNonSamplerBindings = 1000000};
 
 /* Copies values only, so that the caller's chain pointers stay as they are. */
@@ -179,7 +182,7 @@ static void adapter_features(id<MTLDevice> m, BgnFeatures *f) {
     for (size_t i = 0; i < COUNT_OF(always); i++) add(f, always[i]);
     if (m.supports32BitFloatFiltering) add(f, WGPUFeatureName_Float32Filterable);
     if (m.supportsBCTextureCompression) { add(f, WGPUFeatureName_TextureCompressionBC); add(f, WGPUFeatureName_TextureCompressionBCSliced3D); }
-    add(f, WGPUFeatureName_TextureCompressionETC2);
+    if ([m supportsFamily:MTLGPUFamilyApple7]) add(f, WGPUFeatureName_TextureCompressionETC2);
     add(f, WGPUFeatureName_TextureCompressionASTC);
     add(f, WGPUFeatureName_TextureCompressionASTCSliced3D);
     if ([m supportsFamily:MTLGPUFamilyApple9] || ([m supportsFamily:MTLGPUFamilyApple8] && [m supportsFamily:MTLGPUFamilyMac2])) add(f, WGPUNativeFeature_ShaderInt64AtomicMinMax);
@@ -205,6 +208,7 @@ static WGPUAdapter adapter_new(WGPUInstance i, id<MTLDevice> m) {
     adapter_features(m, &a->features);
     adapter_limits(m, &a->limits);
     a->native = adapter_native;
+    a->native.maxBindingArraySamplerElementsPerShaderStage = (uint32_t)a->mtl.maxArgumentBufferSamplerCount;
     return a;
 }
 void bgn_adapter_free(WGPUAdapter a) {
@@ -213,11 +217,11 @@ void bgn_adapter_free(WGPUAdapter a) {
     free(a);
 }
 
-/* Every texture format and argument buffer the table promises needs an Apple7 (M1) or newer GPU. */
+/* An Apple7 (M1) or newer GPU, or the one a virtual machine on such a Mac gets, which says it is an Apple5 and a Mac2. */
 static NSArray<id<MTLDevice>> *usable_devices(void) {
     NSMutableArray *out = [NSMutableArray new];
     for (id<MTLDevice> m in MTLCopyAllDevices())
-        if ([m supportsFamily:MTLGPUFamilyApple7]) [out addObject:m];
+        if ([m supportsFamily:MTLGPUFamilyApple7] || [m supportsFamily:MTLGPUFamilyMac2]) [out addObject:m];
     return out;
 }
 

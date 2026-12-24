@@ -1,10 +1,10 @@
 # blood-gpu Architecture
 
-`blood-gpu` is a standalone, modular implementation of the **WebGPU (`wgpu 31.0.1`)** runtime and **Naga (`naga 31.0.1`)** shader compiler written in Blood. It is organized as a single 15-package Blood workspace (`workspace.blood`) with strict layered dependencies, explicit capability boundaries, and a C11 library whose function names follow `webgpu.h`. That library isn't a drop-in for `wgpu-native`; see the [README](../README.md#from-c-c-rust-or-zig).
+`blood-gpu` is a standalone, modular implementation of the **WebGPU (`wgpu 31.0.1`)** runtime and **Naga (`naga 31.0.1`)** shader compiler written in Blood. It is organized as a single 18-package Blood workspace (`workspace.blood`) with strict layered dependencies and explicit capability boundaries. It builds two C libraries: `libwgpu_native.dylib`, a drop-in for `wgpu-native` 29.0.1.1 on Apple silicon ([section 6](#6-the-drop-in-library-pkgwgpu_native)), and the older `libblood_gpu`, which has an API of its own and doesn't draw ([section 5](#5-two-layer-c11-webgpuh-abi-distliblibblood_gpudylib)).
 
 ---
 
-## 1. Workspace & Package Graph (15 Packages)
+## 1. Workspace & Package Graph (18 Packages)
 
 All packages live under `pkg/` and compile together in `workspace.blood`:
 
@@ -19,11 +19,14 @@ All packages live under `pkg/` and compile together in `workspace.blood`:
 | | `pkg/naga_msl` | Metal Shading Language backend (namer, analysis, bounds checks, MSL 2.x/3.x writer) |
 | | `pkg/naga_spv` | SPIR-V reader (partial), structural verifier, and writer |
 | | `pkg/naga_hlsl_glsl` | GLSL 450 reader (partial); HLSL (SM 5.1/6.x), GLSL (Core/ES), and WGSL writers |
+| | `pkg/naga_glsl` | GLSL 450 reader on the full IR, used by the drop-in library |
+| | `pkg/naga_text` | Test tool: the MSL of a list of shaders, to compare with `naga` 29 |
 | **HAL** | `pkg/wgpu_hal` | HAL traits/abstractions + Direct3D 12 (CPU descriptor pool, general heap, root sig, barriers), OpenGL ES (state cache), and Noop tape HAL |
 | | `pkg/wgpu_hal_metal` | Live Apple Silicon Metal HAL + Objective-C/ARC bridge (`metal_bridge.m`): unretained CBs, concurrent compute, cached-IMP render streams, `MTLParallelRenderCommandEncoder`, `MTLIndirectCommandBuffer`, TBDR memoryless depth |
 | | `pkg/wgpu_hal_vulkan` | Vulkan 1.3 HAL: Sync2 (`VK_KHR_synchronization2`) batched barrier lowering, TLSF GPU memory allocator, packetized command streams |
 | **Runtime & API** | `pkg/wgpu_core` | Generational `HubStorage` (`O(1)` alive validation), `BufferTracker` / `TextureTracker` barrier synthesis, binding model, command encoder, full WebGPU validation |
 | | `pkg/wgpu_api` | Public WebGPU API, `150`-export C ABI (`cabi.blood` + `csrc/wgpu_fast_cabi.c` + `include/webgpu.h`), NDJSON differential protocol (`protocol.blood`) |
+| | `pkg/wgpu_native` | Drop-in `libwgpu_native.dylib`: shader service in Blood, Metal runtime in Objective-C (`csrc/`), the official headers (`include/`) |
 | **Umbrella** | `pkg/blood_gpu` | WGSL-to-Metal pipeline (`ShaderCompiler`), live Metal checks and the `blood-gpu` command-line tool |
 
 Line and test counts are in the [README](../README.md#architecture).
@@ -45,7 +48,7 @@ Line and test counts are in the [README](../README.md#architecture).
                            blood_gpu
 ```
 
-Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulkan`, and all 6 `naga_*` crates) declare `caps: []` — zero ambient filesystem, network, clock, or FFI authority. Only `wgpu_hal_metal` (Apple Metal frameworks) and `wgpu_api` (`Stdio`, `Env`, `Clock`, `wgpu*` exports) request host capabilities.
+Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulkan`, and all `naga_*` packages except the test tool `naga_text`) declare `caps: []` — zero ambient filesystem, network, clock, or FFI authority. Only `wgpu_hal_metal` and `wgpu_native` (Apple Metal frameworks), `blood_gpu` and `wgpu_api` (`Stdio`, `Env`, `Clock`, `wgpu*` exports) request host capabilities.
 
 ---
 
@@ -115,7 +118,18 @@ Targets live Apple Silicon hardware through a thin Objective-C ARC bridge (`meta
 
 ---
 
-## 6. Differential Oracle (`oracle/`)
+## 6. The Drop-in Library (`pkg/wgpu_native`)
+
+`scripts/build-native.sh` builds `libwgpu_native.dylib` with the 228 functions of `wgpu-native` 29.0.1.1. Two parts are linked into the one file and meet at the C interface in [`csrc/bgn_shader.h`](../pkg/wgpu_native/csrc/bgn_shader.h):
+
+- **Shader service (Blood).** It reads WGSL, SPIR-V or GLSL into the full IR, validates it, reports the bindings and entry points, and writes MSL for a given pipeline layout and vertex format. The IR and the text follow `naga` 29, except where `naga` is wrong by the specification.
+- **Metal runtime (Objective-C).** Objects, validation, error scopes, command recording, bindings, lazy clearing, mapping, queries, surfaces and submission. It doesn't use `wgpu_core` or `wgpu_hal_metal`.
+
+`scripts/verify-native.sh` compares it with the official library; [`tests/native`](../tests/native) holds the programs.
+
+---
+
+## 7. Differential Oracle (`oracle/`)
 
 The `oracle/` crate pins exact upstream crates (`wgpu = "=31.0.1"`, `wgpu-core = "=31.0.1"`, `wgpu-types = "=31.0.1"`, `naga = "=31.0.1"`) and verifies `blood-gpu` over an NDJSON protocol (`pkg/wgpu_api/protocol.blood`) and live C11 consumer binary (`pkg/wgpu_api/tests/cabi_consumer.c`):
 - Checks `118/118` texture format descriptors, `46/46` vertex format sizes, and all `Limits` fields for exact equality.

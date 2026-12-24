@@ -120,6 +120,9 @@ fn scan_spread(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id
 
 @compute @workgroup_size(LANES)
 fn radix_count(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
+  // not every implementation clears workgroup memory
+  if (lane < RADIX) { atomicStore(&histogram[lane], 0u); }
+  workgroupBarrier();
   for (var i = 0u; i < PER_LANE; i++) {
     let at = group.x * BLOCK + lane * PER_LANE + i;
     if (at < params.count) { atomicAdd(&histogram[extractBits(source[at].x, params.shift, 4u)], 1u); }

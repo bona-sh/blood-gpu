@@ -45,21 +45,27 @@ That script runs the type check, lint, tests, library builds and every compariso
 ./scripts/verify-native.sh
 ```
 
-It builds `libwgpu_native.dylib`, downloads the official release, and runs the same programs on both. These are the results on an M4 Max:
+It builds `libwgpu_native.dylib`, downloads the official release, and runs the same programs on both. These are the results on an M4 Max. Every row but the last has also run on an M1 Max, without the GPU culling scene.
 
 | Compared | Result |
 |---|---|
-| [Scenes](tests/native/scenes/): PBR with shadows, deferred lighting, ocean, clouds, fluid, path tracer, GPU culling, 10,000s of draws | **@SCENES@** |
-| [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical |
-| [Compute shaders](tests/native/compute/), result against result | @COMPUTE@ |
+| [Scenes](tests/native/scenes/): PBR with shadows, deferred lighting, ocean, clouds, fluid, path tracer, GPU culling, 10,000s of draws | **10 / 11** bit-identical; in the other, one pixel differs by one step of green, because the two compilers bound a shader loop in different ways. On the M1 Max that one is identical too |
+| [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
+| [Compute shaders](tests/native/compute/), result against result | 177 shaders: 153 the same, 24 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
-| [Programs for past bugs](tests/native/regress/) | @REGRESS@ |
+| [Programs for past bugs](tests/native/regress/) | **25 / 25** |
 | `wgpu-native`'s own C examples | 5 / 5 the same; the 2 that open a window aren't run |
 | The programs above with address and undefined-behaviour checks, and under Apple's API and shader validation | @ROBUST@ |
 
-[`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29. Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has.
+[`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29. Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
 
-Where the official library is wrong by the WebGPU or WGSL specification, this one follows the specification. For example, `naga` 29 doesn't reset a variable declared in a loop, and gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
+#### Where the official library is wrong
+
+Where the official library breaks the WebGPU or WGSL specification, this one follows the specification. The tests hold the right answer for each such case. For example, the official library:
+
+- **leaves workgroup memory as it was.** WGSL says it starts at zero. On an M1 Max, shaders read what earlier ones left there; an M4 Max happens to give zeros.
+- doesn't reset a variable declared in a loop.
+- gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
 
 ### Against Rust `wgpu` and `naga` 31.0.1
 
@@ -107,7 +113,7 @@ Blood refuses the rest, except for the two mismatches named above.
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,037 tests** |
+| `blood test --release` | **1,041 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 58 tests with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
@@ -120,7 +126,7 @@ Blood refuses the rest, except for the two mismatches named above.
 
 - The 2,250 validation vectors test the rules in [`pkg/wgpu_api`](pkg/wgpu_api/). `pkg/wgpu_core` has its own tests but isn't compared with Rust yet.
 - The W3C WebGPU conformance suite hasn't been run. The conformance programs here compare two libraries with each other.
-- The comparison with `wgpu-native` ran on one kind of real GPU, an M4 Max, and on the virtual GPU of the CI runners.
+- The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max. The GPU culling scene hasn't run on the M1 Max since it was changed to clear its own workgroup memory.
 - SPIR-V, HLSL and GLSL output isn't reliable yet. Of 1,012 outputs for 338 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accept 386 and reject 71; Rust `naga` gets 12 of those wrong too. Blood refuses to write the remaining 555. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this.
 - Everything here has only been run on macOS.
 
@@ -137,7 +143,7 @@ Milliseconds per frame on an M4 Max that other programs were using too. These ar
 | Ocean | **4.5** | 6.4 |
 | GPU-driven culling | **3.7** | 6.2 |
 
-The CPU time per frame was lower in all eleven scenes. The last two rows are slower on the GPU, and the reason isn't known yet. [`tests/native/bench_scenes.sh`](tests/native/bench_scenes.sh) runs both libraries in turn and prints medians.
+The CPU time per frame was lower in nearly every scene. The last two rows are slower on the GPU, and the reason isn't known yet. [`tests/native/bench_scenes.sh`](tests/native/bench_scenes.sh) runs both libraries in turn and prints medians.
 
 ### Against `wgpu` and `naga` 31.0.1
 

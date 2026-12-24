@@ -73,10 +73,14 @@ rm -f "$OUT"/part.??
 split -l "${BATCH:-2}" "$script" "$OUT/part."
 for b in "$OUT"/part.??; do ${run[@]+"${run[@]}"} /bin/bash "$b"; rm "$b"; done
 
+# Metal also gives advice, such as a state set twice or a binding that the shader doesn't use, often as a line
+# "... Validation" and then the advice. faults asks for a buffer of the largest size there is, which it calls too large.
+problems() { awk '/ redundant setting of / { next } / Validation$/ { held = $0; next } held && /^(unused binding in|endEncoding without|previous setVisibilityResultMode was unused|newBufferWith.*must not exceed)/ { held = ""; next } held { print held; held = "" } { print } END { if (held) print held }' "$1"; }
+
 failed=0
 for p in "${programs[@]}"; do
     code=$(cat "$OUT/$p.code" 2>/dev/null || echo "none: not run")
-    n=$(grep -cE "$bad" "$OUT/$p.log")
+    n=$(problems "$OUT/$p.log" | grep -cE "$bad")
     [ $mode = leaks ] && grep -q ' 0 leaks for 0 total' "$OUT/$p.log" && n=0
     # The checkers keep freed memory for a while, so the soak test's own measurement means nothing here.
     [ "$code" = 1 ] && grep -q '"result":"memory grows"' "$OUT/$p.log" && code=0
