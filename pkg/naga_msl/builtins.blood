@@ -138,16 +138,19 @@ priv fn sample_template(module: naga_ir_core.Module, fun: naga_ir_core.Function,
     out
 }
 
-/// `guarded` applies the `image_load` bounds policy: out-of-range reads return zero.
-priv fn load_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, name: str, guarded: bool) -> str fails { MslError } {
+/// `policy` decides what an out-of-range read does: return zero, or read the nearest texel.
+priv fn load_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, name: str, policy: BoundsCheckPolicy) -> str fails { MslError } {
     let argc = fun.arguments.len()
     let cx = image_cx(module, fun, 0)?
     let coord = texel_coord(cx, 1)
     let next: u64 = 2
-    let args = coord.clone()
+    // The arguments after the coordinates, as given and clamped into range.
+    let args = ""
+    let clamped = ""
     let checks = ""
     if cx.arrayed {
         args.push(", uint(%$next)")
+        clamped.push(", metal::min(uint(%$next), %0.get_array_size() - 1u)")
         checks.push(" && uint(%$next) < %0.get_array_size()")
         next += 1
     }
@@ -160,27 +163,33 @@ priv fn load_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, n
     if next < argc {
         if multi {
             args.push(", uint(%$next)")
+            clamped.push(", metal::min(uint(%$next), %0.get_num_samples() - 1u)")
             checks.push(" && uint(%$next) < %0.get_num_samples()")
         } else {
             // 1D textures have a single level, and Metal takes no level argument for them.
             if !(cx.dim == .D1) {
                 args.push(", uint(%$next)")
-                lod = "uint(%$next)"
+                clamped.push(", l")
+                lod = if policy == .Restrict { "l" } else { "uint(%$next)" }
             }
             checks.push(" && uint(%$next) < %0.get_num_mip_levels()")
         }
         next += 1
     }
     if next != argc { fail .UnsupportedFunction { name: name.clone() } }
-    if !guarded { return "return %0.read($args);" }
+    if policy == .Unchecked { return "return %0.read($coord$args);" }
     let dims = match cx.dim {
         .D1 => "%0.get_width()"
         .D3 => "metal::uint3(%0.get_width($lod), %0.get_height($lod), %0.get_depth($lod))"
         _ => "metal::uint2(%0.get_width($lod), %0.get_height($lod))"
     }
+    if policy == .Restrict {
+        let level = if lod.is_empty() { "" } else { "uint l = metal::min(uint(%${argc - 1}), %0.get_num_mip_levels() - 1u); " }
+        return "${level}return %0.read(metal::min($coord, $dims - 1u)$clamped);"
+    }
     // Test level and layer first: asking for the size of a missing level is itself out of range.
     let in_range = "metal::all($coord < $dims)"
-    "return ((true$checks) && $in_range) ? %0.read($args) : %T(0);"
+    "return ((true$checks) && $in_range) ? %0.read($coord$args) : %T(0);"
 }
 
 priv fn store_template(module: naga_ir_core.Module, fun: naga_ir_core.Function, name: str) -> str fails { MslError } {
@@ -339,7 +348,7 @@ priv fn builtin_template(
         return "metal::float2 h = 0.5 / metal::float2(%0.get_width(), %0.get_height()); return %0.sample(%1, metal::clamp(%2, h, 1.0 - h), metal::level(0.0));"
     }
     if name.starts_with("textureSample") || name.starts_with("textureGather") { return sample_template(module, fun, name)? }
-    if name == "textureLoad" { return load_template(module, fun, name, !(image_load == .Unchecked))? }
+    if name == "textureLoad" { return load_template(module, fun, name, image_load)? }
     if name == "textureStore" { return store_template(module, fun, name)? }
     if name == "textureDimensions" { return dimensions_template(module, fun)? }
     if fun.arguments.len() > 0 {
