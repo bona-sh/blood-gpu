@@ -1,0 +1,738 @@
+/// Constructors, calls of functions and the entry point.
+namespace naga_glsl
+
+/// Limit for the inputs or outputs of an entry point, one for each scalar, vector or matrix of an array.
+const MAX_VARYINGS: u64 = 1024
+
+@derive(Copy)
+enum FunctionKind {
+    Call { handle: naga_ir.Handle }
+    Macro { macro: Macro }
+}
+
+struct Overload {
+    parameters: Vec<naga_ir.Handle>
+    info: Vec<ParameterInfo>
+    kind: FunctionKind
+    defined: bool
+    /// The first call, for functions that turn out to have no body.
+    called: Option<naga_ir.Span> = .None
+    internal: bool
+    void: bool
+}
+
+struct FunctionDeclaration {
+    overloads: Vec<Overload> = []
+    /// Kinds of built-in functions that were added.
+    variations: u32 = 0
+}
+
+/// A write of an output argument to its real place, after the call.
+struct ProxyWrite {
+    target: naga_ir.Handle
+    value: naga_ir.Handle
+    convert: Option<naga_ir.Scalar>
+}
+
+fn Direction.is_written(d: Direction) -> bool { d is .Out | .InOut }
+
+// Constructors ---------------------------------------------------------------------------------------------------------
+
+fn Frontend.construct(mut f: Frontend, ty: naga_ir.Handle, args: [(naga_ir.Handle, naga_ir.Span)], span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    if args.len() == 1 { f.construct_from_one(ty, args[0].0, args[0].1, span)? } else { f.construct_from_many(ty, args, span)? }
+}
+
+fn Frontend.literal(mut f: Frontend, value: Option<naga_ir.Literal>, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let .Some(known) = value else { fail wrong(span, "Bad type constructor") }
+    f.append(.Literal { value: known }, span)?
+}
+
+fn Frontend.construct_from_one(mut f: Frontend, ty: naga_ir.Handle, move value: naga_ir.Handle, arg_span: naga_ir.Span, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let from = f.shape(value, arg_span)?
+    let from_size: Option<naga_ir.VectorSize> = if from is .Vector { size, .. } { .Some(size) } else { .None }
+    let target = f.ev.inner_owned(ty)
+    if f.scalar_of(value, arg_span)? is .Some(s) && s.kind is .Bool && target.scalar() is .Some(t) && !(t.kind is .Bool) {
+        // Bools can only be selected with, not cast.
+        let result = naga_ir.Scalar { kind: t.kind, width: 4 }
+        let reject = f.literal(naga_ir.Literal.zero(result), arg_span)?
+        let accept = f.literal(naga_ir.Literal.one(result), arg_span)?
+        f.splat(mut reject, span, from_size)?
+        f.splat(mut accept, span, from_size)?
+        return f.append(.Select { condition: value, accept, reject }, arg_span)?
+    }
+    match target {
+        .Vector { size, scalar } => {
+            let .Some(old) = from_size else {
+                if from is .Matrix { .. } { return f.construct_vector(ty, size, scalar, [(value, arg_span)], span)? }
+                f.convert_any(mut value, arg_span, scalar)?
+                return f.append(.Splat { size, value }, span)?
+            }
+            if old != size { value = f.resize(size, value, arg_span)? }
+            f.append(.As { expr: value, kind: scalar.kind, convert: .Some(scalar.width) }, span)?
+        }
+        .Scalar { scalar } => {
+            let expr = value
+            if from is .Vector { .. } | .Matrix { .. } { expr = f.append(.AccessIndex { base: expr, index: 0 }, span)? }
+            if from is .Matrix { .. } { expr = f.append(.AccessIndex { base: expr, index: 0 }, span)? }
+            f.append(.As { expr, kind: scalar.kind, convert: .Some(scalar.width) }, span)?
+        }
+        .Matrix { columns, rows, scalar } => f.construct_matrix(ty, columns, rows, scalar, value, arg_span, span)?
+        .Struct { members, .. } => {
+            if !members.is_empty() { f.convert_up_to(mut value, arg_span, members[0].ty)? }
+            f.append(.Compose { ty, components: [value] }, span)?
+        }
+        .Array { base, .. } => {
+            f.convert_up_to(mut value, arg_span, base)?
+            f.append(.Compose { ty, components: [value] }, span)?
+        }
+        _ => {
+            f.error(span, "Bad type constructor")
+            value
+        }
+    }
+}
+
+fn Frontend.construct_matrix(
+    mut f: Frontend,
+    ty: naga_ir.Handle,
+    columns: naga_ir.VectorSize,
+    rows: naga_ir.VectorSize,
+    scalar: naga_ir.Scalar,
+    move value: naga_ir.Handle,
+    arg_span: naga_ir.Span,
+    span: naga_ir.Span,
+) -> naga_ir.Handle fails { GlslError } {
+    f.convert_any(mut value, arg_span, scalar)?
+    let components: Vec<naga_ir.Handle> = []
+    match f.shape(value, arg_span)? {
+        .Scalar { .. } => {
+            // The value goes to the diagonal.
+            let column_ty = f.add_type(.Vector { size: rows, scalar })
+            let zero = f.literal(naga_ir.Literal.zero(scalar), span)?
+            for i in 0..columns.count() {
+                let column: Vec<naga_ir.Handle> = [if r == i { value } else { zero } for r in 0..rows.count()]
+                components.push(f.append(.Compose { ty: column_ty, components: move column }, span)?)
+            }
+        }
+        .Matrix { rows: old_rows, columns: old_columns, .. } => {
+            // What the argument doesn't have comes from the identity matrix.
+            let zero = f.literal(naga_ir.Literal.zero(scalar), span)?
+            let one = f.literal(naga_ir.Literal.one(scalar), span)?
+            let column_ty = f.add_type(.Vector { size: rows, scalar })
+            for i in 0..columns.count() {
+                let vector: Option<naga_ir.Handle> = .None
+                if i < old_columns.count() {
+                    let column = f.append(.AccessIndex { base: value, index: i }, span)?
+                    if old_rows == rows {
+                        components.push(column)
+                        continue
+                    }
+                    if old_rows.count() > rows.count() {
+                        components.push(f.resize(rows, column, span)?)
+                        continue
+                    }
+                    vector = .Some(column)
+                }
+                let parts: Vec<naga_ir.Handle> = []
+                for r in 0..rows.count() {
+                    if vector is .Some(base) && r < old_rows.count() {
+                        parts.push(f.append(.AccessIndex { base, index: r }, span)?)
+                    } else {
+                        parts.push(if r == i { one } else { zero })
+                    }
+                }
+                components.push(f.append(.Compose { ty: column_ty, components: move parts }, span)?)
+            }
+        }
+        _ => for _ in 0..columns.count() { components.push(value) }
+    }
+    f.append(.Compose { ty, components: move components }, span)?
+}
+
+fn Frontend.construct_vector(
+    mut f: Frontend,
+    ty: naga_ir.Handle,
+    size: naga_ir.VectorSize,
+    scalar: naga_ir.Scalar,
+    args: [(naga_ir.Handle, naga_ir.Span)],
+    span: naga_ir.Span,
+) -> naga_ir.Handle fails { GlslError } {
+    let components: Vec<naga_ir.Handle> = []
+    for (given, arg_span) in args {
+        let arg = given
+        let from = f.shape(arg, arg_span)?
+        // There are only matrices of floats.
+        let whole = !(from is .Matrix { .. }) || scalar.kind is .Float
+        if whole { f.convert_any(mut arg, arg_span, scalar)? }
+        if components.len() >= size.count().to_u64() { break }
+        match from {
+            .Matrix { rows, columns, .. } => for c in 0..columns.count() {
+                let base = f.append(.AccessIndex { base: arg, index: c }, arg_span)?
+                for r in 0..rows.count() {
+                    let part = f.append(.AccessIndex { base, index: r }, arg_span)?
+                    if !whole { f.convert_any(mut part, arg_span, scalar)? }
+                    components.push(part)
+                }
+            }
+            .Vector { size: n, .. } => for index in 0..n.count() {
+                components.push(f.append(.AccessIndex { base: arg, index }, arg_span)?)
+            }
+            _ => components.push(arg)
+        }
+    }
+    components.truncate(size.count().to_u64())
+    f.append(.Compose { ty, components: move components }, span)?
+}
+
+fn Frontend.construct_from_many(mut f: Frontend, ty: naga_ir.Handle, args: [(naga_ir.Handle, naga_ir.Span)], span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let components: Vec<naga_ir.Handle> = []
+    match f.ev.inner_owned(ty) {
+        .Vector { size, scalar } => return f.construct_vector(ty, size, scalar, args, span)?
+        .Matrix { rows, scalar, .. } => {
+            let flat: Vec<naga_ir.Handle> = []
+            for (given, arg_span) in args {
+                let arg = given
+                f.convert_any(mut arg, arg_span, scalar)?
+                if f.shape(arg, arg_span)? is .Vector { size, .. } {
+                    for index in 0..size.count() { flat.push(f.append(.AccessIndex { base: arg, index }, arg_span)?) }
+                } else {
+                    flat.push(arg)
+                }
+            }
+            let column_ty = f.add_type(.Vector { size: rows, scalar })
+            let n = rows.count().to_u64()
+            let start: u64 = 0
+            while start < flat.len() {
+                let end = std.num.min(start + n, flat.len())
+                let column: Vec<naga_ir.Handle> = [flat[i] for i in start..end]
+                components.push(f.append(.Compose { ty: column_ty, components: move column }, span)?)
+                start = end
+            }
+        }
+        .Array { base, .. } => for (given, arg_span) in args {
+            let arg = given
+            f.convert_up_to(mut arg, arg_span, base)?
+            components.push(arg)
+        }
+        .Struct { members, .. } => {
+            if args.len() > members.len() { fail wrong(span, "Constructor: Too many arguments") }
+            for i in 0..args.len() {
+                let (arg, arg_span) = args[i]
+                f.convert_up_to(mut arg, arg_span, members[i].ty)?
+                components.push(arg)
+            }
+        }
+        _ => fail wrong(span, "Constructor: Too many arguments")
+    }
+    f.append(.Compose { ty, components: move components }, span)?
+}
+
+// Calls ----------------------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum Conversion {
+    Exact
+    FloatToDouble
+    IntToFloat
+    IntToDouble
+    Other
+    None
+}
+
+/// The implicit conversion from one type to another, if there is one.
+fn conversion(target: naga_ir.ResolvedType, source: naga_ir.ResolvedType) -> Option<Conversion> {
+    let (to, from) = match (target, source) {
+        (.Scalar { scalar: a }, .Scalar { scalar: b }) => (a, b)
+        (.Vector { size: n, scalar: a }, .Vector { size: m, scalar: b }) if n == m => (a, b)
+        (.Matrix { rows: r, columns: c, scalar: a }, .Matrix { rows: s, columns: d, scalar: b }) if r == s && c == d => (a, b)
+        _ => return .None
+    }
+    let (high, low) = (power(to), power(from))
+    if high is .None && low is .Some(_) { return .None }
+    if high is .Some(h) && low is .Some(l) && h < l { return .None }
+    let from_integer = from.kind is .Sint | .Uint
+    if to == naga_ir.SCALAR_F64 && from == naga_ir.SCALAR_F32 { return .Some(.FloatToDouble) }
+    if to == naga_ir.SCALAR_F32 && from_integer { return .Some(.IntToFloat) }
+    if to == naga_ir.SCALAR_F64 && from_integer { return .Some(.IntToDouble) }
+    .Some(.Other)
+}
+
+/// Built-in functions that only exist for the types of some arguments.
+fn variations_for(inner: naga_ir.TypeInner) -> u32 {
+    match inner {
+        .ValuePointer { scalar, .. } | .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => {
+            if scalar == naga_ir.SCALAR_F64 { VARIATION_DOUBLE } else { 0 }
+        }
+        .Image { dim: .Cube, arrayed: true, .. } => VARIATION_CUBE_ARRAY
+        .Image { dim: .D2, arrayed: true, class } => {
+            let multi = class is .Sampled { multi: true, .. } | .Depth { multi: true }
+            if multi { VARIATION_MULTISAMPLED_ARRAY } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+/// Index of the declaration of a function, with the built-in ones for the types it is used with.
+fn Frontend.function_named(mut f: Frontend, name: str, move variations: u32) -> u64 {
+    let d = f.functions.len()
+    if f.function_names.lookup(name) is .Some(known) {
+        d = known
+    } else {
+        f.function_names.insert(name.clone(), d)
+        f.functions.push(FunctionDeclaration {})
+        variations = variations | VARIATION_STANDARD
+    }
+    f.add_builtins(d, name, variations)
+    d
+}
+
+@derive(Copy, Eq)
+enum Match {
+    Exact
+    Better
+    Worse
+    Unclear
+    /// It can't be called with the arguments.
+    None
+}
+
+struct Candidate {
+    result: Match
+    ambiguous: bool
+    conversions: Vec<Conversion>
+}
+
+fn Frontend.storage_images_match(mut f: Frontend, name: str, overload: Overload, wanted: naga_ir.TypeInner, given: naga_ir.TypeInner, span: naga_ir.Span) -> Option<bool> {
+    let .Image { dim: d1, arrayed: a1, class: .Storage { format: f1, access: needed } } = wanted else { return .None }
+    let .Image { dim: d2, arrayed: a2, class: .Storage { format: f2, access } } = given else { return .None }
+    // Only the kind of format matters to the built-in functions.
+    let same_format = f1 == f2 || (overload.internal && f1.scalar() == f2.scalar())
+    if d1 != d2 || a1 != a2 || !same_format { return .Some(false) }
+    if access & needed != needed {
+        f.error(span, "'$name': image needs ${access_name(needed)} access but only ${access_name(access)} was provided")
+    }
+    .Some(true)
+}
+
+fn access_name(access: u32) -> str {
+    match access & (naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE) {
+        0 => "StorageAccess(0x0)"
+        naga_ir.STORAGE_ACCESS_LOAD => "StorageAccess(LOAD)"
+        naga_ir.STORAGE_ACCESS_STORE => "StorageAccess(STORE)"
+        _ => "StorageAccess(LOAD | STORE)"
+    }
+}
+
+/// How well a function fits the arguments, compared to the best one so far.
+fn Frontend.compare_overload(
+    mut f: Frontend,
+    name: str,
+    overload: Overload,
+    args: [(naga_ir.Handle, naga_ir.Span)],
+    best: [Conversion],
+    span: naga_ir.Span,
+) -> Candidate fails { GlslError } {
+    let conversions: Vec<Conversion> = [.None for _ in args]
+    let exact = true
+    let superior: Option<bool> = .None
+    let ambiguous = false
+    for i in 0..args.len() {
+        let (arg, arg_span) = args[i]
+        let info = overload.info[i]
+        if info.depth {
+            // Before the comparison, which would never be exact otherwise.
+            f.sampled_to_depth(arg, arg_span)
+            f.retype(arg, arg_span)?
+        }
+        let given = f.shape(arg, arg_span)?
+        let wanted = naga_ir.ResolvedType.Handle { handle: overload.parameters[i] }.expand(f.ev.module.types)
+        if given is .Handle { handle: g } && wanted is .Handle { handle: w } {
+            if f.storage_images_match(name, overload, f.ev.inner_owned(w), f.ev.inner_owned(g), span) is .Some(matches) {
+                if !matches { return Candidate { result: .None, ambiguous: false, conversions: move conversions } }
+                conversions[i] = .Exact
+                continue
+            }
+        }
+        if naga_ir.compare_resolved_types(wanted, given, f.ev.module.types) {
+            conversions[i] = .Exact
+            continue
+        }
+        // Copied in and out, it would have to be converted in both directions.
+        let possible: Option<Conversion> = match info.direction {
+            .InOut => .None
+            .Out => conversion(given, wanted)
+            _ => conversion(wanted, given)
+        }
+        let .Some(needed) = possible else { return Candidate { result: .None, ambiguous: false, conversions: move conversions } }
+        exact = false
+        let better = match (needed, best[i]) {
+            (_, .Exact) => false
+            (_, .None) => true
+            (.FloatToDouble, _) => true
+            (_, .FloatToDouble) => false
+            (.IntToFloat, .IntToDouble) => true
+            (.IntToDouble, .IntToFloat) => false
+            _ => continue
+        }
+        if superior is .Some(s) && s != better {
+            ambiguous = true
+        } else {
+            superior = .Some(better)
+            if better { conversions[i] = needed }
+        }
+    }
+    let result: Match = if exact { .Exact } else { match superior {
+        .Some(true) => .Better
+        .Some(false) => .Worse
+        .None => .Unclear
+    } }
+    Candidate { result, ambiguous, conversions: move conversions }
+}
+
+fn Frontend.choose_overload(mut f: Frontend, name: str, overloads: [Overload], args: [(naga_ir.Handle, naga_ir.Span)], span: naga_ir.Span) -> u64 fails { GlslError } {
+    let chosen: Option<u64> = .None
+    let best: Vec<Conversion> = [.None for _ in args]
+    let ambiguous = false
+    for i in 0..overloads.len() {
+        if overloads[i].parameters.len() != args.len() { continue }
+        let c = f.compare_overload(name, overloads[i], args, best, span)?
+        if c.ambiguous { ambiguous = true }
+        match c.result {
+            .Exact => return i
+            .Better => {
+                chosen = .Some(i)
+                best = move c.conversions
+            }
+            .Unclear => {
+                ambiguous = true
+                chosen = .Some(i)
+            }
+            .Worse | .None => {}
+        }
+    }
+    if ambiguous { f.error(span, "Ambiguous best function for '$name'") }
+    chosen ?? { fail wrong(span, "Unknown function '$name'") }
+}
+
+/// Call a function with values; `nodes` are the same arguments, for those that are written to.
+fn Frontend.call(mut f: Frontend, name: str, args: [(naga_ir.Handle, naga_ir.Span)], nodes: [u64], span: naga_ir.Span) -> Option<naga_ir.Handle> fails { GlslError } {
+    let variations: u32 = 0
+    for (arg, arg_span) in args {
+        if f.shape(arg, arg_span)? is .Handle { handle } {
+            variations = variations | variations_for(f.inner(handle))
+        } else if f.scalar_of(arg, arg_span)? is .Some(s) && s == naga_ir.SCALAR_F64 {
+            variations = variations | VARIATION_DOUBLE
+        }
+    }
+    let d = f.function_named(name, variations)
+    let overloads = std.mem.take(mut f.functions[d].overloads)
+    let chosen = try f.choose_overload(name, overloads, args, span)
+    f.functions[d].overloads = move overloads
+    let at = chosen?
+    let parameters = f.functions[d].overloads[at].parameters.clone()
+    let info = f.functions[d].overloads[at].info.clone()
+    let void = f.functions[d].overloads[at].void
+    let kind = f.functions[d].overloads[at].kind
+
+    let arguments: Vec<naga_ir.Handle> = []
+    let writes: Vec<ProxyWrite> = []
+    for i in 0..args.len() {
+        if info[i].direction.is_written() {
+            let node_span = f.cx.nodes[nodes[i]].span
+            let target = f.lower_node(nodes[i], .Left)?
+            arguments.push(f.output_argument(parameters[i], info[i].direction, target, node_span, args[i], mut writes)?)
+            continue
+        }
+        let (arg, arg_span) = args[i]
+        f.convert_up_to(mut arg, arg_span, parameters[i])?
+        arguments.push(arg)
+    }
+    let function = match kind {
+        .Macro { macro } => return f.call_macro(macro, arguments, span)?
+        .Call { handle } => handle
+    }
+    f.cx.calls.push(function.index)
+    if f.functions[d].overloads[at].called.is_none() { f.functions[d].overloads[at].called = .Some(span) }
+    f.ev.emit_finish()
+    let result: Option<naga_ir.Handle> = if void { .None } else { .Some(f.append(.CallResult { function }, span)?) }
+    f.ev.block.push(.Call { function, arguments: move arguments, result }, span)
+    f.ev.emit_begin()
+    for w in writes {
+        let value = f.append(.Load { pointer: w.value }, span)?
+        if w.convert is .Some(scalar) { f.convert(mut value, span, scalar)? }
+        f.push(.Store { pointer: w.target, value }, span)
+    }
+    result
+}
+
+/// The pointer to pass for an `out` or `inout` argument.
+fn Frontend.output_argument(
+    mut f: Frontend,
+    parameter: naga_ir.Handle,
+    direction: Direction,
+    target: naga_ir.Handle,
+    span: naga_ir.Span,
+    arg: (naga_ir.Handle, naga_ir.Span),
+    mut writes: Vec<ProxyWrite>,
+) -> naga_ir.Handle fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    let target_ty = f.shape(target, span)?
+    let space = target_ty.pointer_space(f.ev.module.types)
+    // Type of the copy to pass, if the target itself can't be.
+    let copied: Option<naga_ir.Handle> = .None
+    if target_ty is .Vector { size, scalar } { copied = .Some(f.add_type(.Vector { size, scalar })) }
+    if space is .Some(s) && !(s is .Function) && target_ty.pointer_base(f.ev.module.types) is .Some(base) {
+        copied = .Some(base.register(mut f.ev.module.types))
+    }
+    let value = if space.is_some() { f.append(.Load { pointer: target }, nowhere)? } else { target }
+    let given = f.shape(arg.0, arg.1)?
+    let wanted = naga_ir.ResolvedType.Handle { handle: parameter }.expand(f.ev.module.types)
+    let convert: Option<naga_ir.Scalar> = .None
+    if !naga_ir.compare_resolved_types(given, wanted, f.ev.module.types) {
+        copied = .Some(parameter)
+        convert = f.scalar_of(arg.0, arg.1)?
+    }
+    let .Some(ty) = copied else { return target }
+    let local = f.new_local(.None, ty, .None, nowhere)?
+    if direction is .InOut { f.push(.Store { pointer: local, value }, nowhere) }
+    if f.ev.exprs.data[target.index_u64()] is .Swizzle { size, vector, pattern } {
+        let base = vector
+        if f.ev.exprs.data[vector.index_u64()] is .Load { pointer } { base = pointer }
+        for i in 0..size.count() {
+            let to = f.append(.AccessIndex { base, index: pattern[i.to_u64()].index() }, nowhere)?
+            let from = f.append(.AccessIndex { base: local, index: i }, nowhere)?
+            writes.push(ProxyWrite { target: to, value: from, convert })
+        }
+    } else {
+        writes.push(ProxyWrite { target, value: local, convert })
+    }
+    local
+}
+
+// Functions ------------------------------------------------------------------------------------------------------------
+
+/// Add the function in the current context, or only its prototype.
+fn Frontend.add_function(mut f: Frontend, name: str, result: Option<naga_ir.Handle>, defined: bool, span: naga_ir.Span) {
+    let variations: u32 = 0
+    for p in f.cx.parameters { variations = variations | variations_for(f.inner(p)) }
+    let d = f.function_named(name, variations)
+    let function = naga_ir.Function.new(.Some(name.clone()))
+    function.arguments = std.mem.take(mut f.cx.arguments)
+    if result is .Some(ty) { function.result = .Some(naga_ir.FunctionResult { ty }) }
+    if defined {
+        f.ev.emit_finish()
+        function.local_variables = std.mem.replace(mut f.cx.locals, naga_ir.Arena.new())
+        function.expressions = std.mem.replace(mut f.ev.exprs, naga_ir.Arena.new())
+        function.body = std.mem.replace(mut f.ev.block, naga_ir.Block.new())
+        naga_ir.ensure_block_returns(mut function.body)
+    }
+    let calls = std.mem.take(mut f.cx.calls)
+    let parameters = std.mem.take(mut f.cx.parameters)
+    let info = std.mem.take(mut f.cx.parameters_info)
+    let known: Option<u64> = .None
+    for i in 0..f.functions[d].overloads.len() {
+        // Handles are unique for a type.
+        if f.functions[d].overloads[i].parameters == parameters {
+            known = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = known else {
+        let handle = f.append_function(move function, move calls, span)
+        f.functions[d].overloads.push(Overload {
+            parameters: move parameters,
+            info: move info,
+            kind: .Call { handle },
+            defined,
+            internal: false,
+            void: result.is_none(),
+        })
+        return
+    }
+    if !defined {
+        f.error(span, "Prototype already defined")
+        return
+    }
+    if f.functions[d].overloads[at].defined {
+        f.error(span, "Function already defined")
+        return
+    }
+    f.functions[d].overloads[at].defined = true
+    f.functions[d].overloads[at].info = move info
+    f.functions[d].overloads[at].void = result.is_none()
+    if f.functions[d].overloads[at].kind is .Call { handle } {
+        f.ev.module.functions.data[handle.index_u64()] = move function
+        f.calls[handle.index_u64()] = move calls
+    } else {
+        f.functions[d].overloads[at].kind = .Call { handle: f.append_function(move function, move calls, span) }
+    }
+}
+
+fn Frontend.append_function(mut f: Frontend, move function: naga_ir.Function, move calls: Vec<u32>, span: naga_ir.Span) -> naga_ir.Handle {
+    f.calls.push(move calls)
+    f.ev.module.functions.append(move function, span)
+}
+
+/// Put every function after the ones it calls, which prototypes allow to be defined later. Gives the place of each.
+fn Frontend.order_functions(mut f: Frontend) -> Vec<u32> fails { GlslError } {
+    let n = f.calls.len()
+    let order: Vec<u32> = []
+    let place: Vec<Option<u32>> = [.None for _ in 0..n]
+    let visiting: Vec<bool> = [false for _ in 0..n]
+    let changed = false
+    for root in 0..n {
+        if place[root].is_some() { continue }
+        let path: Vec<(u64, u64)> = [(root, 0)]
+        visiting[root] = true
+        while !path.is_empty() {
+            let top = path.len() - 1
+            let (at, next) = path[top]
+            if next < f.calls[at].len() {
+                path[top].1 = next + 1
+                let callee = f.calls[at][next].to_u64()
+                if visiting[callee] { fail wrong(f.ev.module.functions.get_span(naga_ir.Handle.from_u64(callee)), "The function calls itself") }
+                if place[callee].is_none() {
+                    visiting[callee] = true
+                    path.push((callee, 0))
+                }
+                continue
+            }
+            visiting[at] = false
+            if at != order.len() { changed = true }
+            place[at] = .Some(order.len().to_u32())
+            order.push(at.to_u32())
+            path.truncate(top)
+        }
+    }
+    if changed { naga_ir.reorder_functions(mut f.ev.module, order) }
+    [p ?? 0 for p in place]
+}
+
+// Entry point ----------------------------------------------------------------------------------------------------------
+
+/// One input or output of the entry point, a part of a global variable.
+struct Varying {
+    name: Option<str>
+    pointer: naga_ir.Handle
+    ty: naga_ir.Handle
+    binding: naga_ir.Binding
+}
+
+struct EntryInterface {
+    arguments: Vec<naga_ir.FunctionArgument> = []
+    members: Vec<naga_ir.StructMember> = []
+    components: Vec<naga_ir.Handle> = []
+    size: u32 = 0
+    input: bool = true
+}
+
+fn Frontend.append_runtime(mut f: Frontend, move e: naga_ir.Expression) -> naga_ir.Handle {
+    f.ev.kinds.kinds.push(.Runtime)
+    f.ev.exprs.append(move e, naga_ir.SPAN_UNDEFINED)
+}
+
+/// Append an expression with the statement that evaluates it.
+fn Frontend.append_emitted(mut f: Frontend, move e: naga_ir.Expression) -> naga_ir.Handle {
+    let h = f.append_runtime(move e)
+    f.ev.block.push(.Emit { range: naga_ir.HandleRange { start: h.index, end: h.index + 1 } }, naga_ir.SPAN_UNDEFINED)
+    h
+}
+
+fn Frontend.add_varying(mut f: Frontend, v: Varying, mut to: EntryInterface) fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    if to.arguments.len() + to.members.len() >= MAX_VARYINGS { fail wrong(nowhere, "Too many inputs or outputs") }
+    if to.input {
+        let index = to.arguments.len().to_u32()
+        to.arguments.push(naga_ir.FunctionArgument { name: v.name.clone(), ty: v.ty, binding: .Some(v.binding) })
+        let value = f.append_runtime(.FunctionArgument { index })
+        f.ev.block.push(.Store { pointer: v.pointer, value }, nowhere)
+        return
+    }
+    to.members.push(naga_ir.StructMember { name: v.name.clone(), ty: v.ty, binding: .Some(v.binding), offset: to.size })
+    to.size = to.size.checked_add(naga_ir.type_inner_try_size(f.inner(v.ty), f.ev.module) ?? 0) ?? std.u32.MAX
+    to.components.push(f.append_emitted(.Load { pointer: v.pointer }))
+}
+
+/// Take a variable apart in what can have a location.
+fn Frontend.add_varyings(mut f: Frontend, v: Varying, mut to: EntryInterface) fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    let parts: Vec<(Option<str>, naga_ir.Handle, Option<naga_ir.Binding>)> = []
+    match f.ev.inner_owned(v.ty) {
+        // Without a size, it is for the validation to refuse.
+        .Array { base, size: .Constant { count }, .. } => {
+            if !(v.binding is .Location { .. }) { return }
+            if count.to_u64() > MAX_VARYINGS { fail wrong(nowhere, "Too many inputs or outputs") }
+            for _ in 0..count { parts.push((v.name.clone(), base, .None)) }
+        }
+        .Struct { members, .. } => for m in members { parts.push((m.name.clone(), m.ty, m.binding)) }
+        _ => {
+            f.add_varying(v, mut to)?
+            return
+        }
+    }
+    let .Location { location, .. } = v.binding else { return }
+    f.enter()?
+    let next = location.to_u64()
+    for i in 0..parts.len() {
+        let pointer = f.append(.AccessIndex { base: v.pointer, index: i.to_u32() }, nowhere)?
+        let binding: naga_ir.Binding = match parts[i].2 {
+            .Some(own) => own
+            .None => {
+                if next > std.u32.MAX.to_u64() { fail wrong(nowhere, "The location is too high") }
+                next += 1
+                .Location { location: (next - 1).to_u32(), interpolation: default_interpolation(f.inner(parts[i].1)) }
+            }
+        }
+        f.add_varyings(Varying { name: parts[i].0.clone(), pointer, ty: parts[i].1, binding }, mut to)?
+    }
+    f.leave()
+}
+
+fn Frontend.add_entry_variables(mut f: Frontend, mut to: EntryInterface) fails { GlslError } {
+    for i in 0..f.entry_args.len() {
+        if f.entry_args[i].storage is .Input != to.input { continue }
+        let handle = f.entry_args[i].handle
+        let pointer = f.append_runtime(.GlobalVariable { handle })
+        let ty = f.ev.module.global_variables.data[handle.index_u64()].ty
+        f.add_varyings(Varying { name: f.entry_args[i].name.clone(), pointer, ty, binding: f.entry_args[i].binding }, mut to)?
+    }
+}
+
+/// The entry point reads its inputs into global variables, calls `main` and returns the variables for the outputs.
+fn Frontend.add_entry_point(mut f: Frontend, main: naga_ir.Handle) fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    f.ev.emit_finish()
+    let naga_ir.Block { stmts, spans } = std.mem.replace(mut f.ev.block, naga_ir.Block.new())
+    let interface = EntryInterface {}
+    f.add_entry_variables(mut interface)?
+    for s in move stmts { f.ev.block.stmts.push(move s) }
+    for s in spans { f.ev.block.spans.push(s) }
+    f.ev.block.push(.Call { function: main, arguments: [], result: .None }, nowhere)
+    interface.input = false
+    f.add_entry_variables(mut interface)?
+
+    let EntryInterface { arguments, members, components, size, .. } = move interface
+    let function = naga_ir.Function.new(.None)
+    let value: Option<naga_ir.Handle> = .None
+    if !components.is_empty() {
+        let ty = f.add_type(.Struct { members: move members, span: size })
+        value = .Some(f.append_emitted(.Compose { ty, components: move components }))
+        function.result = .Some(naga_ir.FunctionResult { ty })
+    }
+    f.ev.block.push(.Return { value }, nowhere)
+    function.arguments = move arguments
+    function.local_variables = std.mem.replace(mut f.cx.locals, naga_ir.Arena.new())
+    function.expressions = std.mem.replace(mut f.ev.exprs, naga_ir.Arena.new())
+    function.body = std.mem.replace(mut f.ev.block, naga_ir.Block.new())
+    f.ev.module.entry_points.push(naga_ir.EntryPoint {
+        name: "main",
+        stage: match f.stage {
+            .Vertex => .Vertex
+            .Fragment => .Fragment
+            .Compute => .Compute
+        },
+        early_depth_test: if f.early_fragment_tests { .Some(.Force) } else { .None },
+        workgroup_size: f.workgroup_size,
+        function: move function,
+    })
+}

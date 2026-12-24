@@ -1,0 +1,1060 @@
+/// The GLSL preprocessor: source text to tokens. Follows the crate pp-rs, which naga 29 uses, but for identifiers, that
+/// are ASCII only as GLSL has it, and for `#if` with macros of which it loses tokens.
+namespace naga_glsl
+
+@derive(Copy, Eq, std.Show)
+enum Punct {
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    LeftShiftAssign
+    RightShiftAssign
+    AndAssign
+    XorAssign
+    OrAssign
+    Increment
+    Decrement
+    LogicalAnd
+    LogicalOr
+    LogicalXor
+    LessEqual
+    GreaterEqual
+    EqualEqual
+    NotEqual
+    LeftShift
+    RightShift
+    LeftBrace
+    RightBrace
+    LeftParen
+    RightParen
+    LeftBracket
+    RightBracket
+    LeftAngle
+    RightAngle
+    Semicolon
+    Comma
+    Colon
+    Dot
+    Equal
+    Bang
+    Minus
+    Tilde
+    Plus
+    Star
+    Slash
+    Percent
+    Pipe
+    Caret
+    Ampersand
+    Question
+}
+
+@derive(Eq)
+enum Lexeme {
+    Hash
+    NewLine
+    Ident { name: str }
+    Integer { value: u64, signed: bool }
+    Float { bits: u32 }
+    Punct { p: Punct }
+}
+
+struct SourceToken {
+    value: Lexeme
+    span: naga_ir.Span
+    line: u32
+    spaced: bool = false
+    starts_line: bool = false
+}
+
+@derive(Copy, Eq)
+enum DirectiveKind {
+    Version { first: bool }
+    Extension
+    Pragma
+}
+
+enum Item {
+    Token { token: SourceToken }
+    Directive { kind: DirectiveKind, tokens: Vec<SourceToken>, span: naga_ir.Span }
+}
+
+enum StepExit {
+    Error { message: str, span: naga_ir.Span }
+    Continue
+    Finished
+}
+
+fn stopped(message: str, span: naga_ir.Span) -> StepExit {
+    .Error { message: message.clone(), span }
+}
+
+/// Without a prefix as Rust's `Debug` prints it.
+fn bare(shown: str) -> str {
+    let dot = shown.find(".") catch { NotFound { .. } => return shown.clone() }
+    shown[dot + 1..shown.len()]
+}
+
+fn Lexeme.text(x: Lexeme) -> str {
+    match x {
+        .Hash => "Hash"
+        .NewLine => "NewLine"
+        .Ident { name } => "Ident(\"$name\")"
+        .Integer { value, .. } => "Integer($value)"
+        .Float { bits } => "Float(${std.f32.from_bits(bits)})"
+        .Punct { p } => "Punct(${bare("$p")})"
+    }
+}
+
+fn unexpected(t: SourceToken) -> StepExit {
+    match t.value {
+        .Hash => stopped("UnexpectedHash", t.span)
+        .NewLine => stopped("UnexpectedNewLine", t.span)
+        _ => stopped("UnexpectedToken(${t.value.text()})", t.span)
+    }
+}
+
+// Characters -----------------------------------------------------------------------------------------------------------
+
+/// Stands for a comment. A real one is always read as `\n`.
+const COMMENT: u32 = 13
+
+@derive(Copy)
+struct Cursor {
+    pos: u64 = 0
+    line: u32 = 1
+}
+
+/// A character, its line and the offset where reading it started.
+@derive(Copy)
+struct Seen {
+    char: u32
+    line: u32
+    start: u64
+}
+
+struct Lexer {
+    src: str
+    at: Cursor
+    peeked: Option<Seen>
+    last: Seen
+    spaced: bool
+    starts_line: bool
+}
+
+fn Lexer.new(src: str) -> Lexer {
+    Lexer {
+        src: src.clone(),
+        at: Cursor {},
+        peeked: .None,
+        last: Seen { char: 0, line: 1, start: 0 },
+        spaced: true,
+        starts_line: true,
+    }
+}
+
+/// The next character with every kind of line end as `\n`.
+fn line_char(src: str, mut at: Cursor) -> Option<Seen> {
+    if at.pos >= src.len() { return .None }
+    let start = at.pos
+    let b = src.byte(start)
+    if b == '\n' || b == '\r' {
+        at.pos += 1
+        if at.pos < src.len() {
+            let next = src.byte(at.pos)
+            if (next == '\n' || next == '\r') && next != b { at.pos += 1 }
+        }
+        at.line += 1
+        return .Some(Seen { char: 10, line: at.line - 1, start })
+    }
+    if b < 0x80 {
+        at.pos += 1
+        return .Some(Seen { char: b.to_u32(), line: at.line, start })
+    }
+    at.pos += if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+    .Some(Seen { char: 0xfffd, line: at.line, start })
+}
+
+/// The same, with lines that end in a backslash joined to the next.
+fn joined_char(src: str, mut at: Cursor) -> Option<Seen> {
+    loop {
+        let c = line_char(src, mut at)
+        let .Some(seen) = c else { return .None }
+        if seen.char != '\\' { return c }
+        let ahead = at
+        if line_char(src, mut ahead) is .Some(n) && n.char == 10 { at = ahead } else { return c }
+    }
+}
+
+/// The same, with comments as one `COMMENT`.
+fn spaced_char(src: str, mut at: Cursor) -> Option<Seen> {
+    let c = joined_char(src, mut at)
+    let .Some(seen) = c else { return .None }
+    if seen.char != '/' { return c }
+    let ahead = at
+    let .Some(second) = joined_char(src, mut ahead) else { return c }
+    if second.char == '/' {
+        at = ahead
+        while joined_char(src, mut ahead) is .Some(n) {
+            if n.char == 10 { break }
+            at = ahead
+        }
+    } else if second.char == '*' {
+        let star = false
+        while joined_char(src, mut ahead) is .Some(n) {
+            if star && n.char == '/' { break }
+            star = n.char == '*'
+        }
+        at = ahead
+    } else {
+        return c
+    }
+    .Some(Seen { char: COMMENT, ..seen })
+}
+
+/// The next character as a byte, 0 at the end and 0xff for every one that isn't ASCII.
+fn Lexer.peek(mut lx: Lexer) -> u8 {
+    if lx.peeked.is_none() { lx.peeked = spaced_char(lx.src, mut lx.at) }
+    match lx.peeked {
+        .Some(c) => if c.char < 0x80 { c.char.to_u8() } else { 0xff }
+        .None => 0
+    }
+}
+
+fn Lexer.ended(mut lx: Lexer) -> bool {
+    let _ = lx.peek()
+    lx.peeked.is_none()
+}
+
+fn Lexer.advance(mut lx: Lexer) -> u8 {
+    let c = lx.peek()
+    if lx.peeked is .Some(s) { lx.last = s }
+    lx.peeked = .None
+    c
+}
+
+fn Lexer.accept(mut lx: Lexer, a: u8, b: u8) -> bool {
+    let c = lx.peek()
+    if c != 0 && (c == a || c == b) {
+        let _ = lx.advance()
+        return true
+    }
+    false
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn Lexer.digits(mut lx: Lexer, mut raw: Vec<u8>) {
+    while is_digit(lx.peek()) { raw.push(lx.advance()) }
+}
+
+// Tokens ---------------------------------------------------------------------------------------------------------------
+
+fn parse_radix(digits: [u8], radix: u64) -> Option<u64> {
+    if digits.is_empty() { return .None }
+    let v: u64 = 0
+    for d in digits {
+        let n = if is_digit(d) { d - '0' } else if d >= 'a' { d - 'a' + 10 } else { d - 'A' + 10 }
+        if n.to_u64() >= radix || v > (std.u64.MAX - n.to_u64()) / radix { return .None }
+        v = v * radix + n.to_u64()
+    }
+    .Some(v)
+}
+
+/// `first` has been read already.
+fn Lexer.number(mut lx: Lexer, first: u8) -> Lexeme fails { std.Malformed, NotFound } {
+    let raw: Vec<u8> = [first]
+    let radix: u64 = 10
+    let float = first == '.'
+    if first == '0' {
+        if lx.accept('x', 'X') {
+            radix = 16
+            loop {
+                let c = lx.peek()
+                if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { break }
+                raw.push(lx.advance())
+            }
+        } else if is_digit(lx.peek()) {
+            radix = 8
+        }
+    }
+    if !float {
+        lx.digits(mut raw)
+        if lx.accept('.', '.') {
+            raw.push('.')
+            float = true
+        }
+    }
+    if float { lx.digits(mut raw) }
+    if (float || radix != 16) && lx.accept('e', 'E') {
+        raw.push('e')
+        float = true
+        if lx.peek() == '+' || lx.peek() == '-' { raw.push(lx.advance()) }
+        lx.digits(mut raw)
+    }
+    if float {
+        let c = lx.peek()
+        if c == 'l' || c == 'L' || c == 'h' || c == 'H' { fail NotFound {} }
+        let _ = lx.accept('f', 'F')
+        return .Float { bits: std.num.parse_f32_bytes(raw)?.to_bits() }
+    }
+    let signed = !lx.accept('u', 'U')
+    let c = lx.peek()
+    if c == 'l' || c == 'L' || c == 's' || c == 'S' { fail NotFound {} }
+    let digits: [u8] = if radix == 10 { raw.view_of() } else { raw.view_of()[1..raw.len()] }
+    let .Some(value) = parse_radix(digits, radix) else { fail std.Malformed { at: 0 } }
+    .Integer { value, signed }
+}
+
+fn punct_of(a: u8, b: u8, c: u8) -> Option<(Punct, u64)> {
+    let equals = b == '='
+    let twice = a == b
+    match a {
+        '<' => if twice && c == '=' { .Some((.LeftShiftAssign, 3)) } else if twice { .Some((.LeftShift, 2)) } else if equals { .Some((.LessEqual, 2)) } else { .Some((.LeftAngle, 1)) }
+        '>' => if twice && c == '=' { .Some((.RightShiftAssign, 3)) } else if twice { .Some((.RightShift, 2)) } else if equals { .Some((.GreaterEqual, 2)) } else { .Some((.RightAngle, 1)) }
+        '+' => if twice { .Some((.Increment, 2)) } else if equals { .Some((.AddAssign, 2)) } else { .Some((.Plus, 1)) }
+        '-' => if twice { .Some((.Decrement, 2)) } else if equals { .Some((.SubAssign, 2)) } else { .Some((.Minus, 1)) }
+        '&' => if twice { .Some((.LogicalAnd, 2)) } else if equals { .Some((.AndAssign, 2)) } else { .Some((.Ampersand, 1)) }
+        '|' => if twice { .Some((.LogicalOr, 2)) } else if equals { .Some((.OrAssign, 2)) } else { .Some((.Pipe, 1)) }
+        '^' => if twice { .Some((.LogicalXor, 2)) } else if equals { .Some((.XorAssign, 2)) } else { .Some((.Caret, 1)) }
+        '=' => if twice { .Some((.EqualEqual, 2)) } else { .Some((.Equal, 1)) }
+        '!' => if equals { .Some((.NotEqual, 2)) } else { .Some((.Bang, 1)) }
+        '*' => if equals { .Some((.MulAssign, 2)) } else { .Some((.Star, 1)) }
+        '/' => if equals { .Some((.DivAssign, 2)) } else { .Some((.Slash, 1)) }
+        '%' => if equals { .Some((.ModAssign, 2)) } else { .Some((.Percent, 1)) }
+        '(' => .Some((.LeftParen, 1))
+        ')' => .Some((.RightParen, 1))
+        '{' => .Some((.LeftBrace, 1))
+        '}' => .Some((.RightBrace, 1))
+        '[' => .Some((.LeftBracket, 1))
+        ']' => .Some((.RightBracket, 1))
+        ',' => .Some((.Comma, 1))
+        ';' => .Some((.Semicolon, 1))
+        ':' => .Some((.Colon, 1))
+        '~' => .Some((.Tilde, 1))
+        '?' => .Some((.Question, 1))
+        _ => .None
+    }
+}
+
+fn Lexer.punctuation(mut lx: Lexer) -> Option<Lexeme> {
+    let (at, peeked, last) = (lx.at, lx.peeked, lx.last)
+    let a = lx.advance()
+    let b = lx.advance()
+    let c = lx.advance()
+    let (at_end, peeked_end, last_end) = (lx.at, lx.peeked, lx.last)
+    lx.at = at
+    lx.peeked = peeked
+    lx.last = last
+    if punct_of(a, b, c) is .Some(found) {
+        for _ in 0..found.1 { let _ = lx.advance() }
+        return .Some(.Punct { p: found.0 })
+    }
+    if a == '#' {
+        let _ = lx.advance()
+        return .Some(.Hash)
+    }
+    lx.at = at_end
+    lx.peeked = peeked_end
+    lx.last = last_end
+    .None
+}
+
+fn Lexer.end_offset(lx: Lexer) -> u32 {
+    let next = Cursor { pos: lx.last.start }
+    let _ = line_char(lx.src, mut next)
+    next.pos.to_u32()
+}
+
+fn Lexer.token(mut lx: Lexer) -> SourceToken fails { StepExit } {
+    while !lx.ended() {
+        let c = lx.peek()
+        let spaced = lx.spaced
+        let starts_line = lx.starts_line
+        lx.spaced = false
+        lx.starts_line = false
+        let seen = lx.peeked ?? lx.last
+        let start = naga_ir.Span { start: seen.start.to_u32(), end: seen.start.to_u32() + 1 }
+        let value: Lexeme = if c == ' ' || c == '\t' || c == 11 || c == 12 || c.to_u32() == COMMENT {
+            lx.starts_line = starts_line
+            lx.spaced = true
+            let _ = lx.advance()
+            continue
+        } else if c == '\n' {
+            lx.spaced = true
+            lx.starts_line = true
+            let _ = lx.advance()
+            .NewLine
+        } else if is_digit(c) || c == '.' {
+            let _ = lx.advance()
+            if c == '.' && !is_digit(lx.peek()) {
+                .Punct { p: .Dot }
+            } else {
+                lx.number(c) catch {
+                    std.Malformed { .. } => fail stopped("Invalid number", start)
+                    NotFound { .. } => fail stopped("Only 32 bit literals are supported", start)
+                }
+            }
+        } else if is_word_start(c) {
+            let name: Vec<u8> = []
+            while is_word_start(lx.peek()) || is_digit(lx.peek()) { name.push(lx.advance()) }
+            .Ident { name: std.text.from_utf8(name) catch { _ => fail stopped("UnexpectedCharacter", start) } }
+        } else {
+            lx.punctuation() ?? { fail stopped("UnexpectedCharacter", start) }
+        }
+        return SourceToken {
+            value: move value,
+            span: naga_ir.Span { start: start.start, end: lx.end_offset() },
+            line: seen.line,
+            spaced,
+            starts_line,
+        }
+    }
+    // Directives end with a line even at the end of the source.
+    if lx.starts_line { fail .Finished }
+    lx.starts_line = true
+    let end = lx.end_offset()
+    SourceToken { value: .NewLine, span: naga_ir.Span { start: end, end }, line: lx.last.line, spaced: lx.spaced }
+}
+
+// Directives -----------------------------------------------------------------------------------------------------------
+
+struct Define {
+    function_like: bool
+    params: Map<str, u64>
+    tokens: Vec<SourceToken>
+}
+
+@derive(Copy)
+struct Conditional {
+    start: naga_ir.Span
+    had_valid_segment: bool
+    had_else: bool = false
+    outer_skipped: bool
+}
+
+/// More tokens than any real shader expands to; macros can multiply without end.
+const MAX_EXPANSION: u32 = 1 << 22
+const MAX_MACRO_NESTING: u32 = 64
+
+struct Directives {
+    lexer: Lexer
+    all: Vec<Define>
+    defines: Map<str, u64>
+    skipping: bool
+    blocks: Vec<Conditional>
+    line_offset: i64
+    had_directive: bool
+    had_other: bool
+    expanded: u32
+    nesting: u32
+}
+
+fn same_define(a: Define, b: Define) -> bool {
+    if a.function_like != b.function_like || a.params.len() != b.params.len() || a.tokens.len() != b.tokens.len() { return false }
+    for k in a.params.keys_view() { if a.params.lookup(k) != b.params.lookup(k) { return false } }
+    for i in 0..a.tokens.len() { if a.tokens[i].value != b.tokens[i].value { return false } }
+    true
+}
+
+fn Directives.any_token(mut d: Directives, at: naga_ir.Span) -> SourceToken fails { StepExit } {
+    d.lexer.token() catch {
+        StepExit.Finished => fail stopped("UnexpectedEndOfInput", at)
+        e => fail e
+    }
+}
+
+fn Directives.ident(mut d: Directives, at: naga_ir.Span) -> (str, naga_ir.Span) fails { StepExit } {
+    let t = d.any_token(at)?
+    if t.value is .Ident { name } { return (name.clone(), t.span) }
+    fail unexpected(t)
+}
+
+fn Directives.end_line(mut d: Directives, at: naga_ir.Span) fails { StepExit } {
+    let t = d.any_token(at)?
+    if !(t.value is .NewLine) { fail unexpected(t) }
+}
+
+fn Directives.skip_line(mut d: Directives) fails { StepExit } {
+    loop { if d.lexer.token()?.value is .NewLine { return } }
+}
+
+fn Directives.rest_of_line(mut d: Directives) -> Vec<SourceToken> fails { StepExit } {
+    let tokens: Vec<SourceToken> = []
+    loop {
+        let t = d.lexer.token()?
+        match t.value {
+            .NewLine => return tokens
+            .Hash => fail unexpected(t)
+            _ => tokens.push(move t)
+        }
+    }
+}
+
+fn Directives.define(mut d: Directives, at: naga_ir.Span) fails { StepExit } {
+    let (name, name_span) = d.ident(at)?
+    let def = Define { function_like: false, params: Map.new(), tokens: [] }
+    let t = d.lexer.token()?
+    if t.value is .Punct { p: .LeftParen } && !t.spaced {
+        def.function_like = true
+        loop {
+            t = d.lexer.token()?
+            match t.value {
+                .Punct { p: .RightParen } => {
+                    t = d.lexer.token()?
+                    break
+                }
+                .Ident { name: param } if def.params.len() == 0 => def.params.insert(param.clone(), 0)
+                .Punct { p: .Comma } if def.params.len() > 0 => {
+                    let (param, span) = d.ident(t.span)?
+                    if def.params.contains(param) { fail stopped("DuplicateParameter", span) }
+                    def.params.insert(move param, def.params.len())
+                }
+                _ => fail unexpected(t)
+            }
+        }
+    }
+    loop {
+        match t.value {
+            .NewLine => break
+            .Hash => fail unexpected(t)
+            _ => {}
+        }
+        def.tokens.push(move t)
+        t = d.lexer.token()?
+    }
+    if d.defines.lookup(name) is .Some(old) {
+        if !same_define(d.all[old], def) { fail stopped("DefineRedefined", name_span) }
+        return
+    }
+    d.defines.insert(move name, d.all.len())
+    d.all.push(move def)
+}
+
+fn Directives.line(mut d: Directives, at: naga_ir.Span, number: u32) fails { StepExit } {
+    let e = Condition.new(d.rest_of_line()?, at, false)
+    let line = e.any(mut d)?
+    if line < 0 || line >= 1 << 32 { fail stopped("LineOverflow", at) }
+    d.line_offset = line - number.to_i64()
+    if e.peek(mut d)?.is_some() { let _ = e.any(mut d)? }
+    e.end(mut d)?
+}
+
+fn Directives.holds(mut d: Directives, at: naga_ir.Span) -> bool fails { StepExit } {
+    let e = Condition.new(d.rest_of_line()?, at, true)
+    let v = e.any(mut d)?
+    e.end(mut d)?
+    v != 0
+}
+
+fn Directives.conditional(mut d: Directives, kind: str, at: naga_ir.Span) fails { StepExit } {
+    if d.skipping {
+        d.blocks.push(Conditional { start: at, had_valid_segment: false, outer_skipped: true })
+        d.skip_line()?
+        return
+    }
+    let holds = if kind == "if" {
+        d.holds(at)?
+    } else {
+        let (name, span) = d.ident(at)?
+        d.end_line(span)?
+        d.defines.contains(name) == (kind == "ifdef")
+    }
+    d.skipping = !holds
+    d.blocks.push(Conditional { start: at, had_valid_segment: holds, outer_skipped: false })
+}
+
+/// Handle a directive that gives no token.
+fn Directives.directive(mut d: Directives, name: str, t: SourceToken) fails { StepExit } {
+    let at = t.span
+    match name {
+        "if" | "ifdef" | "ifndef" => d.conditional(name, at)?
+        "elif" => {
+            d.skipping = true
+            if d.blocks.is_empty() { fail stopped("ElifOutsideOfBlock", at) }
+            let last = d.blocks.len() - 1
+            let block = d.blocks[last]
+            if block.had_else { fail stopped("ElifAfterElse", at) }
+            if block.outer_skipped || block.had_valid_segment {
+                d.skip_line()?
+            } else if d.holds(at)? {
+                d.skipping = false
+                d.blocks[last].had_valid_segment = true
+            }
+        }
+        "else" => {
+            d.end_line(at)?
+            if d.blocks.is_empty() { fail stopped("ElseOutsideOfBlock", at) }
+            let last = d.blocks.len() - 1
+            let block = d.blocks[last]
+            if block.had_else { fail stopped("MoreThanOneElse", at) }
+            d.skipping = block.outer_skipped || block.had_valid_segment
+            d.blocks[last].had_else = true
+        }
+        "endif" => {
+            if d.blocks.is_empty() { fail stopped("EndifOutsideOfBlock", at) }
+            let last = d.blocks.len() - 1
+            d.skipping = d.blocks[last].outer_skipped
+            d.blocks.truncate(last)
+            if d.skipping { d.skip_line()? } else { d.end_line(at)? }
+        }
+        "error" | "line" | "define" | "undef" if d.skipping => d.skip_line()?
+        "error" => fail stopped("ErrorDirective", at)
+        "line" => d.line(at, t.line)?
+        "define" => d.define(at)?
+        "undef" => {
+            let (name, span) = d.ident(at)?
+            let _ = d.defines.remove(name)
+            d.end_line(span)?
+        }
+        _ => if !d.skipping { fail stopped("UnknownDirective", at) }
+    }
+}
+
+fn Directives.step(mut d: Directives) -> Item fails { StepExit } {
+    let t = d.lexer.token() catch {
+        StepExit.Finished => {
+            if d.blocks.is_empty() { fail .Finished }
+            let last = d.blocks.len() - 1
+            let start = d.blocks[last].start
+            d.blocks.truncate(last)
+            fail stopped("UnfinishedBlock", start)
+        }
+        e => fail e
+    }
+    match t.value {
+        .NewLine => fail .Continue
+        .Hash => {
+            if !t.starts_line {
+                if d.skipping { fail .Continue }
+                fail unexpected(t)
+            }
+        }
+        _ => {
+            if d.skipping { fail .Continue }
+            d.had_other = true
+            return .Token { token: move t }
+        }
+    }
+    let word = d.any_token(t.span)?
+    let .Ident { name } = word.value else {
+        if d.skipping { fail .Continue }
+        fail unexpected(word)
+    }
+    if name == "version" || name == "extension" || name == "pragma" {
+        let first = !(d.had_directive || d.had_other)
+        d.had_directive = true
+        if d.skipping {
+            d.skip_line()?
+            fail .Continue
+        }
+        let kind: DirectiveKind = match name {
+            "version" => .Version { first }
+            "extension" => .Extension
+            _ => .Pragma
+        }
+        return .Directive { kind, tokens: d.rest_of_line()?, span: word.span }
+    }
+    d.directive(name, word)?
+    d.had_directive = true
+    fail .Continue
+}
+
+// Macros ---------------------------------------------------------------------------------------------------------------
+
+/// Where a macro processor reads: the source, or tokens read before.
+struct TokenList {
+    live: bool = false
+    tokens: Vec<SourceToken>
+    at: u64 = 0
+    /// Macros that are being expanded where the tokens are.
+    hidden: Set<str>
+}
+
+struct Invocation {
+    name: str
+    define: u64
+    at: u64 = 0
+    arguments: Vec<Vec<SourceToken>>
+    argument: Option<u64> = .None
+    argument_at: u64 = 0
+}
+
+enum Pushed {
+    None
+    Item { item: Item }
+    Exit { exit: StepExit }
+}
+
+struct Macros {
+    running: Vec<Invocation>
+    hidden: Set<str>
+    pushed: Pushed
+    line: u32 = 0
+}
+
+fn Macros.new() -> Macros {
+    Macros { running: [], hidden: Set.new(), pushed: .None }
+}
+
+fn next_of(mut d: Directives, mut list: TokenList) -> Item fails { StepExit } {
+    if list.live { return d.step()? }
+    if list.at >= list.tokens.len() { fail .Finished }
+    list.at += 1
+    .Token { token: list.tokens[list.at - 1].clone() }
+}
+
+fn Macros.step(mut m: Macros, mut d: Directives, mut list: TokenList) -> Item fails { StepExit } {
+    let item = m.raw_step(mut d, mut list)?
+    if item is .Token { token } && token.value is .Ident { name } && name == "__LINE__" {
+        let line = if m.running.is_empty() { token.line } else { m.line }
+        let value = line.to_i64() + if list.live { d.line_offset } else { 0 }
+        if value < 0 || value >= 1 << 32 { fail stopped("LineOverflow", token.span) }
+        return .Token { token: SourceToken { value: .Integer { value: value.to_u64(), signed: false }, span: token.span, line: token.line } }
+    }
+    item
+}
+
+fn Macros.raw_step(mut m: Macros, mut d: Directives, mut list: TokenList) -> Item fails { StepExit } {
+    match move std.mem.replace(mut m.pushed, .None) {
+        .None => {}
+        .Item { item } => return item
+        .Exit { exit } => fail exit
+    }
+    if m.running.is_empty() { return next_of(mut d, mut list)? }
+    d.expanded += 1
+    if d.expanded > MAX_EXPANSION { fail stopped("RecursionLimitReached", naga_ir.SPAN_UNDEFINED) }
+    let last = m.running.len() - 1
+    if m.running[last].argument is .Some(i) {
+        let at = m.running[last].argument_at
+        if at < m.running[last].arguments[i].len() {
+            m.running[last].argument_at += 1
+            return .Token { token: m.running[last].arguments[i][at].clone() }
+        }
+        m.running[last].argument = .None
+        fail .Continue
+    }
+    let at = m.running[last].at
+    let define = m.running[last].define
+    if at >= d.all[define].tokens.len() {
+        let _ = m.hidden.remove(m.running[last].name)
+        m.running.truncate(last)
+        fail .Continue
+    }
+    m.running[last].at += 1
+    if d.all[define].tokens[at].value is .Ident { name } && d.all[define].params.lookup(name) is .Some(i) {
+        m.running[last].argument = .Some(i)
+        m.running[last].argument_at = 0
+        fail .Continue
+    }
+    .Token { token: d.all[define].tokens[at].clone() }
+}
+
+/// The arguments of a macro call after its parenthesis, and the line it ends in.
+fn Macros.arguments(mut m: Macros, mut d: Directives, mut list: TokenList, open: naga_ir.Span) -> (Vec<Vec<SourceToken>>, u32) fails { StepExit } {
+    let at = open
+    let depth: u32 = 0
+    let arguments: Vec<Vec<SourceToken>> = []
+    let current: Vec<SourceToken> = []
+    loop {
+        let item = m.step(mut d, mut list) catch {
+            StepExit.Continue => { continue }
+            StepExit.Finished => fail stopped("UnexpectedEndOfInput", at)
+            e => fail e
+        }
+        // A directive among them.
+        let .Token { token } = move item else { fail stopped("UnexpectedHash", at) }
+        at = token.span
+        match token.value {
+            .Punct { p: .LeftParen } => { depth += 1 }
+            .Punct { p: .RightParen } => {
+                if depth == 0 {
+                    arguments.push(move current)
+                    return (arguments, token.line)
+                }
+                depth -= 1
+            }
+            .Punct { p: .Comma } if depth == 0 => {
+                arguments.push(std.mem.take(mut current))
+                continue
+            }
+            _ => {}
+        }
+        current.push(move token)
+    }
+}
+
+fn Macros.expand_argument(m: Macros, mut d: Directives, list: TokenList, move tokens: Vec<SourceToken>) -> Vec<SourceToken> fails { StepExit } {
+    let hidden = m.hidden.clone()
+    for h in list.hidden.items_view() { let _ = hidden.insert(h.clone()) }
+    let source = TokenList { tokens: move tokens, hidden: move hidden }
+    let inner = Macros.new()
+    let out: Vec<SourceToken> = []
+    if d.nesting >= MAX_MACRO_NESTING { fail stopped("RecursionLimitReached", naga_ir.SPAN_UNDEFINED) }
+    d.nesting += 1
+    defer { d.nesting -= 1 }
+    loop {
+        let item = inner.step(mut d, mut source) catch {
+            StepExit.Continue => { continue }
+            StepExit.Finished => return out
+            e => fail e
+        }
+        let .Token { token } = move item else { continue }
+        if token.value is .Ident { name } && inner.start(mut d, mut source, name, token.line)? { continue }
+        out.push(move token)
+    }
+}
+
+/// Start expanding `name` if it is a macro.
+fn Macros.start(mut m: Macros, mut d: Directives, mut list: TokenList, name: str, line: u32) -> bool fails { StepExit } {
+    if m.hidden.contains(name) || list.hidden.contains(name) { return false }
+    let .Some(define) = d.defines.lookup(name) else { return false }
+    if m.running.is_empty() { m.line = line }
+    let arguments: Vec<Vec<SourceToken>> = []
+    if d.all[define].function_like {
+        let next = loop {
+            let r = try m.step(mut d, mut list)
+            if r is .Err(.Continue) { continue }
+            break r
+        }
+        let item = match move next {
+            .Ok(item) => item
+            .Err(exit) => {
+                m.pushed = .Exit { exit: move exit }
+                return false
+            }
+        }
+        let open: Option<naga_ir.Span> = if item is .Token { token } && token.value is .Punct { p: .LeftParen } { .Some(token.span) } else { .None }
+        let .Some(open) = open else {
+            m.pushed = .Item { item: move item }
+            return false
+        }
+        let (raw, end) = m.arguments(mut d, mut list, open)?
+        if m.running.is_empty() { m.line = end }
+        let expected = d.all[define].params.len()
+        if raw.len() > expected && !(expected == 0 && raw.len() == 1 && raw[0].is_empty()) { fail stopped("TooManyDefineArguments", open) }
+        if raw.len() < expected { fail stopped("TooFewDefineArguments", open) }
+        for a in move raw { arguments.push(m.expand_argument(mut d, list, move a)?) }
+    }
+    let _ = m.hidden.insert(name.clone())
+    m.running.push(Invocation { name: name.clone(), define, arguments: move arguments })
+    true
+}
+
+// The expressions of `#if` and `#line` ----------------------------------------------------------------------------------
+
+struct Condition {
+    list: TokenList
+    macros: Macros
+    at: naga_ir.Span
+    /// Names that are no macros are 0.
+    conditional: bool
+    carry: Option<SourceToken> = .None
+    depth: u32 = 0
+}
+
+fn Condition.new(move tokens: Vec<SourceToken>, at: naga_ir.Span, conditional: bool) -> Condition {
+    Condition { list: TokenList { tokens: move tokens, hidden: Set.new() }, macros: Macros.new(), at, conditional }
+}
+
+fn Condition.raw_next(mut e: Condition, mut d: Directives) -> Option<SourceToken> fails { StepExit } {
+    if e.carry.is_some() { return std.mem.take(mut e.carry) }
+    loop {
+        let item = e.macros.step(mut d, mut e.list) catch {
+            StepExit.Continue => { continue }
+            StepExit.Finished => return .None
+            x => fail x
+        }
+        if move item is .Token { token } { return .Some(move token) }
+    }
+}
+
+fn Condition.next(mut e: Condition, mut d: Directives) -> Option<SourceToken> fails { StepExit } {
+    loop {
+        let .Some(t) = e.raw_next(mut d)? else { return .None }
+        let .Ident { name } = t.value else { return .Some(move t) }
+        if name == "defined" { return .Some(move t) }
+        if e.macros.start(mut d, mut e.list, name, t.line)? { continue }
+        if !e.conditional { fail unexpected(t) }
+        return .Some(SourceToken { value: .Integer { value: 0, signed: true }, span: t.span, line: t.line })
+    }
+}
+
+fn Condition.peek(mut e: Condition, mut d: Directives) -> Option<Punct> fails { StepExit } {
+    e.carry = e.next(mut d)?
+    match e.carry {
+        .Some(t) => match t.value {
+            .Punct { p } => .Some(p)
+            // Anything but punctuation; no operator either way.
+            _ => .Some(.Dot)
+        }
+        .None => .None
+    }
+}
+
+fn Condition.expect(mut e: Condition, move t: Option<SourceToken>) -> SourceToken fails { StepExit } {
+    match move t {
+        .Some(t) => t
+        .None => fail stopped("UnexpectedEndOfInput", e.at)
+    }
+}
+
+fn Condition.end(mut e: Condition, mut d: Directives) fails { StepExit } {
+    if e.next(mut d)? is .Some(t) { fail unexpected(t) }
+}
+
+fn Condition.close(mut e: Condition, mut d: Directives) fails { StepExit } {
+    let t = e.expect(e.next(mut d)?)?
+    if !(t.value is .Punct { p: .RightParen }) { fail unexpected(t) }
+}
+
+fn Condition.atom(mut e: Condition, mut d: Directives) -> i64 fails { StepExit } {
+    let t = e.expect(e.next(mut d)?)?
+    match t.value {
+        .Integer { value, .. } => std.u64.cast_signed(value)
+        .Punct { p: .LeftParen } => {
+            let v = e.any(mut d)?
+            e.close(mut d)?
+            v
+        }
+        .Ident { .. } => {
+            let name = e.expect(e.raw_next(mut d)?)?
+            let paren = name.value is .Punct { p: .LeftParen }
+            if paren { name = e.expect(e.raw_next(mut d)?)? }
+            let .Ident { name: n } = name.value else { fail unexpected(name) }
+            if paren { e.close(mut d)? }
+            if d.defines.contains(n) { 1 } else { 0 }
+        }
+        _ => fail unexpected(t)
+    }
+}
+
+@overflow(wrap)
+fn Condition.unary(mut e: Condition, mut d: Directives) -> i64 fails { StepExit } {
+    let p = e.peek(mut d)?
+    if !(p is .Some(.Plus) | .Some(.Minus) | .Some(.Bang) | .Some(.Tilde)) { return e.atom(mut d)? }
+    let _ = e.next(mut d)?
+    if e.depth >= MAX_MACRO_NESTING { fail stopped("RecursionLimitReached", e.at) }
+    e.depth += 1
+    let v = e.unary(mut d)?
+    e.depth -= 1
+    match p {
+        .Some(.Minus) => 0 - v
+        .Some(.Bang) => if v == 0 { 1 } else { 0 }
+        .Some(.Tilde) => ~v
+        _ => v
+    }
+}
+
+fn precedence(p: Punct) -> u32 {
+    match p {
+        .Star | .Slash | .Percent => 10
+        .Plus | .Minus => 9
+        .LeftShift | .RightShift => 8
+        .LeftAngle | .RightAngle | .LessEqual | .GreaterEqual => 7
+        .EqualEqual | .NotEqual => 6
+        .Ampersand => 5
+        .Caret => 4
+        .Pipe => 3
+        .LogicalAnd => 2
+        .LogicalOr => 1
+        _ => 0
+    }
+}
+
+fn flag(x: bool) -> i64 { if x { 1 } else { 0 } }
+
+fn Condition.apply(e: Condition, p: Punct, a: i64, b: i64) -> i64 fails { StepExit } {
+    let overflow = stopped("IntegerOverflow", e.at)
+    match p {
+        .Star => std.i64.checked_mul(a, b) ?? { fail overflow }
+        .Plus => std.i64.checked_add(a, b) ?? { fail overflow }
+        .Minus => std.i64.checked_sub(a, b) ?? { fail overflow }
+        .Slash | .Percent => {
+            if b == 0 { fail stopped("DivisionByZero", e.at) }
+            if b == -1 && a == std.i64.MIN { fail overflow }
+            if p is .Slash { a / b } else { a % b }
+        }
+        .LeftShift | .RightShift => {
+            if b < 0 || b >= 64 { fail overflow }
+            if p is .LeftShift { shift_left(a, b) } else { a >> b }
+        }
+        .LeftAngle => flag(a < b)
+        .RightAngle => flag(a > b)
+        .LessEqual => flag(a <= b)
+        .GreaterEqual => flag(a >= b)
+        .EqualEqual => flag(a == b)
+        .NotEqual => flag(a != b)
+        .Ampersand => a & b
+        .Caret => a ^ b
+        .Pipe => a | b
+        .LogicalAnd => flag(a != 0 && b != 0)
+        _ => flag(a != 0 || b != 0)
+    }
+}
+
+@overflow(wrap)
+fn shift_left(a: i64, by: i64) -> i64 { a << by }
+
+fn Condition.binary(mut e: Condition, mut d: Directives, above: u32) -> i64 fails { StepExit } {
+    let left = e.unary(mut d)?
+    loop {
+        let .Some(p) = e.peek(mut d)? else { return left }
+        let level = precedence(p)
+        if level <= above { return left }
+        let _ = e.next(mut d)?
+        let right = e.binary(mut d, level)?
+        left = e.apply(p, left, right)?
+    }
+}
+
+fn Condition.any(mut e: Condition, mut d: Directives) -> i64 fails { StepExit } {
+    if e.depth >= MAX_MACRO_NESTING { fail stopped("RecursionLimitReached", e.at) }
+    e.depth += 1
+    let v = e.binary(mut d, 0)?
+    e.depth -= 1
+    v
+}
+
+// The whole ------------------------------------------------------------------------------------------------------------
+
+struct Preprocessor {
+    directives: Directives
+    macros: Macros
+}
+
+fn Preprocessor.new(source: str) -> Preprocessor {
+    Preprocessor {
+        directives: Directives {
+            lexer: Lexer.new(source),
+            all: [],
+            defines: Map.new(),
+            skipping: false,
+            blocks: [],
+            line_offset: 0,
+            had_directive: false,
+            had_other: false,
+            expanded: 0,
+            nesting: 0,
+        },
+        macros: Macros.new(),
+    }
+}
+
+/// The next token or directive, `.Finished` at the end; reading can go on after an error.
+fn Preprocessor.next(mut p: Preprocessor) -> Item fails { StepExit } {
+    let live = TokenList { live: true, tokens: [], hidden: Set.new() }
+    loop {
+        if p.directives.expanded > MAX_EXPANSION { fail .Finished }
+        let item = p.macros.step(mut p.directives, mut live) catch {
+            StepExit.Continue => { continue }
+            e => fail e
+        }
+        if item is .Token { token } && token.value is .Ident { name } && p.macros.start(mut p.directives, mut live, name, token.line)? { continue }
+        return item
+    }
+}

@@ -1,0 +1,222 @@
+/// Parser of expressions, to the nodes that `Frontend.lower` takes.
+namespace naga_glsl
+
+fn Frontend.parse_primary(mut f: Frontend) -> u64 fails { GlslError } {
+    let t = f.bump()?
+    let bits = (t.value & 0xffff_ffff).to_u32()
+    let value: naga_ir.Literal = match t.kind {
+        .IntConstant => if t.signed { .I32 { v: std.u32.cast_signed(bits) } } else { .U32 { v: bits } }
+        .FloatConstant => .F32 { bits }
+        .BoolConstant => .Bool { v: t.text == "true" }
+        .LeftParen => {
+            let inner = f.parse_expression()?
+            let _ = f.expect(.RightParen)?
+            return inner
+        }
+        _ => fail unexpected_token(t, "LeftParen, integer literal, float literal or bool literal")
+    }
+    f.node(.Literal { value }, t.span)
+}
+
+/// Arguments after the parenthesis, with the closing one.
+fn Frontend.parse_arguments(mut f: Frontend) -> Vec<u64> fails { GlslError } {
+    let args: Vec<u64> = []
+    if f.accept(.RightParen)? { return args }
+    loop {
+        args.push(f.parse_assignment()?)
+        let t = f.bump()?
+        if t.kind is .RightParen { return args }
+        if !(t.kind is .Comma) { fail unexpected_token(t, "Comma or RightParen") }
+    }
+}
+
+fn Frontend.parse_constructor(mut f: Frontend) -> u64 fails { GlslError } {
+    let (named, start) = f.parse_type_non_void()?
+    let ty = named
+    let _ = f.expect(.LeftParen)?
+    let args = f.parse_arguments()?
+    let span = start.subsume(f.last)
+    if f.inner(ty) is .Array { base, size: .Dynamic, stride } {
+        if args.is_empty() { fail wrong(span, "There must be at least one argument") }
+        ty = f.add_type(.Array { base, size: .Constant { count: args.len().to_u32() }, stride })
+    }
+    f.node(.Construct { ty, args: move args }, span)
+}
+
+fn Frontend.parse_named(mut f: Frontend) -> u64 fails { GlslError } {
+    let name = f.expect_ident()?
+    if !f.accept(.LeftParen)? {
+        let .Some(variable) = f.lookup_variable(name.text, name.span)? else { fail wrong(name.span, "Unknown variable: ${name.text}") }
+        return f.node(.Variable { variable }, name.span)
+    }
+    let args = f.parse_arguments()?
+    f.node(.Call { name: name.text.clone(), args: move args }, name.span.subsume(f.last))
+}
+
+fn Frontend.parse_postfix(mut f: Frontend) -> u64 fails { GlslError } {
+    let base = if f.peek_type_name() { f.parse_constructor()? } else if f.peek() is .Identifier { f.parse_named()? } else { f.parse_primary()? }
+    loop {
+        match f.peek() {
+            .LeftBracket => {
+                let start = f.bump()?.span
+                let index = f.parse_expression()?
+                let _ = f.expect(.RightBracket)?
+                base = f.node(.Access { base, index }, start.subsume(f.last))
+            }
+            .Dot => {
+                let start = f.bump()?.span
+                let field = f.expect_ident()?
+                if f.accept(.LeftParen)? {
+                    let args = f.parse_arguments()?
+                    base = f.node(.Method { expr: base, name: field.text.clone(), args: move args }, start.subsume(f.last))
+                } else {
+                    base = f.node(.Select { base, field: field.text.clone() }, start.subsume(field.span))
+                }
+            }
+            .Increment | .Decrement => {
+                let t = f.bump()?
+                base = f.node(.PrePostfix { op: if t.kind is .Increment { .Add } else { .Subtract }, postfix: true, expr: base }, t.span)
+            }
+            _ => return base
+        }
+    }
+}
+
+fn Frontend.parse_unary(mut f: Frontend) -> u64 fails { GlslError } {
+    f.enter()?
+    let n = match f.peek() {
+        .Plus | .Dash | .Bang | .Tilde => {
+            let t = f.bump()?
+            let expr = f.parse_unary()?
+            let span = t.span.subsume(f.cx.nodes[expr].span)
+            match t.kind {
+                .Dash => f.node(.Unary { op: .Negate, expr }, span)
+                .Bang => f.node(.Unary { op: .LogicalNot, expr }, span)
+                .Tilde => f.node(.Unary { op: .BitwiseNot, expr }, span)
+                _ => expr
+            }
+        }
+        .Increment | .Decrement => {
+            let t = f.bump()?
+            let expr = f.parse_unary()?
+            f.node(.PrePostfix { op: if t.kind is .Increment { .Add } else { .Subtract }, postfix: false, expr }, t.span)
+        }
+        _ => f.parse_postfix()?
+    }
+    f.leave()
+    n
+}
+
+/// Operator of a token and how strongly it binds.
+fn binary_operator(t: Tok) -> Option<(naga_ir.BinaryOperator, u32)> {
+    .Some(match t {
+        .LogicalOr => (.LogicalOr, 1)
+        .LogicalXor => (.NotEqual, 2)
+        .LogicalAnd => (.LogicalAnd, 3)
+        .VerticalBar => (.InclusiveOr, 4)
+        .Caret => (.ExclusiveOr, 5)
+        .Ampersand => (.And, 6)
+        .Equal => (.Equal, 7)
+        .NotEqual => (.NotEqual, 7)
+        .GreaterEqual => (.GreaterEqual, 8)
+        .LessEqual => (.LessEqual, 8)
+        .LeftAngle => (.Less, 8)
+        .RightAngle => (.Greater, 8)
+        .LeftShift => (.ShiftLeft, 9)
+        .RightShift => (.ShiftRight, 9)
+        .Plus => (.Add, 10)
+        .Dash => (.Subtract, 10)
+        .Star => (.Multiply, 11)
+        .Slash => (.Divide, 11)
+        .Percent => (.Modulo, 11)
+        _ => return .None
+    })
+}
+
+fn assignment_operator(t: Tok) -> Option<naga_ir.BinaryOperator> {
+    match t {
+        .OrAssign => .Some(.InclusiveOr)
+        .AndAssign => .Some(.And)
+        .AddAssign => .Some(.Add)
+        .DivAssign => .Some(.Divide)
+        .ModAssign => .Some(.Modulo)
+        .SubAssign => .Some(.Subtract)
+        .MulAssign => .Some(.Multiply)
+        .LeftShiftAssign => .Some(.ShiftLeft)
+        .RightShiftAssign => .Some(.ShiftRight)
+        .XorAssign => .Some(.ExclusiveOr)
+        _ => .None
+    }
+}
+
+/// The operators after `first` that bind at least as strongly as `weakest`.
+fn Frontend.parse_binary(mut f: Frontend, first: u64, weakest: u32) -> u64 fails { GlslError } {
+    let left = first
+    while binary_operator(f.peek()) is .Some((op, strength)) && strength >= weakest {
+        let _ = f.bump()?
+        let operand = f.parse_unary()?
+        let right = f.parse_binary(operand, strength + 1)?
+        let span = f.cx.nodes[left].span.subsume(f.cx.nodes[right].span)
+        left = f.node(.Binary { op, left, right }, span)
+    }
+    left
+}
+
+fn Frontend.parse_conditional(mut f: Frontend, first: u64) -> u64 fails { GlslError } {
+    let condition = f.parse_binary(first, 0)?
+    if !f.accept(.Question)? { return condition }
+    let accept = f.parse_expression()?
+    let _ = f.expect(.Colon)?
+    let reject = f.parse_assignment()?
+    let span = f.cx.nodes[condition].span.subsume(f.cx.nodes[reject].span)
+    f.node(.Conditional { condition, accept, reject }, span)
+}
+
+fn Frontend.parse_assignment(mut f: Frontend) -> u64 fails { GlslError } {
+    f.enter()?
+    let target = f.parse_unary()?
+    let operator = assignment_operator(f.peek())
+    let n = if operator.is_none() && !(f.peek() is .Assign) {
+        f.parse_conditional(target)?
+    } else {
+        let _ = f.bump()?
+        let value = f.parse_assignment()?
+        let span = f.cx.nodes[target].span.subsume(f.cx.nodes[value].span)
+        if operator is .Some(op) { value = f.node(.Binary { op, left: target, right: value }, span) }
+        f.node(.Assign { target, value }, span)
+    }
+    f.leave()
+    n
+}
+
+fn Frontend.parse_expression(mut f: Frontend) -> u64 fails { GlslError } {
+    let first = f.parse_assignment()?
+    if !(f.peek() is .Comma) { return first }
+    let exprs: Vec<u64> = [first]
+    let span = f.cx.nodes[first].span
+    while f.accept(.Comma)? {
+        let next = f.parse_assignment()?
+        span = span.subsume(f.cx.nodes[next].span)
+        exprs.push(next)
+    }
+    f.node(.Sequence { exprs: move exprs }, span)
+}
+
+/// An expression with its value in the module.
+fn Frontend.parse_constant(mut f: Frontend) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    let saved = f.push_context(true)?
+    let first = f.parse_unary()?
+    let root = f.parse_conditional(first)?
+    let value = f.lower_value(root)?
+    f.pop_context(move saved)
+    value
+}
+
+fn Frontend.parse_uint_constant(mut f: Frontend) -> (u32, naga_ir.Span) fails { GlslError } {
+    let (h, span) = f.parse_constant()?
+    match f.ev.module.const_u32(h, f.ev.module.global_expressions) {
+        .Value(v) => (v, span)
+        .Negative => fail wrong(span, "int constant overflows")
+        _ => fail wrong(span, "Expected a uint constant")
+    }
+}

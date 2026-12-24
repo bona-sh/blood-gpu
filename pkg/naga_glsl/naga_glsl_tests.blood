@@ -1,0 +1,107 @@
+namespace naga_glsl
+
+/// The text of all tokens after preprocessing, and of every error.
+fn preprocessed(source: str) -> str {
+    let p = Preprocessor.new(source)
+    let out: Vec<str> = []
+    loop {
+        let item = p.next() catch {
+            StepExit.Error { message, .. } => {
+                out.push("!$message")
+                continue
+            }
+            _ => return std.text.join(out, " ")
+        }
+        match item {
+            .Token { token } => match token.value {
+                .Ident { name } => out.push(name.clone())
+                .Integer { value, signed } => out.push(if signed { "$value" } else { "${value}u" })
+                .Float { bits } => out.push("${std.f32.from_bits(bits)}f")
+                .Punct { p } => {
+                    let shown = "$p"
+                    out.push(bare(shown).clone())
+                }
+                _ => out.push("?")
+            }
+            .Directive { tokens, .. } => out.push("<${tokens.len()}>")
+        }
+    }
+}
+
+test "macros expand and conditions choose" {
+    assert preprocessed("#version 450\n#define A 2\n#define TWICE(x) x x\n#if (A + 1) == 3 && defined(A) && !defined B\nTWICE(A) /* c */ TWICE(TWICE(b)) A\\\nA\n#else\nno\n#endif\n") == "<1> 2 2 b b b b AA"
+    assert preprocessed("#define f(a, b) a b\nf((1, 2), 3) f\nx __LINE__ 0x1F 010 1.5e1 .5 1.f 3u") == "LeftParen 1 Comma 2 RightParen 3 f x 3u 31 8 15.0f 0.5f 1.0f 3u"
+    assert preprocessed("#define a a b\n#define b a\na") == "a a"
+    assert preprocessed("#ifdef X\nyes\n#elif 0\n1\n#elif 1\n2\n#else\n3\n#endif") == "2"
+}
+
+test "the preprocessor reports errors and ends" {
+    assert preprocessed("#if 1\nx") == "x !UnfinishedBlock"
+    assert preprocessed("#endif\n#foo\n@ y 4294967296999999999999 1/0") == "!EndifOutsideOfBlock !UnknownDirective !UnexpectedCharacter !Invalid number 1 Slash 0"
+    assert preprocessed("#if 1/0\n#endif") == "!DivisionByZero !EndifOutsideOfBlock"
+    let bomb = "#define a0 x x\n"
+    for i in 1..40 { bomb.push("#define a$i a${i - 1} a${i - 1}\n") }
+    let p = Preprocessor.new("${bomb}a39 y")
+    let errors: u64 = 0
+    loop {
+        let r = try p.next()
+        match r {
+            .Err(.Finished) => break
+            .Err(_) => { errors += 1 }
+            .Ok(_) => {}
+        }
+    }
+    assert errors == 1
+}
+
+/// The first error of a fragment shader with `body` in `main`, "" if there is none.
+fn first_error(declarations: str, body: str) -> str {
+    let r = try parse_module("#version 450\nlayout(location = 0) in vec2 uv;\nlayout(location = 0) out vec4 o;\n$declarations\nvoid main() { $body }\n", .Fragment)
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.errors[0].message.clone()
+    }
+}
+
+test "declarations and statements" {
+    assert first_error("float g = uv.x * 2.0;\nfloat a[2], b;\nconst float W[3] = float[](0.2, 0.3, 0.5);", "b = W[1]; a[0] = b; o = vec4(g, b, a[0], 1);") == ""
+    assert first_error("float f(const in highp float x, out float y);\nfloat f(float x, out float y) { y = x; return 1; }", "float y; o = vec4(f(uv.x, o.yz.x), y, 0, 0);") == ""
+    assert first_error("", "int i = 0; do { i++; if (i == 2) continue; } while (i < 5); switch (i) { case 1: case 2: i = 3; break; default: return; }") == ""
+    assert first_error("", "for (int i = 0; i < 4; i++) { o.x += i; } while (o.x > 1) o.x -= 1; if (o.y < 0) discard; else { ; }") == ""
+    assert first_error("struct S { float a; vec2 b[2]; };\nlayout(set = 1, binding = 2) uniform U { S s; mat3 m; } u;", "S s = S(1, vec2[2](uv, uv)); o = vec4(u.m * vec3(s.b[1], u.s.a), 1);") == ""
+}
+
+test "functions are put after the ones they call" {
+    let m = parse_module("#version 450\nfloat a(float x); float b(float x);\nvoid main() { a(1.0); }\nfloat a(float x) { return b(x); }\nfloat b(float x) { return x; }\n", .Compute) catch { _ => return assert false }
+    let names: Vec<str> = []
+    for f in m.functions.data { if f.name is .Some(name) { names.push(name.clone()) } }
+    assert std.text.join(names, " ") == "b a main"
+    assert first_error("float a(float x);\nfloat a(float x) { return a(x - 1); }", "a(1.0);") == "The function calls itself"
+    assert first_error("float a(float x);", "a(1.0);") == "The function is never defined"
+    assert first_error("float a(float x);", "") == ""
+}
+
+test "wrong shaders are refused" {
+    assert first_error("", "foo(1);") == "Unknown function 'foo'"
+    assert first_error("", "x = 1;") == "Unknown variable: x"
+    assert first_error("", "uv.x = 1;") == "Variable cannot be used in LHS position"
+    assert first_error("", "o.xx = uv;") == "swizzle cannot have duplicate components in left-hand-side expression for \"xx\""
+    assert first_error("", "float a; float a;") == "Variable already declared: a"
+    assert first_error("uniform U { float a; } u;", "") == "uniform/buffer blocks require layout(binding=X)"
+    assert first_error("float a[0];", "") == "Array size must be greater than zero"
+    assert first_error("float a[-1];", "") == "int constant overflows"
+    assert first_error("float a[2147483647][64];\nstruct S { float b[2147483647]; };", "") != ""
+    assert first_error("layout(location = 1) in float a[2000];", "") == "Too many inputs or outputs"
+}
+
+test "nesting has a limit" {
+    let deep = "The shader is nested too deeply"
+    for (open, close) in [("(", ")"), ("-", ""), ("vec2(", ").x"), ("true ? 1 : ", ""), ("uv.x = ", "")] {
+        assert first_error("", "float a = ${open.repeat(5000)}1.0${close.repeat(5000)};") == deep
+    }
+    assert first_error("", "{".repeat(5000)) == deep
+    assert first_error("", "if (true) ".repeat(5000)) == deep
+    assert first_error("", "float a[1]${"[1]".repeat(5000)};") == deep
+    assert first_error("", "float a = uv${".xy".repeat(5000)}.x;") == deep
+    assert first_error("", "float a = 1.0${" + uv.x".repeat(5000)};") == ""
+}

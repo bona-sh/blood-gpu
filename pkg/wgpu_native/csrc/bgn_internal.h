@@ -243,6 +243,7 @@ struct WGPUDeviceImpl {
     pthread_cond_t done_cond;
     _Atomic uint64_t completed;  /* every submission up to here has finished */
     _Atomic(char *) gpu_error;   /* set by a failed command buffer, reported by bgn_deliver */
+    _Atomic bool gpu_failed;     /* set after it; results can't be trusted any more */
 
     pthread_mutex_t qlock;       /* queue timeline: everything down to `dones` */
     _Atomic uint64_t submitted;

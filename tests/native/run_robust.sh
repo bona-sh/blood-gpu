@@ -4,7 +4,7 @@
 # asan and tsan need a library built with SANITIZE=address,undefined or SANITIZE=thread (scripts/build-native.sh);
 # metal turns on Apple's API and shader validation; leaks looks for unreachable memory when each program exits.
 # GPU_RUN goes in front of each batch of programs, e.g. a script that takes a lock and sets a time limit.
-# Programs: runtime, soak, soak-threads, conform-GROUP, scene-NAME (default: all). Exits 1 on any report or failure.
+# Programs: runtime, faults, soak, soak-threads, conform-GROUP, scene-NAME (default: all). Exits 1 on any report or failure.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -ge 2 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
@@ -16,14 +16,19 @@ flags=(-std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/inc
 vars=() before=() frames=600
 case $mode in
     asan) flags+=(-fsanitize=address,undefined -fno-omit-frame-pointer); vars=(ASAN_OPTIONS=quarantine_size_mb=8 UBSAN_OPTIONS=print_stacktrace=1) ;;
-    tsan) flags+=(-fsanitize=thread); vars=(TSAN_OPTIONS=exitcode=66:second_deadlock_stack=1) ;;
+    tsan) flags+=(-fsanitize=thread); 
+        # atos, the default, answers too slowly for programs with many threads.
+        symbolizer=$(PATH="$PATH:/opt/homebrew/opt/llvm/bin" command -v llvm-symbolizer)
+        vars=(TSAN_OPTIONS=exitcode=66:second_deadlock_stack=1${symbolizer:+:external_symbolizer_path=$symbolizer}) ;;
     # Shader validation slows a frame down ten to thirty times.
     metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_DEBUG_LAYER_WARNING_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150 ;;
     leaks) vars=(MallocStackLogging=lite); before=(/usr/bin/leaks -q --atExit --) ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 OUT=${OUT:-$here/../../target/native-robust}/$mode
-mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
+mkdir -p "$OUT/lib" && OUT=$(cd "$OUT" && pwd) || exit 2
+# A copy, so that the library can be built again while this runs.
+cp "$LIB/libwgpu_native.dylib" "$OUT/lib/" && LIB=$OUT/lib || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 helpers=()
@@ -31,18 +36,19 @@ for f in "$here"/common/*.c; do [ "$(basename "$f")" = compare.c ] || helpers+=(
 link=(-L"$LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc)
 cc "${flags[@]}" "$here"/conform/*.c "$here/common/bt.c" "${link[@]}" -o "$OUT/conform" || exit 2
 cc "${flags[@]}" "$here/unit/runtime.c" "$here/common/bt.c" "${link[@]}" -o "$OUT/runtime" || exit 2
+cc -fobjc-arc "${flags[@]:1}" "$here/unit/faults.m" "$here/common/bt.c" "${link[@]}" -framework Metal -o "$OUT/faults" || exit 2
 cc "${flags[@]}" "$here/soak.c" "$here/common/bt.c" "${link[@]}" -o "$OUT/soak" || exit 2
 
 programs=("$@")
 if [ ${#programs[@]} -eq 0 ]; then
-    programs=(runtime soak soak-threads)
+    programs=(runtime faults soak soak-threads)
     while read -r x; do programs+=("conform-$x"); done < <(/usr/bin/env DYLD_LIBRARY_PATH="$LIB" "$OUT/conform" --list)
     for f in "$here"/scenes/*.c; do programs+=("scene-$(basename "$f" .c)"); done
 fi
 script=$OUT/batch.sh
 for p in "${programs[@]}"; do
     case $p in
-        runtime) c=("$OUT/runtime") ;;
+        runtime | faults) c=("$OUT/$p") ;;
         soak) c=("$OUT/soak" --frames $frames) ;;
         soak-threads) c=("$OUT/soak" --frames $frames --threads 6) ;;
         conform-*) c=("$OUT/conform" "${p#conform-}") ;;
@@ -52,19 +58,22 @@ for p in "${programs[@]}"; do
     esac
     rm -f "$OUT/$p.log" "$OUT/$p.code"
     # The variables go through env because the system strips DYLD_* from wrapper scripts.
-    printf '%q ' "${before[@]+"${before[@]}"}" /usr/bin/env "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" | sed "s/^'' //" >> "$script.new"
+    # Each has its own time limit: the wrapper's would leave the program running.
+    printf '%q ' /usr/bin/perl -e 'alarm shift; exec @ARGV' 80 ${before[@]+"${before[@]}"} /usr/bin/env "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" >> "$script.new"
     printf '> %q 2>&1; echo $? > %q\n' "$OUT/$p.log" "$OUT/$p.code" >> "$script.new"
 done
 mv "$script.new" "$script"
-# One wrapper call for every eight programs.
-split -l 8 "$script" "$OUT/part."
+# One wrapper call for every six programs.
+split -l 2 "$script" "$OUT/part."
 for b in "$OUT"/part.??; do ${run[@]+"${run[@]}"} /bin/bash "$b"; rm "$b"; done
 
 failed=0
 for p in "${programs[@]}"; do
-    code=$(cat "$OUT/$p.code" 2>/dev/null || echo "none: stopped")
+    code=$(cat "$OUT/$p.code" 2>/dev/null || echo "none: not run")
     n=$(grep -cE 'ERROR: AddressSanitizer|runtime error:|: bad memory access$|: exit$|: timeout$|WARNING: ThreadSanitizer|Metal API Validation|failed assertion|Invalid device (load|store)|Shader Validation|validation error|leaks for [0-9]' "$OUT/$p.log")
     [ $mode = leaks ] && grep -q ' 0 leaks for 0 total' "$OUT/$p.log" && n=0
+    # The checkers keep freed memory for a while, so the soak test's own measurement means nothing here.
+    [ "$code" = 1 ] && grep -q '"result":"memory grows"' "$OUT/$p.log" && code=0
     [ "$code" = 0 ] && [ "$n" = 0 ] && continue
     failed=$((failed + 1))
     echo "$p: exit $code, $n reports, see $OUT/$p.log"

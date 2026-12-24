@@ -1,0 +1,238 @@
+/// Parser of statements.
+namespace naga_glsl
+
+fn Frontend.cull(mut f: Frontend, end: Option<u64>) {
+    if end is .Some(n) {
+        f.ev.block.stmts.truncate(n)
+        f.ev.block.spans.truncate(n)
+    }
+}
+
+/// Push a statement after which nothing of the block runs. `end` is the length of the block with the first of them.
+fn Frontend.push_jump(mut f: Frontend, move s: naga_ir.Statement, span: naga_ir.Span, mut end: Option<u64>) {
+    f.push(move s, span)
+    if end.is_none() { end = .Some(f.ev.block.len()) }
+}
+
+/// Leave the loop unless `condition` holds.
+fn Frontend.push_loop_test(mut f: Frontend, condition: naga_ir.Handle, span: naga_ir.Span) fails { GlslError } {
+    let done = f.append(.Unary { op: .LogicalNot, expr: condition }, span)?
+    let accept = naga_ir.Block.new()
+    accept.push(.Break, naga_ir.SPAN_UNDEFINED)
+    f.push(.If { condition: done, accept: move accept, reject: naga_ir.Block.new() }, naga_ir.SPAN_UNDEFINED)
+}
+
+/// Statements up to the closing brace, in a scope of their own.
+fn Frontend.parse_compound(mut f: Frontend, in_loop: bool) -> Option<u64> fails { GlslError } {
+    f.push_scope()
+    let end: Option<u64> = .None
+    while !f.accept(.RightBrace)? { f.parse_statement(in_loop, mut end)? }
+    f.cull(end)
+    f.pop_scope()
+    end
+}
+
+/// One statement as a block.
+fn Frontend.parse_body(mut f: Frontend, in_loop: bool) -> naga_ir.Block fails { GlslError } {
+    let outer = f.open(naga_ir.Block.new())
+    let end: Option<u64> = .None
+    f.parse_statement(in_loop, mut end)?
+    f.close(move outer)
+}
+
+fn Frontend.parse_condition(mut f: Frontend) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    let _ = f.expect(.LeftParen)?
+    let root = f.parse_expression()?
+    let _ = f.expect(.RightParen)?
+    f.lower_value(root)?
+}
+
+fn Frontend.parse_statement(mut f: Frontend, in_loop: bool, mut end: Option<u64>) fails { GlslError } {
+    f.enter()?
+    let place = Place { external: false, in_loop }
+    let declares = f.peek_qualifier() || f.peek() is .Precision
+    if !declares && f.peek_type_name() {
+        // `S(..)` is an expression.
+        let name = f.bump()?
+        declares = !(f.peek() is .LeftParen)
+        f.backtrack(move name)
+    }
+    if declares {
+        let _ = f.parse_declaration(place)?
+        f.leave()
+        return
+    }
+    let start = if f.peek() is .End { fail wrong(f.last, "Unexpected end of file") } else { f.ahead[f.ahead.len() - 1].span }
+    match f.peek() {
+        .Continue | .Break | .Discard => {
+            let t = f.bump()?
+            f.push_jump(match t.kind {
+                .Continue => .Continue
+                .Break => .Break
+                _ => .Kill
+            }, t.span, mut end)
+            let _ = f.expect(.Semicolon)?
+        }
+        .Return => {
+            let _ = f.bump()?
+            let value: Option<naga_ir.Handle> = .None
+            if !f.accept(.Semicolon)? {
+                let root = f.parse_expression()?
+                let _ = f.expect(.Semicolon)?
+                value = .Some(f.lower_value(root)?.0)
+            }
+            f.push_jump(.Return { value }, start.subsume(f.last), mut end)
+        }
+        .If => {
+            let _ = f.bump()?
+            let (condition, _) = f.parse_condition()?
+            let accept = f.parse_body(in_loop)?
+            let reject = if f.accept(.Else)? { f.parse_body(in_loop)? } else { naga_ir.Block.new() }
+            f.push(.If { condition, accept: move accept, reject: move reject }, start.subsume(f.last))
+        }
+        .Switch => {
+            let _ = f.bump()?
+            f.parse_switch(start, in_loop)?
+        }
+        .While => {
+            let _ = f.bump()?
+            let outer = f.open(naga_ir.Block.new())
+            let (condition, span) = f.parse_condition()?
+            f.push_loop_test(condition, span)?
+            f.parse_statement(true, mut .None)?
+            let body = f.close(move outer)
+            f.push(.Loop { body: move body, continuing: naga_ir.Block.new(), break_if: .None }, start.subsume(f.last))
+        }
+        .Do => {
+            let _ = f.bump()?
+            f.parse_do(start)?
+        }
+        .For => {
+            let _ = f.bump()?
+            f.parse_for(start, in_loop)?
+        }
+        .LeftBrace => {
+            let _ = f.bump()?
+            let outer = f.open(naga_ir.Block.new())
+            let inner = f.parse_compound(in_loop)?
+            let block = f.close(move outer)
+            f.ev.block.push(.Block { block: move block }, start.subsume(f.last))
+            if inner.is_some() && end.is_none() { end = .Some(f.ev.block.len()) }
+        }
+        .Semicolon => { let _ = f.bump()? }
+        _ => {
+            let root = f.parse_expression()?
+            let _ = f.lower(root)?
+            let _ = f.expect(.Semicolon)?
+        }
+    }
+    f.leave()
+}
+
+/// `do body while (condition);`. The condition is in the continuing block, where `continue` in the body goes.
+fn Frontend.parse_do(mut f: Frontend, start: naga_ir.Span) fails { GlslError } {
+    let body = f.parse_body(true)?
+    let _ = f.expect(.While)?
+    let outer = f.open(naga_ir.Block.new())
+    let (condition, span) = f.parse_condition()?
+    let done = f.append(.Unary { op: .LogicalNot, expr: condition }, span)?
+    let continuing = f.close(move outer)
+    f.push(.Loop { body: move body, continuing: move continuing, break_if: .Some(done) }, start.subsume(f.last))
+}
+
+fn Frontend.parse_for(mut f: Frontend, start: naga_ir.Span, in_loop: bool) fails { GlslError } {
+    f.push_scope()
+    let _ = f.expect(.LeftParen)?
+    if !f.accept(.Semicolon)? {
+        if f.peek_type_name() || f.peek_qualifier() {
+            let _ = f.parse_declaration(Place { external: false, in_loop })?
+        } else {
+            let root = f.parse_expression()?
+            let _ = f.lower(root)?
+            let _ = f.expect(.Semicolon)?
+        }
+    }
+    let outer = f.open(naga_ir.Block.new())
+    if !f.accept(.Semicolon)? {
+        let (condition, span) = if f.peek_type_name() || f.peek_qualifier() { f.parse_condition_variable()? } else {
+            let root = f.parse_expression()?
+            f.lower_value(root)?
+        }
+        f.push_loop_test(condition, span)?
+        let _ = f.expect(.Semicolon)?
+    }
+    let body = f.close(move outer)
+    let outer = f.open(naga_ir.Block.new())
+    if !(f.peek() is .RightParen) {
+        let root = f.parse_expression()?
+        let _ = f.lower(root)?
+    }
+    let continuing = f.close(move outer)
+    let _ = f.expect(.RightParen)?
+    let outer = f.open(move body)
+    f.parse_statement(true, mut .None)?
+    let body = f.close(move outer)
+    f.push(.Loop { body: move body, continuing: move continuing, break_if: .None }, start.subsume(f.last))
+    f.pop_scope()
+}
+
+/// `for (..; bool b = ..; ..)`
+fn Frontend.parse_condition_variable(mut f: Frontend) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    let q = f.parse_qualifiers()?
+    let (ty, start) = f.parse_type_non_void()?
+    let name = f.expect_ident()?.text
+    let _ = f.expect(.Assign)?
+    let (value, span) = f.parse_initializer(ty)?
+    let pointer = f.declare_local(q, Declaration { ty, name: .Some(move name), init: .None, span: start.subsume(span) })?
+    f.push(.Store { pointer, value }, start.subsume(span))
+    (value, span)
+}
+
+fn Frontend.parse_switch(mut f: Frontend, start: naga_ir.Span, in_loop: bool) fails { GlslError } {
+    let (selector, selector_span) = f.parse_condition()?
+    let unsigned = f.scalar_of(selector, selector_span)? is .Some(s) && s.kind is .Uint
+    f.restart()
+    let _ = f.expect(.LeftBrace)?
+    let cases: Vec<naga_ir.SwitchCase> = []
+    let has_default = false
+    loop {
+        let t = f.bump()?
+        let value: naga_ir.SwitchValue = .Default
+        match t.kind {
+            .RightBrace => break
+            .Default => { has_default = true }
+            .Case => {
+                let (h, span) = f.parse_constant()?
+                value = match f.ev.module.global_expressions.data[h.index_u64()] {
+                    .Literal { value: .I32 { v } } => if unsigned { .U32 { v: std.i32.cast_unsigned(v) } } else { .I32 { v } }
+                    .Literal { value: .U32 { v } } => .U32 { v }
+                    _ => fail wrong(span, "Case values can only be integers")
+                }
+            }
+            _ => fail unexpected_token(t, "Case, Default or RightBrace")
+        }
+        let _ = f.expect(.Colon)?
+        let outer = f.open(naga_ir.Block.new())
+        let end: Option<u64> = .None
+        while !(f.peek() is .Case | .Default | .RightBrace) { f.parse_statement(in_loop, mut end)? }
+        let fall_through = true
+        if end is .Some(n) {
+            if f.ev.block.stmts[n - 1] is .Break {
+                fall_through = false
+                end = .Some(n - 1)
+            }
+            f.cull(end)
+        }
+        let body = f.close(move outer)
+        cases.push(naga_ir.SwitchCase { value, body: move body, fall_through })
+    }
+    if !cases.is_empty() {
+        let last = cases.len() - 1
+        if cases[last].body.is_empty() && cases[last].fall_through {
+            f.error(start.subsume(f.last), "last case/default label must be followed by statements")
+        }
+        cases[last].fall_through = false
+    }
+    if !has_default { cases.push(naga_ir.SwitchCase { value: .Default, body: naga_ir.Block.new() }) }
+    f.ev.block.push(.Switch { selector, cases: move cases }, start.subsume(f.last))
+}

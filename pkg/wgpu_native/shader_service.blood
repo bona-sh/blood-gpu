@@ -12,10 +12,7 @@ priv const SOURCE_GLSL: u32 = 2
 priv struct ShaderModule {
     /// WGSL source, kept only when the module has overrides.
     source: str
-    ir: naga_ir_core.Module
-    /// What Metal code is written from; only WGSL has it.
-    full: Option<naga_ir.Module>
-    overrides: Vec<naga_wgsl.OverrideInfo>
+    full: naga_ir.Module
     capabilities: u64
 }
 
@@ -114,9 +111,13 @@ priv fn validate(source: str, module: naga_ir_core.Module, capabilities: u64) fa
     }
 }
 
+priv fn wgsl_options(capabilities: u64) -> naga_wgsl.Options {
+    naga_wgsl.Options { naga29: true, capabilities }
+}
+
 /// Lower WGSL with `plan`, then normalize and validate it.
 priv fn lower_wgsl(source: str, capabilities: u64, mut plan: naga_wgsl.OverridePlan) -> naga_ir_core.Module fails { CompileError } {
-    let fe = naga_wgsl.frontend_new_with_options(naga_wgsl.Options { naga29: true, capabilities })
+    let fe = naga_wgsl.frontend_new_with_options(wgsl_options(capabilities))
     let module = naga_wgsl.frontend_parse_with_overrides(mut fe, source, mut plan) catch {
         // About the caller's values, not the source; naga gives these no location either.
         naga_wgsl.WgslError { kind: .MissingOverrideValue | .InvalidOverrideValue, span: _, message } => fail CompileError { text: move message }
@@ -130,49 +131,56 @@ priv fn lower_wgsl(source: str, capabilities: u64, mut plan: naga_wgsl.OverrideP
 priv fn compile_module(kind: u32, stage: u32, capabilities: u64, src: [u8]) -> CompileResult fails { CompileError } {
     if src.len() >= std.u32.MAX.to_u64() { fail CompileError { text: "The shader source is too long" } }
     if kind == SOURCE_SPIRV {
-        let module = naga_spv.read_module_bytes(src) catch {
-            e => fail CompileError { text: "Shader parsing error: ${spirv_error_text(e)}" }
+        let module = naga_spv.parse_module(src) catch {
+            e => fail CompileError { text: "Shader parsing error: ${e.message}" }
         }
-        validate("", module, capabilities)?
-        return module_result("", capabilities, move module, .None, [], [])
+        return full_result("", capabilities, move module)?
     }
     let source = std.text.from_utf8_slice(src) catch {
         std.Malformed { .. } => fail CompileError { text: "The shader source is not valid UTF-8" }
     }
     if kind == SOURCE_WGSL {
         let plan = naga_wgsl.override_plan(.Unknown)
-        let module = lower_wgsl(source, capabilities, mut plan)?
-        let full = naga_wgsl.parse_module(source) catch {
+        let _ = lower_wgsl(source, capabilities, mut plan)?
+        let module = naga_wgsl.parse_module_with_options(source, wgsl_options(capabilities)) catch {
             e => fail CompileError { text: "Shader parsing ${wgsl_error_text(source, e)}" }
         }
-        let keep = if plan.found.len() > 0 { move source } else { "" }
-        return module_result(move keep, capabilities, move module, .Some(move full), std.mem.take(mut plan.found), plan.open_workgroup_axes)
+        return full_result(move source, capabilities, move module)?
     }
     if kind == SOURCE_GLSL {
-        let .Some(s) = stage_from_word(stage) else { fail CompileError { text: "Unknown shader stage $stage" } }
-        let module = naga_hlsl_glsl.parse_glsl(source, s) catch {
-            e => fail CompileError { text: "Shader parsing ${glsl_error_text(source, e)}" }
+        let .Some(s) = glsl_stage(stage) else { fail CompileError { text: "Unknown shader stage $stage" } }
+        let module = naga_glsl.parse_module(source, s) catch {
+            e => fail CompileError { text: "Shader parsing ${glsl_error_text(source, e.errors)}" }
         }
-        validate("", module, capabilities)?
-        return module_result("", capabilities, move module, .None, [], [])
+        return full_result("", capabilities, move module)?
     }
     fail CompileError { text: "Unknown shader source kind $kind" }
 }
 
-priv fn module_result(
-    move source: str,
-    capabilities: u64,
-    move ir: naga_ir_core.Module,
-    move full: Option<naga_ir.Module>,
-    move overrides: Vec<naga_wgsl.OverrideInfo>,
-    open_axes: Vec<u8>,
-) -> CompileResult {
-    let words = reflect_module(ir, overrides, open_axes)
+priv fn glsl_stage(word: u32) -> Option<naga_glsl.Stage> {
+    match stage_from_word(word) {
+        .Some(.Vertex) => .Some(.Vertex)
+        .Some(.Fragment) => .Some(.Fragment)
+        .Some(.Compute) => .Some(.Compute)
+        .None => .None
+    }
+}
+
+priv fn check_full_module(m: naga_ir.Module, capabilities: u64, resolved: bool) -> naga_valid.ModuleUse fails { CompileError } {
+    naga_valid.check_module(m, capabilities, resolved) catch {
+        e => fail CompileError { text: "Shader validation error: ${e.message}" }
+    }
+}
+
+priv fn full_result(move source: str, capabilities: u64, move m: naga_ir.Module) -> CompileResult fails { CompileError } {
+    let use = check_full_module(m, capabilities, false)?
+    let words = reflect_full_module(m, use)
+    let keep = if m.overrides.len() > 0 { move source } else { "" }
     CompileResult {
         ok: true,
         text: "",
         words: move words,
-        module: .Some(ShaderModule { source: move source, ir: move ir, full: move full, overrides: move overrides, capabilities }),
+        module: .Some(ShaderModule { source: move keep, full: move m, capabilities }),
     }
 }
 

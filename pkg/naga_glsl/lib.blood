@@ -1,0 +1,498 @@
+/// GLSL to a `naga_ir.Module`, the way the front end of naga 29 does it: the same expressions, types and statements in
+/// the same order. Generated names and temporaries of the back ends follow from that order.
+namespace naga_glsl
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Vertex
+    Fragment
+    Compute
+}
+
+pub struct GlslError {
+    pub message: str
+    pub span: naga_ir.Span
+}
+
+pub struct GlslErrors {
+    pub errors: Vec<GlslError>
+}
+
+pub fn parse_module(source: str, stage: Stage) -> naga_ir.Module fails { GlslErrors } {
+    let f = Frontend.new(source, stage)
+    let r = try f.translation_unit()
+    if r is .Err(e) { f.errors.push(e.clone()) }
+    if !f.errors.is_empty() { fail GlslErrors { errors: move f.errors } }
+    let module = move f.ev.module
+    module
+}
+
+fn wrong(span: naga_ir.Span, message: str) -> GlslError {
+    GlslError { message: message.clone(), span }
+}
+
+// Tokens ---------------------------------------------------------------------------------------------------------------
+
+/// Kinds of tokens. Those before `Layout` have their text or value in the token.
+@derive(Copy, Eq, std.Show)
+enum Tok {
+    End
+    Identifier
+    TypeName
+    IntConstant
+    FloatConstant
+    BoolConstant
+    Interpolation
+    Sampling
+    PrecisionQualifier
+    MemoryQualifier
+    Layout
+    In
+    Out
+    InOut
+    Uniform
+    Buffer
+    Const
+    Shared
+    Restrict
+    Invariant
+    Precision
+    Continue
+    Break
+    Return
+    Discard
+    If
+    Else
+    Switch
+    Case
+    Default
+    While
+    Do
+    For
+    Void
+    Struct
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    LeftShiftAssign
+    RightShiftAssign
+    AndAssign
+    XorAssign
+    OrAssign
+    Increment
+    Decrement
+    LogicalOr
+    LogicalAnd
+    LogicalXor
+    LessEqual
+    GreaterEqual
+    Equal
+    NotEqual
+    LeftShift
+    RightShift
+    LeftBrace
+    RightBrace
+    LeftParen
+    RightParen
+    LeftBracket
+    RightBracket
+    LeftAngle
+    RightAngle
+    Comma
+    Semicolon
+    Colon
+    Dot
+    Bang
+    Dash
+    Tilde
+    Plus
+    Star
+    Slash
+    Percent
+    VerticalBar
+    Caret
+    Ampersand
+    Question
+}
+
+struct Token {
+    kind: Tok
+    text: str = ""
+    /// The value of a number, bits if it is a float.
+    value: u64 = 0
+    signed: bool = false
+    span: naga_ir.Span
+}
+
+fn Token.shown(t: Token) -> str {
+    match t.kind {
+        .End => "end of file"
+        .Identifier | .TypeName | .Interpolation | .Sampling | .PrecisionQualifier | .MemoryQualifier | .BoolConstant => {
+            "${bare("${t.kind}")}(\"${t.text}\")"
+        }
+        .IntConstant => "IntConstant(${t.value})"
+        .FloatConstant => "FloatConstant(${std.f32.from_bits(t.value.to_u32())})"
+        _ => bare("${t.kind}")
+    }
+}
+
+/// `expected` is the end of the message `Expected ..`.
+fn unexpected_token(t: Token, expected: str) -> GlslError {
+    if t.kind is .End { return wrong(t.span, "Unexpected end of file") }
+    wrong(t.span, "Expected $expected, found ${t.shown()}")
+}
+
+fn punct_kind(p: Punct) -> Tok {
+    match p {
+        .AddAssign => .AddAssign
+        .SubAssign => .SubAssign
+        .MulAssign => .MulAssign
+        .DivAssign => .DivAssign
+        .ModAssign => .ModAssign
+        .LeftShiftAssign => .LeftShiftAssign
+        .RightShiftAssign => .RightShiftAssign
+        .AndAssign => .AndAssign
+        .XorAssign => .XorAssign
+        .OrAssign => .OrAssign
+        .Increment => .Increment
+        .Decrement => .Decrement
+        .LogicalAnd => .LogicalAnd
+        .LogicalOr => .LogicalOr
+        .LogicalXor => .LogicalXor
+        .LessEqual => .LessEqual
+        .GreaterEqual => .GreaterEqual
+        .EqualEqual => .Equal
+        .NotEqual => .NotEqual
+        .LeftShift => .LeftShift
+        .RightShift => .RightShift
+        .LeftBrace => .LeftBrace
+        .RightBrace => .RightBrace
+        .LeftParen => .LeftParen
+        .RightParen => .RightParen
+        .LeftBracket => .LeftBracket
+        .RightBracket => .RightBracket
+        .LeftAngle => .LeftAngle
+        .RightAngle => .RightAngle
+        .Semicolon => .Semicolon
+        .Comma => .Comma
+        .Colon => .Colon
+        .Dot => .Dot
+        .Equal => .Assign
+        .Bang => .Bang
+        .Minus => .Dash
+        .Tilde => .Tilde
+        .Plus => .Plus
+        .Star => .Star
+        .Slash => .Slash
+        .Percent => .Percent
+        .Pipe => .VerticalBar
+        .Caret => .Caret
+        .Ampersand => .Ampersand
+        .Question => .Question
+    }
+}
+
+fn word_kind(word: str) -> Tok {
+    match word {
+        "layout" => .Layout
+        "in" => .In
+        "out" => .Out
+        "uniform" => .Uniform
+        "buffer" => .Buffer
+        "shared" => .Shared
+        "invariant" => .Invariant
+        "flat" | "noperspective" | "smooth" => .Interpolation
+        "centroid" | "sample" => .Sampling
+        "const" => .Const
+        "inout" => .InOut
+        "precision" => .Precision
+        "highp" | "mediump" | "lowp" => .PrecisionQualifier
+        "restrict" => .Restrict
+        "readonly" | "writeonly" => .MemoryQualifier
+        "true" | "false" => .BoolConstant
+        "continue" => .Continue
+        "break" => .Break
+        "return" => .Return
+        "discard" => .Discard
+        "if" => .If
+        "else" => .Else
+        "switch" => .Switch
+        "case" => .Case
+        "default" => .Default
+        "while" => .While
+        "do" => .Do
+        "for" => .For
+        "void" => .Void
+        "struct" => .Struct
+        _ => if type_of_word(word).is_some() { .TypeName } else { .Identifier }
+    }
+}
+
+// Types ----------------------------------------------------------------------------------------------------------------
+
+fn scalar_of_prefix(prefix: str) -> Option<naga_ir.Scalar> {
+    match prefix {
+        "" => .Some(naga_ir.SCALAR_F32)
+        "b" => .Some(naga_ir.SCALAR_BOOL)
+        "i" => .Some(naga_ir.SCALAR_I32)
+        "u" => .Some(naga_ir.SCALAR_U32)
+        "d" => .Some(naga_ir.SCALAR_F64)
+        "f16" => .Some(naga_ir.SCALAR_F16)
+        _ => .None
+    }
+}
+
+fn kind_of_prefix(prefix: str) -> Option<naga_ir.ScalarKind> {
+    match prefix {
+        "" => .Some(.Float)
+        "i" => .Some(.Sint)
+        "u" => .Some(.Uint)
+        _ => .None
+    }
+}
+
+fn size_of_digit(digit: str) -> Option<naga_ir.VectorSize> {
+    match digit {
+        "2" => .Some(.Bi)
+        "3" => .Some(.Tri)
+        "4" => .Some(.Quad)
+        _ => .None
+    }
+}
+
+/// What stands before and after `middle` in `word`.
+fn split_word(word: str, middle: str) -> Option<(str, str)> {
+    let at = word.find(middle) catch { NotFound { .. } => return .None }
+    .Some((word[0..at].clone(), word[at + middle.len()..word.len()].clone()))
+}
+
+fn image_dimension(name: str) -> Option<(naga_ir.ImageDimension, bool, bool)> {
+    match name {
+        "1D" => .Some((.D1, false, false))
+        "1DArray" => .Some((.D1, true, false))
+        "2D" => .Some((.D2, false, false))
+        "2DArray" => .Some((.D2, true, false))
+        "2DMS" => .Some((.D2, false, true))
+        "2DMSArray" => .Some((.D2, true, true))
+        "3D" => .Some((.D3, false, false))
+        "Cube" => .Some((.Cube, false, false))
+        "CubeArray" => .Some((.Cube, true, false))
+        _ => .None
+    }
+}
+
+fn type_of_word(word: str) -> Option<naga_ir.TypeInner> {
+    match word {
+        "bool" => return .Some(.Scalar { scalar: naga_ir.SCALAR_BOOL })
+        "float16_t" => return .Some(.Scalar { scalar: naga_ir.SCALAR_F16 })
+        "float" => return .Some(.Scalar { scalar: naga_ir.SCALAR_F32 })
+        "double" => return .Some(.Scalar { scalar: naga_ir.SCALAR_F64 })
+        "int" => return .Some(.Scalar { scalar: naga_ir.SCALAR_I32 })
+        "uint" => return .Some(.Scalar { scalar: naga_ir.SCALAR_U32 })
+        "sampler" => return .Some(.Sampler { comparison: false })
+        "samplerShadow" => return .Some(.Sampler { comparison: true })
+        _ => {}
+    }
+    if split_word(word, "vec") is .Some((prefix, digit)) {
+        if scalar_of_prefix(prefix) is .Some(scalar) && size_of_digit(digit) is .Some(size) { return .Some(.Vector { size, scalar }) }
+    }
+    if split_word(word, "mat") is .Some((prefix, shape)) && scalar_of_prefix(prefix) is .Some(scalar) {
+        if size_of_digit(shape) is .Some(size) { return .Some(.Matrix { columns: size, rows: size, scalar }) }
+        if split_word(shape, "x") is .Some((c, r)) && size_of_digit(c) is .Some(columns) && size_of_digit(r) is .Some(rows) {
+            return .Some(.Matrix { columns, rows, scalar })
+        }
+    }
+    if split_word(word, "texture") is .Some((prefix, name)) {
+        if kind_of_prefix(prefix) is .Some(kind) && image_dimension(name) is .Some((dim, arrayed, multi)) {
+            return .Some(.Image { dim, arrayed, class: .Sampled { kind, multi } })
+        }
+    }
+    if split_word(word, "image") is .Some((prefix, name)) {
+        if kind_of_prefix(prefix).is_some() && image_dimension(name) is .Some((dim, arrayed, multi)) && !multi && !(dim is .Cube) {
+            let access = naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE
+            return .Some(.Image { dim, arrayed, class: .Storage { format: .R8Uint, access } })
+        }
+    }
+    .None
+}
+
+fn image_format(word: str) -> Option<naga_ir.StorageFormat> {
+    let format: naga_ir.StorageFormat = match word {
+        "rgba32f" => .Rgba32Float
+        "rgba16f" => .Rgba16Float
+        "rg32f" => .Rg32Float
+        "rg16f" => .Rg16Float
+        "r11f_g11f_b10f" => .Rg11b10Ufloat
+        "r32f" => .R32Float
+        "r16f" => .R16Float
+        "rgba16" => .Rgba16Unorm
+        "rgb10_a2ui" => .Rgb10a2Uint
+        "rgb10_a2" => .Rgb10a2Unorm
+        "rgba8" => .Rgba8Unorm
+        "rg16" => .Rg16Unorm
+        "rg8" => .Rg8Unorm
+        "r16" => .R16Unorm
+        "r8" => .R8Unorm
+        "rgba16_snorm" => .Rgba16Snorm
+        "rgba8_snorm" => .Rgba8Snorm
+        "rg16_snorm" => .Rg16Snorm
+        "rg8_snorm" => .Rg8Snorm
+        "r16_snorm" => .R16Snorm
+        "r8_snorm" => .R8Snorm
+        "rgba32i" => .Rgba32Sint
+        "rgba16i" => .Rgba16Sint
+        "rgba8i" => .Rgba8Sint
+        "rg32i" => .Rg32Sint
+        "rg16i" => .Rg16Sint
+        "rg8i" => .Rg8Sint
+        "r32i" => .R32Sint
+        "r16i" => .R16Sint
+        "r8i" => .R8Sint
+        "rgba32ui" => .Rgba32Uint
+        "rgba16ui" => .Rgba16Uint
+        "rgba8ui" => .Rgba8Uint
+        "r64ui" => .R64Uint
+        "rg32ui" => .Rg32Uint
+        "rg16ui" => .Rg16Uint
+        "rg8ui" => .Rg8Uint
+        "r32ui" => .R32Uint
+        "r16ui" => .R16Uint
+        "r8ui" => .R8Uint
+        _ => return .None
+    }
+    .Some(format)
+}
+
+/// Rank of a type in implicit conversions, which go from lower to higher.
+fn power(s: naga_ir.Scalar) -> Option<u32> {
+    match s.kind {
+        .Sint => .Some(0)
+        .Uint => .Some(1)
+        .Float => .Some(if s.width == 4 { 2 } else { 3 })
+        _ => .None
+    }
+}
+
+fn component_scalar(ty: naga_ir.TypeInner) -> Option<naga_ir.Scalar> {
+    match ty {
+        .Scalar { scalar } | .Vector { scalar, .. } | .ValuePointer { scalar, .. } | .Matrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+// Reading tokens -------------------------------------------------------------------------------------------------------
+
+fn Frontend.error(mut f: Frontend, span: naga_ir.Span, message: str) {
+    if f.errors.len() < MAX_ERRORS { f.errors.push(wrong(span, message)) }
+}
+
+fn Frontend.directive(mut f: Frontend, kind: DirectiveKind, tokens: [SourceToken], span: naga_ir.Span) {
+    match kind {
+        .Pragma => {}
+        .Version { first } => {
+            if !first { f.error(span, "#version must occur first in shader") }
+            if tokens.is_empty() {
+                f.error(span, "UnexpectedNewLine")
+            } else if tokens[0].value is .Integer { value, .. } {
+                if value == 440 || value == 450 || value == 460 { f.version = value.to_u32() } else { f.error(tokens[0].span, "Invalid version: $value") }
+            } else {
+                f.error(tokens[0].span, "UnexpectedToken(${tokens[0].value.text()})")
+            }
+            if tokens.len() > 1 {
+                if tokens[1].value is .Ident { name } {
+                    if name != "core" { f.error(tokens[1].span, "Invalid profile: $name") }
+                } else {
+                    f.error(tokens[1].span, "UnexpectedToken(${tokens[1].value.text()})")
+                }
+            }
+            if tokens.len() > 2 { f.error(tokens[2].span, "UnexpectedToken(${tokens[2].value.text()})") }
+        }
+        .Extension => {
+            for i in 0u64..3 {
+                if i >= tokens.len() {
+                    f.error(span, "UnexpectedNewLine")
+                    continue
+                }
+                let good = match tokens[i].value {
+                    .Ident { name } => i == 0 || (i == 2 && (name == "require" || name == "enable" || name == "warn" || name == "disable"))
+                    .Punct { p } => i == 1 && p is .Colon
+                    _ => false
+                }
+                if !good { f.error(tokens[i].span, "UnexpectedToken(${tokens[i].value.text()})") }
+            }
+            if tokens.len() > 3 { f.error(tokens[3].span, "UnexpectedToken(${tokens[3].value.text()})") }
+        }
+    }
+}
+
+fn Frontend.read_token(mut f: Frontend) -> Token {
+    loop {
+        let r = try f.pp.next()
+        match move r {
+            .Err(.Error { message, span }) => f.error(span, message)
+            .Err(_) => return Token { kind: .End, span: f.last }
+            .Ok(.Directive { kind, tokens, span }) => f.directive(kind, tokens, span)
+            .Ok(.Token { token }) => {
+                let SourceToken { value, span, .. } = move token
+                return match move value {
+                    .Ident { name } => Token { kind: word_kind(name), text: move name, span }
+                    .Integer { value: v, signed } => Token { kind: .IntConstant, value: v, signed, span }
+                    .Float { bits } => Token { kind: .FloatConstant, value: bits.to_u64(), span }
+                    .Punct { p } => Token { kind: punct_kind(p), span }
+                    // Only in directives.
+                    .Hash | .NewLine => Token { kind: .End, span }
+                }
+            }
+        }
+    }
+}
+
+/// The kind of the next token.
+fn Frontend.peek(mut f: Frontend) -> Tok {
+    if f.ahead.is_empty() {
+        let t = f.read_token()
+        f.ahead.push(move t)
+    }
+    f.ahead[f.ahead.len() - 1].kind
+}
+
+fn Frontend.bump(mut f: Frontend) -> Token fails { GlslError } {
+    if f.peek() is .End { fail wrong(f.last, "Unexpected end of file") }
+    let t = f.ahead.pop() catch { NotFound { .. } => fail wrong(f.last, "Unexpected end of file") }
+    f.last = t.span
+    t
+}
+
+/// Give a token back, to be read again.
+fn Frontend.backtrack(mut f: Frontend, move t: Token) {
+    f.ahead.push(move t)
+}
+
+fn Frontend.accept(mut f: Frontend, kind: Tok) -> bool fails { GlslError } {
+    if f.peek() != kind { return false }
+    let _ = f.bump()?
+    true
+}
+
+fn Frontend.expect(mut f: Frontend, kind: Tok) -> Token fails { GlslError } {
+    let t = f.bump()?
+    if t.kind != kind { fail unexpected_token(t, bare("$kind")) }
+    t
+}
+
+fn Frontend.expect_ident(mut f: Frontend) -> Token fails { GlslError } {
+    let t = f.bump()?
+    if !(t.kind is .Identifier) { fail unexpected_token(t, "identifier") }
+    t
+}
+
+/// Every recursion of the parser goes through this, so that no source can exhaust the stack.
+fn Frontend.enter(mut f: Frontend) fails { GlslError } {
+    f.depth += 1
+    if f.depth > MAX_NESTING { fail wrong(f.last, "The shader is nested too deeply") }
+}
+
+fn Frontend.leave(mut f: Frontend) { f.depth -= 1 }

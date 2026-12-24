@@ -1,0 +1,228 @@
+/// Vertex attributes read from their buffers by the shader itself, as wgpu does on Metal. Metal's own vertex fetch rounds
+/// normalized formats differently and does not check that the vertex is in the buffer.
+namespace naga_msl
+
+/// What a `Vertex` attribute has to become when it is read.
+struct VertexFormat {
+    name: str
+    /// The scalar type of the shader's side.
+    scalar: naga_ir.Scalar
+    components: u32
+    /// Bytes per component.
+    width: u32
+    /// Type of the parameters, one per byte.
+    byte: str
+    /// Around the bits of one component.
+    before: str
+    after: str
+}
+
+fn VertexFormat.size(f: VertexFormat) -> u32 { f.components * f.width }
+
+fn numbered(name: str, components: u32) -> str {
+    if components == 1 { name.clone() } else { "${name}x$components" }
+}
+
+/// `format` is a `WGPUVertexFormat` value.
+fn vertex_format(format: u32) -> VertexFormat fails { MslError } {
+    if format == 0 || format > 41 { fail unsupported("vertex format $format") }
+    let small: [u32; 3] = [1, 2, 4]
+    let code = format - 1
+    if code < 27 {
+        let components = small[(code % 3).to_u64()]
+        let family: (str, naga_ir.Scalar, u32, str, str, str) = match code / 3 {
+            0 => ("Uint8", naga_ir.SCALAR_U32, 1, "metal::uchar", "", "")
+            1 => ("Sint8", naga_ir.SCALAR_I32, 1, "metal::uchar", "as_type<char>(", ")")
+            2 => ("Unorm8", naga_ir.SCALAR_F32, 1, "metal::uchar", "float(", ") / 255.0f")
+            3 => ("Snorm8", naga_ir.SCALAR_F32, 1, "metal::uchar", "metal::max(-1.0f, as_type<char>(", ") / 127.0f)")
+            4 => ("Uint16", naga_ir.SCALAR_U32, 2, "metal::uint", "", "")
+            5 => ("Sint16", naga_ir.SCALAR_I32, 2, "metal::ushort", "as_type<short>(metal::ushort(", "))")
+            6 => ("Unorm16", naga_ir.SCALAR_F32, 2, "metal::ushort", "float(", ") / 65535.0f")
+            7 => ("Snorm16", naga_ir.SCALAR_F32, 2, if components == 1 { "metal::ushort" } else { "uint" }, "metal::unpack_snorm2x16_to_float(", ")")
+            _ => ("Float16", naga_ir.SCALAR_F32, 2, "metal::ushort", "as_type<half>(metal::ushort(", "))")
+        }
+        return VertexFormat {
+            name: numbered(family.0, components),
+            scalar: family.1,
+            components,
+            width: family.2,
+            byte: family.3,
+            before: family.4,
+            after: family.5,
+        }
+    }
+    if code < 39 {
+        let components = (code - 27) % 4 + 1
+        let family: (str, naga_ir.Scalar, str) = match (code - 27) / 4 {
+            0 => ("Float32", naga_ir.SCALAR_F32, "as_type<float>(")
+            1 => ("Uint32", naga_ir.SCALAR_U32, "(")
+            _ => ("Sint32", naga_ir.SCALAR_I32, "as_type<int>(")
+        }
+        return VertexFormat {
+            name: numbered(family.0, components),
+            scalar: family.1,
+            components,
+            width: 4,
+            byte: "uint",
+            before: family.2,
+            after: ")",
+        }
+    }
+    let packed = if format == 40 { ("Unorm10_10_10_2", "uint") } else { ("Unorm8x4Bgra", "metal::uchar") }
+    VertexFormat { name: packed.0, scalar: naga_ir.SCALAR_F32, components: 4, width: 1, byte: packed.1, before: "", after: "" }
+}
+
+/// Bytes `first` up to `first + count` as one little-endian number.
+priv fn bits(first: u32, count: u32) -> str {
+    let out = ""
+    let i = count
+    while i > 0 {
+        i -= 1
+        if i > 0 { out.push("b${first + i} << ${8 * i} | ") } else { out.push("b$first") }
+    }
+    out
+}
+
+priv fn VertexFormat.result(f: VertexFormat) -> str {
+    let joined = numbered_type(f)
+    match f.name {
+        "Unorm10_10_10_2" => return "metal::unpack_unorm10a2_to_float(${bits(0, 4)})"
+        "Unorm8x4Bgra" => return "$joined(float(b2) / 255.0f, float(b1) / 255.0f, float(b0) / 255.0f, float(b3) / 255.0f)"
+        "Snorm16" => return "${f.before}${bits(0, 2)}${f.after}.x"
+        "Snorm16x2" => return "${f.before}${bits(0, 4)}${f.after}"
+        "Snorm16x4" => return "$joined(${f.before}${bits(0, 4)}${f.after}, ${f.before}${bits(4, 4)}${f.after})"
+        _ => {}
+    }
+    let parts: Vec<str> = []
+    for i in 0..f.components { parts.push("${f.before}${bits(i * f.width, f.width)}${f.after}") }
+    if f.components == 1 && f.width == 4 { return parts[0].clone() }
+    "$joined(${std.text.join(parts, ", ")})"
+}
+
+/// The function's result type. naga leaves some without a namespace.
+priv fn numbered_type(f: VertexFormat) -> str {
+    let name = if f.scalar.kind is .Float { "float" } else if f.scalar.kind is .Sint { "int" } else { "uint" }
+    if f.components == 1 { return if f.name == "Uint16" { "metal::uint" } else { name } }
+    if f.name == "Uint32x2" || f.name == "Uint32x3" { return "$name${f.components}" }
+    "metal::$name${f.components}"
+}
+
+/// One vertex buffer and the names its code uses.
+struct PulledBuffer {
+    mapping: VertexBufferMapping
+    type_name: str
+    param: str
+    element: str
+}
+
+struct VertexPulling {
+    buffers: Vec<PulledBuffer>
+    vertex_id: str
+    instance_id: str
+    /// The function that reads each format.
+    unpackers: Map<u32, str>
+}
+
+/// Writes the functions that read the formats in use. Without any buffer there is nothing to pull.
+fn ModuleWriter.put_unpackers(mut w: ModuleWriter, pipeline: PipelineOptions) -> VertexPulling fails { MslError } {
+    let p = VertexPulling {
+        buffers: [],
+        vertex_id: namer_call(mut w.namer, "v_id"),
+        instance_id: namer_call(mut w.namer, "i_id"),
+        unpackers: Map.new(),
+    }
+    if !pipeline.vertex_pulling_transform { return p }
+    for b in pipeline.vertex_buffer_mappings {
+        if b.stride == 0 { fail invalid("a vertex buffer has no stride") }
+        let type_name = namer_call(mut w.namer, "vb_${b.id}_type")
+        let param = namer_call(mut w.namer, "vb_${b.id}_in")
+        let element = namer_call(mut w.namer, "vb_${b.id}_elem")
+        for a in b.attributes {
+            if p.unpackers.contains(a.format) { continue }
+            let f = vertex_format(a.format)?
+            let name = namer_call(mut w.namer, "unpack${f.name}")
+            let params: Vec<str> = []
+            for i in 0..f.size() { params.push("${f.byte} b$i") }
+            w.emit("${numbered_type(f)} $name(${std.text.join(params, ", ")}) {\n    return ${f.result()};\n}\n")
+            p.unpackers.insert(a.format, name)
+        }
+        p.buffers.push(PulledBuffer { mapping: b.clone(), type_name, param, element })
+    }
+    p
+}
+
+fn VertexPulling.steps_by(p: VertexPulling, mode: VertexBufferStepMode) -> bool {
+    for b in p.buffers { if b.mapping.step_mode == mode { return true } }
+    false
+}
+
+fn VertexPulling.provides(p: VertexPulling, location: u32) -> bool {
+    for b in p.buffers {
+        for a in b.mapping.attributes { if a.shader_location == location { return true } }
+    }
+    false
+}
+
+/// Declares the shader's inputs and reads each from its buffer, or leaves it zero if the buffer is too short.
+fn ModuleWriter.put_pulled(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    p: VertexPulling,
+    vertex_id: str,
+    instance_id: str,
+    arguments: [FlatArgument],
+) fails { MslError } {
+    for a in arguments {
+        let .Some(.Location { location, .. }) = a.binding else { continue }
+        if !p.provides(location) { fail invalid("no vertex attribute has location $location") }
+    }
+    for b in p.buffers {
+        let index = match b.mapping.step_mode {
+            .Constant => "0"
+            .ByVertex => vertex_id.clone()
+            .ByInstance => instance_id.clone()
+        }
+        let reads: Vec<str> = []
+        for a in b.mapping.attributes {
+            // The last argument with the location, as in naga.
+            let wanted: Option<u64> = .None
+            for i in 0..arguments.len() {
+                if arguments[i].binding is .Some(.Location { location, .. }) && location == a.shader_location { wanted = .Some(i) }
+            }
+            let .Some(i) = wanted else { continue }
+            let ty = arguments[i].ty
+            let type_text = type_name(cx.module, w.names, ty, 0, false)?
+            w.line(1, "$type_text ${arguments[i].name} = {};")
+            let shape: (Option<naga_ir.VectorSize>, naga_ir.Scalar) = match cx.module.types.data[ty.index.to_u64()].inner {
+                .Vector { size, scalar } => (.Some(size), scalar)
+                .Scalar { scalar } => (.None, scalar)
+                _ => fail invalid("a vertex input is neither a scalar nor a vector")
+            }
+            let f = vertex_format(a.format)?
+            let have: u32 = f.components
+            let want: u32 = match shape.0 {
+                .Some(n) => n.count()
+                .None => 1
+            }
+            let bytes: Vec<str> = []
+            for k in 0..f.size() { bytes.push("${b.element}.data[${a.offset + k}]") }
+            let value = "${p.unpackers.lookup(a.format) ?? ""}(${std.text.join(bytes, ", ")})"
+            if shape.1 != f.scalar { value = "${vector_name(naga_ir.VectorSize.from_u32(have), shape.1)?}($value)" }
+            if want > have {
+                let whole = !(shape.1.kind is .Float)
+                for k in have..want {
+                    value.push(if k == 3 { if whole { ", 1" } else { ", 1.0" } } else if whole { ", 0" } else { ", 0.0" })
+                }
+                value = "$type_text($value)"
+            } else if want < have {
+                value.push(".${"xyzw"[0..want.to_u64()]}")
+            }
+            if want != have { reads.push("// $type_text <- ${f.name}") }
+            reads.push("${arguments[i].name} = $value;")
+        }
+        w.line(1, "if ($index < (_buffer_sizes.buffer_size${b.mapping.id} / ${b.mapping.stride})) {")
+        w.line(2, "const ${b.type_name} ${b.element} = ${b.param}[$index];")
+        for r in reads { w.line(2, r) }
+        w.line(1, "}")
+    }
+}
