@@ -73,6 +73,18 @@ priv fn stage_word(stage: naga_ir_core.ShaderStage) -> u32 {
     }
 }
 
+/// The binding array an indexed resource comes from, or the resource itself.
+priv fn resource_root(fun: naga_ir_core.Function, expr: u32) -> u64 {
+    let at = expr
+    loop {
+        match fun.expressions[at.to_u64()] {
+            .Access { base, .. } => at = base.index
+            .AccessIndex { base, .. } => at = base.index
+            _ => return at.to_u64()
+        }
+    }
+}
+
 /// Mark the texture globals (and texture parameters) each function samples through a sampler.
 ///
 /// `params` holds one flag per function parameter, from `offsets[function]`.
@@ -101,7 +113,7 @@ priv fn mark_sampled(
                 let f = function.index.to_u64()
                 for a in 0..arguments.len() {
                     if params[offsets[f] + a] {
-                        match fun.expressions[arguments[a].index.to_u64()] {
+                        match fun.expressions[resource_root(fun, arguments[a].index)] {
                             .GlobalVariable { handle } => if !globals[handle.index.to_u64()] {
                                 globals[handle.index.to_u64()] = true
                                 changed = true
@@ -190,7 +202,7 @@ priv fn push_io(
             if is_output && builtin == .FragDepth { return ENTRY_WRITES_DEPTH }
             if is_output && builtin == .SampleMask { return ENTRY_WRITES_SAMPLE_MASK }
         }
-        .Location { location, interpolation } => {
+        .Location { location, interpolation, blend_src } => {
             let (scalar, components) = match inner {
                 .Scalar { scalar } => (scalar, 1u32)
                 .Vector { size, scalar } => (scalar, naga_msl.vector_size_count(size))
@@ -207,10 +219,15 @@ priv fn push_io(
             let (kind, sampling) = interpolation_words(interpolation, scalar.kind)
             ios.push(kind)
             ios.push(sampling)
-            ios.push(NONE_WORD)
+            ios.push(blend_src ?? NONE_WORD)
         }
     }
     0
+}
+
+/// The type a binding holds: the element type of a `binding_array`, else the type itself.
+priv fn bound_type(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    if module.types[ty.index.to_u64()].inner is .BindingArray { base, .. } { base } else { ty }
 }
 
 /// The kind word of a global a pipeline layout binds, or `.None` for one internal to the shader.
@@ -223,7 +240,7 @@ priv fn global_kind(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable
             .Some(KIND_STORAGE_READ)
         }
         .PushConstant => .Some(KIND_IMMEDIATES)
-        .Handle => match module.types[gv.ty.index.to_u64()].inner {
+        .Handle => match module.types[bound_type(module, gv.ty).index.to_u64()].inner {
             .Image { class, .. } => if class is .Storage { .. } { .Some(KIND_STORAGE_TEXTURE) } else { .Some(KIND_TEXTURE) }
             .Sampler { comparison } => if comparison { .Some(KIND_COMPARISON_SAMPLER) } else { .Some(KIND_SAMPLER) }
             _ => .None
@@ -233,6 +250,7 @@ priv fn global_kind(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable
 }
 
 priv fn push_global(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable, kind: u32, sampled: bool, mut r: Reflection) {
+    let ty = bound_type(module, gv.ty)
     push_name(mut r.globals, mut r.strings, gv.name ?? "")
     match gv.binding {
         .Some(b) => {
@@ -246,9 +264,9 @@ priv fn push_global(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable
     }
     r.globals.push(kind)
     let is_buffer = kind == KIND_UNIFORM || kind == KIND_STORAGE_READ || kind == KIND_STORAGE_READ_WRITE || kind == KIND_IMMEDIATES
-    r.globals.push(if is_buffer { naga_msl.type_byte_size(module, gv.ty.index) } else { 0 })
-    r.globals.push(if is_buffer && naga_msl.type_needs_buffer_size(module, gv.ty.index) { 1 } else { 0 })
-    if module.types[gv.ty.index.to_u64()].inner is .Image { dim, arrayed, class } {
+    r.globals.push(if is_buffer { naga_msl.type_byte_size(module, ty.index) } else { 0 })
+    r.globals.push(if is_buffer && naga_msl.type_needs_buffer_size(module, ty.index) { 1 } else { 0 })
+    if module.types[ty.index.to_u64()].inner is .Image { dim, arrayed, class } {
         r.globals.push(view_dimension(dim, arrayed))
         match class {
             .Sampled { kind: k, multi } => {
@@ -279,7 +297,10 @@ priv fn push_global(module: naga_ir_core.Module, gv: naga_ir_core.GlobalVariable
     } else {
         for _ in 0u64..5 { r.globals.push(0) }
     }
-    r.globals.push(0)
+    r.globals.push(match module.types[gv.ty.index.to_u64()].inner {
+        .BindingArray { size, .. } => size ?? NONE_WORD
+        _ => 0
+    })
     r.globals.push(if sampled { GLOBAL_SAMPLED_WITH_FILTERING } else { 0 })
 }
 

@@ -34,8 +34,8 @@ fn bump(p: ptr<function, vec4<f32>>, i: u32) {
     (*p)[i] += 1.0;
 }
 
-fn add_shared(p: ptr<workgroup, array<vec3<f32>, 6>>, i: u32, v: vec3<f32>) {
-    (*p)[i] += v;
+fn add_shared(i: u32, v: vec3<f32>) {
+    shared_data[i] += v;
 }
 
 fn choose(values: array<f32, 5>, i: i32) -> f32 {
@@ -63,7 +63,7 @@ fn main(@builtin(local_invocation_index) local: u32) {
     scratch[i] = local_vec.x;
     shared_data[local] = vec3<f32>(choose(scratch, s));
     workgroupBarrier();
-    add_shared(&shared_data, i, packed[local]);
+    add_shared(i, packed[local]);
     shared_struct.m[i] = shared_data[(local + 1u) % 6u];
     let value = shared_struct;
     data.rest[local].v = value.m[local];
