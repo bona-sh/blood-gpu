@@ -82,14 +82,12 @@ void wgpuBufferRelease(WGPUBuffer b) {
     if (!(b->usage & (WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite))) { bgn_unref(b); return; }
     WGPUDevice d = b->obj.device;
     atomic_fetch_add(&d->inner, 1);
+    pthread_mutex_lock(&d->qlock); /* so that `b` can't be freed, and its address reused, before abort_map looks for it */
     uint32_t refs = atomic_fetch_sub_explicit(&b->obj.refs, 1, memory_order_acq_rel);
+    if (refs == 2) abort_map(d, b, "The buffer was released before the mapping finished"); /* the last one may be a pending map's */
+    pthread_mutex_unlock(&d->qlock);
     if (refs == 1) bgn_retire(d, b);
-    else if (refs == 2) { /* the last one may belong to a pending map; `b` can be gone by now */
-        pthread_mutex_lock(&d->qlock);
-        abort_map(d, b, "The buffer was released before the mapping finished");
-        pthread_mutex_unlock(&d->qlock);
-        bgn_deliver(d);
-    }
+    else if (refs == 2) bgn_deliver(d);
     bgn_device_unref_inner(d);
 }
 
@@ -137,7 +135,6 @@ static void *mapped_range(WGPUBuffer b, const char *fn, size_t offset, size_t si
     WGPUDevice d = b->obj.device;
     pthread_mutex_lock(&d->qlock);
     uint64_t len = size != WGPU_WHOLE_MAP_SIZE ? size : offset <= b->size ? b->size - offset : 0;
-    if (size == WGPU_WHOLE_MAP_SIZE && b->map_state == MAP_ACTIVE && offset <= b->map_offset + b->map_size) len = b->map_offset + b->map_size - offset;
     void *p = NULL;
     if (b->obj.error) bgn_log(WGPULogLevel_Error, "%s: Buffer with '%s' label is invalid", fn, bgn_label(b));
     else if (b->map_state != MAP_ACTIVE) bgn_log(WGPULogLevel_Error, "%s: Buffer with '%s' label is not mapped", fn, bgn_label(b));
@@ -264,7 +261,9 @@ static char *texture_problem(WGPUDevice d, const WGPUTextureDescriptor *t) {
     return NULL;
 }
 
-static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool d2) {
+static MTLTextureUsage metal_usage(WGPUDevice d, const WGPUTextureDescriptor *t, const BgnFormat *f) {
+    WGPUTextureUsage u = t->usage;
+    bool d2 = t->dimension == WGPUTextureDimension_2D;
     MTLTextureUsage m = 0;
     if (u & WGPUTextureUsage_RenderAttachment) m |= MTLTextureUsageRenderTarget;
     if (u & WGPUTextureUsage_TextureBinding) m |= MTLTextureUsageShaderRead;
@@ -272,6 +271,10 @@ static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool 
     if (!(f->aspects & ASPECT_COLOR)) {
         if (d2) m |= MTLTextureUsageRenderTarget; /* cleared with a render pass */
         if (f->aspects == (ASPECT_DEPTH | ASPECT_STENCIL)) m |= MTLTextureUsagePixelFormatView;
+    } else if (d2 && !(u & WGPUTextureUsage_CopyDst) && bgn_format_flags(d, t->format) & FMT_RENDER) {
+        /* wgpu asks for this to be able to clear the texture. It isn't only that: the GPU works up to twice as
+         * fast on a storage texture that is a render target too. */
+        m |= MTLTextureUsageRenderTarget;
     }
     return m;
 }
@@ -315,7 +318,7 @@ WGPUTexture wgpuDeviceCreateTexture(WGPUDevice d, WGPUTextureDescriptor const *d
         m.height = t.size.height;
         m.mipmapLevelCount = t.mipLevelCount;
         m.pixelFormat = x->fmt->mtl;
-        m.usage = metal_usage(t.usage, x->fmt, d2);
+        m.usage = metal_usage(d, &t, x->fmt);
         m.storageMode = t.usage & WGPUTextureUsage_TransientAttachment ? MTLStorageModeMemoryless : MTLStorageModePrivate;
         x->mtl = [d->mtl newTextureWithDescriptor:m];
         if (!x->mtl) {

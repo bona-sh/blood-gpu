@@ -3091,6 +3091,9 @@ priv fn write_helper_functions(
     options: Options,
     pipeline_options: PipelineOptions,
 ) fails { MslError } {
+    // The built-in functions take references, and Metal can add `coherent` to one but not drop it.
+    let any_coherent = false
+    for gv in module.global_variables { if gv.coherent { any_coherent = true } }
     let f_i: u64 = 0
     while f_i < module.functions.len() {
         if !w.reachable[f_i] {
@@ -3137,6 +3140,9 @@ priv fn write_helper_functions(
             } else { 0 }
             let has_more = a_i + 1 < fun.arguments.len() || pass_through_count > 0 || analysis.needs_buffer_sizes
             w.out.push_str("    ")
+            if any_coherent && module.types[arg.ty.index.to_u64()].inner is naga_ir_core.TypeInner.Pointer { space: .Storage { .. }, .. } {
+                w.out.push_str("coherent ")
+            }
             put_type_name(mut w.out, module, w.names, arg.ty.index, storage_acc, false)?
             w.out.push_byte(32)
             push_arg_ident(mut w.out, w.names, origin, a_i.to_u32())
@@ -3611,7 +3617,7 @@ priv fn write_entry_points_into(
         let origin = FunctionOrigin.EntryPoint { index: ep_idx }
 
         let ep_res_opt = get_entry_point_resources_view(options, ep.name)
-        let pulls = pulls_vertices(pipeline_options, ep.stage)
+        let pulls = ep.stage == .Vertex && pulls_vertices(pipeline_options)
         let needs_buffer_sizes = analysis.needs_buffer_sizes || pulls
         if validate_ep_bindings(module, ep_res_opt, analysis, options, needs_buffer_sizes) is .Some(ep_err) {
             ep_names.push(EntryPointNameResult.Err { err: ep_err })
@@ -3805,10 +3811,18 @@ priv fn write_entry_points_into(
             let inputs: Vec<PulledInput> = []
             for fa in flat_args {
                 if fa.binding is .Some(.Location { location, .. }) {
-                    inputs.push(PulledInput { location, ty: fa.ty, name: flat_names[fa.name_idx.to_u64()].clone() })
+                    let (components, scalar) = match module.types[fa.ty.to_u64()].inner {
+                        naga_ir_core.TypeInner.Scalar { scalar } => (1u32, scalar)
+                        naga_ir_core.TypeInner.Vector { size, scalar } => (vector_size_count(size), scalar)
+                        _ => fail no_vector_input()
+                    }
+                    let type_name = std.bytes.Bytes.new()
+                    put_type_name(mut type_name, module, w.names, fa.ty, 0, false)?
+                    let name = flat_names[fa.name_idx.to_u64()].clone()
+                    inputs.push(PulledInput { location, name, type_name: type_name.into_str_lossy(), components, width: scalar.width.to_u32() })
                 }
             }
-            emit_vertex_pulling(mut w, module, pipeline_options.vertex_buffer_mappings, inputs, vertex_id, instance_id, vertex_buffers)?
+            w.out.push_str(vertex_pulling(mut w.namer, pipeline_options.vertex_buffer_mappings, inputs, vertex_id, instance_id, vertex_buffers)?)
         }
 
         // Private globals as entry-point locals
@@ -3904,16 +3918,16 @@ pub fn writer_write_into(
     let has_rzsw = policies_contains(options.bounds_check_policies, BoundsCheckPolicy.ReadZeroSkipWrite)
     if options.lang_version.major == 3 && options.lang_version.minor == 1 {
         emit(mut w.out, if has_rzsw {
-            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\nstruct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n\n"
+            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\nstruct DefaultConstructible {\n    template<typename T>\n    operator T() && {\n        return T {};\n    }\n};\n\n"
         } else {
-            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n"
+            "// language: metal3.1\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\n"
         })
     } else {
         emit(mut w.out, "// language: metal")
         w.out.push_u64(options.lang_version.major.to_u64())
         w.out.push_byte(46)
         w.out.push_u64(options.lang_version.minor.to_u64())
-        emit(mut w.out, "\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n")
+        emit(mut w.out, "\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n")
         if has_rzsw {
             w.out.push_byte(10)
             put_default_constructible(mut w.out)

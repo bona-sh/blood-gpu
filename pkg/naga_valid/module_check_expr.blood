@@ -1,0 +1,721 @@
+/// The expressions of a function: naga 29's `valid/expression.rs`, and the part of `valid/analyzer.rs` about them.
+namespace naga_valid
+
+/// What is known about the function being checked.
+struct FunctionChecker {
+    types: Vec<naga_ir.ResolvedType>
+    kinds: naga_ir.ExpressionKindTracker
+    /// Per expression, whether its value can differ between invocations.
+    nonuniform: Vec<bool>
+    /// Per expression, the global variable it is a place in.
+    places: Vec<Option<naga_ir.Handle>>
+    globals: Vec<u8>
+    samplings: Map<SamplingPair, bool>
+    /// Expressions evaluated by now, and the order they came in.
+    in_scope: Vec<bool>
+    scope: Vec<u32>
+    /// Results that no statement has produced yet.
+    pending: Vec<bool>
+}
+
+const ABLE_RETURN: u8 = 1
+const ABLE_BREAK: u8 = 2
+const ABLE_CONTINUE: u8 = 4
+
+fn bad_index(expr: naga_ir.Handle) -> InvalidModule {
+    wrong("Accessing index [${expr.index}] is out of its type")
+}
+
+fn FunctionChecker.type_of(x: FunctionChecker, m: naga_ir.Module, h: naga_ir.Handle) -> naga_ir.ResolvedType {
+    x.types[h.index.to_u64()].expand(m.types)
+}
+
+/// Use the value or place `h` this way; gives whether it can differ between invocations.
+fn FunctionChecker.use_as(mut x: FunctionChecker, h: naga_ir.Handle, usage: u8) -> bool {
+    let i = h.index.to_u64()
+    if x.places[i] is .Some(g) { x.globals[g.index.to_u64()] = x.globals[g.index.to_u64()] | usage }
+    x.nonuniform[i]
+}
+
+fn FunctionChecker.read(mut x: FunctionChecker, h: naga_ir.Handle) -> bool {
+    x.use_as(h, GU_READ)
+}
+
+fn FunctionChecker.read_opt(mut x: FunctionChecker, h: Option<naga_ir.Handle>) -> bool {
+    if h is .Some(h) { x.read(h) } else { false }
+}
+
+fn sampling_place(exprs: naga_ir.Arena<naga_ir.Expression>, h: naga_ir.Handle) -> SamplingPlace fails { InvalidModule } {
+    match exprs.data[h.index.to_u64()] {
+        .GlobalVariable { handle } => return SamplingPlace { argument: false, index: handle.index }
+        .FunctionArgument { index } => return SamplingPlace { argument: true, index }
+        .Access { base, .. } | .AccessIndex { base, .. } => {
+            if exprs.data[base.index.to_u64()] is .GlobalVariable { handle } {
+                return SamplingPlace { argument: false, index: handle.index }
+            }
+        }
+        _ => {}
+    }
+    fail wrong("Image and sampler have to be a global variable or a function argument")
+}
+
+/// What an expression uses, as the use of it is known before the statements.
+fn ModuleChecker.analyze(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    i: u64,
+    mut x: FunctionChecker,
+) fails { InvalidModule } {
+    let place: Option<naga_ir.Handle> = .None
+    let varies = match f.expressions.data[i] {
+        .Access { base, index } => {
+            if x.nonuniform[index.index.to_u64()] && x.inner_type(m, base) is .BindingArray { base: element, .. } {
+                c.need_nonuniform_indexing(m, f, base, element)?
+            }
+            place = x.places[base.index.to_u64()]
+            let of_index = x.read(index)
+            x.nonuniform[base.index.to_u64()] || of_index
+        }
+        .AccessIndex { base, .. } => {
+            place = x.places[base.index.to_u64()]
+            x.nonuniform[base.index.to_u64()]
+        }
+        .Splat { value, .. } => x.read(value)
+        .Swizzle { vector, .. } => x.read(vector)
+        .Literal { .. } | .Constant { .. } | .Override { .. } | .ZeroValue { .. } => false
+        .Compose { components, .. } => {
+            let any = false
+            for h in components { any = x.read(h) || any }
+            any
+        }
+        .FunctionArgument { index } => match f.arguments[index.to_u64()].binding {
+            .Some(.BuiltIn { builtin }) => !(builtin is .WorkGroupId | .WorkGroupSize | .NumWorkGroups)
+            _ => true
+        }
+        .GlobalVariable { handle } => {
+            place = .Some(handle)
+            match m.global_variables.data[handle.index.to_u64()].space {
+                .WorkGroup | .TaskPayload | .Uniform | .Immediate => false
+                .Storage { access } => (access & naga_ir.STORAGE_ACCESS_STORE) != 0
+                _ => true
+            }
+        }
+        .LocalVariable { .. } => true
+        .Load { pointer } => x.read(pointer)
+        .ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            let pair = SamplingPair {
+                image: sampling_place(f.expressions, image)?,
+                sampler: sampling_place(f.expressions, sampler)?,
+            }
+            x.samplings.insert(pair, true)
+            let any = x.read_opt(array_index)
+            any = match level {
+                .Auto | .Zero => false
+                .Exact { expr } | .Bias { expr } => x.read(expr)
+                .Gradient { x: dx, y: dy } => {
+                    let first = x.read(dx)
+                    x.read(dy) || first
+                }
+            } || any
+            any = x.read_opt(depth_ref) || any
+            any = x.read_opt(offset) || any
+            any = x.read(image) || any
+            any = x.read(sampler) || any
+            x.read(coordinate) || any
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let any = x.read_opt(array_index)
+            any = x.read_opt(sample) || any
+            any = x.read_opt(level) || any
+            any = x.read(image) || any
+            x.read(coordinate) || any
+        }
+        .ImageQuery { image, query } => {
+            let any = if query is .Size { level } { x.read_opt(level) } else { false }
+            x.use_as(image, GU_QUERY) || any
+        }
+        .Unary { expr, .. } | .Derivative { expr, .. } | .As { expr, .. } => x.read(expr)
+        .Relational { argument, .. } => x.read(argument)
+        .Binary { left, right, .. } => {
+            let any = x.read(left)
+            x.read(right) || any
+        }
+        .Select { condition, accept, reject } => {
+            let any = x.read(condition)
+            any = x.read(accept) || any
+            x.read(reject) || any
+        }
+        .Math { arg, arg1, arg2, arg3, .. } => {
+            let any = x.read(arg)
+            any = x.read_opt(arg1) || any
+            any = x.read_opt(arg2) || any
+            x.read_opt(arg3) || any
+        }
+        .CallResult { function } => c.functions[function.index.to_u64()].nonuniform
+        .AtomicResult { .. } | .SubgroupBallotResult | .SubgroupOperationResult { .. } => true
+        .WorkGroupUniformLoadResult { .. } => false
+        .ArrayLength { array } => x.use_as(array, GU_QUERY)
+        .RayQueryProceedResult
+        | .RayQueryGetIntersection { .. }
+        | .RayQueryVertexPositions { .. }
+        | .HitObjectQuery { .. } => fail missing_capability("RAY_QUERY")
+        .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail missing_capability("COOPERATIVE_MATRIX")
+    }
+    x.nonuniform.push(varies)
+    x.places.push(place)
+}
+
+fn FunctionChecker.inner_type(x: FunctionChecker, m: naga_ir.Module, h: naga_ir.Handle) -> naga_ir.TypeInner {
+    x.types[h.index.to_u64()].to_type_resolution().inner_with(m.types)
+}
+
+fn ModuleChecker.need_nonuniform_indexing(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    base: naga_ir.Handle,
+    element: naga_ir.Handle,
+) fails { InvalidModule } {
+    match inner_of(m, element) {
+        .Image { class: .Storage { .. }, .. } => c.need(
+            CAP_STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING,
+            "STORAGE_TEXTURE_BINDING_ARRAY_NON_UNIFORM_INDEXING",
+        )?
+        .Image { .. } | .Sampler { .. } => c.need(
+            CAP_TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
+            "TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING",
+        )?
+        _ => {
+            let .GlobalVariable { handle } = f.expressions.data[base.index.to_u64()] else {
+                fail wrong("Expression [${base.index}] has to be a global variable")
+            }
+            if m.global_variables.data[handle.index.to_u64()].space is .Uniform {
+                c.need(CAP_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING, "BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING")?
+            } else {
+                c.need(
+                    CAP_STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
+                    "STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING",
+                )?
+            }
+        }
+    }
+}
+
+/// How many elements can be indexed: `None` if only known at run time.
+fn ModuleChecker.indexable_length(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    inner: naga_ir.TypeInner,
+    behind_pointer: bool,
+) -> Option<u32> fails { InvalidModule } {
+    match inner {
+        .Vector { size, .. } => .Some(size.count())
+        .Matrix { columns, .. } => .Some(columns.count())
+        .ValuePointer { size: .Some(size), .. } => .Some(size.count())
+        .Array { size, .. } | .BindingArray { size, .. } => match size {
+            .Constant { count } => .Some(count)
+            .Pending { .. } => if c.resolved { pending_length(m, size) } else { .None }
+            .Dynamic => .None
+        }
+        .Pointer { base, .. } => {
+            if behind_pointer { fail wrong("Type can't be indexed") }
+            c.indexable_length(m, inner_of(m, base), true)?
+        }
+        _ => fail wrong("Type can't be indexed")
+    }
+}
+
+/// How many constant indices are fine.
+fn index_limit(m: naga_ir.Module, inner: naga_ir.TypeInner, base: naga_ir.Handle, behind_pointer: bool) -> u32 fails { InvalidModule } {
+    match inner {
+        .Vector { size, .. } | .ValuePointer { size: .Some(size), .. } => size.count()
+        .Matrix { columns, .. } => columns.count()
+        .Array { size: .Constant { count }, .. } => count
+        .Array { .. } | .BindingArray { .. } => std.u32.MAX
+        .Struct { members, .. } => members.len().to_u32()
+        .Pointer { base: to, .. } => {
+            if behind_pointer { fail wrong("Base type [${base.index}] can't be indexed") }
+            index_limit(m, inner_of(m, to), base, true)?
+        }
+        _ => fail wrong("Base type [${base.index}] can't be indexed")
+    }
+}
+
+/// The type of the global variable, function argument or element of a binding array `h`.
+fn resource_type(m: naga_ir.Module, f: naga_ir.Function, h: naga_ir.Handle) -> naga_ir.Handle fails { InvalidModule } {
+    match f.expressions.data[h.index.to_u64()] {
+        .GlobalVariable { handle } => return m.global_variables.data[handle.index.to_u64()].ty
+        .FunctionArgument { index } => return f.arguments[index.to_u64()].ty
+        .Access { base, .. } | .AccessIndex { base, .. } => {
+            if f.expressions.data[base.index.to_u64()] is .GlobalVariable { handle } {
+                let ty = m.global_variables.data[handle.index.to_u64()].ty
+                if inner_of(m, ty) is .BindingArray { base: element, .. } { return element }
+                fail wrong("Expected a binding array type, found [${ty.index}]")
+            }
+        }
+        _ => {}
+    }
+    fail wrong("Expected expression to be a global variable, or a function argument")
+}
+
+fn is_integer_scalar(t: naga_ir.ResolvedType) -> bool {
+    t is .Scalar { scalar } && scalar.kind is .Sint | .Uint
+}
+
+fn is_index_scalar(t: naga_ir.ResolvedType) -> bool {
+    t is .Scalar { scalar } && scalar.kind is .Sint | .Uint && scalar.width == 4
+}
+
+fn is_float_scalar(t: naga_ir.ResolvedType) -> bool {
+    t is .Scalar { scalar } && scalar.kind is .Float
+}
+
+/// Whether `t` is a scalar (for one component) or vector with this many components of this kind.
+fn has_components(t: naga_ir.ResolvedType, count: u32, kind: naga_ir.ScalarKind) -> bool {
+    match t {
+        .Scalar { scalar } => count == 1 && scalar.kind == kind
+        .Vector { size, scalar } => size.count() == count && scalar.kind == kind
+        _ => false
+    }
+}
+
+fn dimension_count(dim: naga_ir.ImageDimension) -> u32 {
+    match dim {
+        .D1 => 1
+        .D2 => 2
+        .D3 | .Cube => 3
+    }
+}
+
+fn dimension_name(dim: naga_ir.ImageDimension) -> str {
+    match dim {
+        .D1 => "D1"
+        .D2 => "D2"
+        .D3 => "D3"
+        .Cube => "Cube"
+    }
+}
+
+/// Whether `t` can address a texel of an image like this.
+fn addresses_texel(t: naga_ir.ResolvedType, dim: naga_ir.ImageDimension) -> bool {
+    if dim is .Cube { return false }
+    has_components(t, dimension_count(dim), .Sint) || has_components(t, dimension_count(dim), .Uint)
+}
+
+fn is_multisampled(class: naga_ir.ImageClass) -> bool {
+    match class {
+        .Sampled { multi, .. } | .Depth { multi } => multi
+        .External | .Storage { .. } => false
+    }
+}
+
+fn is_mipmapped(class: naga_ir.ImageClass) -> bool {
+    match class {
+        .Sampled { multi, .. } | .Depth { multi } => !multi
+        .External | .Storage { .. } => false
+    }
+}
+
+fn wrong_coordinate(dim: naga_ir.ImageDimension, h: naga_ir.Handle) -> InvalidModule {
+    wrong("Image coordinate type of [${h.index}] does not match dimension ${dimension_name(dim)}")
+}
+
+/// The stages the expression can be in.
+fn ModuleChecker.check_expression(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    i: u64,
+    x: FunctionChecker,
+) -> u16 fails { InvalidModule } {
+    match f.expressions.data[i] {
+        .Access { base, index } => {
+            let inner = x.inner_type(m, base)
+            let indexable = match inner {
+                .Matrix { .. }
+                | .Vector { .. }
+                | .Array { .. }
+                | .Pointer { .. }
+                | .ValuePointer { size: .Some(_), .. }
+                | .BindingArray { .. } => true
+                _ => false
+            }
+            if !indexable { fail wrong("Base type [${base.index}] is not array-like") }
+            if !is_integer_scalar(x.type_of(m, index)) { fail bad_index(index) }
+            match m.const_u32(index, f.expressions) {
+                .Value(v) => if c.indexable_length(m, inner, false)? is .Some(length) {
+                    if v >= length { fail wrong("Accessing index $v of [${base.index}] is out of bounds") }
+                }
+                .Negative => fail wrong("Accessing [${base.index}] via a negative index is invalid")
+                .NonConst => {}
+                .InvalidType => fail bad_index(index)
+            }
+            STAGE_ALL
+        }
+        .AccessIndex { base, index } => {
+            if index >= index_limit(m, x.inner_type(m, base), base, false)? {
+                fail wrong("Accessing index $index of [${base.index}] is out of bounds")
+            }
+            STAGE_ALL
+        }
+        .Splat { value, .. } => {
+            if !(x.type_of(m, value) is .Scalar { .. }) { fail wrong("Splatting of [${value.index}] can't be done") }
+            STAGE_ALL
+        }
+        .Swizzle { size, vector, pattern } => {
+            let .Vector { size: of, .. } = x.type_of(m, vector) else { fail wrong("Swizzling [${vector.index}] can't be done") }
+            for k in 0..size.count().to_u64() {
+                if pattern[k].index() >= of.count() { fail wrong("Swizzle component ${pattern[k].index()} is outside of the vector") }
+            }
+            STAGE_ALL
+        }
+        .Literal { value } => {
+            c.check_literal(value)?
+            STAGE_ALL
+        }
+        .Constant { .. } | .Override { .. } | .GlobalVariable { .. } | .LocalVariable { .. } => STAGE_ALL
+        .ZeroValue { ty } => {
+            if !c.has_flags(ty, TF_CONSTRUCTIBLE) { fail wrong("Can't make a zero value of type [${ty.index}]") }
+            STAGE_ALL
+        }
+        .Compose { ty, components } => {
+            c.check_compose(m, ty, components, x.types)?
+            STAGE_ALL
+        }
+        .FunctionArgument { index } => {
+            if index.to_u64() >= f.arguments.len() { fail wrong("Function argument $index doesn't exist") }
+            STAGE_ALL
+        }
+        .Load { pointer } => {
+            let fine = match x.type_of(m, pointer) {
+                .Pointer { base, .. } => c.has_flags(base, TF_SIZED | TF_DATA)
+                .ValuePointer { .. } => true
+                _ => false
+            }
+            if !fine { fail wrong("Loading of [${pointer.index}] can't be done") }
+            STAGE_ALL
+        }
+        .ImageSample { .. } => c.check_sample(m, f, i, x)?
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let ty = resource_type(m, f, image)?
+            let .Image { class, arrayed, dim } = inner_of(m, ty) else { fail wrong("Expected an image type, found [${ty.index}]") }
+            if !addresses_texel(x.type_of(m, coordinate), dim) { fail wrong_coordinate(dim, coordinate) }
+            if arrayed != array_index.is_some() { fail wrong("Image array can't be matched by an array index expression") }
+            if array_index is .Some(h) {
+                if !is_index_scalar(x.type_of(m, h)) { fail wrong("Image array index type of [${h.index}] is not an integer scalar") }
+            }
+            if sample is .Some(h) {
+                if !is_multisampled(class) { fail wrong("Sample selector must not be provided") }
+                if !is_index_scalar(x.type_of(m, h)) { fail wrong("Image sample or level-of-detail index's type of [${h.index}] is not an integer scalar") }
+            } else if is_multisampled(class) {
+                fail wrong("Multisampled image needs a sample selector")
+            }
+            if level is .Some(h) {
+                if !is_mipmapped(class) { fail wrong("Image level-of-detail selector must not be provided") }
+                if !is_integer_scalar(x.type_of(m, h)) { fail wrong("Image array index type of [${h.index}] is not an integer scalar") }
+            } else if is_mipmapped(class) {
+                fail wrong("Mipmapped image needs a level-of-detail selector")
+            }
+            STAGE_ALL
+        }
+        .ImageQuery { image, query } => {
+            let ty = resource_type(m, f, image)?
+            let .Image { class, arrayed, .. } = inner_of(m, ty) else { fail wrong("Expected an image type, found [${ty.index}]") }
+            let good = match query {
+                .NumLayers => arrayed
+                .Size { level: .None } => true
+                .Size { level: .Some(h) } => {
+                    if !is_index_scalar(x.type_of(m, h)) { fail wrong("Image sample or level-of-detail index's type of [${h.index}] is not an integer scalar") }
+                    is_mipmapped(class)
+                }
+                .NumLevels => is_mipmapped(class)
+                .NumSamples => is_multisampled(class)
+            }
+            if !good { fail wrong("Can't make this query of an image of this class") }
+            STAGE_ALL
+        }
+        .Unary { op, expr } => {
+            let kind: Option<naga_ir.ScalarKind> = match x.type_of(m, expr) {
+                .Scalar { scalar } | .Vector { scalar, .. } => .Some(scalar.kind)
+                _ => .None
+            }
+            let good = match op {
+                .Negate => kind is .Some(.Float) | .Some(.Sint)
+                .LogicalNot => kind is .Some(.Bool)
+                .BitwiseNot => kind is .Some(.Sint) | .Some(.Uint)
+            }
+            if !good { fail wrong("Operation ${unary_name(op)} can't work with [${expr.index}]") }
+            STAGE_ALL
+        }
+        .Binary { op, left, right } => {
+            if !binary_types_fit(m, op, x.types[left.index.to_u64()], x.types[right.index.to_u64()]) {
+                fail wrong("Operation ${naga_ir.binary_op_name(op)} can't work with [${left.index}] and [${right.index}]")
+            }
+            if op is .ShiftLeft | .ShiftRight && shifts_too_far(m, f, x.type_of(m, left), right) {
+                fail wrong("Shift amount exceeds the bit width of [${left.index}]")
+            }
+            STAGE_ALL
+        }
+        .Select { condition, accept, reject } => {
+            if !resolved_inner_is(m, x.types[accept.index.to_u64()], x.types[reject.index.to_u64()]) {
+                fail wrong("Expected selection argument types to match, but reject value [${reject.index}] does not match accept value [${accept.index}]")
+            }
+            let value = x.type_of(m, accept)
+            let good = match x.type_of(m, condition) {
+                .Scalar { scalar } => scalar.kind is .Bool && (value is .Scalar { .. } | .Vector { .. })
+                .Vector { size, scalar } => {
+                    let same_size = if value is .Vector { size: n, .. } { n == size } else { false }
+                    scalar.kind is .Bool && same_size
+                }
+                _ => false
+            }
+            if !good { fail wrong("Expected boolean `condition` value for the selection") }
+            STAGE_ALL
+        }
+        .Derivative { expr, .. } => {
+            let good = match x.type_of(m, expr) {
+                .Scalar { scalar } | .Vector { scalar, .. } => scalar.kind is .Float
+                _ => false
+            }
+            if !good { fail wrong("Derivatives can only be taken from scalar and vector floats") }
+            STAGE_FRAGMENT
+        }
+        .Relational { fun, argument } => {
+            let t = x.type_of(m, argument)
+            match fun {
+                .All | .Any => if !(t is .Vector { scalar, .. } && scalar.kind is .Bool) {
+                    fail wrong("Relational argument [${argument.index}] is not a boolean vector")
+                }
+                .IsNan | .IsInf => {
+                    let good = match t {
+                        .Scalar { scalar } | .Vector { scalar, .. } => scalar.kind is .Float
+                        _ => false
+                    }
+                    if !good { fail wrong("Relational argument [${argument.index}] is not a float") }
+                }
+            }
+            STAGE_ALL
+        }
+        .Math { fun, arg, arg1, arg2, arg3 } => {
+            if fun is .QuantizeToF16 | .Pack2x16float | .Unpack2x16float {
+                c.need(CAP_SHADER_FLOAT16_IN_FLOAT32, "SHADER_FLOAT16_IN_FLOAT32")?
+            }
+            let overloads = fun.overloads()
+            let count: u32 = 0
+            let open = true
+            let given: [Option<naga_ir.Handle>; 4] = [.Some(arg), arg1, arg2, arg3]
+            for a in given {
+                let .Some(h) = a else {
+                    open = false
+                    continue
+                }
+                if !open || count >= overloads.arity() { fail wrong("Wrong number of arguments for ${fun}") }
+                overloads.supply(count, x.types[h.index.to_u64()], m.types)
+                if overloads.is_empty() { fail wrong("Argument [$count] to ${fun} as expression [${h.index}] has an invalid type.") }
+                count += 1
+            }
+            if count < overloads.arity() { fail wrong("Wrong number of arguments for ${fun}") }
+            STAGE_ALL
+        }
+        .As { expr, kind, convert } => {
+            let scalar = match x.type_of(m, expr) {
+                .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => scalar
+                _ => fail wrong("Unable to cast")
+            }
+            c.check_width(naga_ir.Scalar { kind, width: convert ?? scalar.width }) catch { _ => fail wrong("Unable to cast") }
+            STAGE_ALL
+        }
+        .CallResult { function } => c.functions[function.index.to_u64()].stages
+        .AtomicResult { .. } => STAGE_ALL
+        .WorkGroupUniformLoadResult { ty } => {
+            if !c.has_flags(ty, TF_SIZED | TF_CONSTRUCTIBLE) {
+                fail wrong("workgroupUniformLoad result type can't be [${ty.index}]. It can only be a constructible type.")
+            }
+            STAGE_COMPUTE
+        }
+        .ArrayLength { array } => {
+            let good = match x.type_of(m, array) {
+                .Pointer { base, .. } => inner_of(m, base) is .Array { size: .Dynamic, .. }
+                _ => false
+            }
+            if !good { fail wrong("Array length of [${array.index}] can't be done") }
+            STAGE_ALL
+        }
+        .SubgroupBallotResult | .SubgroupOperationResult { .. } => c.subgroup_stages()
+        // Refused by `analyze`.
+        .RayQueryProceedResult
+        | .RayQueryGetIntersection { .. }
+        | .RayQueryVertexPositions { .. }
+        | .HitObjectQuery { .. }
+        | .CooperativeLoad { .. }
+        | .CooperativeMultiplyAdd { .. } => STAGE_NONE
+    }
+}
+
+fn ModuleChecker.subgroup_stages(c: ModuleChecker) -> u16 {
+    let stages = if c.can(CAP_SUBGROUP) { STAGE_FRAGMENT | STAGE_COMPUTE } else { STAGE_NONE }
+    if c.can(CAP_SUBGROUP_VERTEX_STAGE) { stages | STAGE_VERTEX } else { stages }
+}
+
+fn unary_name(op: naga_ir.UnaryOperator) -> str {
+    match op {
+        .Negate => "Negate"
+        .LogicalNot => "LogicalNot"
+        .BitwiseNot => "BitwiseNot"
+    }
+}
+
+fn is_plain_number(s: naga_ir.Scalar) -> bool {
+    s.kind is .Sint | .Uint | .Float
+}
+
+fn binary_types_fit(m: naga_ir.Module, op: naga_ir.BinaryOperator, a: naga_ir.ResolvedType, b: naga_ir.ResolvedType) -> bool {
+    let left = a.expand(m.types)
+    let right = b.expand(m.types)
+    let vector: Option<naga_ir.Scalar> = match left {
+        .Scalar { scalar } | .Vector { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+    match op {
+        .Add | .Subtract => match left {
+            .Matrix { .. } => left == right
+            _ => if vector is .Some(s) { is_plain_number(s) && left == right } else { false }
+        }
+        .Divide | .Modulo | .Less | .LessEqual | .Greater | .GreaterEqual => {
+            if vector is .Some(s) { is_plain_number(s) && left == right } else { false }
+        }
+        .Multiply => products_fit(left, right)
+        .Equal | .NotEqual => {
+            let sized = match left {
+                .Array { size, .. } => size is .Constant { .. }
+                .Handle { handle } => inner_of(m, handle) is .Struct { .. } | .Atomic { .. }
+                _ => true
+            }
+            sized && resolved_inner_is(m, a, b)
+        }
+        .LogicalAnd | .LogicalOr => if vector is .Some(s) { s.kind is .Bool && left == right } else { false }
+        .And | .InclusiveOr => if vector is .Some(s) { s.kind is .Bool | .Sint | .Uint && left == right } else { false }
+        .ExclusiveOr => if vector is .Some(s) { s.kind is .Sint | .Uint && left == right } else { false }
+        .ShiftLeft | .ShiftRight => {
+            let .Some((size, s)) = a.vector_parts(m.types) else { return false }
+            let .Some((by_size, by)) = b.vector_parts(m.types) else { return false }
+            s.kind is .Sint | .Uint && by.kind is .Uint && size == by_size
+        }
+    }
+}
+
+fn products_fit(left: naga_ir.ResolvedType, right: naga_ir.ResolvedType) -> bool {
+    let (s, t) = match (left, right) {
+        (.Scalar { scalar: s }, .Scalar { scalar: t }) => (s, t)
+        (.Vector { scalar: s, .. }, .Scalar { scalar: t }) => (s, t)
+        (.Scalar { scalar: s }, .Vector { scalar: t, .. }) => (s, t)
+        (.Scalar { scalar: s }, .Matrix { scalar: t, .. }) => (s, t)
+        (.Matrix { scalar: s, .. }, .Scalar { scalar: t }) => (s, t)
+        (.Vector { size, scalar: s }, .Vector { size: n, scalar: t }) => if size == n { (s, t) } else { return false }
+        (.Matrix { columns, scalar: s, .. }, .Vector { size, scalar: t }) => if columns == size { (s, t) } else { return false }
+        (.Vector { size, scalar: s }, .Matrix { rows, scalar: t, .. }) => if size == rows { (s, t) } else { return false }
+        (.Matrix { columns, scalar: s, .. }, .Matrix { rows, scalar: t, .. }) => if columns == rows { (s, t) } else { return false }
+        _ => return false
+    }
+    is_plain_number(s) && s == t
+}
+
+/// Whether a constant shift amount is not less than the number of bits.
+fn shifts_too_far(m: naga_ir.Module, f: naga_ir.Function, left: naga_ir.ResolvedType, right: naga_ir.Handle) -> bool {
+    match left {
+        .Scalar { scalar } => is_shift_of(m, f, right, scalar)
+        .Vector { scalar, .. } => match f.expressions.data[right.index.to_u64()] {
+            .Splat { value, .. } => is_shift_of(m, f, value, scalar)
+            .Compose { components, .. } => {
+                for h in components { if is_shift_of(m, f, h, scalar) { break true } } else { false }
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn is_shift_of(m: naga_ir.Module, f: naga_ir.Function, h: naga_ir.Handle, s: naga_ir.Scalar) -> bool {
+    match m.const_u32(h, f.expressions) {
+        .Value(v) => v >= s.width.to_u32() * 8
+        _ => false
+    }
+}
+
+fn ModuleChecker.check_sample(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    i: u64,
+    x: FunctionChecker,
+) -> u16 fails { InvalidModule } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = f.expressions.data[i] else {
+        return STAGE_NONE
+    }
+    let image_ty = resource_type(m, f, image)?
+    let sampler_ty = resource_type(m, f, sampler)?
+    let .Sampler { comparison } = inner_of(m, sampler_ty) else { fail wrong("Expected a sampler type, found [${sampler_ty.index}]") }
+    let .Image { dim, arrayed, class } = inner_of(m, image_ty) else { fail wrong("Expected an image type, found [${image_ty.index}]") }
+    if arrayed != array_index.is_some() { fail wrong("Image array can't be matched by an array index expression") }
+    if array_index is .Some(h) {
+        if !is_integer_scalar(x.type_of(m, h)) { fail wrong("Image array index type of [${h.index}] is not an integer scalar") }
+    }
+    let good = match class {
+        .Sampled { kind, multi } => !multi && (kind is .Float || (gather.is_some() && kind is .Sint | .Uint))
+        .Depth { multi } => !multi
+        .External => clamp_to_edge
+        .Storage { .. } => false
+    }
+    if !good { fail wrong("Image class can't be sampled") }
+    if comparison != depth_ref.is_some() || (comparison && !(class is .Depth { .. })) {
+        fail wrong("Comparison sampling mismatch: the sampler was created for comparison=$comparison, and a reference value was provided=${depth_ref.is_some()}")
+    }
+    let count = dimension_count(dim)
+    if !has_components(x.type_of(m, coordinate), count, .Float) { fail wrong_coordinate(dim, coordinate) }
+    if offset is .Some(h) {
+        if !x.kinds.is_const(h) { fail wrong("Sample offset must be a const-expression") }
+        if !has_components(x.type_of(m, h), count, .Sint) {
+            fail wrong("Sample offset constant [${h.index}] doesn't match the image dimension ${dimension_name(dim)}")
+        }
+    }
+    if depth_ref is .Some(h) {
+        if !is_float_scalar(x.type_of(m, h)) { fail wrong("Depth reference [${h.index}] is not a scalar float") }
+        if !(level is .Auto | .Zero) { fail wrong("Depth sample level can only be Auto or Zero") }
+    }
+    if gather is .Some(component) {
+        if !(dim is .D2 | .Cube) { fail wrong("Gather can't be done for image dimension ${dimension_name(dim)}") }
+        if class is .Depth { .. } && !(component is .X) { fail wrong("Gather component can only be X for a depth image") }
+        if !(level is .Zero) { fail wrong("Gather level can only be Zero") }
+    }
+    if clamp_to_edge {
+        let fine = class is .External || (class is .Sampled { kind, .. } && kind is .Float)
+        if !fine || !(dim is .D2) || !(level is .Zero) || gather.is_some() || array_index.is_some() || offset.is_some() || depth_ref.is_some() {
+            fail wrong("Unable to sample with coordinate clamped to edge: the image, level or an extra argument is not supported")
+        }
+    }
+    match level {
+        .Auto => STAGE_FRAGMENT
+        .Zero => STAGE_ALL
+        .Exact { expr } => {
+            let t = x.type_of(m, expr)
+            let fine = if class is .Depth { .. } { is_integer_scalar(t) } else { is_float_scalar(t) }
+            if !fine { fail wrong("Sample level (exact) type of [${expr.index}] has an invalid type") }
+            STAGE_ALL
+        }
+        .Bias { expr } => {
+            if !is_float_scalar(x.type_of(m, expr)) { fail wrong("Sample level (bias) type of [${expr.index}] is not a scalar float") }
+            if !(class is .Sampled { .. }) { fail wrong("Sample level (bias) is not supported for this image class") }
+            if dim is .D1 { fail wrong("Bias can't be done for image dimension D1") }
+            STAGE_FRAGMENT
+        }
+        .Gradient { x: dx, y: dy } => {
+            for h in [dx, dy] {
+                if !has_components(x.type_of(m, h), count, .Float) {
+                    fail wrong("Sample level (gradient) of [${h.index}] doesn't match the image dimension ${dimension_name(dim)}")
+                }
+            }
+            STAGE_ALL
+        }
+    }
+}

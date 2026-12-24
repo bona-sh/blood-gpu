@@ -323,6 +323,7 @@ WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue q, WGPUQueueWorkDoneCallbackIn
 }
 
 void bgn_deliver(WGPUDevice d) {
+    atomic_fetch_add(&d->inner, 1); /* a callback may release the last reference */
     for (;;) { /* callbacks may start new maps; one at a time keeps the lists consistent */
         BgnMap m = {0};
         BgnDone w = {0};
@@ -364,20 +365,25 @@ void bgn_deliver(WGPUDevice d) {
             w.cb.callback(WGPUQueueWorkDoneStatus_Success, bgn_sv(""), w.cb.userdata1, w.cb.userdata2);
         } else break;
     }
+    bgn_device_unref_inner(d);
 }
 
 WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *index) {
     NEED(d, "device");
+    atomic_fetch_add(&d->inner, 1);
     if (wait) {
         uint64_t last = atomic_load(&d->submitted);
         if (index && *index > last) {
             bgn_error(d, "wgpuDevicePoll", NULL, "Tried to wait using a submission index (%llu) that has not been returned by a successful submission (last successful submission: %llu)", (unsigned long long)*index, last);
+            bgn_device_unref_inner(d);
             return false;
         }
         bgn_wait_for(d, index ? *index : last);
     }
     bgn_deliver(d);
-    return atomic_load(&d->completed) >= atomic_load(&d->submitted);
+    bool idle = atomic_load(&d->completed) >= atomic_load(&d->submitted);
+    bgn_device_unref_inner(d);
+    return idle;
 }
 
 void bgn_queue_free(WGPUDevice d) {
@@ -481,6 +487,14 @@ void bgn_apply_init(WGPUDevice d, const BgnInit *i) {
             if (old == all && *s != all) atomic_fetch_add(&t->uninit, 1);
             if (old != all && *s == all) atomic_fetch_sub(&t->uninit, 1);
         }
+}
+
+void bgn_clear_plane(BgnRec *r, WGPUTexture t, uint32_t mip, uint32_t plane) {
+    if (!t->mtl) return; /* destroyed */
+    @autoreleasepool {
+        bgn_rec_close(r);
+        clear_with_pass(r, t, ASPECT_COLOR, mip, plane);
+    }
 }
 
 void bgn_flush_discards(BgnRec *r) {

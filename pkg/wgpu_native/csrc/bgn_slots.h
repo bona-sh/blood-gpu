@@ -82,7 +82,7 @@ BGN_INLINE void bgn_put_sizes(id enc, int stage, BgnSlots *s, const BgnStageInfo
     if (!n) return;
     for (uint32_t k = 0; k < n; k++) {
         BgnSizeRef x = info->sizes[k];
-        uint64_t size = stage == BGN_STAGE_VERTEX && x.group == BGN_SIZE_OF_VERTEX_BUFFER ? vb[x.entry].size : b->bg[x.group]->sizes[x.entry];
+        uint64_t size = x.group == BGN_NO_GROUP ? 0 : stage == BGN_STAGE_VERTEX && x.group == BGN_VERTEX_BUFFER ? vb[x.entry].size : b->bg[x.group]->sizes[x.entry];
         v[k] = (uint32_t)MIN2(size, 0xffffffffull);
     }
     if (s->nsizes >= n && s->sizes_slot == info->sizes_slot && !memcmp(s->sizes, v, n * 4)) return;

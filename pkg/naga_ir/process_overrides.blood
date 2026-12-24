@@ -1,0 +1,287 @@
+/// Gives the overrides of a module their values, as naga 29's `back::pipeline_constants` does: overrides become constants
+/// and every expression that used one is evaluated again.
+namespace naga_ir
+
+/// A value for one override. `key` is its `@id` in decimal if it has one, otherwise its name.
+pub struct PipelineConstant {
+    pub key: str
+    pub value: f64
+}
+
+@derive(Eq)
+pub enum PipelineConstantError {
+    MissingValue { key: str }
+    NotFound { key: str }
+    NotFinite
+    DoesNotFit
+    Evaluation { message: str }
+    NegativeWorkgroupSize
+}
+
+pub fn PipelineConstantError.message(e: PipelineConstantError) -> str {
+    match e {
+        .MissingValue { key } => "Missing value for pipeline-overridable constant with identifier string: '$key'"
+        .NotFound { key } => "pipeline-overridable constant '$key' not found in the shader"
+        .NotFinite => "Source f64 value needs to be finite (NaNs and Inifinites are not allowed) for number destinations"
+        .DoesNotFit => "Source f64 value doesn't fit in destination"
+        .Evaluation { message } => message.clone()
+        .NegativeWorkgroupSize => "workgroup_size override isn't strictly positive"
+    }
+}
+
+fn evaluation(e: EvalError) -> PipelineConstantError {
+    .Evaluation { message: e.message.clone() }
+}
+
+fn Override.is_called(o: Override, key: str) -> bool {
+    let number: Option<u64> = try std.text.parse_u64(key)
+    match o.id {
+        .Some(id) => number is .Some(n) && n == id.to_u64()
+        .None => match o.name {
+            .Some(name) => name == key
+            .None => false
+        }
+    }
+}
+
+/// `module` as one of its entry points sees it, with no overrides left.
+pub fn process_overrides(
+    module: Module,
+    stage: ShaderStage,
+    entry_point: str,
+    values: [PipelineConstant],
+) -> Module fails { PipelineConstantError } {
+    let taken: Vec<bool> = []
+    for _ in 0..module.overrides.data.len() { taken.push(false) }
+    for v in values {
+        let found = false
+        for i in 0..module.overrides.data.len() {
+            if !found && !taken[i] && module.overrides.data[i].is_called(v.key) {
+                taken[i] = true
+                found = true
+            }
+        }
+        if !found { fail .NotFound { key: v.key.clone() } }
+    }
+    let m = module.clone()
+    if m.entry_points.len() <= 1 && m.overrides.data.is_empty() { return m }
+    let entry_points: Vec<EntryPoint> = []
+    for ep in move m.entry_points {
+        if ep.stage == stage && ep.name == entry_point { entry_points.push(move ep) }
+    }
+    m.entry_points = move entry_points
+    compact(mut m, .No)
+    if m.overrides.data.is_empty() { return m }
+    resolve_overrides(move m, values)?
+}
+
+struct OverrideResolver {
+    ev: Evaluator
+    overrides: Vec<Override>
+    spans: Vec<Span>
+    /// Constants the overrides became; only the first ones have, in order.
+    constants: Vec<Handle>
+    /// New places of the global expressions.
+    exprs: HandleMap
+    /// Per constant, whether its initializer is already a new place.
+    adjusted: Vec<bool>
+}
+
+fn resolve_overrides(move module: Module, values: [PipelineConstant]) -> Module fails { PipelineConstantError } {
+    let m = move module
+    let old_exprs = std.mem.replace(mut m.global_expressions, Arena.new())
+    let overrides = std.mem.replace(mut m.overrides, Arena.new())
+    let adjusted: Vec<bool> = []
+    for _ in 0..m.constants.data.len() { adjusted.push(false) }
+    let r = OverrideResolver {
+        ev: Evaluator.new(move m),
+        overrides: move overrides.data,
+        spans: move overrides.spans,
+        constants: [],
+        exprs: HandleMap.arbitrary(),
+        adjusted: move adjusted,
+    }
+    let no_types = identity_map()
+    for i in 0..old_exprs.data.len() {
+        let e = old_exprs.data[i].clone()
+        if e is .Override { handle } {
+            while r.constants.len() <= handle.index.to_u64() { r.next_override(values)? }
+            e = .Constant { handle: r.constants[handle.index.to_u64()] }
+        } else if e is .Constant { handle } {
+            r.adjust_constant(handle.index.to_u64())
+        }
+        adjust_expression_in_place(mut e, no_types, r.exprs)
+        r.ev.span = old_exprs.get_span(Handle.new(i.to_u32()))
+        let h = r.ev.append(move e) catch { err => fail evaluation(err) }
+        r.exprs.new_indices.push(h.index)
+    }
+    while r.constants.len() < r.overrides.len() { r.next_override(values)? }
+    for i in 0..r.adjusted.len() { r.adjust_constant(i) }
+    for i in 0..r.ev.module.global_variables.data.len() {
+        r.ev.module.global_variables.data[i].init = r.exprs.adjust_opt(r.ev.module.global_variables.data[i].init)
+    }
+    r.ev.mode = .Runtime
+    for i in 0..r.ev.module.functions.data.len() {
+        let f = std.mem.replace(mut r.ev.module.functions.data[i], Function.new(.None))
+        r.function(mut f, no_types)?
+        r.ev.module.functions.data[i] = move f
+    }
+    for i in 0..r.ev.module.entry_points.len() {
+        let f = std.mem.replace(mut r.ev.module.entry_points[i].function, Function.new(.None))
+        r.function(mut f, no_types)?
+        r.ev.module.entry_points[i].function = move f
+        if r.ev.module.entry_points[i].workgroup_size_overrides is .Some(sizes) {
+            for axis in 0..3 {
+                let .Some(h) = sizes[axis] else { continue }
+                let n: u32 = match r.ev.module.const_u32(r.exprs.adjust(h), r.ev.module.global_expressions) {
+                    .Value(n) => n
+                    _ => 0
+                }
+                if n == 0 { fail .NegativeWorkgroupSize }
+                r.ev.module.entry_points[i].workgroup_size[axis] = n
+            }
+            r.ev.module.entry_points[i].workgroup_size_overrides = .None
+        }
+    }
+    // Array sizes still refer to them.
+    let kept = Arena.new<Override>()
+    for i in 0..r.overrides.len() { let _ = kept.append(r.overrides[i].clone(), r.span_of(i)) }
+    let result = move r.ev.module
+    result.overrides = move kept
+    result
+}
+
+fn identity_map() -> ModuleMap {
+    ModuleMap {
+        functions: HandleMap.identity(),
+        types: HandleMap.identity(),
+        globals: HandleMap.identity(),
+        constants: HandleMap.identity(),
+        overrides: HandleMap.identity(),
+        global_expressions: HandleMap.identity(),
+    }
+}
+
+fn OverrideResolver.span_of(r: OverrideResolver, i: u64) -> Span {
+    if i < r.spans.len() { r.spans[i] } else { SPAN_UNDEFINED }
+}
+
+fn OverrideResolver.adjust_constant(mut r: OverrideResolver, i: u64) {
+    if i >= r.adjusted.len() || r.adjusted[i] { return }
+    r.adjusted[i] = true
+    r.ev.module.constants.data[i].init = r.exprs.adjust(r.ev.module.constants.data[i].init)
+}
+
+/// Turn the next override into a constant.
+fn OverrideResolver.next_override(mut r: OverrideResolver, values: [PipelineConstant]) fails { PipelineConstantError } {
+    let i = r.constants.len()
+    let o = r.overrides[i].clone()
+    if o.name.is_none() && o.id.is_none() {
+        // A size computed from overrides, which no expression refers to.
+        r.overrides[i].init = r.exprs.adjust_opt(o.init)
+        r.constants.push(Handle.new(0))
+        return
+    }
+    let init: Option<Handle> = r.exprs.adjust_opt(o.init)
+    for v in values {
+        if !o.is_called(v.key) { continue }
+        let .Scalar { scalar } = r.ev.inner(o.ty) else { fail .DoesNotFit }
+        init = .Some(r.ev.append_runtime(.Literal { value: override_literal(v.value, scalar)? }))
+        r.ev.global_kinds.kinds[r.ev.global_kinds.kinds.len() - 1] = .Const
+    }
+    let .Some(init) = init else {
+        let key: str = match o.id {
+            .Some(id) => "$id"
+            .None => o.name.clone() ?? ""
+        }
+        fail .MissingValue { key }
+    }
+    r.overrides[i].init = .Some(init)
+    r.constants.push(r.ev.module.constants.append(Constant { name: o.name.clone(), ty: o.ty, init }, r.span_of(i)))
+}
+
+fn override_literal(value: f64, scalar: Scalar) -> Literal fails { PipelineConstantError } {
+    if scalar.kind is .Bool { return .Bool { v: value != 0.0 && !value.is_nan() } }
+    if !value.is_finite() { fail .NotFinite }
+    match (scalar.kind, scalar.width) {
+        (.Sint, 4) => {
+            let v = std.f64.trunc(value)
+            if v < -2147483648.0 || v > 2147483647.0 { fail .DoesNotFit }
+            .I32 { v: v.to_i32() }
+        }
+        (.Uint, 4) => {
+            let v = std.f64.trunc(value)
+            if v < 0.0 || v > 4294967295.0 { fail .DoesNotFit }
+            .U32 { v: v.to_u32() }
+        }
+        (.Float, _) => {
+            let lit = Literal.from_f64(scalar, value)
+            if lit.float_value() is .Some(v) && !v.is_finite() { fail .DoesNotFit }
+            lit
+        }
+        _ => fail .DoesNotFit
+    }
+}
+
+fn OverrideResolver.function(mut r: OverrideResolver, mut f: Function, no_types: ModuleMap) fails { PipelineConstantError } {
+    let old = std.mem.replace(mut f.expressions, Arena.new())
+    let places = HandleMap.arbitrary()
+    r.ev.exprs = Arena.new()
+    r.ev.kinds = ExpressionKindTracker.new()
+    for i in 0..old.data.len() {
+        let e = old.data[i].clone()
+        if e is .Override { handle } { e = .Constant { handle: r.constants[handle.index.to_u64()] } }
+        adjust_expression_in_place(mut e, no_types, places)
+        r.ev.span = old.get_span(Handle.new(i.to_u32()))
+        let h = r.ev.append(move e) catch { err => fail evaluation(err) }
+        places.new_indices.push(h.index)
+    }
+    f.expressions = std.mem.replace(mut r.ev.exprs, Arena.new())
+    adjust_block_in_place(mut f.body, no_types, places)
+    split_emits(mut f.body, f.expressions)
+    for i in 0..f.local_variables.data.len() {
+        f.local_variables.data[i].init = places.adjust_opt(f.local_variables.data[i].init)
+    }
+    let names: Map<Handle, str> = Map.new()
+    f.named_expressions.for_each { h, name => names.insert(places.adjust(h), name.clone()) }
+    f.named_expressions = move names
+}
+
+/// Take expressions that need no evaluation out of the `Emit` ranges, now that there are more of them.
+fn split_emits(mut b: Block, exprs: Arena<Expression>) {
+    let old = std.mem.replace(mut b, Block.new())
+    for i in 0..old.stmts.len() {
+        let span = if i < old.spans.len() { old.spans[i] } else { SPAN_UNDEFINED }
+        let s = std.mem.replace(mut old.stmts[i], .Break)
+        match move s {
+            .Emit { range } => {
+                let start = range.start
+                for h in range.start..range.end {
+                    if !exprs.data[h.to_u64()].needs_pre_emit() { continue }
+                    if h > start { b.push(.Emit { range: HandleRange { start, end: h } }, span) }
+                    start = h + 1
+                }
+                if range.end > start { b.push(.Emit { range: HandleRange { start, end: range.end } }, span) }
+            }
+            .Block { block } => {
+                split_emits(mut block, exprs)
+                b.push(.Block { block: move block }, span)
+            }
+            .If { condition, accept, reject } => {
+                split_emits(mut accept, exprs)
+                split_emits(mut reject, exprs)
+                b.push(.If { condition, accept: move accept, reject: move reject }, span)
+            }
+            .Switch { selector, cases } => {
+                for c in mut cases { split_emits(mut c.body, exprs) }
+                b.push(.Switch { selector, cases: move cases }, span)
+            }
+            .Loop { body, continuing, break_if } => {
+                split_emits(mut body, exprs)
+                split_emits(mut continuing, exprs)
+                b.push(.Loop { body: move body, continuing: move continuing, break_if }, span)
+            }
+            other => b.push(move other, span)
+        }
+    }
+}

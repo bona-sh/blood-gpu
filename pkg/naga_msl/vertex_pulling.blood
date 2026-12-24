@@ -51,18 +51,14 @@ priv fn pulled_format(format: u32) -> Option<PulledFormat> {
     .Some(PulledFormat { encoding, components })
 }
 
-priv fn count_suffix(n: u32) -> str {
-    match n {
-        1 => ""
-        2 => "2"
-        3 => "3"
-        _ => "4"
-    }
+/// `base` or its vector of `n`.
+priv fn sized(base: str, n: u32) -> str {
+    if n == 1 { base.clone() } else { "metal::$base$n" }
 }
 
 /// `uintN(elem[w], elem[w + 1], ..)`.
 priv fn words(elem: str, first: u32, n: u32) -> str {
-    let s = "uint${count_suffix(n)}("
+    let s = "${sized("uint", n)}("
     for i in 0..n {
         if i > 0 { s.push(", ") }
         s.push("$elem[${first + i}]")
@@ -76,7 +72,9 @@ priv fn unpack_expression(f: PulledFormat, elem: str, offset: u32) -> str {
     let n = f.components
     let at = offset / 4
     let w = "$elem[$at]"
-    let count = count_suffix(n)
+    let floats = sized("float", n)
+    let ints = sized("int", n)
+    let uints = sized("uint", n)
     let byte = (offset % 4).to_u64()
     // The components a one or two byte wide attribute takes from its word.
     let bytes = if n == 4 { "" } else { ".${"xyzw"[byte..byte + n.to_u64()]}" }
@@ -85,72 +83,82 @@ priv fn unpack_expression(f: PulledFormat, elem: str, offset: u32) -> str {
     let pair = if n == 4 { words(elem, at, 2) } else { w.clone() }
     let shorts = if n == 4 { "4" } else { "2" }
     match f.encoding {
-        .Uint8 => "uint$count(as_type<uchar4>($w)$bytes)"
-        .Sint8 => "int$count(as_type<char4>($w)$bytes)"
-        .Unorm8 => "float$count(as_type<uchar4>($w)$bytes) / 255.0f"
-        .Snorm8 => "max(float$count(-1.0f), float$count(as_type<char4>($w)$bytes) / 127.0f)"
-        .Uint16 => "uint$count(as_type<ushort$shorts>($pair)$halves)"
-        .Sint16 => "int$count(as_type<short$shorts>($pair)$halves)"
-        .Unorm16 => "float$count(as_type<ushort$shorts>($pair)$halves) / 65535.0f"
+        .Uint8 => "$uints(as_type<metal::uchar4>($w)$bytes)"
+        .Sint8 => "$ints(as_type<metal::char4>($w)$bytes)"
+        .Unorm8 => "$floats(as_type<metal::uchar4>($w)$bytes) / 255.0f"
+        .Snorm8 => "metal::max($floats(-1.0f), $floats(as_type<metal::char4>($w)$bytes) / 127.0f)"
+        .Uint16 => "$uints(as_type<metal::ushort$shorts>($pair)$halves)"
+        .Sint16 => "$ints(as_type<metal::short$shorts>($pair)$halves)"
+        .Unorm16 => "$floats(as_type<metal::ushort$shorts>($pair)$halves) / 65535.0f"
         .Snorm16 => if n == 4 {
-            "float4(unpack_snorm2x16_to_float($w), unpack_snorm2x16_to_float($elem[${at + 1}]))"
+            "metal::float4(metal::unpack_snorm2x16_to_float($w), metal::unpack_snorm2x16_to_float($elem[${at + 1}]))"
         } else {
-            "unpack_snorm2x16_to_float($w)$halves"
+            "metal::unpack_snorm2x16_to_float($w)$halves"
         }
-        .Float16 => "float$count(as_type<half$shorts>($pair)$halves)"
-        .Float32 => "as_type<float$count>(${words(elem, at, n)})"
+        .Float16 => "$floats(as_type<metal::half$shorts>($pair)$halves)"
+        .Float32 => "as_type<$floats>(${words(elem, at, n)})"
         .Uint32 => words(elem, at, n)
-        .Sint32 => "as_type<int$count>(${words(elem, at, n)})"
-        .Unorm10_10_10_2 => "unpack_unorm10a2_to_float($w)"
-        .Unorm8Bgra => "float4(as_type<uchar4>($w).zyxw) / 255.0f"
+        .Sint32 => "as_type<$ints>(${words(elem, at, n)})"
+        .Unorm10_10_10_2 => "metal::unpack_unorm10a2_to_float($w)"
+        .Unorm8Bgra => "metal::float4(as_type<metal::uchar4>($w).zyxw) / 255.0f"
     }
 }
 
-/// `value`, with `have` components, as a shader input: missing components come from (0, 0, 0, 1), extra ones go.
-priv fn fit_attribute(value: str, f: PulledFormat, module: naga_ir_core.Module, ty: u32) -> str fails { MslError } {
-    let (want, scalar) = match module.types[ty.to_u64()].inner {
-        naga_ir_core.TypeInner.Scalar { scalar } => (1u32, scalar)
-        naga_ir_core.TypeInner.Vector { size, scalar } => (vector_size_count(size), scalar)
-        _ => fail .GenericValidation { detail: "a vertex attribute must be a scalar or a vector" }
-    }
+/// A vertex input: `type_name` has `components` of `width` bytes.
+struct PulledInput {
+    location: u32
+    name: str
+    type_name: str
+    components: u32
+    width: u32
+}
+
+fn no_vector_input() -> MslError {
+    .GenericValidation { detail: "a vertex attribute must be a scalar or a vector" }
+}
+
+/// `value` as a shader input: missing components come from (0, 0, 0, 1), extra ones go.
+priv fn fit_attribute(move value: str, f: PulledFormat, input: PulledInput) -> str {
     let have = f.components
+    let want = input.components
+    let half = input.width == 2
     let base = match f.encoding {
         .Uint8 | .Uint16 | .Uint32 => "uint"
         .Sint8 | .Sint16 | .Sint32 => "int"
-        _ => if scalar.width == 2 { "half" } else { "float" }
+        _ => if half { "half" } else { "float" }
     }
+    let value = if half { "${sized(base, have)}($value)" } else { value }
     if want > have {
-        let s = "$base${count_suffix(want)}($value"
+        let s = "${sized(base, want)}($value"
         for i in have..want { s.push(if i == 3 { ", 1" } else { ", 0" }) }
         s.push(")")
         return s
     }
-    let s = if scalar.width == 2 { "$base${count_suffix(have)}($value)" } else { "($value)" }
+    let s = "($value)"
     if want < have { s.push(".${"xyzw"[0..want.to_u64()]}") }
     s
 }
 
-priv struct PulledInput {
-    location: u32
-    ty: u32
-    name: str
+/// Whether the vertex stage of this pipeline fetches its own vertices.
+fn pulls_vertices(o: PipelineOptions) -> bool {
+    o.vertex_pulling_transform && o.vertex_buffer_mappings.len() > 0
 }
 
-/// Whether `stage` of this pipeline fetches its own vertices.
-priv fn pulls_vertices(o: PipelineOptions, stage: naga_ir_core.ShaderStage) -> bool {
-    o.vertex_pulling_transform && stage == .Vertex && o.vertex_buffer_mappings.len() > 0
+fn steps_by(mappings: [VertexBufferMapping], step: VertexBufferStepMode) -> bool {
+    for b in mappings { if b.step_mode == step { return true } }
+    false
 }
 
-/// Declares every vertex input and fills it from its buffer, if the index is inside.
-priv fn emit_vertex_pulling(
-    mut w: Writer,
-    module: naga_ir_core.Module,
+/// Declares every vertex input and fills it from its buffer, if the index is inside. `buffers` are the parameters.
+fn vertex_pulling(
+    mut namer: Namer,
     mappings: [VertexBufferMapping],
     inputs: [PulledInput],
     vertex_id: str,
     instance_id: str,
     buffers: [str],
-) fails { MslError } {
+) -> str fails { MslError } {
+    let out = ""
     for input in inputs {
         let mapped = for b in mappings {
             let here = for a in b.attributes {
@@ -159,20 +167,17 @@ priv fn emit_vertex_pulling(
             if here { break true }
         } else { false }
         if !mapped { fail .GenericValidation { detail: "no vertex attribute has location ${input.location}" } }
-        w.out.push_str("    ")
-        put_type_name(mut w.out, module, w.names, input.ty, 0, false)?
-        w.out.push_str(" ${input.name} = {};\n")
+        out.push("    ${input.type_name} ${input.name} = {};\n")
     }
     for i in 0..mappings.len() {
         let b = mappings[i]
         let body = ""
-        let elem = namer_call(mut w.namer, "vb_${b.id}_elem")
+        let elem = namer_call(mut namer, "vb_${b.id}_elem")
         for a in b.attributes {
             for input in inputs {
                 if a.shader_location != input.location { continue }
                 let .Some(f) = pulled_format(a.format) else { fail .GenericValidation { detail: "unknown vertex format ${a.format}" } }
-                let value = unpack_expression(f, elem, a.offset)
-                body.push("        ${input.name} = ${fit_attribute(value, f, module, input.ty)?};\n")
+                body.push("        ${input.name} = ${fit_attribute(unpack_expression(f, elem, a.offset), f, input)};\n")
             }
         }
         if body.len() == 0 { continue }
@@ -181,9 +186,10 @@ priv fn emit_vertex_pulling(
             .ByVertex => vertex_id
             .ByInstance => instance_id
         }
-        w.out.push_str("    if ($index < (_buffer_sizes.buffer_size${b.id} / ${b.stride})) {\n")
-        w.out.push_str("        const device uint* $elem = ${buffers[i]} + $index * ${b.stride / 4};\n")
-        w.out.push_str(body)
-        w.out.push_str("    }\n")
+        out.push("    if ($index < (_buffer_sizes.buffer_size${b.id} / ${b.stride})) {\n")
+        out.push("        const device uint* $elem = ${buffers[i]} + $index * ${b.stride / 4};\n")
+        out.push(body)
+        out.push("    }\n")
     }
+    out
 }

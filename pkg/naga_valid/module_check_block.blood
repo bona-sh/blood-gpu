@@ -1,0 +1,578 @@
+/// The functions of a module and their statements: naga 29's `valid/function.rs` and what `valid/analyzer.rs` knows
+/// about statements.
+namespace naga_valid
+
+fn ModuleChecker.check_function(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    is_entry_point: bool,
+) -> FunctionUse fails { InvalidModule } {
+    let typifier = naga_ir.Typifier.new()
+    typifier.resolve_all_function(m, f) catch { e => fail wrong(resolve_problem(e)) }
+    let count = f.expressions.data.len()
+    let x = FunctionChecker {
+        types: move typifier.fast,
+        kinds: naga_ir.ExpressionKindTracker.from_arena(f.expressions),
+        nonuniform: Vec.with_capacity(count),
+        places: Vec.with_capacity(count),
+        globals: [],
+        samplings: Map.new(),
+        in_scope: Vec.with_capacity(count),
+        scope: [],
+        pending: Vec.with_capacity(count),
+    }
+    for _ in 0..m.global_variables.data.len() { x.globals.push(0) }
+    for i in 0..count {
+        c.analyze(m, f, i, mut x) catch { e => fail in_expression(move e, f, i) }
+    }
+    for i in 0..f.local_variables.data.len() {
+        let v: view naga_ir.LocalVariable = f.local_variables.data[i]
+        c.check_local(m, v, mut x) catch {
+            e => fail (move e).within("Local variable [$i] ${quoted(v.name)} is invalid", f.local_variables.get_span(naga_ir.Handle.from_u64(i)))
+        }
+    }
+    for i in 0..f.arguments.len() {
+        let a: view naga_ir.FunctionArgument = f.arguments[i]
+        if inner_of(m, a.ty).pointer_space() is .Some(space) {
+            if !(space is .Private | .Function) {
+                fail wrong("Argument ${quoted(a.name)} at index $i is a pointer of space ${space_name(space)}, which can't be passed into functions.")
+            }
+        }
+        if !c.has_flags(a.ty, TF_ARGUMENT) {
+            fail wrong("Argument ${quoted(a.name)} at index $i has a type that can't be passed into functions.")
+        }
+        if !is_entry_point && a.binding.is_some() {
+            fail wrong("Functions that are not entry points cannot have `@location` or `@builtin` attributes on their arguments: ${quoted(a.name)} has attributes")
+        }
+    }
+    if f.result is .Some(r) {
+        if !c.has_flags(r.ty, TF_CONSTRUCTIBLE) { fail wrong("The function's given return type cannot be returned from functions") }
+        if !is_entry_point && r.binding.is_some() {
+            fail wrong("Functions that are not entry points cannot have `@location` or `@builtin` attributes on their return value types")
+        }
+    }
+    let stages = STAGE_ALL
+    for i in 0..count {
+        let e: view naga_ir.Expression = f.expressions.data[i]
+        stages = stages & (c.check_expression(m, f, i, x) catch { e => fail in_expression(move e, f, i) })
+        x.in_scope.push(e.needs_pre_emit())
+        x.pending.push(e is .CallResult { .. } | .AtomicResult { .. })
+    }
+    let nonuniform = false
+    stages = stages & c.check_block(m, f, f.body, ABLE_RETURN, mut x, mut nonuniform)?
+    for i in 0..count {
+        if x.pending[i] { fail in_expression(wrong("Expression not visited by the appropriate statement"), f, i) }
+    }
+    for h in f.named_expressions.keys() {
+        if x.places[h.index.to_u64()] is .Some(g) {
+            if x.globals[g.index.to_u64()] == 0 { x.globals[g.index.to_u64()] = GU_QUERY }
+        }
+    }
+    let samplings: Vec<SamplingPair> = []
+    for pair in x.samplings.keys() { samplings.push(pair) }
+    FunctionUse { globals: move x.globals, samplings: move samplings, stages, nonuniform }
+}
+
+fn in_expression(move e: InvalidModule, f: naga_ir.Function, i: u64) -> InvalidModule {
+    (move e).within("Expression [$i] is invalid", f.expressions.get_span(naga_ir.Handle.from_u64(i)))
+}
+
+fn ModuleChecker.check_local(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    v: naga_ir.LocalVariable,
+    mut x: FunctionChecker,
+) fails { InvalidModule } {
+    if !c.has_flags(v.ty, TF_CONSTRUCTIBLE) {
+        fail wrong("Local variable has a type [${v.ty.index}] that can't be stored in a local variable.")
+    }
+    let .Some(init) = v.init else { return }
+    if !naga_ir.compare_resolved_types(.Handle { handle: v.ty }, x.types[init.index.to_u64()], m.types) {
+        fail wrong("Initializer doesn't match the variable type")
+    }
+    if !x.kinds.is_const_or_override(init) { fail wrong("Initializer is not a const or override expression") }
+    let _ = x.read(init)
+}
+
+/// Make `h` available to what comes after it in the block.
+fn FunctionChecker.emit(mut x: FunctionChecker, h: naga_ir.Handle) fails { InvalidModule } {
+    let i = h.index.to_u64()
+    if x.in_scope[i] { fail wrong("Expression [$i] can't be introduced - it's already in scope") }
+    x.in_scope[i] = true
+    x.scope.push(h.index)
+}
+
+fn FunctionChecker.leave_scope(mut x: FunctionChecker, count: u64) {
+    for i in count..x.scope.len() { x.in_scope[x.scope[i].to_u64()] = false }
+    x.scope.truncate(count)
+}
+
+/// The type of `h`, which has to be available.
+fn FunctionChecker.value(x: FunctionChecker, m: naga_ir.Module, h: naga_ir.Handle) -> naga_ir.ResolvedType fails { InvalidModule } {
+    if !x.in_scope[h.index.to_u64()] { fail wrong("Expression [${h.index}] is not available in this scope") }
+    x.type_of(m, h)
+}
+
+/// A block and the scope it makes.
+fn ModuleChecker.check_block(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    able: u8,
+    mut x: FunctionChecker,
+    mut nonuniform: bool,
+) -> u16 fails { InvalidModule } {
+    let outer = x.scope.len()
+    let stages = c.check_statements(m, f, b, able, mut x, mut nonuniform)?
+    x.leave_scope(outer)
+    stages
+}
+
+fn ModuleChecker.check_statements(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    able: u8,
+    mut x: FunctionChecker,
+    mut nonuniform: bool,
+) -> u16 fails { InvalidModule } {
+    let stages = STAGE_ALL
+    for i in 0..b.stmts.len() {
+        stages = stages & (c.check_statement(m, f, b.stmts[i], able, mut x, mut nonuniform) catch {
+            e => fail InvalidModule { message: move e.message, span: if e.span.is_defined() { e.span } else { b.spans[i] } }
+        })
+    }
+    stages
+}
+
+fn FunctionChecker.need_bool(x: FunctionChecker, m: naga_ir.Module, h: naga_ir.Handle) fails { InvalidModule } {
+    let t = x.value(m, h)?
+    if !(t is .Scalar { scalar } && scalar.kind is .Bool) { fail wrong("The `if` condition [${h.index}] is not a boolean scalar") }
+}
+
+fn ModuleChecker.check_statement(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    s: naga_ir.Statement,
+    able: u8,
+    mut x: FunctionChecker,
+    mut nonuniform: bool,
+) -> u16 fails { InvalidModule } {
+    let stages = STAGE_ALL
+    match s {
+        .Emit { range } => for i in range.start..range.end {
+            if f.expressions.data[i.to_u64()] is .CallResult { .. }
+            | .AtomicResult { .. }
+            | .WorkGroupUniformLoadResult { .. }
+            | .RayQueryProceedResult
+            | .SubgroupBallotResult
+            | .SubgroupOperationResult { .. } {
+                fail wrong("Emit statement should not cover \"result\" expressions like [$i]")
+            }
+            x.emit(naga_ir.Handle.new(i))?
+        }
+        .Block { block } => { stages = c.check_block(m, f, block, able, mut x, mut nonuniform)? }
+        .If { condition, accept, reject } => {
+            x.need_bool(m, condition)?
+            let _ = x.read(condition)
+            stages = c.check_block(m, f, accept, able, mut x, mut nonuniform)?
+            stages = stages & c.check_block(m, f, reject, able, mut x, mut nonuniform)?
+        }
+        .Switch { selector, cases } => { stages = c.check_switch(m, f, selector, cases, able, mut x, mut nonuniform)? }
+        .Loop { body, continuing, break_if } => {
+            let outer = x.scope.len()
+            stages = c.check_statements(m, f, body, (able & ABLE_RETURN) | ABLE_BREAK | ABLE_CONTINUE, mut x, mut nonuniform)?
+            // The end of a loop sees the values of its body.
+            stages = stages & c.check_statements(m, f, continuing, 0, mut x, mut nonuniform)?
+            if break_if is .Some(h) {
+                x.need_bool(m, h)?
+                let _ = x.read(h)
+            }
+            x.leave_scope(outer)
+        }
+        .Break => if (able & ABLE_BREAK) == 0 { fail wrong("The `break` is used outside of a `loop` or `switch` context") }
+        .Continue => if (able & ABLE_CONTINUE) == 0 { fail wrong("The `continue` is used outside of a `loop` context") }
+        .Return { value } => {
+            if (able & ABLE_RETURN) == 0 { fail wrong("The `return` is called within a `continuing` block") }
+            let good = match value {
+                .Some(h) => {
+                    let _ = x.value(m, h)?
+                    nonuniform = x.read(h) || nonuniform
+                    if f.result is .Some(r) {
+                        naga_ir.compare_resolved_types(.Handle { handle: r.ty }, x.types[h.index.to_u64()], m.types)
+                    } else { false }
+                }
+                .None => f.result.is_none()
+            }
+            if !good { fail wrong("The `return` expression does not match the declared return type") }
+        }
+        .Kill => { stages = STAGE_FRAGMENT }
+        .ControlBarrier { flags } | .MemoryBarrier { flags } => {
+            stages = STAGE_COMPUTE
+            if (flags & BARRIER_SUB_GROUP) != 0 {
+                c.need(CAP_SUBGROUP | CAP_SUBGROUP_BARRIER, "SUBGROUP | SUBGROUP_BARRIER")?
+            }
+        }
+        .Store { pointer, value } => check_store(m, f, pointer, value, mut x)?
+        .ImageStore { image, coordinate, array_index, value } => {
+            let (class, _) = check_texel_place(m, f, image, coordinate, array_index, mut x)?
+            let .Storage { format, .. } = class else { fail wrong("Image store parameters are invalid: the image is not a storage texture") }
+            let given = x.value(m, value)?
+            if !(given == naga_ir.ResolvedType.Vector { size: .Quad, scalar: format.scalar() }) {
+                fail wrong("Image store value parameter type mismatch")
+            }
+            let _ = x.use_as(image, GU_WRITE)
+            let _ = x.read(value)
+        }
+        .Atomic { pointer, fun, value, result } => c.check_atomic(m, f, pointer, fun, value, result, mut x)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            let (class, _) = check_texel_place(m, f, image, coordinate, array_index, mut x)?
+            let .Storage { format, access } = class else { fail wrong("Image atomic parameters are invalid: the image is not a storage texture") }
+            if (access & naga_ir.STORAGE_ACCESS_ATOMIC) == 0 { fail wrong("Image atomic parameters are invalid: the storage access has to be atomic") }
+            let known = match format {
+                .R64Uint => {
+                    c.need(CAP_TEXTURE_INT64_ATOMIC, "TEXTURE_INT64_ATOMIC")?
+                    fun is .Min | .Max
+                }
+                .R32Sint | .R32Uint => {
+                    c.need(CAP_TEXTURE_ATOMIC, "TEXTURE_ATOMIC")?
+                    fun is .Add | .And | .ExclusiveOr | .InclusiveOr | .Min | .Max
+                }
+                _ => fail wrong("Image atomic parameters are invalid: the format has no atomic operations")
+            }
+            if !known { fail wrong("Image atomic function is invalid") }
+            if !(x.value(m, value)? == naga_ir.ResolvedType.Scalar { scalar: format.scalar() }) { fail wrong("Image atomic value is invalid") }
+            let _ = x.use_as(image, GU_ATOMIC)
+            let _ = x.read(value)
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            stages = STAGE_COMPUTE
+            let from = x.value(m, pointer)?
+            x.emit(result)?
+            let .WorkGroupUniformLoadResult { ty } = f.expressions.data[result.index.to_u64()] else {
+                fail wrong("The expression [${result.index}] for a WorkGroupUniformLoad isn't a WorkgroupUniformLoadResult")
+            }
+            let good = if from.pointer_space(m.types) is .Some(.WorkGroup) {
+                let base = from.pointer_base(m.types)
+                match base {
+                    .Some(.Handle { handle }) => if inner_of(m, handle) is .Atomic { scalar } {
+                        inner_of(m, ty) is .Scalar { scalar: s } && s == scalar
+                    } else {
+                        naga_ir.compare_resolved_types(.Handle { handle: ty }, .Handle { handle }, m.types)
+                    }
+                    .Some(t) => naga_ir.compare_resolved_types(.Handle { handle: ty }, t, m.types)
+                    .None => false
+                }
+            } else { false }
+            if !good {
+                fail wrong("The expression [${pointer.index}] is not valid as a WorkGroupUniformLoad argument. It should be a Pointer in Workgroup address space")
+            }
+            let _ = x.read(pointer)
+        }
+        .Call { function, arguments, result } => { stages = c.check_call(m, f, function, arguments, result, mut x, mut nonuniform)? }
+        .SubgroupBallot { result, predicate } => {
+            stages = c.subgroup_stages()
+            c.need(CAP_SUBGROUP, "SUBGROUP")?
+            if predicate is .Some(h) {
+                if !(x.value(m, h)? is .Scalar { scalar } && scalar.kind is .Bool) { fail wrong_operand(h) }
+                let _ = x.read(h)
+            }
+            x.emit(result)?
+        }
+        .SubgroupCollectiveOperation { op, collective_op, argument, result } => {
+            stages = c.subgroup_stages()
+            c.need(CAP_SUBGROUP, "SUBGROUP")?
+            let good = match x.value(m, argument)? {
+                .Scalar { scalar } => subgroup_takes(op, scalar.kind, true)
+                .Vector { scalar, .. } => subgroup_takes(op, scalar.kind, false)
+                _ => false
+            }
+            if !good { fail wrong_operand(argument) }
+            if !(collective_op is .Reduce) && !(op is .Add | .Mul) { fail wrong("Subgroup operation is invalid: Unknown operation") }
+            let _ = x.read(argument)
+            check_subgroup_result(m, f, argument, result, mut x)?
+        }
+        .SubgroupGather { mode, argument, result } => {
+            stages = c.subgroup_stages()
+            c.need(CAP_SUBGROUP, "SUBGROUP")?
+            match mode {
+                .Broadcast { index } | .QuadBroadcast { index } => {
+                    check_invocation(m, index, mut x)?
+                    if !x.kinds.is_const(index) { fail wrong("Subgroup operation is invalid: Invocation ID must be a const-expression") }
+                }
+                .Shuffle { index } | .ShuffleDown { index } | .ShuffleUp { index } | .ShuffleXor { index } => check_invocation(m, index, mut x)?
+                .BroadcastFirst | .QuadSwap { .. } => {}
+            }
+            let good = match x.value(m, argument)? {
+                .Scalar { scalar } | .Vector { scalar, .. } => is_plain_number(scalar)
+                _ => false
+            }
+            if !good { fail wrong_operand(argument) }
+            let _ = x.read(argument)
+            check_subgroup_result(m, f, argument, result, mut x)?
+        }
+        .SubgroupBallotFindBit { .. } => fail wrong("Finding bits of a ballot is not supported")
+        .DebugPrintf { .. } => fail missing_capability("DEBUG_PRINTF")
+        .CooperativeStore { .. } => fail missing_capability("COOPERATIVE_MATRIX")
+        .RayQuery { .. } | .RayPipelineFunction { .. } | .HitObject { .. } => fail missing_capability("RAY_QUERY")
+    }
+    stages
+}
+
+fn wrong_operand(h: naga_ir.Handle) -> InvalidModule {
+    wrong("Subgroup operation is invalid: Operand [${h.index}] has invalid type.")
+}
+
+fn subgroup_takes(op: naga_ir.SubgroupOperation, kind: naga_ir.ScalarKind, is_scalar: bool) -> bool {
+    match op {
+        .All | .Any => is_scalar && kind is .Bool
+        .Add | .Mul | .Min | .Max => kind is .Sint | .Uint | .Float
+        .And | .Or | .Xor => kind is .Sint | .Uint
+    }
+}
+
+fn check_invocation(m: naga_ir.Module, index: naga_ir.Handle, mut x: FunctionChecker) fails { InvalidModule } {
+    if !(x.value(m, index)? is .Scalar { scalar } && scalar == naga_ir.SCALAR_U32) { fail wrong_operand(index) }
+    let _ = x.read(index)
+}
+
+fn check_subgroup_result(
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    argument: naga_ir.Handle,
+    result: naga_ir.Handle,
+    mut x: FunctionChecker,
+) fails { InvalidModule } {
+    x.emit(result)?
+    let good = if f.expressions.data[result.index.to_u64()] is .SubgroupOperationResult { ty } {
+        resolved_inner_is(m, .Handle { handle: ty }, x.types[argument.index.to_u64()])
+    } else { false }
+    if !good { fail wrong("Subgroup operation is invalid: Result type for [${result.index}] doesn't match the statement") }
+}
+
+fn ModuleChecker.check_switch(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    selector: naga_ir.Handle,
+    cases: [naga_ir.SwitchCase],
+    able: u8,
+    mut x: FunctionChecker,
+    mut nonuniform: bool,
+) -> u16 fails { InvalidModule } {
+    let kind: Option<naga_ir.ScalarKind> = match x.value(m, selector)? {
+        .Scalar { scalar } => .Some(scalar.kind)
+        _ => .None
+    }
+    if !(kind is .Some(.Sint) | .Some(.Uint)) { fail wrong("The `switch` value [${selector.index}] is not an integer scalar") }
+    let _ = x.read(selector)
+    let is_uint = kind is .Some(.Uint)
+    let seen: Map<naga_ir.SwitchValue, bool> = Map.new()
+    for k in cases {
+        let fits = match k.value {
+            .I32 { .. } => !is_uint
+            .U32 { .. } => is_uint
+            .Default => true
+        }
+        if !fits { fail wrong("The `switch` contains cases with conflicting types") }
+        if seen.contains(k.value) {
+            fail wrong(match k.value {
+                .Default => "Multiple `default` cases are present"
+                .I32 { v } => "Multiple `switch` cases for $v are present"
+                .U32 { v } => "Multiple `switch` cases for $v are present"
+            })
+        }
+        seen.insert(k.value, true)
+    }
+    if !seen.contains(naga_ir.SwitchValue.Default) { fail wrong("The `switch` is missing a `default` case") }
+    if cases[cases.len() - 1].fall_through { fail wrong("The last `switch` case contains a `fallthrough`") }
+    let stages = STAGE_ALL
+    for k in cases {
+        stages = stages & c.check_block(m, f, k.body, (able & (ABLE_RETURN | ABLE_CONTINUE)) | ABLE_BREAK, mut x, mut nonuniform)?
+    }
+    stages
+}
+
+fn check_store(
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    pointer: naga_ir.Handle,
+    value: naga_ir.Handle,
+    mut x: FunctionChecker,
+) fails { InvalidModule } {
+    let root = pointer
+    loop {
+        match f.expressions.data[root.index.to_u64()] {
+            .Access { base, .. } => { root = base }
+            .AccessIndex { base, .. } => { root = base }
+            .LocalVariable { .. } | .GlobalVariable { .. } | .FunctionArgument { .. } => break
+            _ => fail wrong("The pointer [${root.index}] doesn't relate to a valid destination for a store")
+        }
+    }
+    let given = x.value(m, value)?
+    if given is .Handle { handle } {
+        if inner_of(m, handle) is .Image { .. } | .Sampler { .. } { fail wrong("Image store texture parameter type mismatch") }
+    }
+    let to = x.type_of(m, pointer)
+    let base = to.pointer_base(m.types)
+    let atomic: Option<naga_ir.Scalar> = if base is .Some(.Handle { handle }) {
+        if inner_of(m, handle) is .Atomic { scalar } { .Some(scalar) } else { .None }
+    } else { .None }
+    let good = match (atomic, base) {
+        (.Some(s), _) => given == naga_ir.ResolvedType.Scalar { scalar: s }
+        (_, .Some(t)) => naga_ir.compare_resolved_types(x.types[value.index.to_u64()], t, m.types)
+        _ => false
+    }
+    if !good { fail wrong("The type of [${value.index}] doesn't match the type stored in [${pointer.index}]") }
+    if to.pointer_space(m.types) is .Some(space) {
+        if (space.access() & naga_ir.STORAGE_ACCESS_STORE) == 0 {
+            fail wrong("The pointer [${pointer.index}] doesn't relate to a valid destination for a store: writing to this location is not permitted")
+        }
+    }
+    let _ = x.use_as(pointer, GU_WRITE)
+    let _ = x.read(value)
+}
+
+/// The image of a store or atomic operation, with its coordinates checked.
+fn check_texel_place(
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    image: naga_ir.Handle,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    mut x: FunctionChecker,
+) -> (naga_ir.ImageClass, naga_ir.ImageDimension) fails { InvalidModule } {
+    // naga only takes global variables here.
+    if f.expressions.data[image.index.to_u64()] is .FunctionArgument { .. } {
+        fail wrong("Expected expression to be a global variable")
+    }
+    let ty = resource_type(m, f, image)?
+    let .Image { class, arrayed, dim } = inner_of(m, ty) else { fail wrong("Expected an image type, found [${ty.index}]") }
+    if !addresses_texel(x.value(m, coordinate)?, dim) { fail wrong_coordinate(dim, coordinate) }
+    if arrayed != array_index.is_some() { fail wrong("Image array can't be matched by an array index expression") }
+    if array_index is .Some(h) {
+        if !is_integer_scalar(x.value(m, h)?) { fail wrong("Image array index type of [${h.index}] is not an integer scalar") }
+        let _ = x.read(h)
+    }
+    let _ = x.read(coordinate)
+    (class, dim)
+}
+
+fn ModuleChecker.check_call(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    function: naga_ir.Handle,
+    arguments: [naga_ir.Handle],
+    result: Option<naga_ir.Handle>,
+    mut x: FunctionChecker,
+    mut nonuniform: bool,
+) -> u16 fails { InvalidModule } {
+    let what = "Call to [${function.index}] is invalid"
+    if function.index.to_u64() >= c.functions.len() { fail wrong("$what: the function comes later") }
+    let to: view naga_ir.Function = m.functions.data[function.index.to_u64()]
+    if to.arguments.len() != arguments.len() {
+        fail wrong("$what: Requires ${to.arguments.len()} arguments, but ${arguments.len()} are provided")
+    }
+    for i in 0..arguments.len() {
+        let _ = x.value(m, arguments[i])?
+        if !naga_ir.compare_resolved_types(.Handle { handle: to.arguments[i].ty }, x.types[arguments[i].index.to_u64()], m.types) {
+            fail wrong("$what: Argument $i value [${arguments[i].index}] doesn't match the type [${to.arguments[i].ty.index}]")
+        }
+        let _ = x.read(arguments[i])
+    }
+    match result {
+        .Some(h) => {
+            x.emit(h)?
+            let good = if f.expressions.data[h.index.to_u64()] is .CallResult { function: g } { to.result.is_some() && g == function } else { false }
+            if !good { fail wrong("$what: The emitted expression doesn't match the call") }
+            if !x.pending[h.index.to_u64()] { fail wrong("$what: Result expression [${h.index}] is populated by multiple `Call` statements") }
+            x.pending[h.index.to_u64()] = false
+        }
+        .None => if to.result.is_some() { fail wrong("$what: The emitted expression doesn't match the call") }
+    }
+    let use: view FunctionUse = c.functions[function.index.to_u64()]
+    for g in 0..x.globals.len() { x.globals[g] = x.globals[g] | use.globals[g] }
+    for pair in use.samplings {
+        x.samplings.insert(SamplingPair {
+            image: passed_place(f, arguments, pair.image)?,
+            sampler: passed_place(f, arguments, pair.sampler)?,
+        }, true)
+    }
+    if use.nonuniform { nonuniform = true }
+    use.stages
+}
+
+/// Where the caller has what the function called finds at `p`.
+fn passed_place(f: naga_ir.Function, arguments: [naga_ir.Handle], p: SamplingPlace) -> SamplingPlace fails { InvalidModule } {
+    if p.argument { sampling_place(f.expressions, arguments[p.index.to_u64()])? } else { p }
+}
+
+fn wrong_atomic(text: str) -> InvalidModule {
+    wrong("Atomic operation is invalid: $text")
+}
+
+fn ModuleChecker.check_atomic(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    f: naga_ir.Function,
+    pointer: naga_ir.Handle,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    result: Option<naga_ir.Handle>,
+    mut x: FunctionChecker,
+) fails { InvalidModule } {
+    let (base, space) = match x.value(m, pointer)? {
+        .Pointer { base, space } => (base, space)
+        _ => fail wrong_atomic("Pointer [${pointer.index}] to atomic is invalid.")
+    }
+    let .Atomic { scalar } = inner_of(m, base) else { fail wrong_atomic("Pointer [${pointer.index}] to atomic is invalid.") }
+    let given = x.value(m, value)?
+    if !(given == naga_ir.ResolvedType.Scalar { scalar }) { fail wrong_atomic("Operand [${value.index}] has invalid type.") }
+    if scalar.width == 8 && !c.can(CAP_SHADER_INT64_ATOMIC_ALL_OPS) {
+        if !(fun is .Min | .Max) || !(space is .Storage { .. }) || result.is_some() {
+            fail missing_capability("SHADER_INT64_ATOMIC_ALL_OPS")
+        }
+        c.need(CAP_SHADER_INT64_ATOMIC_MIN_MAX, "SHADER_INT64_ATOMIC_MIN_MAX")?
+    }
+    if scalar.kind is .Float {
+        c.need(CAP_SHADER_FLOAT32_ATOMIC, "SHADER_FLOAT32_ATOMIC")?
+        if !(fun is .Add | .Subtract | .Exchange { compare: .None }) { fail wrong_atomic("The operator is not supported for floats.") }
+        if !(space is .Storage { .. }) { fail wrong_atomic("Address space ${space_name(space)} is not supported.") }
+    }
+    let _ = x.use_as(pointer, GU_READ | GU_WRITE)
+    let _ = x.read(value)
+    let compare: Option<naga_ir.Handle> = if fun is .Exchange { compare } { compare } else { .None }
+    if compare is .Some(h) { let _ = x.read(h) }
+    let .Some(h) = result else {
+        if fun is .Exchange { compare: .None } { fail wrong_atomic("Exchange operations must return a value") }
+        return
+    }
+    let .AtomicResult { ty, comparison } = f.expressions.data[h.index.to_u64()] else {
+        fail wrong_atomic("Result expression [${h.index}] is not an `AtomicResult` expression")
+    }
+    if !x.pending[h.index.to_u64()] { fail wrong_atomic("Result expression [${h.index}] is populated by multiple `Atomic` statements") }
+    x.pending[h.index.to_u64()] = false
+    if compare is .Some(k) {
+        if !(x.value(m, k)? == given) { fail wrong_atomic("Operand [${k.index}] has invalid type.") }
+        if !is_exchange_result(m, ty, scalar) { fail wrong_atomic("Result type for [${h.index}] doesn't match the statement") }
+        if !comparison { fail wrong_atomic("Result expression [${h.index}] is not marked as an `exchange`") }
+    } else {
+        if !(inner_of(m, ty) is .Scalar { scalar: s } && s == scalar) { fail wrong_atomic("Result type for [${h.index}] doesn't match the statement") }
+        if comparison { fail wrong_atomic("Result expression [${h.index}] is marked as an `exchange`") }
+    }
+    x.emit(h)?
+}
+
+fn is_exchange_result(m: naga_ir.Module, ty: naga_ir.Handle, scalar: naga_ir.Scalar) -> bool {
+    let .Struct { members, .. } = inner_of(m, ty) else { return false }
+    if members.len() != 2 { return false }
+    (members[0].name ?? "") == "old_value"
+        && (inner_of(m, members[0].ty) is .Scalar { scalar: s } && s == scalar)
+        && (members[1].name ?? "") == "exchanged"
+        && (inner_of(m, members[1].ty) is .Scalar { scalar: s } && s == naga_ir.SCALAR_BOOL)
+}

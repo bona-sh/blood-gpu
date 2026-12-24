@@ -1,0 +1,520 @@
+/// Statements of a `naga_ir.Module` in MSL.
+namespace naga_msl
+
+/// Uses from which an expression is worth a named temporary.
+fn bake_ref_count(e: naga_ir.Expression) -> u32 {
+    match e {
+        .Access { .. } | .AccessIndex { .. } => std.u32.MAX
+        // These depend on control flow or on memory, so they stay where they were written.
+        .ImageSample { .. } | .ImageLoad { .. } | .Derivative { .. } | .Load { .. } => 1
+        _ => 2
+    }
+}
+
+fn ModuleWriter.indent(mut w: ModuleWriter, level: u32) {
+    for _ in 0..level { w.out.push_str("    ") }
+}
+
+fn ModuleWriter.line(mut w: ModuleWriter, level: u32, s: str) {
+    w.indent(level)
+    w.out.push_str(s)
+    w.out.push_byte(10)
+}
+
+fn ModuleWriter.choose_baked(mut w: ModuleWriter, cx: ExprContext, info: FunctionInfo) {
+    w.named.clear()
+    w.baked.clear()
+    let n = cx.exprs.data.len()
+    for i in 0..n {
+        w.named.push(.None)
+        w.baked.push(bake_ref_count(cx.exprs.data[i]) <= info.ref_counts[i])
+    }
+    // Operands that end up in the text more than once.
+    for i in 0..n {
+        let .Math { fun, arg, arg1, arg2, .. } = cx.exprs.data[i] else { continue }
+        match fun {
+            .Dot4I8Packed | .Dot4U8Packed => {
+                w.bake(.Some(arg))
+                w.bake(arg1)
+            }
+            .FirstLeadingBit => w.bake(.Some(arg))
+            .Pack4xI8 | .Pack4xU8 | .Pack4xI8Clamp | .Pack4xU8Clamp | .Unpack4xI8 | .Unpack4xU8 => {
+                if !cx.lang_ge(2, 1) { w.bake(.Some(arg)) }
+            }
+            .ExtractBits => w.bake(arg1)
+            .InsertBits => w.bake(arg2)
+            .Sign => {
+                if cx.kind(arg) is .Some(.Sint) { w.bake(.Some(arg)) }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ModuleWriter.bake(mut w: ModuleWriter, h: Option<naga_ir.Handle>) {
+    if h is .Some(h) { w.baked[h.index.to_u64()] = true }
+}
+
+/// `type name = `; from the end of the statement on, the expression is `name`.
+fn ModuleWriter.start_temporary(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, name: str) fails { MslError } {
+    w.emit("${value_type_name(cx.module, w.names, cx.types[h.index.to_u64()])?} $name = ")
+}
+
+fn ModuleWriter.set_name(mut w: ModuleWriter, h: naga_ir.Handle, move name: str) {
+    w.named[h.index.to_u64()] = .Some(move name)
+}
+
+/// Start `type _eN = ` for a statement's result.
+fn ModuleWriter.start_result(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let name = "_e${h.index}"
+    w.start_temporary(cx, h, name)?
+    w.set_name(h, move name)
+}
+
+/// The same with a name nobody has asked for.
+fn ModuleWriter.start_unnamed_result(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
+    let name = namer_call(mut w.namer, "")
+    w.start_temporary(cx, h, name)?
+    w.set_name(h, move name)
+}
+
+fn ModuleWriter.put_emit(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    h: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    match cx.at(h) {
+        .ImageLoad { image, level: .Some(lod), .. } => {
+            if cx.options.bounds_check_policies.image_load is .Restrict && cx.image(image)?.needs_lod() {
+                w.indent(level)
+                w.emit("uint $CLAMPED_LOD_LOAD_PREFIX${h.index} = ")
+                w.put_restricted_image_index(cx, image, lod, "get_num_mip_levels")?
+                w.emit(";\n")
+            }
+        }
+        .Math { fun, arg, arg1: .Some(arg1), .. } if fun is .Dot4I8Packed || fun is .Dot4U8Packed => {
+            if cx.lang_ge(2, 1) {
+                let chars = packed_chars(fun is .Dot4I8Packed)
+                for a in [arg, arg1] {
+                    w.indent(level)
+                    w.put_between(cx, "$chars reinterpreted_${chars}_e${a.index} = as_type<$chars>(", a, ");\n")?
+                }
+            }
+        }
+        _ => {}
+    }
+    if cx.ty(h).pointer_space(cx.module.types).is_some() { return }
+    let name: str = if f.named_expressions.lookup(h) is .Some(given) {
+        namer_call(mut w.namer, given)
+    } else if w.baked[h.index.to_u64()] {
+        "_e${h.index}"
+    } else {
+        return
+    }
+    w.indent(level)
+    w.start_temporary(cx, h, name)?
+    w.put_expression(cx, h, true)?
+    w.emit(";\n")
+    w.set_name(h, move name)
+}
+
+fn ends_block(b: naga_ir.Block) -> bool {
+    if b.stmts.is_empty() { return false }
+    match b.stmts[b.stmts.len() - 1] {
+        .Break | .Continue | .Return { .. } | .Kill => true
+        _ => false
+    }
+}
+
+fn ModuleWriter.put_block(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    level: u32,
+) fails { MslError } {
+    w.nesting += 1
+    if w.nesting > MAX_NESTING { fail unsupported("blocks this deep") }
+    for s in b.stmts { w.put_statement(cx, f, s, level)? }
+    w.nesting -= 1
+    // Their temporaries end with the block.
+    for s in b.stmts {
+        if s is .Emit { range } {
+            for i in range.start..range.end { w.named[i.to_u64()] = .None }
+        }
+    }
+}
+
+fn ModuleWriter.put_statement(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    s: naga_ir.Statement,
+    level: u32,
+) fails { MslError } {
+    match s {
+        .Emit { range } => {
+            for i in range.start..range.end { w.put_emit(cx, f, naga_ir.Handle.new(i), level)? }
+        }
+        .Block { block } => {
+            if !block.is_empty() {
+                w.line(level, "{")
+                w.put_block(cx, f, block, level + 1)?
+                w.line(level, "}")
+            }
+        }
+        .If { condition, accept, reject } => {
+            w.indent(level)
+            w.put_between(cx, "if (", condition, ") {\n")?
+            w.put_block(cx, f, accept, level + 1)?
+            if !reject.is_empty() {
+                w.line(level, "} else {")
+                w.put_block(cx, f, reject, level + 1)?
+            }
+            w.line(level, "}")
+        }
+        .Switch { selector, cases } => {
+            w.indent(level)
+            w.put_between(cx, "switch(", selector, ") {\n")?
+            for c in cases {
+                let label: str = match c.value {
+                    .I32 { v } => "case $v:"
+                    .U32 { v } => "case ${v}u:"
+                    .Default => "default:"
+                }
+                let braces = !(c.fall_through && c.body.is_empty())
+                w.line(level + 1, if braces { "$label {" } else { label.clone() })
+                w.put_block(cx, f, c.body, level + 2)?
+                if !c.fall_through && !ends_block(c.body) { w.line(level + 2, "break;") }
+                if braces { w.line(level + 1, "}") }
+            }
+            w.line(level, "}")
+        }
+        .Loop { body, continuing, break_if } => w.put_loop(cx, f, body, continuing, break_if, level)?
+        .Break => w.line(level, "break;")
+        .Continue => w.line(level, "continue;")
+        .Return { value: .Some(value) } => w.put_return(cx, f, value, level)?
+        .Return { value: .None } => w.line(level, "return;")
+        .Kill => w.line(level, "metal::discard_fragment();")
+        .ControlBarrier { flags } | .MemoryBarrier { flags } => w.put_barrier(flags, level)
+        .Store { pointer, value } => {
+            w.indent(level)
+            let policy = cx.policy(pointer)
+            if cx.is_atomic_pointer(pointer) {
+                w.emit("metal::atomic_store_explicit(&")
+                w.put_chain(cx, pointer, policy)?
+                w.put_between(cx, ", ", value, ", metal::memory_order_relaxed);\n")?
+            } else {
+                w.put_chain(cx, pointer, policy)?
+                w.put_between(cx, " = ", value, ";\n")?
+            }
+        }
+        .ImageStore { image, coordinate, array_index, value } => {
+            w.indent(level)
+            w.put_expression(cx, image, false)?
+            w.put_between(cx, ".write(", value, ", ")?
+            w.put_uint_coordinate(cx, coordinate)?
+            if array_index is .Some(i) { w.put_between(cx, ", ", i, "")? }
+            w.emit(");\n")
+        }
+        .Call { function, arguments, result } => {
+            w.indent(level)
+            if result is .Some(r) { w.start_result(cx, r)? }
+            w.put_function_call(cx, function, arguments)?
+        }
+        .Atomic { pointer, fun, value, result } => w.put_atomic(cx, pointer, fun, value, result, level)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            w.put_image_atomic(cx, image, coordinate, array_index, fun, value, level)?
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            w.put_barrier(naga_ir.BARRIER_WORK_GROUP, level)
+            w.indent(level)
+            w.start_unnamed_result(cx, result)?
+            w.put_load(cx, pointer)?
+            w.emit(";\n")
+            w.put_barrier(naga_ir.BARRIER_WORK_GROUP, level)
+        }
+        .SubgroupBallot { result, predicate } => {
+            w.indent(level)
+            w.start_unnamed_result(cx, result)?
+            w.emit("metal::uint4((uint64_t)metal::simd_ballot(")
+            if predicate is .Some(p) { w.put_expression(cx, p, true)? } else { w.emit("true") }
+            w.emit("), 0, 0, 0);\n")
+        }
+        .SubgroupCollectiveOperation { op, collective_op, argument, result } => {
+            w.indent(level)
+            w.start_unnamed_result(cx, result)?
+            w.put_call(cx, "metal::${collective_name(op, collective_op)?}", [argument])?
+            w.emit(";\n")
+        }
+        .SubgroupGather { mode, argument, result } => {
+            w.indent(level)
+            w.start_unnamed_result(cx, result)?
+            w.put_gather(cx, mode, argument)?
+        }
+        .SubgroupBallotFindBit { .. } => fail unsupported("finding a bit in a subgroup ballot")
+        .DebugPrintf { .. } => fail unsupported("debugPrintf")
+        .RayQuery { .. } | .RayPipelineFunction { .. } | .HitObject { .. } => fail unsupported("ray tracing")
+        .CooperativeStore { .. } => fail unsupported("cooperative matrices")
+    }
+}
+
+fn ModuleWriter.put_loop(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    body: naga_ir.Block,
+    continuing: naga_ir.Block,
+    break_if: Option<naga_ir.Handle>,
+    level: u32,
+) fails { MslError } {
+    let bounded = cx.options.force_loop_bounding
+    let gated = !continuing.is_empty() || break_if.is_some()
+    let bound = if bounded { namer_call(mut w.namer, "loop_bound") } else { "" }
+    let gate = if gated { namer_call(mut w.namer, "loop_init") } else { "" }
+    // Metal may assume every loop ends, and delete or misplace code around one that doesn't. A volatile read each time
+    // round stops it from assuming that. naga counts down a `uint2` instead, but Apple's compiler (metalfe-32023.928.1,
+    // macOS 26.6) miscompiles that form: a counted loop with a `continue` stops after its first iteration.
+    if bounded { w.line(level, "volatile bool $bound = true;") }
+    if gated { w.line(level, "bool $gate = true;") }
+    w.line(level, "while(true) {")
+    if bounded { w.line(level + 1, "if (!$bound) { break; }") }
+    if gated {
+        w.line(level + 1, "if (!$gate) {")
+        w.put_block(cx, f, continuing, level + 2)?
+        if break_if is .Some(condition) {
+            w.indent(level + 2)
+            w.put_between(cx, "if (", condition, ") {\n")?
+            w.line(level + 3, "break;")
+            w.line(level + 2, "}")
+        }
+        w.line(level + 1, "}")
+        w.line(level + 1, "$gate = false;")
+    }
+    w.put_block(cx, f, body, level + 1)?
+    w.line(level, "}")
+}
+
+fn ModuleWriter.put_return(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    value: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    w.indent(level)
+    let .EntryPoint { index } = cx.scope else { return w.put_between(cx, "return ", value, ";\n")? }
+    let force_point_size = cx.pipeline.allow_and_force_point_size
+    let has_point_size = false
+    let result_ty: u64 = if f.result is .Some(r) { r.ty.index.to_u64() } else { fail invalid("returned a value without a type") }
+    if cx.module.types.data[result_ty].inner is .Struct { members, .. } {
+        w.put_between(cx, "const auto _tmp = ", value, ";\n")?
+        w.indent(level)
+        w.emit("return ${w.result_struct} {")
+        let first = true
+        for i in 0..members.len() {
+            if members[i].binding is .Some(.BuiltIn { builtin: .PointSize }) {
+                has_point_size = true
+                if !force_point_size { continue }
+            }
+            if !first { w.emit(",") }
+            first = false
+            let name = w.names.members[result_ty][i].clone()
+            if cx.module.types.data[members[i].ty.index.to_u64()].inner is .Array { size: .Constant { count }, .. } {
+                w.emit(" {")
+                for j in 0..count {
+                    if j > 0 { w.emit(",") }
+                    w.emit("_tmp.$name.$WRAPPED_ARRAY_FIELD[$j]")
+                }
+                w.emit("}")
+            } else {
+                w.emit(" _tmp.$name")
+            }
+        }
+    } else {
+        w.emit("return ${w.result_struct} { ")
+        w.put_expression(cx, value, true)?
+    }
+    if force_point_size && !has_point_size && cx.module.entry_points[index].stage is .Vertex { w.emit(", 1.0") }
+    w.emit(" };\n")
+}
+
+fn ModuleWriter.put_function_call(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    function: naga_ir.Handle,
+    arguments: [naga_ir.Handle],
+) fails { MslError } {
+    w.out.push_str(w.names.functions[function.index.to_u64()].name)
+    w.emit("(")
+    let first = true
+    for a in arguments {
+        if !first { w.emit(", ") }
+        first = false
+        w.put_expression(cx, a, true)?
+    }
+    let uses: view FunctionInfo = cx.info.functions[function.index.to_u64()]
+    let needs_sizes = false
+    for g in 0..uses.globals.len() {
+        if uses.globals[g] == 0 { continue }
+        if !first { w.emit(", ") }
+        first = false
+        w.out.push_str(w.names.globals[g])
+        if needs_array_length(cx.module, cx.module.global_variables.data[g].ty) { needs_sizes = true }
+    }
+    if needs_sizes {
+        if !first { w.emit(", ") }
+        w.emit("_buffer_sizes")
+    }
+    w.emit(");\n")
+}
+
+fn ModuleWriter.put_barrier(mut w: ModuleWriter, flags: u32, level: u32) {
+    if flags == 0 { w.line(level, "metal::threadgroup_barrier(metal::mem_flags::mem_none);") }
+    if flags & naga_ir.BARRIER_STORAGE != 0 { w.line(level, "metal::threadgroup_barrier(metal::mem_flags::mem_device);") }
+    if flags & naga_ir.BARRIER_WORK_GROUP != 0 {
+        w.line(level, "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);")
+    }
+    if flags & naga_ir.BARRIER_SUB_GROUP != 0 {
+        w.line(level, "metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);")
+    }
+    if flags & naga_ir.BARRIER_TEXTURE != 0 { w.line(level, "metal::threadgroup_barrier(metal::mem_flags::mem_texture);") }
+}
+
+fn atomic_name(fun: naga_ir.AtomicFunction) -> str {
+    match fun {
+        .Add => "fetch_add"
+        .Subtract => "fetch_sub"
+        .And => "fetch_and"
+        .InclusiveOr => "fetch_or"
+        .ExclusiveOr => "fetch_xor"
+        .Min => "fetch_min"
+        .Max => "fetch_max"
+        .Exchange { .. } => "exchange"
+    }
+}
+
+fn wide_atomic_name(fun: naga_ir.AtomicFunction) -> str fails { MslError } {
+    match fun {
+        .Min => "min"
+        .Max => "max"
+        _ => fail unsupported("64-bit atomic operation other than min/max")
+    }
+}
+
+fn ExprContext.is_wide(cx: ExprContext, h: naga_ir.Handle) -> bool {
+    match cx.scalar(h) {
+        .Some(s) => s.width == 8
+        .None => false
+    }
+}
+
+fn ModuleWriter.put_atomic(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    pointer: naga_ir.Handle,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    result: Option<naga_ir.Handle>,
+    level: u32,
+) fails { MslError } {
+    w.indent(level)
+    if result is .Some(r) { w.start_result(cx, r)? }
+    let policy = cx.policy(pointer)
+    if fun is .Exchange { compare: .Some(compare) } {
+        w.emit("$ATOMIC_COMP_EXCH_FUNCTION(&")
+        w.put_chain(cx, pointer, policy)?
+        w.put_between(cx, ", ", compare, ", ")?
+        w.put_expression(cx, value, true)?
+        w.emit(");\n")
+        return
+    }
+    let name = if result.is_none() && cx.is_wide(value) { wide_atomic_name(fun)? } else { atomic_name(fun) }
+    w.emit("metal::atomic_${name}_explicit(&")
+    w.put_chain(cx, pointer, policy)?
+    w.put_between(cx, ", ", value, ", metal::memory_order_relaxed);\n")?
+}
+
+fn ModuleWriter.put_image_atomic(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    image: naga_ir.Handle,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    let wide = cx.is_wide(value)
+    w.indent(level)
+    w.put_expression(cx, image, false)?
+    w.emit(".atomic_${if wide { wide_atomic_name(fun)? } else { atomic_name(fun) }}(")
+    w.put_uint_coordinate(cx, coordinate)?
+    if array_index is .Some(i) { w.put_between(cx, ", ", i, "")? }
+    w.put_between(cx, ", ", value, ");\n")?
+    // The write never happens; without one Metal does not take the texture as written.
+    let zero = if cx.kind(value) is .Some(.Sint) { "int4(0)" } else if wide { "ulong4(0uL)" } else { "uint4(0u)" }
+    let x = if cx.ty(coordinate) is .Scalar { .. } { "" } else { ".x" }
+    w.indent(level)
+    w.put_between(cx, "if (", coordinate, "$x == -99999) { ")?
+    w.put_expression(cx, image, false)?
+    w.emit(".write($zero, ")
+    w.put_uint_coordinate(cx, coordinate)?
+    if array_index is .Some(i) { w.put_between(cx, ", ", i, "")? }
+    w.emit("); }\n")
+}
+
+fn collective_name(op: naga_ir.SubgroupOperation, kind: naga_ir.CollectiveOperation) -> str fails { MslError } {
+    match (kind, op) {
+        (.Reduce, .All) => "simd_all"
+        (.Reduce, .Any) => "simd_any"
+        (.Reduce, .Add) => "simd_sum"
+        (.Reduce, .Mul) => "simd_product"
+        (.Reduce, .Max) => "simd_max"
+        (.Reduce, .Min) => "simd_min"
+        (.Reduce, .And) => "simd_and"
+        (.Reduce, .Or) => "simd_or"
+        (.Reduce, .Xor) => "simd_xor"
+        (.ExclusiveScan, .Add) => "simd_prefix_exclusive_sum"
+        (.ExclusiveScan, .Mul) => "simd_prefix_exclusive_product"
+        (.InclusiveScan, .Add) => "simd_prefix_inclusive_sum"
+        (.InclusiveScan, .Mul) => "simd_prefix_inclusive_product"
+        _ => fail unsupported("this subgroup scan")
+    }
+}
+
+fn ModuleWriter.put_gather(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    mode: naga_ir.GatherMode,
+    argument: naga_ir.Handle,
+) fails { MslError } {
+    let name = match mode {
+        .BroadcastFirst => "simd_broadcast_first"
+        .Broadcast { .. } => "simd_broadcast"
+        .Shuffle { .. } => "simd_shuffle"
+        .ShuffleDown { .. } => "simd_shuffle_down"
+        .ShuffleUp { .. } => "simd_shuffle_up"
+        .ShuffleXor { .. } => "simd_shuffle_xor"
+        .QuadBroadcast { .. } => "quad_broadcast"
+        .QuadSwap { .. } => "quad_shuffle_xor"
+    }
+    w.put_between(cx, "metal::$name(", argument, "")?
+    match mode {
+        .BroadcastFirst => {}
+        .Broadcast { index }
+        | .Shuffle { index }
+        | .ShuffleDown { index }
+        | .ShuffleUp { index }
+        | .ShuffleXor { index }
+        | .QuadBroadcast { index } => w.put_between(cx, ", ", index, "")?
+        .QuadSwap { direction } => w.emit(match direction {
+            .X => ", 1u"
+            .Y => ", 2u"
+            .Diagonal => ", 3u"
+        })
+    }
+    w.emit(");\n")
+}

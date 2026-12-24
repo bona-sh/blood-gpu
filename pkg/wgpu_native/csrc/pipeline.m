@@ -435,7 +435,8 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         info->nsizes = z;
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
-            if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_SIZE_OF_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
+            if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_NO_GROUP, 0}; continue; }
+            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
             info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};
@@ -547,26 +548,26 @@ void bgn_compute_pipeline_free(WGPUComputePipeline p) {
 }
 
 /* ---- Render pipelines --------------------------------------------------------------------------------------------- */
-typedef struct { uint8_t size, scalar; } VertexFormat; /* scalar as in BgnIo */
+typedef struct { MTLVertexFormat f; uint8_t size, scalar; } VertexFormat; /* scalar as in BgnIo */
 static const VertexFormat vertex_formats[] = {
-#define V(n, s, k) [WGPUVertexFormat_##n] = {s, k}
-    V(Uint8, 1, 2), V(Uint8x2, 2, 2), V(Uint8x4, 4, 2),
-    V(Sint8, 1, 1), V(Sint8x2, 2, 1), V(Sint8x4, 4, 1),
-    V(Unorm8, 1, 3), V(Unorm8x2, 2, 3), V(Unorm8x4, 4, 3),
-    V(Snorm8, 1, 3), V(Snorm8x2, 2, 3), V(Snorm8x4, 4, 3),
-    V(Uint16, 2, 2), V(Uint16x2, 4, 2), V(Uint16x4, 8, 2),
-    V(Sint16, 2, 1), V(Sint16x2, 4, 1), V(Sint16x4, 8, 1),
-    V(Unorm16, 2, 3), V(Unorm16x2, 4, 3), V(Unorm16x4, 8, 3),
-    V(Snorm16, 2, 3), V(Snorm16x2, 4, 3), V(Snorm16x4, 8, 3),
-    V(Float16, 2, 3), V(Float16x2, 4, 3), V(Float16x4, 8, 3),
-    V(Float32, 4, 3), V(Float32x2, 8, 3), V(Float32x3, 12, 3), V(Float32x4, 16, 3),
-    V(Uint32, 4, 2), V(Uint32x2, 8, 2), V(Uint32x3, 12, 2), V(Uint32x4, 16, 2),
-    V(Sint32, 4, 1), V(Sint32x2, 8, 1), V(Sint32x3, 12, 1), V(Sint32x4, 16, 1),
-    V(Unorm10_10_10_2, 4, 3), V(Unorm8x4BGRA, 4, 3),
+#define V(n, m, s, k) [WGPUVertexFormat_##n] = {MTLVertexFormat##m, s, k}
+    V(Uint8, UChar, 1, 2), V(Uint8x2, UChar2, 2, 2), V(Uint8x4, UChar4, 4, 2),
+    V(Sint8, Char, 1, 1), V(Sint8x2, Char2, 2, 1), V(Sint8x4, Char4, 4, 1),
+    V(Unorm8, UCharNormalized, 1, 3), V(Unorm8x2, UChar2Normalized, 2, 3), V(Unorm8x4, UChar4Normalized, 4, 3),
+    V(Snorm8, CharNormalized, 1, 3), V(Snorm8x2, Char2Normalized, 2, 3), V(Snorm8x4, Char4Normalized, 4, 3),
+    V(Uint16, UShort, 2, 2), V(Uint16x2, UShort2, 4, 2), V(Uint16x4, UShort4, 8, 2),
+    V(Sint16, Short, 2, 1), V(Sint16x2, Short2, 4, 1), V(Sint16x4, Short4, 8, 1),
+    V(Unorm16, UShortNormalized, 2, 3), V(Unorm16x2, UShort2Normalized, 4, 3), V(Unorm16x4, UShort4Normalized, 8, 3),
+    V(Snorm16, ShortNormalized, 2, 3), V(Snorm16x2, Short2Normalized, 4, 3), V(Snorm16x4, Short4Normalized, 8, 3),
+    V(Float16, Half, 2, 3), V(Float16x2, Half2, 4, 3), V(Float16x4, Half4, 8, 3),
+    V(Float32, Float, 4, 3), V(Float32x2, Float2, 8, 3), V(Float32x3, Float3, 12, 3), V(Float32x4, Float4, 16, 3),
+    V(Uint32, UInt, 4, 2), V(Uint32x2, UInt2, 8, 2), V(Uint32x3, UInt3, 12, 2), V(Uint32x4, UInt4, 16, 2),
+    V(Sint32, Int, 4, 1), V(Sint32x2, Int2, 8, 1), V(Sint32x3, Int3, 12, 1), V(Sint32x4, Int4, 16, 1),
+    V(Unorm10_10_10_2, UInt1010102Normalized, 4, 3), V(Unorm8x4BGRA, UChar4Normalized_BGRA, 4, 3),
 #undef V
 };
 
-static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipeline p, uint8_t *scalars) {
+static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipeline p, MTLVertexDescriptor *m, uint8_t *scalars) {
     const WGPULimits *l = &d->limits;
     uint32_t attrs = 0;
     if (v->bufferCount > l->maxVertexBuffers || v->bufferCount > BGN_MAX_VBUFS) return bgn_format_text("The number of vertex buffers %zu exceeds the limit %u", v->bufferCount, l->maxVertexBuffers);
@@ -587,10 +588,19 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
             if (a->shaderLocation >= l->maxVertexAttributes || a->shaderLocation >= BGN_MAX_ATTRS) return bgn_format_text("Shader location %u is out of range for a vertex attribute, the limit is %u", a->shaderLocation, l->maxVertexAttributes);
             if (scalars[a->shaderLocation]) return bgn_format_text("Two or more vertex attributes were assigned to the same location in the shader: %u", a->shaderLocation);
             scalars[a->shaderLocation] = f->scalar;
+            MTLVertexAttributeDescriptor *x = m.attributes[a->shaderLocation];
+            x.format = f->f;
+            x.bufferIndex = 30 - i;
+            x.offset = a->offset;
             end = MAX2(end, a->offset + f->size);
         }
         attrs += (uint32_t)b->attributeCount;
-        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, b->stepMode == WGPUVertexStepMode_Instance};
+        bool instance = b->stepMode == WGPUVertexStepMode_Instance;
+        MTLVertexBufferLayoutDescriptor *y = m.layouts[30 - i];
+        y.stride = b->arrayStride ? b->arrayStride : ALIGN_UP(end, 4);
+        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        y.stepRate = b->arrayStride ? 1 : 0;
+        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, instance};
     }
     if (attrs > l->maxVertexAttributes) return bgn_format_text("The total number of vertex attributes %u exceeds the limit %u", attrs, l->maxVertexAttributes);
     return NULL;
@@ -771,12 +781,10 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
     return NULL;
 }
 
-static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURenderPipeline p, MTLRenderPipelineDescriptor *m) {
+static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURenderPipeline p) {
     static const MTLPrimitiveType prims[] = {MTLPrimitiveTypeTriangle, MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip};
-    static const MTLPrimitiveTopologyClass classes[] = {MTLPrimitiveTopologyClassTriangle, MTLPrimitiveTopologyClassPoint, MTLPrimitiveTopologyClassLine, MTLPrimitiveTopologyClassLine, MTLPrimitiveTopologyClassTriangle, MTLPrimitiveTopologyClassTriangle};
     if (s->topology > WGPUPrimitiveTopology_TriangleStrip) bgn_panic("invalid primitive topology: %u", (unsigned)s->topology);
     p->prim = prims[s->topology];
-    m.inputPrimitiveTopology = classes[s->topology];
     p->strip = s->topology == WGPUPrimitiveTopology_LineStrip || s->topology == WGPUPrimitiveTopology_TriangleStrip;
     p->strip_format = s->stripIndexFormat;
     if (s->stripIndexFormat && !p->strip) return bgn_format_text("Strip index format was not set to None but to %u while using the non-strip topology %u", (unsigned)s->stripIndexFormat, (unsigned)s->topology);
@@ -813,10 +821,11 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     bool any = false, dual = false;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *m = [MTLRenderPipelineDescriptor new];
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
         uint32_t count = p->samples = desc->multisample.count;
         char *why = count == 0 || count > 32 || count & (count - 1) ? bgn_format_text("Sample count %u is not supported", count) : NULL;
-        if (!why) why = vertex_state(d, v, p, scalars);
-        if (!why) why = primitive_state(d, &desc->primitive, p, m);
+        if (!why) why = vertex_state(d, v, p, vd, scalars);
+        if (!why) why = primitive_state(d, &desc->primitive, p);
         if (!why && f) why = color_targets(d, f, count, p, m, &any, &dual);
         p->ds = d->no_depth;
         if (!why && desc->depthStencil) { any = true; why = depth_stencil(d, desc, p, m); }
@@ -834,12 +843,14 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
         if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->fs, &why);
         if (!why) {
             if (*label) m.label = [NSString stringWithUTF8String:label];
+            /* The functions fetch their vertices themselves, yet this is not without effect: Metal compiles them
+             * differently when it is there, down to the last bit of a position. The official library sets it. */
+            if (p->nvb) m.vertexDescriptor = vd;
             m.rasterSampleCount = count;
             m.alphaToCoverageEnabled = desc->multisample.alphaToCoverageEnabled != 0;
             uint32_t full = count >= 32 ? ~0u : (1u << count) - 1;
             if ((desc->multisample.mask & full) != full) bgn_log(WGPULogLevel_Warn, "%s: multisample.mask 0x%x has no effect on Metal", fn, desc->multisample.mask);
             mark_immutable(m.vertexBuffers, p->layout, BGN_STAGE_VERTEX, &p->vs);
-            for (uint32_t i = 0; i < p->nvb; i++) m.vertexBuffers[30 - i].mutability = MTLMutabilityImmutable;
             mark_immutable(m.fragmentBuffers, p->layout, BGN_STAGE_FRAGMENT, &p->fs);
             NSError *e = nil;
             p->pso = [d->mtl newRenderPipelineStateWithDescriptor:m error:&e];

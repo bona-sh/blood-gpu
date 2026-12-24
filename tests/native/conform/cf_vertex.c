@@ -131,7 +131,7 @@ static void vertex_bits(const char *sub, const char *type, WGPUVertexBufferLayou
     snprintf(src, sizeof src,
              "%sstruct V { @builtin(position) p: vec4f, @location(0) @interpolate(flat) c: vec4u }\n"
              "@vertex fn vs(@builtin(instance_index) i: u32, @location(0) a: %s) -> V {\n"
-             "  return V(vec4f((vec2f(f32(i %% 256), f32(i / 256)) + 0.5) / 128.0 - 1.0, 0.0, 1.0), %s);\n}\n"
+             "  return V(vec4f((f32(i %% 256) + 0.5) / 128.0 - 1.0, 1.0 - (f32(i / 256) + 0.5) / 128.0, 0.0, 1.0), %s);\n}\n"
              "@fragment fn fs(v: V) -> @location(0) vec4u { return v.c; }\n", half ? "enable f16;\n" : "", type, wide);
     WGPURenderPipeline p = cf_pipe((CfPipe){.wgsl = src, .color = {WGPUTextureFormat_RGBA32Uint}, .vb = &vb, .nvb = 1, .topology = WGPUPrimitiveTopology_PointList});
     if (cf_failed()) { cf_out(sub, "no pipeline"); wgpuRenderPipelineRelease(p); return; }

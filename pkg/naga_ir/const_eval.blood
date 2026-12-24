@@ -83,22 +83,30 @@ pub fn ExpressionKindTracker.from_arena(arena: Arena<Expression>) -> ExpressionK
     tr
 }
 
-/// `unfoldable`: nothing is wrong with the expression, it just has no value at compile time.
+@derive(Copy, Eq)
+pub enum EvalErrorKind {
+    Invalid
+    /// Nothing is wrong with the expression, it just has no value at compile time.
+    Unfoldable
+    /// It depends on an override where only constants are allowed.
+    Override
+}
+
 pub struct EvalError {
-    pub unfoldable: bool
+    pub kind: EvalErrorKind
     pub message: str
 }
 
 pub fn eval_error(message: str) -> EvalError {
-    EvalError { unfoldable: false, message: message.clone() }
+    EvalError { kind: .Invalid, message: message.clone() }
 }
 
 priv fn not_implemented(what: str) -> EvalError {
-    EvalError { unfoldable: true, message: "Not implemented as constant expression: $what" }
+    EvalError { kind: .Unfoldable, message: "Not implemented as constant expression: $what" }
 }
 
 priv fn invalid_binary_args() -> EvalError {
-    EvalError { unfoldable: true, message: "Cannot apply the binary op to the arguments" }
+    EvalError { kind: .Unfoldable, message: "Cannot apply the binary op to the arguments" }
 }
 
 pub fn invalid_math_arg() -> EvalError {
@@ -125,6 +133,8 @@ pub struct Evaluator {
     /// First expression of the running `Emit` range.
     pub emit_start: Option<u32>
     pub block: Block
+    /// Source of the expressions being appended.
+    pub span: Span
 }
 
 pub fn Evaluator.new(move module: Module) -> Evaluator {
@@ -138,6 +148,7 @@ pub fn Evaluator.new(move module: Module) -> Evaluator {
         kinds: ExpressionKindTracker.new(),
         emit_start: .None,
         block: Block.new(),
+        span: SPAN_UNDEFINED,
     }
 }
 
@@ -190,9 +201,14 @@ pub fn Evaluator.emit_finish(mut ev: Evaluator) {
 pub fn Evaluator.interrupt_emitter(mut ev: Evaluator, move expr: Expression) -> Handle fails { EvalError } {
     if ev.is_global() { return ev.append(move expr)? }
     ev.emit_finish()
-    let h = ev.append(move expr)?
+    let r = try ev.append(move expr)
     ev.emit_begin()
-    h
+    r?
+}
+
+/// Append an expression as it is.
+pub fn Evaluator.append_runtime(mut ev: Evaluator, move expr: Expression) -> Handle {
+    ev.append_kind(move expr, .Runtime)
 }
 
 pub fn Expression.needs_pre_emit(e: Expression) -> bool {
@@ -203,16 +219,16 @@ pub fn Expression.needs_pre_emit(e: Expression) -> bool {
 priv fn Evaluator.append_kind(mut ev: Evaluator, move expr: Expression, kind: ExpressionKind) -> Handle {
     if ev.is_global() {
         ev.global_kinds.kinds.push(kind)
-        return ev.module.global_expressions.append(move expr, SPAN_UNDEFINED)
+        return ev.module.global_expressions.append(move expr, ev.span)
     }
     ev.kinds.kinds.push(kind)
     if ev.emit_start.is_some() && expr.needs_pre_emit() {
         ev.emit_finish()
-        let h = ev.exprs.append(move expr, SPAN_UNDEFINED)
+        let h = ev.exprs.append(move expr, ev.span)
         ev.emit_begin()
         return h
     }
-    ev.exprs.append(move expr, SPAN_UNDEFINED)
+    ev.exprs.append(move expr, ev.span)
 }
 
 /// Append `expr`, folded if it is constant.
@@ -225,14 +241,14 @@ pub fn Evaluator.append(mut ev: Evaluator, move expr: Expression) -> Handle fail
             match r {
                 .Ok(h) => h
                 .Err(e) => {
-                    if runtime && e.unfoldable { return ev.append_kind(move expr, .Runtime) }
+                    if runtime && e.kind is .Unfoldable { return ev.append_kind(move expr, .Runtime) }
                     fail e
                 }
             }
         }
         .Override => {
             if ev.mode is .GlobalOverride | .Runtime { return ev.append_kind(move expr, .Override) }
-            fail eval_error("Unexpected override-expression")
+            fail EvalError { kind: .Override, message: "Unexpected override-expression" }
         }
         .Runtime => {
             if runtime { return ev.append_kind(move expr, .Runtime) }

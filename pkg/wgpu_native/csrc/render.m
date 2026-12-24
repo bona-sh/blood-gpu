@@ -63,7 +63,7 @@ static bool attach(Begin *b, WGPUTextureView v, uint32_t slice, uint32_t aspects
     p->att[p->natt].view = v;
     p->att[p->natt].slice = slice;
     p->att[p->natt].aspects = aspects;
-    p->att[p->natt++].discard = discard && !d3; /* 3D textures are tracked per mip, not per slice */
+    p->att[p->natt++].discard = discard;
     bool all = !d3 || v->tex->size.depthOrArrayLayers >> v->mip <= 1;
     bgn_rec_init(b->r, v->tex, aspects, v->mip, 1, v->layer, 1, load == WGPULoadOp_Clear && all ? INIT_WRITTEN : INIT_NEEDED);
     return bgn_scope_texture(&p->scope, b->r, b->fn, v->tex, aspects, v->mip, 1, v->layer, 1, ro ? USE_ATTACH_RO : USE_ATTACH);
@@ -98,8 +98,8 @@ static bool begin_color(Begin *b, MTLRenderPassDescriptor *m, uint32_t i, const 
     c.depthPlane = t.plane;
     c.loadAction = clear || zero ? MTLLoadActionClear : MTLLoadActionLoad;
     c.clearColor = clear ? MTLClearColorMake(a->clearValue.r, a->clearValue.g, a->clearValue.b, a->clearValue.a) : MTLClearColorMake(0, 0, 0, 0);
-    bool discard = a->storeOp == WGPUStoreOp_Discard, d3 = v->dim == WGPUTextureViewDimension_3D;
-    c.storeAction = discard && !d3 ? MTLStoreActionDontCare : MTLStoreActionStore;
+    bool discard = a->storeOp == WGPUStoreOp_Discard;
+    c.storeAction = discard ? MTLStoreActionDontCare : MTLStoreActionStore;
     if (!attach(b, v, a->depthSlice, ASPECT_COLOR, clear || zero ? WGPULoadOp_Clear : WGPULoadOp_Load, discard, false)) return false;
     WGPUTextureView o = a->resolveTarget;
     if (!o) return true;
@@ -245,6 +245,10 @@ static void close_pass(WGPURenderPassEncoder p) {
         if (!p->att[i].discard) continue;
         WGPUTextureView v = p->att[i].view;
         if (!v->tex->init) continue;
+        if (v->dim == WGPUTextureViewDimension_3D) { /* contents are tracked per mip, not per slice: zero this one now */
+            if (!r->err) bgn_clear_plane(r, v->tex, v->mip, p->att[i].slice);
+            continue;
+        }
         BGN_GROW(r->discards, r->ndiscards, r->cdiscards);
         r->discards[r->ndiscards++] = (BgnInit){v->tex, v->mip, 1, v->layer, 1, INIT_DISCARDED, (uint8_t)p->att[i].aspects};
     }
@@ -355,6 +359,7 @@ void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder p, uint32_t slot
     if (size == WGPU_WHOLE_SIZE) size = b->size - offset;
     if (p->vb[slot].b == b && p->vb[slot].offset == offset && p->vb[slot].size == size) return;
     p->vb[slot].b = b;
+    p->vb[slot].mtl = b->mtl;
     p->vb[slot].offset = offset;
     p->vb[slot].size = size;
     p->b.dirty |= DIRTY_VB;
@@ -371,6 +376,7 @@ void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuffer b, 
     if (offset % bytes) { bgn_rec_error(r, fn, NULL, "Index buffer offset %llu is not a multiple of the index size %u", offset, bytes); return; }
     if (offset > b->size || (size != WGPU_WHOLE_SIZE && size > b->size - offset)) { bgn_rec_error(r, fn, NULL, "The bound range at offset %llu with size %lld of Buffer with '%s' label overflows its size (%llu)", offset, (long long)size, bgn_label(b), b->size); return; }
     p->ib = b;
+    p->ib_mtl = b->mtl;
     p->ib_format = format;
     p->ib_offset = offset;
     p->ib_size = size == WGPU_WHOLE_SIZE ? b->size - offset : size;
@@ -427,7 +433,7 @@ static bool vertex_limits(WGPURenderPassEncoder p, BgnRec *r, const char *fn, WG
         uint64_t size = p->vb[i].size, n = size < v->last_end ? 0 : v->stride ? (size - v->last_end) / v->stride + 1 : UINT64_MAX;
         if (v->instance) { if (n < p->instance_limit) { p->instance_limit = n; p->instance_slot = i; } }
         else if (n < p->vertex_limit) { p->vertex_limit = n; p->vertex_slot = i; }
-        if (likely(p->enc != nil)) bgn_put_buffer(p->enc, BGN_STAGE_VERTEX, &p->s[0], 30 - i, p->vb[i].b->mtl, p->vb[i].offset);
+        if (likely(p->enc != nil)) bgn_put_buffer(p->enc, BGN_STAGE_VERTEX, &p->s[0], 30 - i, p->vb[i].mtl, p->vb[i].offset);
     }
     return true;
 }
@@ -497,7 +503,7 @@ void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t n, uint3
     if (unlikely((uint64_t)first_instance + instances > p->instance_limit)) { beyond(r, fn, "Instance", first_instance, instances, p->instance_limit, " imposed by the buffer in slot ", p->instance_slot); return; }
     if (!n || !instances) return;
     bool wide = p->ib_format == WGPUIndexFormat_Uint32;
-    [p->enc drawIndexedPrimitives:p->pipe->prim indexCount:n indexType:wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib->mtl indexBufferOffset:p->ib_offset + ((uint64_t)first << (wide ? 2 : 1))
+    [p->enc drawIndexedPrimitives:p->pipe->prim indexCount:n indexType:wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib_mtl indexBufferOffset:p->ib_offset + ((uint64_t)first << (wide ? 2 : 1))
                     instanceCount:instances baseVertex:base baseInstance:first_instance];
 }
 
@@ -513,7 +519,7 @@ static void indirect(WGPURenderPassEncoder p, const char *fn, WGPUBuffer b, uint
     for (uint32_t i = 0; i < count; i++, offset += stride) {
         uint64_t at = check ? bgn_args_draw(r, b, offset, indexed, indexed ? p->index_limit : p->vertex_limit, p->instance_limit) : offset;
         id<MTLBuffer> args = check ? r->args : b->mtl;
-        if (indexed) [p->enc drawIndexedPrimitives:p->pipe->prim indexType:p->ib_format == WGPUIndexFormat_Uint32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib->mtl indexBufferOffset:p->ib_offset indirectBuffer:args indirectBufferOffset:at];
+        if (indexed) [p->enc drawIndexedPrimitives:p->pipe->prim indexType:p->ib_format == WGPUIndexFormat_Uint32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib_mtl indexBufferOffset:p->ib_offset indirectBuffer:args indirectBufferOffset:at];
         else [p->enc drawPrimitives:p->pipe->prim indirectBuffer:args indirectBufferOffset:at];
     }
 }
