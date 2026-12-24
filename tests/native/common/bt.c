@@ -41,7 +41,7 @@ static void on_device(WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView m,
     if (s != WGPURequestDeviceStatus_Success) die("no device", m);
     *(WGPUDevice *)u1 = d;
 }
-static int g_errors;
+static atomic_int g_errors;
 static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {
     (void)d; (void)u1; (void)u2;
     g_errors++;
@@ -73,8 +73,10 @@ Bt bt_open(void) {
     return bt;
 }
 
+int bt_errors(void) { return g_errors; }
+
 int bt_finish(Bt *bt, const char *scene, const BtArgs *a, double cpu, double wall, uint64_t draws, uint64_t dispatches) {
-    bt->errors = g_errors;
+    bt->errors = bt_errors();
     printf("{\"scene\":\"%s\",\"width\":%u,\"height\":%u,\"frames\":%u,\"cpu_ms_per_frame\":%.4f,\"wall_ms_per_frame\":%.4f,"
            "\"draws\":%llu,\"dispatches\":%llu,\"errors\":%d}\n",
            scene, a->width, a->height, a->frames, cpu, wall, (unsigned long long)draws, (unsigned long long)dispatches, bt->errors);
@@ -82,7 +84,7 @@ int bt_finish(Bt *bt, const char *scene, const BtArgs *a, double cpu, double wal
     wgpuDeviceRelease(bt->device);
     wgpuAdapterRelease(bt->adapter);
     wgpuInstanceRelease(bt->instance);
-    return g_errors ? 1 : 0;
+    return bt->errors ? 1 : 0;
 }
 
 char *bt_read_file(const char *path) {

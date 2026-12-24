@@ -440,7 +440,8 @@ WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor c
     bool many = v->dim == WGPUTextureViewDimension_2DArray || v->dim == WGPUTextureViewDimension_CubeArray;
     v->layers = desc->arrayLayerCount != WGPU_ARRAY_LAYER_COUNT_UNDEFINED ? desc->arrayLayerCount
               : v->dim == WGPUTextureViewDimension_Cube ? 6 : !many ? 1 : bgn_layers(t) > v->layer ? bgn_layers(t) - v->layer : 0;
-    v->usage = desc->usage ? desc->usage : t->usage;
+    /* wgpu-native drops the storage bit, which leaves such a view all usages of its texture. Programs depend on it. */
+    v->usage = desc->usage & ~(WGPUTextureUsage)WGPUTextureUsage_StorageBinding ? desc->usage : t->usage;
     char *why = view_problem(t, desc, v);
     if (why) {
         bgn_error(d, fn, bgn_label(v), "%s", why);

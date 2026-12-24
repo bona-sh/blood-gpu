@@ -16,7 +16,7 @@ typedef struct {
     WGPUAdapter adapter;
     WGPUDevice device;
     WGPUQueue queue;
-    int errors;              /* uncaptured errors seen; any makes bt_finish() return 1 */
+    int errors;              /* bt_errors(), as bt_finish() saw it */
     bool has_timestamps;
 } Bt;
 
@@ -27,6 +27,8 @@ typedef struct { uint32_t width, height, frames, samples; const char *out; } BtA
 BtArgs bt_args(int argc, char **argv, uint32_t width, uint32_t height, uint32_t frames, uint32_t samples);
 
 Bt bt_open(void);
+/* Uncaptured errors so far; any makes bt_finish() return 1. */
+int bt_errors(void);
 /* Prints one JSON line and returns the process exit code. */
 int bt_finish(Bt *bt, const char *scene, const BtArgs *a, double cpu_ms_per_frame, double wall_ms_per_frame, uint64_t draws, uint64_t dispatches);
 double bt_now_ms(void);

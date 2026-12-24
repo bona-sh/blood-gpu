@@ -13,7 +13,7 @@
 extern char **environ;
 static const CfGroup *const GROUPS[] = {&cf_info, &cf_formats, &cf_guaranteed, &cf_vertex, &cf_raster, &cf_depth, &cf_sampling, &cf_copy, &cf_buffer,
                                         &cf_binding, &cf_draw, &cf_query, &cf_life, &cf_native, &cf_surface, &cf_negative};
-enum { NGROUPS = sizeof GROUPS / sizeof GROUPS[0], CHECK_SECONDS = 20 };
+enum { NGROUPS = sizeof GROUPS / sizeof GROUPS[0] };
 
 Bt g;
 static const char *g_group = "", *g_log;
@@ -196,6 +196,7 @@ static int child(const CfGroup *grp, uint32_t skip) {
     /* Reports the signal itself: letting it through would start the system's crash reporter each time. */
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) signal(sigs[i], on_death);
     uint32_t at = 0;
+    unsigned seconds = getenv("CF_SECONDS") ? (unsigned)atoi(getenv("CF_SECONDS")) : 20; /* for each check */
     bool open = false;
     for (uint32_t c = 0; c < grp->count; c++) {
         uint32_t n = grp->checks[c].count ? grp->checks[c].count : 1;
@@ -203,7 +204,7 @@ static int child(const CfGroup *grp, uint32_t skip) {
             if (at < skip) continue;
             char b[32];
             emit(b, (size_t)snprintf(b, sizeof b, "#%u\n", at));
-            alarm(CHECK_SECONDS);
+            alarm(seconds);
             if (n > 1) cf_name("%s#%u", grp->checks[c].name, i); else cf_name("%s", grp->checks[c].name);
             if (!open || grp->plain) {
                 if (open) { wgpuQueueRelease(g.queue); wgpuDeviceRelease(g.device); }
@@ -214,7 +215,7 @@ static int child(const CfGroup *grp, uint32_t skip) {
             if (g_nerr) cf_out("after", "unexpected");
         }
     }
-    alarm(CHECK_SECONDS);
+    alarm(seconds);
     emit("@exit\n", 6);
     if (open) { wgpuQueueRelease(g.queue); wgpuDeviceRelease(g.device); wgpuAdapterRelease(g.adapter); wgpuInstanceRelease(g.instance); }
     emit("#done\n", 6);

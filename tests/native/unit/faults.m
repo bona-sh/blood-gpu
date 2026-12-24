@@ -107,7 +107,7 @@ static void memory(void) {
 /* ---- A command buffer that fails ---- */
 static _Atomic int fail_next;
 static char mark; /* key of the note on the command buffer that failed */
-static IMP real_status, real_error;
+static _Atomic(IMP) real_status, real_error;
 static MTLCommandBufferStatus status(id self, SEL cmd) {
     MTLCommandBufferStatus st = ((MTLCommandBufferStatus(*)(id, SEL))real_status)(self, cmd);
     if (st != MTLCommandBufferStatusCompleted) return st;
