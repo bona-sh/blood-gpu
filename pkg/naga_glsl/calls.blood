@@ -15,6 +15,8 @@ struct Overload {
     info: Vec<ParameterInfo>
     kind: FunctionKind
     defined: bool
+    /// The first call, for functions that turn out to have no body.
+    called: Option<naga_ir.Span> = .None
     internal: bool
     void: bool
 }
@@ -61,9 +63,9 @@ fn Frontend.construct_from_one(mut f: Frontend, ty: naga_ir.Handle, move value: 
     match target {
         .Vector { size, scalar } => {
             let .Some(old) = from_size else {
+                if from is .Matrix { .. } { return f.construct_vector(ty, size, scalar, [(value, arg_span)], span)? }
                 f.convert_any(mut value, arg_span, scalar)?
-                if f.shape(value, arg_span)? is .Scalar { .. } { return f.append(.Splat { size, value }, span)? }
-                return f.construct_vector(ty, size, scalar, [(value, arg_span)], span)?
+                return f.append(.Splat { size, value }, span)?
             }
             if old != size { value = f.resize(size, value, arg_span)? }
             f.append(.As { expr: value, kind: scalar.kind, convert: .Some(scalar.width) }, span)?
@@ -158,12 +160,19 @@ fn Frontend.construct_vector(
     let components: Vec<naga_ir.Handle> = []
     for (given, arg_span) in args {
         let arg = given
-        f.convert_any(mut arg, arg_span, scalar)?
+        let from = f.shape(arg, arg_span)?
+        // There are only matrices of floats.
+        let whole = !(from is .Matrix { .. }) || scalar.kind is .Float
+        if whole { f.convert_any(mut arg, arg_span, scalar)? }
         if components.len() >= size.count().to_u64() { break }
-        match f.shape(arg, arg_span)? {
+        match from {
             .Matrix { rows, columns, .. } => for c in 0..columns.count() {
                 let base = f.append(.AccessIndex { base: arg, index: c }, arg_span)?
-                for r in 0..rows.count() { components.push(f.append(.AccessIndex { base, index: r }, arg_span)?) }
+                for r in 0..rows.count() {
+                    let part = f.append(.AccessIndex { base, index: r }, arg_span)?
+                    if !whole { f.convert_any(mut part, arg_span, scalar)? }
+                    components.push(part)
+                }
             }
             .Vector { size: n, .. } => for index in 0..n.count() {
                 components.push(f.append(.AccessIndex { base: arg, index }, arg_span)?)
@@ -442,6 +451,8 @@ fn Frontend.call(mut f: Frontend, name: str, args: [(naga_ir.Handle, naga_ir.Spa
         .Macro { macro } => return f.call_macro(macro, arguments, span)?
         .Call { handle } => handle
     }
+    f.cx.calls.push(function.index)
+    if f.functions[d].overloads[at].called.is_none() { f.functions[d].overloads[at].called = .Some(span) }
     f.ev.emit_finish()
     let result: Option<naga_ir.Handle> = if void { .None } else { .Some(f.append(.CallResult { function }, span)?) }
     f.ev.block.push(.Call { function, arguments: move arguments, result }, span)
@@ -515,6 +526,7 @@ fn Frontend.add_function(mut f: Frontend, name: str, result: Option<naga_ir.Hand
         function.body = std.mem.replace(mut f.ev.block, naga_ir.Block.new())
         naga_ir.ensure_block_returns(mut function.body)
     }
+    let calls = std.mem.take(mut f.cx.calls)
     let parameters = std.mem.take(mut f.cx.parameters)
     let info = std.mem.take(mut f.cx.parameters_info)
     let known: Option<u64> = .None
@@ -526,7 +538,7 @@ fn Frontend.add_function(mut f: Frontend, name: str, result: Option<naga_ir.Hand
         }
     }
     let .Some(at) = known else {
-        let handle = f.ev.module.functions.append(move function, span)
+        let handle = f.append_function(move function, move calls, span)
         f.functions[d].overloads.push(Overload {
             parameters: move parameters,
             info: move info,
@@ -550,9 +562,50 @@ fn Frontend.add_function(mut f: Frontend, name: str, result: Option<naga_ir.Hand
     f.functions[d].overloads[at].void = result.is_none()
     if f.functions[d].overloads[at].kind is .Call { handle } {
         f.ev.module.functions.data[handle.index_u64()] = move function
+        f.calls[handle.index_u64()] = move calls
     } else {
-        f.functions[d].overloads[at].kind = .Call { handle: f.ev.module.functions.append(move function, span) }
+        f.functions[d].overloads[at].kind = .Call { handle: f.append_function(move function, move calls, span) }
     }
+}
+
+fn Frontend.append_function(mut f: Frontend, move function: naga_ir.Function, move calls: Vec<u32>, span: naga_ir.Span) -> naga_ir.Handle {
+    f.calls.push(move calls)
+    f.ev.module.functions.append(move function, span)
+}
+
+/// Put every function after the ones it calls, which prototypes allow to be defined later. Gives the place of each.
+fn Frontend.order_functions(mut f: Frontend) -> Vec<u32> fails { GlslError } {
+    let n = f.calls.len()
+    let order: Vec<u32> = []
+    let place: Vec<Option<u32>> = [.None for _ in 0..n]
+    let visiting: Vec<bool> = [false for _ in 0..n]
+    let changed = false
+    for root in 0..n {
+        if place[root].is_some() { continue }
+        let path: Vec<(u64, u64)> = [(root, 0)]
+        visiting[root] = true
+        while !path.is_empty() {
+            let top = path.len() - 1
+            let (at, next) = path[top]
+            if next < f.calls[at].len() {
+                path[top].1 = next + 1
+                let callee = f.calls[at][next].to_u64()
+                if visiting[callee] { fail wrong(f.ev.module.functions.get_span(naga_ir.Handle.from_u64(callee)), "The function calls itself") }
+                if place[callee].is_none() {
+                    visiting[callee] = true
+                    path.push((callee, 0))
+                }
+                continue
+            }
+            visiting[at] = false
+            if at != order.len() { changed = true }
+            place[at] = .Some(order.len().to_u32())
+            order.push(at.to_u32())
+            path.truncate(top)
+        }
+    }
+    if changed { naga_ir.reorder_functions(mut f.ev.module, order) }
+    [p ?? 0 for p in place]
 }
 
 // Entry point ----------------------------------------------------------------------------------------------------------
