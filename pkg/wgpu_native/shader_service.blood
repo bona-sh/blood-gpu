@@ -1,0 +1,216 @@
+/// The shader compiler behind `csrc/bgn_shader.h`: one `@export` per function there.
+///
+/// Results are immutable once made. A handle's box holds a shared reference, taken out only long
+/// enough to add a reference, so any number of threads can read or translate one module at once.
+namespace wgpu_native
+
+priv const SOURCE_WGSL: u32 = 0
+priv const SOURCE_SPIRV: u32 = 1
+priv const SOURCE_GLSL: u32 = 2
+
+/// A validated module and what is needed to translate it again with override values.
+priv struct ShaderModule {
+    /// WGSL source, kept only when the module has overrides.
+    source: str
+    ir: naga_ir_core.Module
+    overrides: Vec<naga_wgsl.OverrideInfo>
+}
+
+priv struct CompileResult {
+    ok: bool
+    text: str
+    words: Vec<u32>
+    module: Option<ShaderModule>
+}
+
+/// A failed compilation, with the text the caller sees.
+priv struct CompileError {
+    text: str
+}
+
+priv linear struct ResultBox {
+    shared: Shared<CompileResult>
+}
+
+extern service Threads {
+    fn sched_yield() -> i32 = "sched_yield";
+}
+
+priv fn store_result(move r: CompileResult) -> u64 {
+    match move std.hot.try_box_new_shared(ResultBox { shared: Shared.new(move r) }) {
+        .Ok(raw) => raw
+        .Err(b) => {
+            let ResultBox { shared } = move b
+            Shared.release(move shared)
+            0
+        }
+    }
+}
+
+priv fn failed(move text: str) -> CompileResult {
+    CompileResult { ok: false, text: move text, words: [], module: .None }
+}
+
+/// A new reference to the result behind `raw`, or `.None` for a stale or foreign handle.
+priv fn share_result(raw: u64) -> Option<Shared<CompileResult>> needs { Threads } {
+    loop {
+        match move std.hot.try_box_lease(raw, std.hot.box_key<ResultBox>()) {
+            .Claimed((lease, value)) => {
+                let shared = value.shared.share()
+                std.hot.box_restore(move lease, move value)
+                return .Some(move shared)
+            }
+            // Another thread is adding its own reference.
+            .Busy => { let _ = Threads.sched_yield() }
+            .Invalid => return .None
+        }
+    }
+}
+
+/// Run `f` on the result behind `raw`, or give `fallback` for a stale handle.
+priv fn with_result(raw: u64, fallback: u64, f: CompileResult -> u64 from { f }) -> u64 needs { Threads } {
+    match move share_result(raw) {
+        .Some(shared) => {
+            let out = Shared.with(shared, f)
+            Shared.release(move shared)
+            out
+        }
+        .None => fallback
+    }
+}
+
+/// Everything except `VAL_CONTROL_FLOW_UNIFORMITY`, which naga doesn't enforce either.
+priv fn validate(source: str, module: naga_ir_core.Module) fails { CompileError } {
+    let validator = naga_valid.Validator.new(
+        naga_valid.ValidationFlags.from_bits(
+            naga_valid.VAL_EXPRESSIONS | naga_valid.VAL_BLOCKS | naga_valid.VAL_STRUCT_LAYOUTS
+            | naga_valid.VAL_CONSTANTS | naga_valid.VAL_BINDINGS,
+        ),
+        naga_valid.Capabilities.all(),
+    )
+    match validator.validate_check(module) {
+        .Ok(_) => {}
+        .Err(e) => fail CompileError { text: "Shader validation ${validation_error_text(source, module, e)}" }
+    }
+}
+
+/// Lower WGSL with `plan`, then normalize and validate it.
+priv fn lower_wgsl(source: str, mut plan: naga_wgsl.OverridePlan) -> naga_ir_core.Module fails { CompileError } {
+    let fe = naga_wgsl.frontend_new()
+    let module = naga_wgsl.frontend_parse_with_overrides(mut fe, source, mut plan) catch {
+        e => fail CompileError { text: "Shader parsing ${wgsl_error_text(source, e)}" }
+    }
+    naga_wgsl.normalize_module(mut module)
+    validate(source, module)?
+    module
+}
+
+priv fn compile_module(kind: u32, stage: u32, src: [u8]) -> CompileResult fails { CompileError } {
+    if src.len() >= std.u32.MAX.to_u64() { fail CompileError { text: "The shader source is too long" } }
+    if kind == SOURCE_SPIRV {
+        let module = naga_spv.read_module_bytes(src) catch {
+            e => fail CompileError { text: "Shader parsing error: ${spirv_error_text(e)}" }
+        }
+        validate("", module)?
+        return module_result("", move module, [], [])
+    }
+    let source = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => fail CompileError { text: "The shader source is not valid UTF-8" }
+    }
+    if kind == SOURCE_WGSL {
+        let plan = naga_wgsl.override_plan(.Unknown)
+        let module = lower_wgsl(source, mut plan)?
+        let keep = if plan.found.len() > 0 { move source } else { "" }
+        return module_result(move keep, move module, std.mem.take(mut plan.found), plan.open_workgroup_axes)
+    }
+    if kind == SOURCE_GLSL {
+        let .Some(s) = stage_from_word(stage) else { fail CompileError { text: "Unknown shader stage $stage" } }
+        let module = naga_hlsl_glsl.parse_glsl(source, s) catch {
+            e => fail CompileError { text: "Shader parsing ${glsl_error_text(source, e)}" }
+        }
+        validate("", module)?
+        return module_result("", move module, [], [])
+    }
+    fail CompileError { text: "Unknown shader source kind $kind" }
+}
+
+priv fn module_result(
+    move source: str,
+    move ir: naga_ir_core.Module,
+    move overrides: Vec<naga_wgsl.OverrideInfo>,
+    open_axes: Vec<u8>,
+) -> CompileResult {
+    let words = reflect_module(ir, overrides, open_axes)
+    CompileResult { ok: true, text: "", words: move words, module: .Some(ShaderModule { source: move source, ir: move ir, overrides: move overrides }) }
+}
+
+@export("bgn_module_create")
+pub fn bgn_module_create(source_kind: u32, stage: u32, src: [u8]) -> u64 {
+    store_result(compile_module(source_kind, stage, src) catch { CompileError { text } => failed(move text) })
+}
+
+@export("bgn_translate")
+pub fn bgn_translate(module: u64, entry: [u8], req: [u32], strings: [u8]) -> u64 needs { Threads } {
+    let .Some(shared) = move share_result(module) else {
+        return store_result(failed("The shader module handle is invalid or was released"))
+    }
+    let out = Shared.with(shared, { r => match r.module {
+        .Some(m) => translate(m, entry, req, strings) catch { CompileError { text } => failed(move text) }
+        .None => failed("The shader module is invalid")
+    } })
+    Shared.release(move shared)
+    store_result(move out)
+}
+
+@export("bgn_result_ok")
+pub fn bgn_result_ok(result: u64) -> u32 needs { Threads } {
+    with_result(result, 0, { r => if r.ok { 1 } else { 0 } }).to_u32()
+}
+
+@export("bgn_result_text_len")
+pub fn bgn_result_text_len(result: u64) -> u64 needs { Threads } {
+    with_result(result, 0, { r => r.text.len() })
+}
+
+@export("bgn_result_text_copy")
+pub fn bgn_result_text_copy(result: u64, mut out: [u8]) -> u64 needs { Threads } {
+    with_result(result, 0, { r =>
+        let text: [u8] = r.text
+        let n = std.num.min(text.len(), out.len())
+        for i in 0..n { out[i] = text[i] }
+        n
+    })
+}
+
+@export("bgn_result_words_len")
+pub fn bgn_result_words_len(result: u64) -> u64 needs { Threads } {
+    with_result(result, 0, { r => r.words.len() })
+}
+
+@export("bgn_result_words_copy")
+pub fn bgn_result_words_copy(result: u64, mut out: [u32]) -> u64 needs { Threads } {
+    with_result(result, 0, { r =>
+        let n = std.num.min(r.words.len(), out.len())
+        for i in 0..n { out[i] = r.words[i] }
+        n
+    })
+}
+
+@export("bgn_result_release")
+pub fn bgn_result_release(result: u64) needs { Threads } {
+    loop {
+        match move std.hot.try_box_lease(result, std.hot.box_key<ResultBox>()) {
+            .Claimed((lease, value)) => {
+                std.hot.box_retire(move lease)
+                let ResultBox { shared } = move value
+                Shared.release(move shared)
+                return
+            }
+            .Busy => { let _ = Threads.sched_yield() }
+            .Invalid => return
+        }
+    }
+}
+
+/// The library has no program of its own; `blood build` needs an entry point.
+pub fn main() -> u8 { 0 }
