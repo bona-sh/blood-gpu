@@ -551,10 +551,10 @@ def main():
 
         with tempfile.TemporaryDirectory() as td:
             # --- SPIR-V ---
-            b_spv = br.get("spv") if br.get("ok") and br.get("spv_words", 0) > 0 else None
+            b_spv = br.get("spv") if br.get("spv_words", 0) > 0 else None
             n_spv = nr.get("spv")
             if b_spv is None:
-                rec["backends"]["spv"] = {"status": "refused", "blood_err": br.get("error") or "; ".join(br.get("refused", []))}
+                rec["backends"]["spv"] = {"status": "refused", "blood_err": "; ".join([e for e in [br.get("error")] if e] + br.get("refused", []))}
             else:
                 b_ok, b_msg = validate_spv(b_spv, td, f"b_{safe_tag}")
                 if b_ok:
@@ -580,10 +580,10 @@ def main():
             elif not eps:
                 rec["backends"]["hlsl"] = {"status": "no_entry_points"}
             else:
-                b_hlsl = br.get("hlsl") if br.get("ok") and br.get("hlsl_bytes", 0) > 0 else None
+                b_hlsl = br.get("hlsl") if br.get("hlsl_bytes", 0) > 0 else None
                 n_hlsl = nr.get("hlsl")
                 if not b_hlsl:
-                    rec["backends"]["hlsl"] = {"status": "refused", "blood_err": br.get("error") or "; ".join(br.get("refused", []))}
+                    rec["backends"]["hlsl"] = {"status": "refused", "blood_err": "; ".join([e for e in [br.get("error")] if e] + br.get("refused", []))}
                 else:
                     b_ep_names = resolve_blood_hlsl_entry_names(b_hlsl, eps)
                     b_ok, b_msg, b_ep_errs = validate_hlsl(b_hlsl, eps, b_ep_names, td, f"b_{safe_tag}")
@@ -615,9 +615,9 @@ def main():
             if not eps:
                 rec["backends"]["glsl"] = {"status": "no_entry_points"}
             else:
-                b_glsl = br.get("glsl") if br.get("ok") and br.get("glsl_bytes", 0) > 0 else None
+                b_glsl = br.get("glsl") if br.get("glsl_bytes", 0) > 0 else None
                 if not b_glsl:
-                    rec["backends"]["glsl"] = {"status": "refused", "blood_err": br.get("error") or "; ".join(br.get("refused", []))}
+                    rec["backends"]["glsl"] = {"status": "refused", "blood_err": "; ".join([e for e in [br.get("error")] if e] + br.get("refused", []))}
                 else:
                     b_chunks = split_blood_glsl(b_glsl)
                     if len(b_chunks) != len(eps):

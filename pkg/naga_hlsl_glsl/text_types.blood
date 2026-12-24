@@ -1,0 +1,371 @@
+/// Names, types and literals of a `naga_ir.Module` in HLSL and GLSL.
+namespace naga_hlsl_glsl
+
+struct TextNamer {
+    lang: Language
+    hlsl: HlslNamer
+    glsl: GlslNamer
+}
+
+fn TextNamer.call(mut n: TextNamer, raw: str) -> str {
+    // Names that end in a digit are left for the writer's own.
+    let last: u8 = if raw.is_empty() { 0 } else { raw.byte(raw.len() - 1) }
+    let name = if last >= 48 && last <= 57 { "${raw}_" } else { raw.clone() }
+    if n.lang == .Hlsl { n.hlsl.call(name) } else { n.glsl.call(name) }
+}
+
+fn TextWriter.name_function(mut w: TextWriter, move name: str, f: naga_ir.Function) -> FunctionNames {
+    let names = FunctionNames { name: move name, arguments: [], locals: [] }
+    for a in f.arguments { names.arguments.push(w.namer.call(a.name ?? "param")) }
+    for v in f.local_variables.data { names.locals.push(w.namer.call(v.name ?? "local")) }
+    names
+}
+
+fn TextWriter.name_module(mut w: TextWriter, m: naga_ir.Module) {
+    for ep in m.entry_points {
+        let name = w.namer.call(ep.name)
+        let _ = w.namer.call("${name}_in")
+        let _ = w.namer.call("${name}_out")
+        let names = w.name_function(move name, ep.function)
+        w.entry_points.push(move names)
+    }
+    w.offset_name = w.namer.call("place")
+    w.index_name = w.namer.call("index")
+    w.value_name = w.namer.call("value")
+    w.draw_constants = w.namer.call("draw_constants")
+    for ty in m.types.data {
+        let members: Vec<str> = []
+        let name: str = match ty.inner {
+            .Struct { members: fields, .. } => {
+                let member_namer = TextNamer { lang: w.lang, hlsl: HlslNamer.new(), glsl: GlslNamer.new() }
+                for f in fields { members.push(member_namer.call(f.name ?? "member")) }
+                w.namer.call(ty.name ?? "type")
+            }
+            .Array { .. } if w.lang == .Hlsl => w.namer.call("type_array")
+            _ => ""
+        }
+        w.types.push(move name)
+        w.members.push(move members)
+    }
+    for f in m.functions.data {
+        let name = w.namer.call(f.name ?? "function")
+        let names = w.name_function(move name, f)
+        w.functions.push(move names)
+    }
+    for g in m.global_variables.data {
+        let name = w.namer.call(g.name ?? "global")
+        w.words.push(if w.lang == .Glsl {
+            "$name.data"
+        } else {
+            match g.space {
+                .Uniform | .Immediate => w.namer.call("${name}_data")
+                _ => ""
+            }
+        })
+        w.globals.push(move name)
+        w.dynamic_offsets.push("")
+    }
+    for c in m.constants.data { w.constants.push(w.namer.call(c.name ?? "const")) }
+}
+
+// Types ---------------------------------------------------------------------------------------------------------------
+
+/// A scalar, or a vector of `size`.
+fn TextWriter.vector_name(w: TextWriter, size: Option<naga_ir.VectorSize>, s: naga_ir.Scalar) -> str fails { Refusal } {
+    let bits = s.width.to_u32() * 8
+    let n: str = if size is .Some(size) { "${size.count()}" } else { "" }
+    if w.lang == .Glsl {
+        let scalar: (str, str) = match (s.kind, s.width) {
+            (.Bool, _) => ("bool", "b")
+            (.Sint, 4) => ("int", "i")
+            (.Uint, 4) => ("uint", "u")
+            (.Float, 4) => ("float", "")
+            (.Float, 8) => {
+                if w.version.is_es() || w.version.number() < 400 { fail refuse("this GLSL has no 64-bit floats") }
+                ("double", "d")
+            }
+            _ => fail refuse("GLSL has no $bits-bit ${kind_name(s.kind)}")
+        }
+        return if n.is_empty() { scalar.0 } else { "${scalar.1}vec$n" }
+    }
+    let scalar: str = match (s.kind, s.width) {
+        (.Bool, _) => "bool"
+        (.Sint, 4) => "int"
+        (.Uint, 4) => "uint"
+        (.Float, 4) => "float"
+        (.Float, 8) => "double"
+        (.Sint, 8) => "int64_t"
+        (.Uint, 8) => "uint64_t"
+        (.Sint, 2) => "int16_t"
+        (.Uint, 2) => "uint16_t"
+        (.Float, 2) => "float16_t"
+        _ => fail refuse("HLSL has no $bits-bit ${kind_name(s.kind)}")
+    }
+    if s.width == 2 { w.need_model(.V6_2, "a 16-bit ${kind_name(s.kind)}")? }
+    if s.width == 8 && !(s.kind is .Float) { w.need_model(.V6_0, "a 64-bit integer")? }
+    "$scalar$n"
+}
+
+fn kind_name(k: naga_ir.ScalarKind) -> str {
+    match k {
+        .Float => "float"
+        .Sint | .Uint => "integer"
+        .Bool => "bool"
+        .AbstractInt | .AbstractFloat => "abstract number"
+    }
+}
+
+/// HLSL names a matrix by rows and columns. Its rows are the columns of ours, which turns products around.
+fn TextWriter.matrix_name(
+    w: TextWriter,
+    columns: naga_ir.VectorSize,
+    rows: naga_ir.VectorSize,
+    s: naga_ir.Scalar,
+) -> str fails { Refusal } {
+    let c = columns.count()
+    let r = rows.count()
+    if w.lang == .Hlsl { return "${w.vector_name(.None, s)?}${c}x$r" }
+    match s.width {
+        4 => "mat${c}x$r"
+        8 => "dmat${c}x$r"
+        _ => fail refuse("GLSL has no 16-bit matrices")
+    }
+}
+
+fn TextWriter.type_name(w: TextWriter, m: naga_ir.Module, h: naga_ir.Handle) -> str fails { Refusal } {
+    match m.types.data[h.index.to_u64()].inner {
+        .Scalar { scalar } | .Atomic { scalar } => w.vector_name(.None, scalar)?
+        .Vector { size, scalar } => w.vector_name(.Some(size), scalar)?
+        .Matrix { columns, rows, scalar } => w.matrix_name(columns, rows, scalar)?
+        .Struct { .. } => w.types[h.index.to_u64()].clone()
+        .Array { .. } if w.lang == .Hlsl => w.types[h.index.to_u64()].clone()
+        .Array { .. } => {
+            let suffix = std.text.Builder.new()
+            let inside = h
+            while true {
+                let .Array { base, size, .. } = m.types.data[inside.index.to_u64()].inner else { break }
+                suffix.push_str("[${array_count(size)?}]")
+                inside = base
+            }
+            "${w.type_name(m, inside)?}${suffix.finish()}"
+        }
+        .Image { .. } => if w.lang == .Hlsl {
+            w.hlsl_image_type(m.types.data[h.index.to_u64()].inner)?
+        } else {
+            w.glsl_image_type(m.types.data[h.index.to_u64()].inner, false)?
+        }
+        .Sampler { comparison } => if comparison { "SamplerComparisonState" } else { "SamplerState" }
+        .Pointer { .. } | .ValuePointer { .. } => fail refuse("a pointer can't be stored")
+        .BindingArray { .. } => fail refuse("an array of resources can't be a value")
+        .AccelerationStructure { .. } | .RayQuery { .. } | .HitObject => fail refuse("ray tracing isn't supported")
+        .CooperativeMatrix { .. } => fail refuse("cooperative matrices aren't supported")
+    }
+}
+
+fn array_count(size: naga_ir.ArraySize) -> u32 fails { Refusal } {
+    match size {
+        .Constant { count } => count
+        .Dynamic => fail refuse("an array of unknown length can't be a value")
+        .Pending { .. } => fail refuse("the size of an array depends on an override without a value")
+    }
+}
+
+/// Handle of a type that only the value of an expression has.
+fn TextContext.handle_of(cx: TextContext, ty: naga_ir.ResolvedType) -> naga_ir.Handle fails { Refusal } {
+    if ty is .Handle { handle } { return handle }
+    let inner = ty.to_type_resolution().inner_with(cx.module.types)
+    if cx.module.types.get(naga_ir.Type { name: .None, inner: inner.clone() }) is .Some(h) { return h }
+    for i in 0..cx.module.types.data.len() {
+        if cx.module.types.data[i].inner == inner { return naga_ir.Handle.from_u64(i) }
+    }
+    fail refuse("a value has a type the module doesn't declare")
+}
+
+/// Type of the temporary for an expression.
+fn TextWriter.value_type(w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let ty = cx.types[h.index.to_u64()]
+    match ty {
+        .Scalar { scalar } => w.vector_name(.None, scalar)?
+        .Vector { size, scalar } => w.vector_name(.Some(size), scalar)?
+        .Matrix { columns, rows, scalar } => w.matrix_name(columns, rows, scalar)?
+        _ => w.type_name(cx.module, cx.handle_of(ty)?)?
+    }
+}
+
+// Literals and zeros --------------------------------------------------------------------------------------------------
+
+/// The shortest digits that give the number back.
+fn digits_of(shown: str) -> str {
+    if shown.contains(".") || shown.contains("e") { shown.clone() } else { "$shown.0" }
+}
+
+fn int_text(lang: Language, v: i32) -> str {
+    if v == std.i32.MIN { return if lang == .Hlsl { "int(-2147483647 - 1)" } else { "(-2147483647 - 1)" } }
+    if lang == .Hlsl { "int($v)" } else { "$v" }
+}
+
+fn TextWriter.literal(w: TextWriter, lit: naga_ir.Literal) -> str fails { Refusal } {
+    match lit {
+        .F32 { bits } => {
+            let v = std.f32.from_bits(bits)
+            if v.is_nan() || v.is_infinite() {
+                if w.lang == .Hlsl { "asfloat(${bits}u)" } else { "uintBitsToFloat(${bits}u)" }
+            } else {
+                digits_of(std.text.show(v))
+            }
+        }
+        .F16 { bits } => {
+            let v = std.f16.from_bits(bits).to_f32()
+            if v.is_nan() || v.is_infinite() { fail refuse("a 16-bit float literal isn't finite") }
+            "${w.vector_name(.None, naga_ir.SCALAR_F16)?}(${digits_of(std.text.show(v))})"
+        }
+        .F64 { bits } => {
+            let v = std.f64.from_bits(bits)
+            if v.is_nan() || v.is_infinite() { fail refuse("a 64-bit float literal isn't finite") }
+            let _ = w.vector_name(.None, naga_ir.SCALAR_F64)?
+            "${digits_of(std.text.show(v))}${if w.lang == .Hlsl { "L" } else { "LF" }}"
+        }
+        .U32 { v } => "${v}u"
+        .I32 { v } => int_text(w.lang, v)
+        .Bool { v } => if v { "true" } else { "false" }
+        .U64 { v } => {
+            let _ = w.vector_name(.None, naga_ir.SCALAR_U64)?
+            "${v}uL"
+        }
+        .I64 { v } => {
+            let _ = w.vector_name(.None, naga_ir.SCALAR_I64)?
+            if v == std.i64.MIN { "(-9223372036854775807L - 1L)" } else { "${v}L" }
+        }
+        .U16 { v } => "${w.vector_name(.None, naga_ir.SCALAR_U16)?}($v)"
+        .I16 { v } => "${w.vector_name(.None, naga_ir.SCALAR_I16)?}($v)"
+        .AbstractInt { .. } | .AbstractFloat { .. } => fail refuse("an abstract literal is left")
+    }
+}
+
+fn scalar_zero(s: naga_ir.Scalar) -> str {
+    match s.kind {
+        .Bool => "false"
+        .Uint => "0u"
+        .Sint => "0"
+        _ => if s.width == 8 { "0.0LF" } else { "0.0" }
+    }
+}
+
+/// Elements written out in one expression before a helper with a loop makes the zero.
+const MAX_ZEROS: u64 = 16
+
+fn TextWriter.zero(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let name = w.type_name(cx.module, h)?
+    if w.lang == .Hlsl {
+        // DXC rejects indexing or member access directly on a cast zero `((T)0)`.
+        if !(cx.scope is .Module) && cx.inner(h) is .Struct { .. } | .Array { .. } {
+            let key = "zero/$name"
+            if w.helper(key) is .Some(made) { return "$made()" }
+            let made = w.new_helper(key, "zero_$name")
+            let v = w.value_name.clone()
+            w.add_helper("$name $made() {\n    $name $v = ($name)0;\n    return $v;\n}\n\n")
+            return "$made()"
+        }
+        return "(($name)0)"
+    }
+    match cx.inner(h) {
+        .Scalar { scalar } | .Atomic { scalar } => scalar_zero(scalar)
+        .Vector { scalar, .. } | .Matrix { scalar, .. } => "$name(${scalar_zero(scalar)})"
+        .Struct { members, .. } => {
+            let parts: Vec<str> = []
+            for m in members { parts.push(w.zero(cx, m.ty)?) }
+            "$name(${std.text.join(parts, ", ")})"
+        }
+        .Array { base, size, .. } => {
+            let count = array_count(size)?
+            let element = w.zero(cx, base)?
+            if count.to_u64() > MAX_ZEROS && !(cx.scope is .Module) {
+                let key = "zero/$name"
+                if w.helper(key) is .Some(made) { return "$made()" }
+                let made = w.new_helper(key, "zero_array")
+                let i = w.index_name.clone()
+                let v = w.value_name.clone()
+                w.add_helper("$name $made() {\n    $name $v;\n    for (uint $i = 0u; $i < ${count}u; $i++) { $v[$i] = $element; }\n    return $v;\n}\n\n")
+                return "$made()"
+            }
+            let parts: Vec<str> = []
+            for _ in 0..count { parts.push(element.clone()) }
+            "$name(${std.text.join(parts, ", ")})"
+        }
+        _ => fail refuse("a type has no zero value")
+    }
+}
+
+fn TextWriter.zero_value(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let ty = cx.types[h.index.to_u64()]
+    let scalar: Option<naga_ir.Scalar> = match ty {
+        .Scalar { scalar } => return if w.lang == .Hlsl { "((${w.vector_name(.None, scalar)?})0)" } else { scalar_zero(scalar) }
+        .Vector { scalar, .. } | .Matrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+    let .Some(scalar) = scalar else { return w.zero(cx, cx.handle_of(ty)?)? }
+    let name = w.value_type(cx, h)?
+    if w.lang == .Hlsl { "(($name)0)" } else { "$name(${scalar_zero(scalar)})" }
+}
+
+/// Definitions of the structs that values can have, and in HLSL of the arrays.
+fn TextWriter.put_types(mut w: TextWriter, m: naga_ir.Module) fails { Refusal } {
+    for i in 0..m.types.data.len() {
+        let h = naga_ir.Handle.from_u64(i)
+        let ty: view naga_ir.Type = m.types.data[i]
+        if !w.is_value(m, h) { continue }
+        match ty.inner {
+            .Struct { members, .. } => {
+                w.emit("struct ${w.types[i]} {\n")
+                for j in 0..members.len() { w.line(1, "${w.type_name(m, members[j].ty)?} ${w.members[i][j]};") }
+                w.emit("};\n")
+            }
+            .Array { base, size, .. } if w.lang == .Hlsl => {
+                w.emit("typedef ${w.type_name(m, base)?} ${w.types[i]}[${array_count(size)?}];\n")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a value of the type can be written in this version of the language. The others are refused where they are used.
+fn TextWriter.is_value(w: TextWriter, m: naga_ir.Module, h: naga_ir.Handle) -> bool {
+    match m.types.data[h.index.to_u64()].inner {
+        .Struct { members, .. } => {
+            for f in members { if !w.is_value(m, f.ty) { break false } } else { true }
+        }
+        .Array { base, size, .. } => size is .Constant { .. } && w.is_value(m, base)
+        .Image { .. } | .Sampler { .. } => false
+        _ => (try w.type_name(m, h)).is_ok()
+    }
+}
+
+/// The constants with a name. Constants without one are written where they are used.
+fn TextWriter.put_constants(mut w: TextWriter, m: naga_ir.Module, info: naga_ir.ModuleInfo) fails { Refusal } {
+    let cx = constant_context(m, info)
+    for i in 0..m.constants.data.len() {
+        let c: view naga_ir.Constant = m.constants.data[i]
+        if c.name.is_none() || !w.is_value(m, c.ty) { continue }
+        w.emit(if w.lang == .Hlsl { "static const " } else { "const " })
+        w.emit("${w.type_name(m, c.ty)?} ${w.constants[i]} = ")
+        w.put_initializer(cx, c.init)?
+        w.emit(";\n")
+    }
+}
+
+/// The value of a global. HLSL has lists for arrays and structs there, where no function can be called.
+fn TextWriter.put_initializer(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) fails { Refusal } {
+    if w.lang == .Hlsl && cx.at(h) is .Compose { ty, components } && cx.inner(ty) is .Array { .. } | .Struct { .. } {
+        w.emit("{ ")
+        for i in 0..components.len() {
+            if i > 0 { w.emit(", ") }
+            w.put_initializer(cx, components[i])?
+        }
+        w.emit(" }")
+        return
+    }
+    if cx.at(h) is .Constant { handle } && cx.module.constants.data[handle.index.to_u64()].name.is_none() {
+        return w.put_initializer(cx, cx.module.constants.data[handle.index.to_u64()].init)?
+    }
+    w.put_expression(cx, h, true)?
+}

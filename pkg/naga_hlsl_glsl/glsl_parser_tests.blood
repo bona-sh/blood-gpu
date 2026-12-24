@@ -1,0 +1,119 @@
+/// Behavioral tests for the GLSL 450 frontend (`glsl_parser.blood`) and cross-backend round-trips.
+namespace naga_hlsl_glsl
+
+test "glsl_preprocessor_macros_conditionals_and_continuations" {
+    let src = """
+#version 450 core
+#define ADD(a, b) ((a) + (b))
+#ifdef USE_ALT
+#define GAIN 4.0
+#elif 1
+#define GAIN \\
+    2.0
+#endif
+/* block comment */
+layout(location = 0) in vec4 c;
+layout(location = 0) out vec4 o;
+void main() {
+    o = ADD(c, vec4(GAIN));
+}
+"""
+    let m1 = parse_glsl(src, .Fragment)?
+    let w1 = write_wgsl(m1)?
+    assert w1.contains("2.0f") && !w1.contains("4.0f")
+
+    let opts = GlslParseOptions.from_stage(.Fragment)
+    opts.defines.insert("USE_ALT", "1")
+    let m2 = parse_glsl_with_options(src, opts)?
+    let w2 = write_wgsl(m2)?
+    assert w2.contains("4.0f") && !w2.contains("2.0f")
+}
+
+test "glsl_parser_roundtrips_vertex_fragment_and_compute" {
+    let vs = """
+#version 450 core
+layout(std140, set = 0, binding = 0) uniform Cam { mat4 mvp; vec4 tint; } cam;
+layout(location = 0) in vec3 pos;
+layout(location = 0) out vec4 col;
+void main() {
+    gl_Position = cam.mvp * vec4(pos, 1.0);
+    col = cam.tint;
+}
+"""
+    let hlsl_vs = glsl_to_hlsl(vs, .Vertex, HlslOptions.default())?
+    assert hlsl_vs.contains("SV_Position") && hlsl_vs.contains("mul(")
+    let glsl_vs = glsl_to_glsl(vs, .Vertex, GlslOptions.default())?
+    assert glsl_vs.contains("gl_Position")
+    let wgsl_vs = glsl_to_wgsl(vs, .Vertex)?
+    assert wgsl_vs.contains("@vertex") && wgsl_vs.contains("@builtin(position)")
+
+    let cs = """
+#version 450 core
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer Buf { uint data[]; } buf;
+shared uint scratch[8];
+void bump(inout uint x) { x += 1u; }
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint v = buf.data[i];
+    bump(v);
+    scratch[i] = v;
+    barrier();
+    buf.data[i] = scratch[i];
+}
+"""
+    let m_cs = parse_glsl(cs, .Compute)?
+    let hlsl_cs = write_hlsl(m_cs, HlslOptions.default())?
+    assert hlsl_cs.contains("[numthreads(8, 1, 1)]")
+    assert hlsl_cs.contains("GroupMemoryBarrierWithGroupSync()")
+    assert hlsl_cs.contains("inout uint")
+    let glsl_cs = write_glsl(m_cs, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" })?
+    assert glsl_cs.contains("local_size_x = 8")
+    assert glsl_cs.contains("barrier();")
+}
+
+test "glsl_parser_std140_vs_std430_and_error_diagnostics" {
+    let std430_src = """
+#version 450 core
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer B { float a[4]; } b;
+void main() { b.a[0] = 1.0; }
+"""
+    let m430 = parse_glsl(std430_src, .Compute)?
+    let found_stride4 = false
+    for ty in m430.types {
+        if ty.inner is .Array { stride: 4, .. } { found_stride4 = true }
+    }
+    assert found_stride4
+
+    // Syntax error, unknown identifier, invalid type, and unsupported row_major are refused with typed errors.
+    assert (try parse_glsl("#version 450 core\nvoid main( { }", .Vertex)) is .Err(.SyntaxError { .. })
+    assert (try parse_glsl("#version 450 core\nvoid main() { float x = nope; }", .Fragment)) is .Err(.UnknownIdentifier { .. })
+    assert (try parse_glsl("#version 450 core\nstruct S { BogusType x; };\nvoid main() {}", .Fragment)) is .Err(.InvalidType { .. })
+    let row_major = "#version 450 core\nlayout(std140, row_major, binding = 0) uniform U { mat4 m; } u;\nvoid main() {}"
+    assert (try parse_glsl(row_major, .Fragment)) is .Err(.UnsupportedFeature { .. })
+}
+
+test "glsl_parser_promotes_single_store_struct_locals_without_extra_copies" {
+    let src = """
+#version 450 core
+layout(local_size_x = 1) in;
+struct Out { mat3 m; float tail; };
+layout(std430, binding = 0) buffer B { Out s; };
+Out tweak(Out v) {
+    Out r = v;
+    r.tail = 2.0;
+    return r;
+}
+void main() {
+    Out a = s;
+    Out b = tweak(a);
+    s = b;
+}
+"""
+    let m = parse_glsl(src, .Compute)?
+    // Single-store read-only locals `a` and `b` in `main` are promoted to SSA (zero locals left in main).
+    assert m.entry_points[0].function.local_variables.is_empty()
+    // Mutated local `r` in `tweak` stays a local variable.
+    assert m.functions[0].local_variables.len() == 1
+}

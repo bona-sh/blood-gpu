@@ -1,0 +1,859 @@
+/// HLSL and GLSL from a `naga_ir.Module`: what the two have in common. `text_types.blood`, `text_expr.blood`,
+/// `text_memory.blood` and `text_image.blood` hold the rest, `hlsl_writer.blood` and `glsl_writer.blood` the
+/// declarations and entry points of each.
+///
+/// What a language can't say is refused with the reason; nothing is written approximately.
+namespace naga_hlsl_glsl
+
+@derive(Copy, Eq)
+enum Language {
+    Hlsl
+    Glsl
+}
+
+/// Why a module can't be written.
+struct Refusal {
+    reason: str
+}
+
+fn refuse(reason: str) -> Refusal {
+    Refusal { reason: reason.clone() }
+}
+
+/// What is being written around a statement, as far as `continue` and `break` care.
+enum Flow {
+    Loop
+    /// `continue` can't leave a switch in HLSL and a one-armed switch is a loop itself, so this flag is set instead.
+    Switch { flag: str }
+}
+
+struct FunctionNames {
+    name: str
+    arguments: Vec<str>
+    locals: Vec<str>
+}
+
+struct TextWriter {
+    lang: Language
+    shader_model: HlslShaderModel
+    version: GlslVersion
+    clamp_indices: bool
+    bound_loops: bool
+    out: std.bytes.Bytes
+    /// Functions the module's functions need. They come first.
+    helpers: std.bytes.Bytes
+    helper_names: Map<str, str>
+    extensions: Vec<str>
+    namer: TextNamer
+    types: Vec<str>
+    members: Vec<Vec<str>>
+    functions: Vec<FunctionNames>
+    entry_points: Vec<FunctionNames>
+    globals: Vec<str>
+    constants: Vec<str>
+    /// Per global in a buffer, the array of words that holds it.
+    words: Vec<str>
+    /// Per global in a buffer, added to every address in it.
+    dynamic_offsets: Vec<str>
+    /// The parameter and the counter of helpers, and what they return.
+    offset_name: str
+    index_name: str
+    value_name: str
+    /// Per expression of the function being written, the temporary or name that holds it now.
+    named: Vec<Option<str>>
+    /// Per expression, whether evaluating it gets a temporary.
+    baked: Vec<bool>
+    /// Per expression, whether its temporary is declared before the loop around it.
+    hoisted: Vec<bool>
+    flows: Vec<Flow>
+    /// Expressions and blocks being written inside one another.
+    nesting: u32
+    /// Constant buffer member for what Direct3D doesn't say about a draw or dispatch, and whether anything needs it.
+    draw_constants: str
+    uses_draw_constants: bool
+    /// Inputs and outputs of a GLSL entry point, the names of its outputs, and whether to change its clip space.
+    interface: std.bytes.Bytes
+    outputs: Vec<str>
+    adjust_position: bool
+    /// Per GLSL depth texture, whether it is a shadow sampler.
+    shadows: GlslTextures
+}
+
+const MAX_TEXT_NESTING: u32 = 200
+
+@derive(Copy)
+enum Scope {
+    Function { handle: naga_ir.Handle }
+    EntryPoint { index: u64 }
+    /// Constant expressions of the module.
+    Module
+}
+
+/// Where the expressions being written come from.
+struct TextContext {
+    module: view naga_ir.Module
+    info: view naga_ir.ModuleInfo
+    exprs: view naga_ir.Arena<naga_ir.Expression>
+    types: view Vec<naga_ir.ResolvedType>
+    scope: Scope
+}
+
+fn TextContext.at(cx: TextContext, h: naga_ir.Handle) -> view naga_ir.Expression {
+    cx.exprs.data[h.index.to_u64()]
+}
+
+fn TextContext.inner(cx: TextContext, ty: naga_ir.Handle) -> view naga_ir.TypeInner {
+    cx.module.types.data[ty.index.to_u64()].inner
+}
+
+/// Type of an expression, taken out of the arena unless only the arena can hold it.
+fn TextContext.ty(cx: TextContext, h: naga_ir.Handle) -> naga_ir.ResolvedType {
+    cx.types[h.index.to_u64()].expand(cx.module.types)
+}
+
+/// Type of an expression, or of what it points to.
+fn TextContext.pointee(cx: TextContext, h: naga_ir.Handle) -> naga_ir.ResolvedType {
+    match cx.ty(h) {
+        .Pointer { base, .. } => naga_ir.ResolvedType.Handle { handle: base }.expand(cx.module.types)
+        .ValuePointer { size: .Some(size), scalar, .. } => .Vector { size, scalar }
+        .ValuePointer { size: .None, scalar, .. } => .Scalar { scalar }
+        ty => ty
+    }
+}
+
+fn TextContext.is_pointer(cx: TextContext, h: naga_ir.Handle) -> bool {
+    cx.ty(h).pointer_space(cx.module.types).is_some()
+}
+
+/// Size (`None` for a scalar) and component type.
+fn TextContext.parts(cx: TextContext, h: naga_ir.Handle) -> (Option<naga_ir.VectorSize>, naga_ir.Scalar) fails { Refusal } {
+    cx.ty(h).vector_parts(cx.module.types) ?? fail refuse("expected a scalar or a vector")
+}
+
+fn TextContext.is_atomic_pointer(cx: TextContext, h: naga_ir.Handle) -> bool {
+    cx.ty(h) is .Pointer { base, .. } && cx.inner(base) is .Atomic { .. }
+}
+
+fn TextContext.function(cx: TextContext) -> view naga_ir.FunctionInfo {
+    match cx.scope {
+        .Function { handle } => cx.info.functions[handle.index.to_u64()]
+        .EntryPoint { index } => cx.info.entry_points[index]
+        .Module => cx.info.functions[0]
+    }
+}
+
+fn function_context(m: naga_ir.Module, info: naga_ir.ModuleInfo, scope: Scope) -> TextContext {
+    let f: view naga_ir.Function = match scope {
+        .EntryPoint { index } => m.entry_points[index].function
+        .Function { handle } => m.functions.data[handle.index.to_u64()]
+        .Module => m.functions.data[0]
+    }
+    let fi: view naga_ir.FunctionInfo = match scope {
+        .EntryPoint { index } => info.entry_points[index]
+        .Function { handle } => info.functions[handle.index.to_u64()]
+        .Module => info.functions[0]
+    }
+    TextContext { module: m, info, exprs: f.expressions, types: fi.types, scope }
+}
+
+fn constant_context(m: naga_ir.Module, info: naga_ir.ModuleInfo) -> TextContext {
+    TextContext { module: m, info, exprs: m.global_expressions, types: info.constants, scope: .Module }
+}
+
+fn new_text_writer(lang: Language, m: naga_ir.Module) -> TextWriter {
+    let w = TextWriter {
+        lang,
+        shader_model: .V5_1,
+        version: GlslVersion.desktop(450),
+        clamp_indices: true,
+        bound_loops: false,
+        out: std.bytes.Bytes.with_capacity(4096),
+        helpers: std.bytes.Bytes.new(),
+        helper_names: Map.new(),
+        extensions: [],
+        namer: TextNamer { lang, hlsl: HlslNamer.new(), glsl: GlslNamer.new() },
+        types: [],
+        members: [],
+        functions: [],
+        entry_points: [],
+        globals: [],
+        constants: [],
+        words: [],
+        dynamic_offsets: [],
+        offset_name: "",
+        index_name: "",
+        value_name: "",
+        named: [],
+        baked: [],
+        hoisted: [],
+        flows: [],
+        nesting: 0,
+        draw_constants: "",
+        uses_draw_constants: false,
+        interface: std.bytes.Bytes.new(),
+        outputs: [],
+        adjust_position: false,
+        shadows: GlslTextures { globals: [], arguments: [], pairs: [] },
+    }
+    w.name_module(m)
+    w
+}
+
+// Emission ------------------------------------------------------------------------------------------------------------
+
+fn TextWriter.emit(mut w: TextWriter, s: str) {
+    w.out.push_str(s)
+}
+
+fn TextWriter.indent(mut w: TextWriter, level: u32) {
+    for _ in 0..level { w.out.push_str("    ") }
+}
+
+fn TextWriter.line(mut w: TextWriter, level: u32, s: str) {
+    w.indent(level)
+    w.out.push_str(s)
+    w.out.push_byte(10)
+}
+
+fn TextWriter.take(mut w: TextWriter) -> std.bytes.Bytes {
+    std.mem.replace(mut w.out, std.bytes.Bytes.new())
+}
+
+fn finish_text(out: std.bytes.Bytes) -> str fails { Refusal } {
+    out.to_str() catch { std.Malformed { .. } => fail refuse("the output is not valid UTF-8") }
+}
+
+/// The text of an expression. `scoped` is whether what surrounds it already keeps operators apart.
+fn TextWriter.text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, scoped: bool) -> str fails { Refusal } {
+    let before = w.take()
+    w.put_expression(cx, h, scoped)?
+    let piece = std.mem.replace(mut w.out, move before)
+    finish_text(piece)?
+}
+
+/// The name of the helper function `key` stands for, once it is written.
+fn TextWriter.helper(w: TextWriter, key: str) -> Option<str> {
+    w.helper_names.lookup(key)
+}
+
+fn TextWriter.new_helper(mut w: TextWriter, key: str, name: str) -> str {
+    let given = w.namer.call(name)
+    w.helper_names.insert(key.clone(), given.clone())
+    given
+}
+
+/// Add a helper function whose name `new_helper` gave.
+fn TextWriter.add_helper(mut w: TextWriter, text: str) {
+    w.helpers.push_str(text)
+}
+
+/// Fail unless the shader model is at least this one.
+fn TextWriter.need_model(w: TextWriter, model: HlslShaderModel, what: str) fails { Refusal } {
+    if w.shader_model.number() < model.number() { fail refuse("$what needs shader model ${model.to_str()}") }
+}
+
+/// Fail unless the version has the feature. `extension` can stand in for it on desktop; `""` when nothing can.
+fn TextWriter.need_version(mut w: TextWriter, desktop: u16, es: u16, extension: str, what: str) fails { Refusal } {
+    let number = w.version.number()
+    if number >= (if w.version.is_es() { es } else { desktop }) { return }
+    if w.version.is_es() || extension.is_empty() { fail refuse("$what isn't in GLSL ${w.version.header_str()}") }
+    w.need_extension(extension)
+}
+
+fn TextWriter.need_extension(mut w: TextWriter, name: str) {
+    if !w.extensions.contains(name) { w.extensions.push(name.clone()) }
+}
+
+// Functions -----------------------------------------------------------------------------------------------------------
+
+/// Uses from which an expression is worth a named temporary.
+fn bake_ref_count(e: naga_ir.Expression) -> u32 {
+    match e {
+        .Access { .. } | .AccessIndex { .. } => std.u32.MAX
+        // These depend on control flow or on memory, so they stay where they were written.
+        .ImageSample { .. } | .ImageLoad { .. } | .Derivative { .. } | .Load { .. } => 1
+        _ => 2
+    }
+}
+
+fn TextWriter.choose_baked(mut w: TextWriter, cx: TextContext) {
+    w.named.clear()
+    w.baked.clear()
+    w.hoisted.clear()
+    w.flows.clear()
+    let counts: view Vec<u32> = cx.function().ref_counts
+    for i in 0..cx.exprs.data.len() {
+        w.named.push(.None)
+        w.hoisted.push(false)
+        w.baked.push(bake_ref_count(cx.exprs.data[i]) <= counts[i])
+    }
+    // Written twice.
+    for e in cx.exprs.data {
+        if e is .Derivative { axis: .Width, expr, .. } { w.baked[expr.index.to_u64()] = true }
+    }
+}
+
+fn TextWriter.set_name(mut w: TextWriter, h: naga_ir.Handle, move name: str) {
+    w.named[h.index.to_u64()] = .Some(move name)
+}
+
+/// Start `type name = ` for a result; from then on, the expression is `name`.
+fn TextWriter.start_result(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, level: u32) fails { Refusal } {
+    let name = "_e${h.index}"
+    w.indent(level)
+    if !w.hoisted[h.index.to_u64()] { w.emit("${w.value_type(cx, h)?} ") }
+    w.emit("$name = ")
+    w.set_name(h, move name)
+}
+
+/// Declare the variable for a result that a call fills in, and return its name.
+fn TextWriter.declare_result(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, level: u32) -> str fails { Refusal } {
+    let name = "_e${h.index}"
+    if !w.hoisted[h.index.to_u64()] { w.line(level, "${w.value_type(cx, h)?} $name;") }
+    w.set_name(h, name.clone())
+    name
+}
+
+fn TextWriter.put_emit(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    h: naga_ir.Handle,
+    level: u32,
+) fails { Refusal } {
+    if cx.is_pointer(h) { return }
+    let i = h.index.to_u64()
+    if w.hoisted[i] {
+        w.indent(level)
+        w.emit("_e${h.index} = ")
+        w.put_expression(cx, h, true)?
+        w.emit(";\n")
+        w.set_name(h, "_e${h.index}")
+        return
+    }
+    let name: str = if f.named_expressions.lookup(h) is .Some(given) {
+        w.namer.call(given)
+    } else if w.baked[i] {
+        "_e${h.index}"
+    } else {
+        return
+    }
+    w.indent(level)
+    w.emit("${w.value_type(cx, h)?} $name = ")
+    w.put_expression(cx, h, true)?
+    w.emit(";\n")
+    w.set_name(h, move name)
+}
+
+/// Declare the variables of a function, each with its initial value.
+fn TextWriter.put_locals(mut w: TextWriter, cx: TextContext, f: naga_ir.Function) fails { Refusal } {
+    for i in 0..f.local_variables.data.len() {
+        let v: view naga_ir.LocalVariable = f.local_variables.data[i]
+        let name = w.local_names(cx.scope).locals[i].clone()
+        w.indent(1)
+        w.emit("${w.type_name(cx.module, v.ty)?} $name = ")
+        if v.init is .Some(init) {
+            w.put_expression(cx, init, true)?
+        } else {
+            w.emit(w.zero(cx, v.ty)?)
+        }
+        w.emit(";\n")
+    }
+}
+
+fn TextWriter.local_names(w: TextWriter, scope: Scope) -> view FunctionNames {
+    match scope {
+        .Function { handle } => w.functions[handle.index.to_u64()]
+        .EntryPoint { index } => w.entry_points[index]
+        .Module => w.functions[0]
+    }
+}
+
+fn TextWriter.put_function(mut w: TextWriter, cx: TextContext, f: naga_ir.Function) fails { Refusal } {
+    w.choose_baked(cx)
+    let result: str = if f.result is .Some(r) { w.type_name(cx.module, r.ty)? } else { "void" }
+    let names = w.local_names(cx.scope).to_owned()
+    w.emit("$result ${names.name}(")
+    let first = true
+    for i in 0..f.arguments.len() {
+        let declared = w.parameter(cx, f.arguments[i].ty, names.arguments[i], i)?
+        if declared.is_empty() { continue }
+        if !first { w.emit(", ") }
+        first = false
+        w.emit(declared)
+    }
+    w.emit(") {\n")
+    w.put_locals(cx, f)?
+    w.put_block(cx, f, f.body, 1)?
+    w.emit("}\n\n")
+}
+
+/// A parameter of a function, `""` if it takes no place in the text.
+fn TextWriter.parameter(mut w: TextWriter, cx: TextContext, ty: naga_ir.Handle, name: str, index: u64) -> str fails { Refusal } {
+    let m: view naga_ir.Module = cx.module
+    match cx.inner(ty) {
+        .Pointer { base, space } => {
+            check_parameter_space(space)?
+            "inout ${w.type_name(m, base)?} $name"
+        }
+        .ValuePointer { size, scalar, space } => {
+            check_parameter_space(space)?
+            "inout ${w.vector_name(size, scalar)?} $name"
+        }
+        .Sampler { .. } if w.lang == .Glsl => ""
+        .Image { .. } if w.lang == .Glsl => {
+            let shadow = match cx.scope {
+                .Function { handle } => w.shadows.arguments[handle.index.to_u64()][index]
+                _ => false
+            }
+            "${w.glsl_image_type(cx.inner(ty), shadow)?} $name"
+        }
+        _ => "${w.type_name(m, ty)?} $name"
+    }
+}
+
+fn check_parameter_space(space: naga_ir.AddressSpace) fails { Refusal } {
+    match space {
+        .Function | .Private => {}
+        // `inout` copies back what the function didn't write, over what other invocations wrote meanwhile.
+        .WorkGroup => fail refuse("a pointer to workgroup memory can't be passed to a function")
+        _ => fail refuse("a pointer to a buffer can't be passed to a function")
+    }
+}
+
+// Statements ----------------------------------------------------------------------------------------------------------
+
+fn ends_block(b: naga_ir.Block) -> bool {
+    if b.stmts.is_empty() { return false }
+    match b.stmts[b.stmts.len() - 1] {
+        .Break | .Continue | .Return { .. } | .Kill => true
+        _ => false
+    }
+}
+
+fn TextWriter.put_block(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    level: u32,
+) fails { Refusal } {
+    w.nesting += 1
+    if w.nesting > MAX_TEXT_NESTING { fail refuse("blocks are nested too deeply") }
+    for s in b.stmts { w.put_statement(cx, f, s, level)? }
+    w.nesting -= 1
+    // Their temporaries end with the block.
+    for s in b.stmts {
+        if s is .Emit { range } {
+            for i in range.start..range.end {
+                if !w.hoisted[i.to_u64()] { w.named[i.to_u64()] = .None }
+            }
+        }
+    }
+}
+
+fn TextWriter.put_statement(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    s: naga_ir.Statement,
+    level: u32,
+) fails { Refusal } {
+    match s {
+        .Emit { range } => {
+            for i in range.start..range.end { w.put_emit(cx, f, naga_ir.Handle.new(i), level)? }
+        }
+        .Block { block } => {
+            if !block.is_empty() {
+                w.line(level, "{")
+                w.put_block(cx, f, block, level + 1)?
+                w.line(level, "}")
+            }
+        }
+        .If { condition, accept, reject } => {
+            w.line(level, "if (${w.text(cx, condition, true)?}) {")
+            w.put_block(cx, f, accept, level + 1)?
+            if !reject.is_empty() {
+                w.line(level, "} else {")
+                w.put_block(cx, f, reject, level + 1)?
+            }
+            w.line(level, "}")
+        }
+        .Switch { selector, cases } => w.put_switch(cx, f, selector, cases, level)?
+        .Loop { body, continuing, break_if } => w.put_loop(cx, f, body, continuing, break_if, level)?
+        .Break => w.line(level, "break;")
+        .Continue => {
+            if w.flows.len() > 0 && w.flows[w.flows.len() - 1] is .Switch { flag } {
+                w.line(level, "$flag = true;")
+                w.line(level, "break;")
+            } else {
+                w.line(level, "continue;")
+            }
+        }
+        .Return { value } => w.put_return(cx, f, value, level)?
+        .Kill => {
+            w.line(level, "discard;")
+            if w.lang == .Hlsl { w.put_empty_return(cx, f, level)? }
+        }
+        .ControlBarrier { flags } => w.put_barrier(flags, true, level)?
+        .MemoryBarrier { flags } => w.put_barrier(flags, false, level)?
+        .Store { pointer, value } => w.put_store(cx, pointer, value, level)?
+        .ImageStore { image, coordinate, array_index, value } => w.put_image_store(cx, image, coordinate, array_index, value, level)?
+        .Call { function, arguments, result } => {
+            let call = w.call_text(cx, function, arguments)?
+            if result is .Some(r) { w.start_result(cx, r, level)? } else { w.indent(level) }
+            w.emit("$call;\n")
+        }
+        .Atomic { pointer, fun, value, result } => w.put_atomic(cx, pointer, fun, value, result, level)?
+        .ImageAtomic { image, coordinate, array_index, fun, value } => {
+            w.put_image_atomic(cx, image, coordinate, array_index, fun, value, level)?
+        }
+        .WorkGroupUniformLoad { pointer, result } => {
+            w.put_barrier(naga_ir.BARRIER_WORK_GROUP, true, level)?
+            let loaded = w.load_text(cx, pointer)?
+            w.start_result(cx, result, level)?
+            w.emit("$loaded;\n")
+            w.put_barrier(naga_ir.BARRIER_WORK_GROUP, true, level)?
+        }
+        .SubgroupBallot { result, predicate } => {
+            let p: str = if predicate is .Some(p) { w.text(cx, p, true)? } else { "true" }
+            w.need_subgroups("ballot")?
+            w.start_result(cx, result, level)?
+            w.emit(if w.lang == .Hlsl { "WaveActiveBallot($p);\n" } else { "subgroupBallot($p);\n" })
+        }
+        .SubgroupCollectiveOperation { op, collective_op, argument, result } => {
+            let text = w.collective_text(cx, op, collective_op, argument)?
+            w.start_result(cx, result, level)?
+            w.emit("$text;\n")
+        }
+        .SubgroupGather { mode, argument, result } => {
+            let text = w.gather_text(cx, mode, argument)?
+            w.start_result(cx, result, level)?
+            w.emit("$text;\n")
+        }
+        .SubgroupBallotFindBit { order, argument, result } => {
+            if w.lang == .Hlsl { fail refuse("HLSL can't find a bit in a subgroup ballot") }
+            w.need_subgroups("ballot")?
+            let a = w.text(cx, argument, true)?
+            w.start_result(cx, result, level)?
+            w.emit(if order is .Lsb { "subgroupBallotFindLSB($a);\n" } else { "subgroupBallotFindMSB($a);\n" })
+        }
+        .DebugPrintf { .. } => fail refuse("debugPrintf isn't supported")
+        .RayQuery { .. } | .RayPipelineFunction { .. } | .HitObject { .. } => fail refuse("ray tracing isn't supported")
+        .CooperativeStore { .. } => fail refuse("cooperative matrices aren't supported")
+    }
+}
+
+fn TextWriter.put_empty_return(mut w: TextWriter, cx: TextContext, f: naga_ir.Function, level: u32) fails { Refusal } {
+    if cx.scope is .EntryPoint { index } {
+        if f.result.is_some() { w.line(level, "return (${w.entry_points[index].name}_out)0;") } else { w.line(level, "return;") }
+    } else if f.result is .Some(r) {
+        w.line(level, "return ${w.zero(cx, r.ty)?};")
+    } else {
+        w.line(level, "return;")
+    }
+}
+
+fn TextWriter.call_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    function: naga_ir.Handle,
+    arguments: [naga_ir.Handle],
+) -> str fails { Refusal } {
+    let parts: Vec<str> = []
+    for a in arguments {
+        if w.lang == .Glsl && cx.pointee(a) is .Handle { handle } && cx.inner(handle) is .Sampler { .. } { continue }
+        if cx.is_pointer(a) && w.place_of(cx, a)?.is_some() { fail refuse("a pointer to a buffer can't be passed to a function") }
+        parts.push(w.text(cx, a, true)?)
+    }
+    "${w.functions[function.index.to_u64()].name}(${std.text.join(parts, ", ")})"
+}
+
+/// `f(a, b, ...)`.
+fn TextWriter.call(mut w: TextWriter, cx: TextContext, name: str, arguments: [naga_ir.Handle]) -> str fails { Refusal } {
+    let parts: Vec<str> = []
+    for a in arguments { parts.push(w.text(cx, a, true)?) }
+    "$name(${std.text.join(parts, ", ")})"
+}
+
+fn TextWriter.put_switch(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    selector: naga_ir.Handle,
+    cases: [naga_ir.SwitchCase],
+    level: u32,
+) fails { Refusal } {
+    let selected = w.text(cx, selector, true)?
+    let flag: str = ""
+    let outermost = false
+    if w.flows.len() > 0 {
+        if w.flows[w.flows.len() - 1] is .Switch { flag: outer } {
+            flag = outer.clone()
+        } else {
+            flag = w.namer.call("should_continue")
+            outermost = true
+        }
+    }
+    let before = w.take()
+    w.flows.push(.Switch { flag: flag.clone() })
+    let bodies: u64 = 0
+    for c in cases { if !(c.fall_through && c.body.is_empty()) { bodies += 1 } }
+    if bodies == 1 {
+        // Compilers get a switch with a single body wrong.
+        w.line(level, "do {")
+        for c in cases { w.put_block(cx, f, c.body, level + 1)? }
+        w.line(level, "} while(false);")
+    } else {
+        w.line(level, "switch($selected) {")
+        for c in cases {
+            let label: str = match c.value {
+                .I32 { v } => "case ${int_text(w.lang, v)}:"
+                .U32 { v } => "case ${v}u:"
+                .Default => "default:"
+            }
+            if c.fall_through && c.body.is_empty() {
+                w.line(level + 1, label)
+                continue
+            }
+            if c.fall_through && w.lang == .Hlsl { fail refuse("HLSL can't fall through from a case with statements") }
+            w.line(level + 1, "$label {")
+            w.put_block(cx, f, c.body, level + 2)?
+            if !c.fall_through && !ends_block(c.body) { w.line(level + 2, "break;") }
+            w.line(level + 1, "}")
+        }
+        w.line(level, "}")
+    }
+    let _ = w.flows.pop() catch { NotFound => fail refuse("unbalanced control flow") }
+    let written = finish_text(std.mem.replace(mut w.out, move before))?
+    if flag.is_empty() || !written.contains("$flag = true;") {
+        w.emit(written)
+        return
+    }
+    if outermost { w.line(level, "bool $flag = false;") }
+    w.emit(written)
+    w.line(level, "if ($flag) {")
+    w.line(level + 1, if outermost { "continue;" } else { "break;" })
+    w.line(level, "}")
+}
+
+/// Mark what `h` needs that `body` evaluates, so that it is still there when `continuing` runs.
+fn TextWriter.hoist(mut w: TextWriter, cx: TextContext, body: naga_ir.Block, h: naga_ir.Handle, mut found: Vec<naga_ir.Handle>) {
+    if !cx.is_pointer(h) && body.evaluates(h) {
+        if !w.hoisted[h.index.to_u64()] {
+            w.hoisted[h.index.to_u64()] = true
+            found.push(h)
+        }
+        return
+    }
+    for o in cx.at(h).operands() { w.hoist(cx, body, o, mut found) }
+}
+
+fn TextWriter.hoist_block_emits(
+    mut w: TextWriter,
+    cx: TextContext,
+    body: naga_ir.Block,
+    block: naga_ir.Block,
+    mut found: Vec<naga_ir.Handle>,
+) {
+    for s in block.stmts {
+        match s {
+            .Emit { range } => {
+                for i in range.start..range.end {
+                    for o in cx.exprs.data[i.to_u64()].operands() { w.hoist(cx, body, o, mut found) }
+                }
+            }
+            .Block { block: inner } => w.hoist_block_emits(cx, body, inner, mut found)
+            .If { accept, reject, .. } => {
+                w.hoist_block_emits(cx, body, accept, mut found)
+                w.hoist_block_emits(cx, body, reject, mut found)
+            }
+            .Switch { cases, .. } => { for c in cases { w.hoist_block_emits(cx, body, c.body, mut found) } }
+            .Loop { body: inner, continuing: cont, .. } => {
+                w.hoist_block_emits(cx, body, inner, mut found)
+                w.hoist_block_emits(cx, body, cont, mut found)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn TextWriter.put_loop(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    body: naga_ir.Block,
+    continuing: naga_ir.Block,
+    break_if: Option<naga_ir.Handle>,
+    level: u32,
+) fails { Refusal } {
+    let gated = !continuing.is_empty() || break_if.is_some()
+    let uses = continuing.operands()
+    if break_if is .Some(c) { uses.push(c) }
+    let hoisted: Vec<naga_ir.Handle> = []
+    for h in uses { w.hoist(cx, body, h, mut hoisted) }
+    // What the continuing block evaluates (including inside nested blocks) needs its operands as well.
+    w.hoist_block_emits(cx, body, continuing, mut hoisted)
+    for h in hoisted { w.line(level, "${w.value_type(cx, h)?} _e${h.index} = ${w.zero_value(cx, h)?};") }
+    let gate = if gated { w.namer.call("loop_init") } else { "" }
+    let bound = if w.bound_loops { w.namer.call("loop_bound") } else { "" }
+    if w.bound_loops { w.line(level, "uint2 $bound = uint2(4294967295u, 4294967295u);") }
+    if gated { w.line(level, "bool $gate = true;") }
+    w.line(level, "while(true) {")
+    if w.bound_loops {
+        // Direct3D leaves loops without an end undefined.
+        w.line(level + 1, "if (all($bound == uint2(0u, 0u))) { break; }")
+        w.line(level + 1, "$bound -= uint2($bound.y == 0u, 1u);")
+    }
+    w.flows.push(.Loop)
+    if gated {
+        w.line(level + 1, "if (!$gate) {")
+        for h in hoisted { w.set_name(h, "_e${h.index}") }
+        w.put_block(cx, f, continuing, level + 2)?
+        if break_if is .Some(condition) { w.line(level + 2, "if (${w.text(cx, condition, true)?}) { break; }") }
+        w.line(level + 1, "}")
+        w.line(level + 1, "$gate = false;")
+        for h in hoisted { w.named[h.index.to_u64()] = .None }
+    }
+    w.put_block(cx, f, body, level + 1)?
+    let _ = w.flows.pop() catch { NotFound => fail refuse("unbalanced control flow") }
+    w.line(level, "}")
+    for h in hoisted {
+        w.named[h.index.to_u64()] = .None
+        w.hoisted[h.index.to_u64()] = false
+    }
+}
+
+fn TextWriter.put_barrier(mut w: TextWriter, flags: u32, control: bool, level: u32) fails { Refusal } {
+    let device = flags & (naga_ir.BARRIER_STORAGE | naga_ir.BARRIER_TEXTURE) != 0
+    let group = flags & naga_ir.BARRIER_WORK_GROUP != 0
+    let subgroup = flags & naga_ir.BARRIER_SUB_GROUP != 0
+    if w.lang == .Hlsl {
+        if subgroup { fail refuse("HLSL has no subgroup barrier") }
+        let memory = if device && group { "AllMemoryBarrier" } else if device { "DeviceMemoryBarrier" } else { "GroupMemoryBarrier" }
+        w.line(level, if control { "${memory}WithGroupSync();" } else { "$memory();" })
+        return
+    }
+    if flags & naga_ir.BARRIER_STORAGE != 0 { w.line(level, "memoryBarrierBuffer();") }
+    if flags & naga_ir.BARRIER_TEXTURE != 0 { w.line(level, "memoryBarrierImage();") }
+    if group { w.line(level, "memoryBarrierShared();") }
+    if subgroup {
+        w.need_subgroups("basic")?
+        w.line(level, "subgroupMemoryBarrier();")
+        if control { w.line(level, "subgroupBarrier();") }
+    } else if control {
+        w.line(level, "barrier();")
+    }
+}
+
+// Subgroups -----------------------------------------------------------------------------------------------------------
+
+fn TextWriter.need_subgroups(mut w: TextWriter, group: str) fails { Refusal } {
+    if w.lang == .Hlsl { return w.need_model(.V6_0, "a subgroup operation")? }
+    w.need_version(430, 310, "", "a subgroup operation")?
+    w.need_extension("GL_KHR_shader_subgroup_$group")
+}
+
+fn TextWriter.collective_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    op: naga_ir.SubgroupOperation,
+    kind: naga_ir.CollectiveOperation,
+    argument: naga_ir.Handle,
+) -> str fails { Refusal } {
+    let a = w.text(cx, argument, true)?
+    let vote = op is .All | .Any
+    w.need_subgroups(if vote { "vote" } else { "arithmetic" })?
+    if vote && !(kind is .Reduce) { fail refuse("a scan can't be `all` or `any`") }
+    if w.lang == .Glsl {
+        let name = match op {
+            .All => "All"
+            .Any => "Any"
+            .Add => "Add"
+            .Mul => "Mul"
+            .Min => "Min"
+            .Max => "Max"
+            .And => "And"
+            .Or => "Or"
+            .Xor => "Xor"
+        }
+        let scan = match kind {
+            .Reduce => ""
+            .InclusiveScan => "Inclusive"
+            .ExclusiveScan => "Exclusive"
+        }
+        return "subgroup$scan$name($a)"
+    }
+    match (kind, op) {
+        (.Reduce, .All) => "WaveActiveAllTrue($a)"
+        (.Reduce, .Any) => "WaveActiveAnyTrue($a)"
+        (.Reduce, .Add) => "WaveActiveSum($a)"
+        (.Reduce, .Mul) => "WaveActiveProduct($a)"
+        (.Reduce, .Min) => "WaveActiveMin($a)"
+        (.Reduce, .Max) => "WaveActiveMax($a)"
+        (.Reduce, _) => {
+            // The bitwise ones only take unsigned integers.
+            let name = if op is .And { "WaveActiveBitAnd" } else if op is .Or { "WaveActiveBitOr" } else { "WaveActiveBitXor" }
+            if cx.parts(argument)?.1.kind is .Sint { "asint($name(asuint($a)))" } else { "$name($a)" }
+        }
+        (.ExclusiveScan, .Add) => "WavePrefixSum($a)"
+        (.ExclusiveScan, .Mul) => "WavePrefixProduct($a)"
+        (.InclusiveScan, .Add) => "(WavePrefixSum($a) + ($a))"
+        (.InclusiveScan, .Mul) => "(WavePrefixProduct($a) * ($a))"
+        _ => fail refuse("HLSL has only sums and products as subgroup scans")
+    }
+}
+
+fn TextWriter.gather_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    mode: naga_ir.GatherMode,
+    argument: naga_ir.Handle,
+) -> str fails { Refusal } {
+    let a = w.text(cx, argument, true)?
+    let i: str = match mode {
+        .Broadcast { index }
+        | .Shuffle { index }
+        | .ShuffleDown { index }
+        | .ShuffleUp { index }
+        | .ShuffleXor { index }
+        | .QuadBroadcast { index } => w.text(cx, index, false)?
+        .BroadcastFirst | .QuadSwap { .. } => ""
+    }
+    if w.lang == .Glsl {
+        w.need_subgroups(match mode {
+            .BroadcastFirst | .Broadcast { .. } => "ballot"
+            .Shuffle { .. } | .ShuffleXor { .. } => "shuffle"
+            .ShuffleDown { .. } | .ShuffleUp { .. } => "shuffle_relative"
+            .QuadBroadcast { .. } | .QuadSwap { .. } => "quad"
+        })?
+        return match mode {
+            .BroadcastFirst => "subgroupBroadcastFirst($a)"
+            .Broadcast { .. } => "subgroupBroadcast($a, $i)"
+            .Shuffle { .. } => "subgroupShuffle($a, $i)"
+            .ShuffleDown { .. } => "subgroupShuffleDown($a, $i)"
+            .ShuffleUp { .. } => "subgroupShuffleUp($a, $i)"
+            .ShuffleXor { .. } => "subgroupShuffleXor($a, $i)"
+            .QuadBroadcast { .. } => "subgroupQuadBroadcast($a, $i)"
+            .QuadSwap { direction } => match direction {
+                .X => "subgroupQuadSwapHorizontal($a)"
+                .Y => "subgroupQuadSwapVertical($a)"
+                .Diagonal => "subgroupQuadSwapDiagonal($a)"
+            }
+        }
+    }
+    w.need_subgroups("")?
+    match mode {
+        .BroadcastFirst => "WaveReadLaneFirst($a)"
+        .Broadcast { .. } | .Shuffle { .. } => "WaveReadLaneAt($a, $i)"
+        .ShuffleDown { .. } => "WaveReadLaneAt($a, WaveGetLaneIndex() + $i)"
+        .ShuffleUp { .. } => "WaveReadLaneAt($a, WaveGetLaneIndex() - $i)"
+        .ShuffleXor { .. } => "WaveReadLaneAt($a, WaveGetLaneIndex() ^ $i)"
+        .QuadBroadcast { .. } => "QuadReadLaneAt($a, $i)"
+        .QuadSwap { direction } => match direction {
+            .X => "QuadReadAcrossX($a)"
+            .Y => "QuadReadAcrossY($a)"
+            .Diagonal => "QuadReadAcrossDiagonal($a)"
+        }
+    }
+}

@@ -1663,6 +1663,36 @@ priv fn mark_non_buffer_uses(mut w: SpvEncoder, m: naga_ir_core.Module) {
         if ep.function.result is .Some(res) { w.mark_non_buf_type(res.ty.index.to_u64(), nty) }
         for lv in ep.function.local_variables { w.mark_non_buf_type(lv.ty.index.to_u64(), nty) }
     }
+    // Any type nested inside a struct or array cannot itself be decorated `Block`.
+    for ty in m.types {
+        match ty.inner {
+            .Struct { members, .. } => {
+                for mem in members { w.mark_non_buf_type(mem.ty.index.to_u64(), nty) }
+            }
+            .Array { base, .. } => {
+                w.mark_non_buf_type(base.index.to_u64(), nty)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn uniform_fits_std140(m: naga_ir_core.Module, ty_idx: u32) -> bool {
+    if ty_idx.to_u64() >= m.types.len() { return true }
+    match m.types[ty_idx.to_u64()].inner {
+        .Matrix { rows, .. } => !(rows is .Bi)
+        .Array { base, stride, .. } => (stride % 16) == 0 && uniform_fits_std140(m, base.index)
+        .Struct { members, .. } => {
+            for mem in members {
+                let mty = m.types[mem.ty.index.to_u64()].inner
+                let needs16 = mty is .Struct { .. } | .Array { .. } | .Matrix { .. }
+                if needs16 && (mem.offset % 16) != 0 { return false }
+                if !uniform_fits_std140(m, mem.ty.index) { return false }
+            }
+            true
+        }
+        _ => true
+    }
 }
 
 @overflow(wrap)
@@ -1673,6 +1703,9 @@ priv fn SpvEncoder.write_global_variable(
 ) -> GlobalVarInfo fails { WriteError } {
     if gv.ty.index.to_u64() >= m.types.len() {
         fail .InvalidHandle { kind: "Type", index: gv.ty.index }
+    }
+    if gv.space is .Uniform && !uniform_fits_std140(m, gv.ty.index) {
+        fail .UnsupportedType { detail: "uniform buffer requires std140 16-byte alignment for matrices, structs, and arrays" }
     }
     let class = map_address_space(gv.space)
     let inner_ty_id = w.get_module_type_id(m, gv.ty.index)?
@@ -1962,6 +1995,73 @@ priv fn SpvEncoder.emit_expression(
             let rkind = rmeta & 7
             let lsc_c = (lmeta >> 3) & 3
 
+            if lkind == META_VECTOR && rkind == META_VECTOR && lsc_c == 3 && (op is .And || op is .InclusiveOr || op is .LogicalAnd || op is .LogicalOr) {
+                // Emit component-wise scalar OpLogicalAnd/OpLogicalOr so readers like Rust naga
+                // (which reject BinaryOperator::LogicalOr/LogicalAnd on bool vectors) accept the SPIR-V.
+                let vc = ((lmeta >> 7) & 3) + 1
+                let bty = w.get_bool_type()
+                let elem_op = if op is .And || op is .LogicalAnd { OP_LOGICAL_AND } else { OP_LOGICAL_OR }
+                let elems: [u32; 4] = [0, 0, 0, 0]
+                for c in 0..vc {
+                    let lc = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(5, OP_COMPOSITE_EXTRACT))
+                    w.emit_cur_word(bty)
+                    w.emit_cur_word(lc)
+                    w.emit_cur_word(lid)
+                    w.emit_cur_word(c)
+                    let rc = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(5, OP_COMPOSITE_EXTRACT))
+                    w.emit_cur_word(bty)
+                    w.emit_cur_word(rc)
+                    w.emit_cur_word(rid)
+                    w.emit_cur_word(c)
+                    let sc = w.alloc_id()
+                    w.emit_cur4(elem_op, bty, sc, lc, rc)
+                    elems[c.to_u64()] = sc
+                }
+                res_info = linfo
+                let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+                let res_id = w.alloc_id()
+                w.emit_cur_word(pack_opcode(3 + vc, OP_COMPOSITE_CONSTRUCT))
+                w.emit_cur_word(res_ty_id)
+                w.emit_cur_word(res_id)
+                for c in 0..vc { w.emit_cur_word(elems[c.to_u64()]) }
+                res_id
+            } else if lkind == META_MATRIX && rkind == META_MATRIX && (op is .Add || op is .Subtract) {
+                let lrows = (lmeta >> 7) & 3
+                let lcols = (lmeta >> 9) & 3
+                let lw_c = (lmeta >> 5) & 3
+                let col_ty = w.get_vector_type(code_to_vec_size(lrows), code_to_scalar(lsc_c, lw_c))
+                let col_op = if op is .Add { OP_F_ADD } else { OP_F_SUB }
+                let ncols = lcols + 1
+                let cols: [u32; 4] = [0, 0, 0, 0]
+                for c in 0..ncols {
+                    let lc = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(5, OP_COMPOSITE_EXTRACT))
+                    w.emit_cur_word(col_ty)
+                    w.emit_cur_word(lc)
+                    w.emit_cur_word(lid)
+                    w.emit_cur_word(c)
+                    let rc = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(5, OP_COMPOSITE_EXTRACT))
+                    w.emit_cur_word(col_ty)
+                    w.emit_cur_word(rc)
+                    w.emit_cur_word(rid)
+                    w.emit_cur_word(c)
+                    let sc = w.alloc_id()
+                    w.emit_cur4(col_op, col_ty, sc, lc, rc)
+                    cols[c.to_u64()] = sc
+                }
+                res_info = linfo
+                let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
+                let res_id = w.alloc_id()
+                w.emit_cur_word(pack_opcode(3 + ncols, OP_COMPOSITE_CONSTRUCT))
+                w.emit_cur_word(res_ty_id)
+                w.emit_cur_word(res_id)
+                for c in 0..ncols { w.emit_cur_word(cols[c.to_u64()]) }
+                res_id
+            } else {
+
             let op_l = lid
             let op_r = rid
             let spv_op: u32 = match op {
@@ -2045,8 +2145,8 @@ priv fn SpvEncoder.emit_expression(
                     if lsc_c == 2 { OP_F_REM } else if lsc_c == 0 { OP_S_REM } else { OP_U_MOD }
                 }
                 .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => {
-                    if lkind == META_VECTOR {
-                        let vc = (lmeta >> 7) & 3
+                    if lkind == META_VECTOR || rkind == META_VECTOR {
+                        let vc = if lkind == META_VECTOR { (lmeta >> 7) & 3 } else { (rmeta >> 7) & 3 }
                         let bvid = w.get_bool_vector_type(vc + 1)
                         res_info = pack_expr_info(META_VECTOR | (3 << 3) | (vc << 7) | (0xFFFF << 16), bvid)
                     } else {
@@ -2062,21 +2162,55 @@ priv fn SpvEncoder.emit_expression(
                         _ => if lsc_c == 2 { OP_F_ORD_GREATER_THAN_EQUAL } else if lsc_c == 0 { OP_S_GREATER_THAN_EQUAL } else { OP_U_GREATER_THAN_EQUAL },
                     }
                 }
-                .And => { res_info = linfo; if lsc_c == 3 { OP_LOGICAL_AND } else { OP_BITWISE_AND } }
-                .ExclusiveOr => { res_info = linfo; OP_BITWISE_XOR }
-                .InclusiveOr => { res_info = linfo; if lsc_c == 3 { OP_LOGICAL_OR } else { OP_BITWISE_OR } }
+                .And => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 3 { OP_LOGICAL_AND } else { OP_BITWISE_AND }
+                }
+                .ExclusiveOr => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 3 { OP_LOGICAL_NOT_EQUAL } else { OP_BITWISE_XOR }
+                }
+                .InclusiveOr => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    if lsc_c == 3 { OP_LOGICAL_OR } else { OP_BITWISE_OR }
+                }
                 .LogicalAnd => { res_info = linfo; OP_LOGICAL_AND }
                 .LogicalOr => { res_info = linfo; OP_LOGICAL_OR }
-                .ShiftLeft => { res_info = linfo; OP_SHIFT_LEFT_LOGICAL }
+                .ShiftLeft => {
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
+                    OP_SHIFT_LEFT_LOGICAL
+                }
                 .ShiftRight => {
-                    res_info = linfo
+                    res_info = if lkind == META_SCALAR && rkind == META_VECTOR { rinfo } else { linfo }
                     if lsc_c == 0 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL }
+                }
+            }
+            if spv_op != OP_VECTOR_TIMES_SCALAR && lkind != META_MATRIX && rkind != META_MATRIX {
+                if lkind == META_VECTOR && rkind == META_SCALAR {
+                    let vc = ((lmeta >> 7) & 3) + 1
+                    let vec_ty_id = (linfo & 0xFFFF_FFFF).to_u32()
+                    let splat_id = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(3 + vc, OP_COMPOSITE_CONSTRUCT))
+                    w.emit_cur_word(vec_ty_id)
+                    w.emit_cur_word(splat_id)
+                    for _ in 0..vc { w.emit_cur_word(op_r) }
+                    op_r = splat_id
+                } else if lkind == META_SCALAR && rkind == META_VECTOR {
+                    let vc = ((rmeta >> 7) & 3) + 1
+                    let vec_ty_id = (rinfo & 0xFFFF_FFFF).to_u32()
+                    let splat_id = w.alloc_id()
+                    w.emit_cur_word(pack_opcode(3 + vc, OP_COMPOSITE_CONSTRUCT))
+                    w.emit_cur_word(vec_ty_id)
+                    w.emit_cur_word(splat_id)
+                    for _ in 0..vc { w.emit_cur_word(op_l) }
+                    op_l = splat_id
                 }
             }
             let res_ty_id = (res_info & 0xFFFF_FFFF).to_u32()
             let res_id = w.alloc_id()
             w.emit_cur4(spv_op, res_ty_id, res_id, op_l, op_r)
             res_id
+            }
         }
         .Load { pointer } => {
             let ptr_id = w.get_expr_id(m, f, pointer.index)?
@@ -2589,12 +2723,12 @@ priv fn emit_range_slices(
                         let op_r = rid
                         let spv_op: u32 = match op {
                             .Add => {
-                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
-                                if lsc_c == 2 { OP_F_ADD } else { OP_I_ADD }
+                                if lkind != rkind || lkind == META_MATRIX { fast_ok = false; 0 }
+                                else if lsc_c == 2 { OP_F_ADD } else { OP_I_ADD }
                             }
                             .Subtract => {
-                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
-                                if lsc_c == 2 { OP_F_SUB } else { OP_I_SUB }
+                                if lkind != rkind || lkind == META_MATRIX { fast_ok = false; 0 }
+                                else if lsc_c == 2 { OP_F_SUB } else { OP_I_SUB }
                             }
                             .Multiply => {
                                 let pair = (lkind << 3) | rkind
@@ -2618,23 +2752,22 @@ priv fn emit_range_slices(
                                     }
                                     25 => OP_MATRIX_TIMES_SCALAR,
                                     11 => { res_info = rinfo; op_l = rid; op_r = lid; OP_MATRIX_TIMES_SCALAR }
-                                    17 => if lsc_c == 2 { OP_VECTOR_TIMES_SCALAR } else { OP_I_MUL },
+                                    17 => if lsc_c == 2 { OP_VECTOR_TIMES_SCALAR } else { fast_ok = false; 0 },
                                     10 => {
-                                        res_info = rinfo
-                                        if lsc_c == 2 { op_l = rid; op_r = lid; OP_VECTOR_TIMES_SCALAR } else { OP_I_MUL }
+                                        if lsc_c == 2 { res_info = rinfo; op_l = rid; op_r = lid; OP_VECTOR_TIMES_SCALAR } else { fast_ok = false; 0 }
                                     }
                                     _ => { fast_ok = false; 0 }
                                 }
                             }
                             .Divide => {
-                                if lkind == META_SCALAR && rkind == META_VECTOR { res_info = rinfo }
-                                if lsc_c == 2 { OP_F_DIV } else if lsc_c == 0 { OP_S_DIV } else { OP_U_DIV }
+                                if lkind != rkind { fast_ok = false; 0 }
+                                else if lsc_c == 2 { OP_F_DIV } else if lsc_c == 0 { OP_S_DIV } else { OP_U_DIV }
                             }
-                            .And => if lsc_c == 3 { OP_LOGICAL_AND } else { OP_BITWISE_AND },
-                            .ExclusiveOr => OP_BITWISE_XOR,
-                            .InclusiveOr => if lsc_c == 3 { OP_LOGICAL_OR } else { OP_BITWISE_OR },
-                            .ShiftLeft => OP_SHIFT_LEFT_LOGICAL,
-                            .ShiftRight => if lsc_c == 0 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL },
+                            .And => if lkind != rkind || (lsc_c == 3 && lkind == META_VECTOR) { fast_ok = false; 0 } else if lsc_c == 3 { OP_LOGICAL_AND } else { OP_BITWISE_AND },
+                            .ExclusiveOr => if lkind != rkind { fast_ok = false; 0 } else if lsc_c == 3 { OP_LOGICAL_NOT_EQUAL } else { OP_BITWISE_XOR },
+                            .InclusiveOr => if lkind != rkind || (lsc_c == 3 && lkind == META_VECTOR) { fast_ok = false; 0 } else if lsc_c == 3 { OP_LOGICAL_OR } else { OP_BITWISE_OR },
+                            .ShiftLeft => if lkind != rkind { fast_ok = false; 0 } else { OP_SHIFT_LEFT_LOGICAL },
+                            .ShiftRight => if lkind != rkind { fast_ok = false; 0 } else if lsc_c == 0 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL },
                             .GreaterEqual | .Less | .Equal | .NotEqual | .LessEqual | .Greater => {
                                 let bty = scalar_ids[12]
                                 if lkind == META_SCALAR && bty != 0 {
@@ -3034,6 +3167,18 @@ priv fn SpvEncoder.emit_statements(
                 let base_sc = w.fn_scratch_ids.len()
                 for ah in arguments {
                     let aid = w.get_expr_id(m, f, ah.index)?
+                    let ainfo = w.fn_expr_info[ah.index.to_u64()]
+                    let akind = ((ainfo >> 32).to_u32()) & 7
+                    if akind == META_PTR || akind == META_VAL_PTR {
+                        let is_mem_obj = match f.expressions[ah.index.to_u64()] {
+                            .LocalVariable { .. } | .FunctionArgument { .. } => true
+                            .GlobalVariable { handle } => !w.global_vars[handle.index.to_u64()].is_wrapped
+                            _ => false
+                        }
+                        if !is_mem_obj {
+                            fail .UnsupportedStatement { detail: "SPIR-V cannot pass a derived pointer to a function" }
+                        }
+                    }
                     w.fn_scratch_ids.push(aid)
                 }
                 let ret_info: u64 = match m.functions[function.index.to_u64()].result {
