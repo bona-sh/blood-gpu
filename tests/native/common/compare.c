@@ -4,6 +4,7 @@
  * than T (0 to 255), and the PSNR must be at least D dB. REF.NAME.raw and TEST.NAME.raw must be equal byte for byte.
  * Prints one line; exits 0 when equal enough, 1 on a mismatch, a blank picture, or a missing or odd-sized file. */
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@ static uint8_t *load(const char *prefix, const char *name, size_t *size) {
 }
 
 /* A real picture has contrast and many colours. */
-static int blank(const uint8_t *p, size_t pixels) {
+static bool blank(const uint8_t *p, size_t pixels) {
     double sum = 0, sq = 0;
     static uint8_t seen[1 << 15];
     size_t colours = 0;
@@ -46,7 +47,7 @@ static int blank(const uint8_t *p, size_t pixels) {
 int main(int argc, char **argv) {
     if (argc < 3 || argc % 2 == 0) { fprintf(stderr, "usage: compare REF TEST [--over T] [--percent P] [--psnr D] [--extra NAME]...\n"); return 2; }
     double over = 0, percent = 0, psnr_min = 0;
-    int fail = 0, extras = 0;
+    bool fail = false;
     for (int i = 3; i < argc; i += 2) {
         if (!strcmp(argv[i], "--over")) over = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--percent")) percent = atof(argv[i + 1]);
@@ -72,21 +73,22 @@ int main(int argc, char **argv) {
     }
     double psnr = err > 0 ? 10 * log10(255.0 * 255.0 * (double)nr / err) : INFINITY;
     double pd = 100.0 * (double)differ / (double)pixels, pb = 100.0 * (double)beyond / (double)pixels;
-    int br = blank(r, pixels), bt = blank(t, pixels);
+    bool br = blank(r, pixels), bt = blank(t, pixels);
     fail |= br || bt || pb > percent || psnr < psnr_min;
-    printf("%s max %d,%d,%d,%d differ %.4f%% over %.4f%% psnr %.1f", fail ? "FAIL" : "ok", most[0], most[1], most[2], most[3], pd, pb, psnr);
-    if (br || bt) printf(" BLANK(%s%s%s)", br ? "ref" : "", br && bt ? "," : "", bt ? "test" : "");
-    for (int i = 3; i < argc; i += 2) if (!strcmp(argv[i], "--extra")) {
+    char notes[1024] = "";
+    size_t at = 0;
+    for (int i = 3; i < argc; i += 2) if (!strcmp(argv[i], "--extra") && at < sizeof notes - 1) {
         size_t a, b, k = 0;
         uint8_t *x = load(argv[1], argv[i + 1], &a), *y = load(argv[2], argv[i + 1], &b);
         while (k < a && k < b && x[k] == y[k]) k++;
-        int same = a == b && k == a;
-        if (!same) { printf(" %s DIFFERS at byte %zu of %zu/%zu", argv[i + 1], k, a, b); fail = 1; }
-        extras += same;
+        bool same = a == b && k == a;
+        at += (size_t)snprintf(notes + at, sizeof notes - at, same ? " %s equal" : " %s DIFFERS at byte %zu of %zu/%zu", argv[i + 1], k, a, b);
+        fail |= !same;
         free(x); free(y);
     }
-    if (extras) printf(" extras %d equal", extras);
-    printf("\n");
+    printf("%s max %d,%d,%d,%d differ %.4f%% over %.4f%% psnr %.1f", fail ? "FAIL" : "ok", most[0], most[1], most[2], most[3], pd, pb, psnr);
+    if (br || bt) printf(" BLANK(%s%s%s)", br ? "ref" : "", br && bt ? "," : "", bt ? "test" : "");
+    printf("%s\n", notes);
     free(r); free(t);
     return fail;
 }

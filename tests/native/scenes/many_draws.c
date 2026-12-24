@@ -12,10 +12,11 @@ int main(int argc, char **argv) {
     const WGPUTextureFormat SRGB = WGPUTextureFormat_RGBA8UnormSrgb, DEPTH = WGPUTextureFormat_Depth32Float;
     const AV3 sun = a_norm(a_v(-0.5f, 0.75f, 0.45f));
     static const float cone[][2] = {{0, -0.5f}, {0.5f, -0.5f}, {0, 0.6f}}, drum[][2] = {{0, -0.42f}, {0.42f, -0.42f}, {0.42f, 0.42f}, {0, 0.42f}}, vase[][2] = {{0, -0.5f}, {0.25f, -0.5f}, {0.45f, -0.1f}, {0.18f, 0.3f}, {0.3f, 0.5f}, {0, 0.44f}};
-    AMesh shapes[SHAPES] = {a_mesh_box(a_v(0.4f, 0.4f, 0.4f), 0.06f, 1, 1.25f), a_mesh_sphere(0.5f, 16, 10, 2, 1), a_mesh_lathe(cone, 3, 14, 2, 0, 0, 0), a_mesh_knot(0.42f, 0.13f, 2, 3, 40, 6, 6),
-                            a_mesh_lathe(drum, 4, 14, 2, 0, 0, 0), a_mesh_rock(4, 10, 7), a_mesh_lathe(vase, 6, 14, 2, 0, 0, 0), a_mesh_sphere(0.56f, 4, 2, 2, 1)};
+    AMesh shapes[SHAPES] = {a_mesh_box(a_v(0.4f, 0.4f, 0.4f), 0, 0, 1.25f), a_mesh_sphere(0.5f, 12, 7, 2, 1), a_mesh_lathe(cone, 3, 10, 2, 0, 0, 0), a_mesh_knot(0.42f, 0.13f, 2, 3, 24, 4, 6),
+                            a_mesh_lathe(drum, 4, 10, 2, 0, 0, 0), a_mesh_rock(4, 9, 6), a_mesh_lathe(vase, 6, 9, 2, 0, 0, 0), a_mesh_sphere(0.56f, 4, 2, 2, 1)};
     WGPUBuffer vb[SHAPES], ib[SHAPES];
     uint32_t counts[SHAPES];
+    uint64_t tris = 0;
     for (int i = 0; i < SHAPES; i++) {
         APacked *p = a_mesh_pack(&shapes[i]);
         uint16_t *ix = malloc((shapes[i].ni + 1) * 2);
@@ -108,6 +109,7 @@ int main(int argc, char **argv) {
             wgpuRenderPassEncoderSetVertexBuffer(r, 0, vb[s], 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetIndexBuffer(r, ib[s], WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderDrawIndexed(r, counts[s], 1, 0, 0, 0);
+            tris += counts[s] / 3;
         }
         a_pass_end(r);
         double t1 = bt_now_ms();
@@ -119,6 +121,6 @@ int main(int argc, char **argv) {
     void *px = bt_read_texture(&bt, out, a.width, a.height, 4);
     bt_save_rgba8(&a, px, a.width, a.height);
     free(px);
-    printf("{\"info\":\"many_draws\",\"draws\":%d,\"encode_us_per_draw\":%.4f,\"finish_and_submit_us_per_draw\":%.4f,\"us_per_draw\":%.4f}\n", DRAWS, encode_ms * 1000 / n / DRAWS, finish_ms * 1000 / n / DRAWS, (encode_ms + finish_ms) * 1000 / n / DRAWS);
+    printf("{\"info\":\"many_draws\",\"draws\":%d,\"triangles_per_frame\":%llu,\"encode_us_per_draw\":%.4f,\"finish_and_submit_us_per_draw\":%.4f,\"us_per_draw\":%.4f}\n", DRAWS, (unsigned long long)(tris / a.frames), encode_ms * 1000 / n / DRAWS, finish_ms * 1000 / n / DRAWS, (encode_ms + finish_ms) * 1000 / n / DRAWS);
     return bt_finish(&bt, "many_draws", &a, cpu, wall, DRAWS, 0);
 }
