@@ -87,6 +87,7 @@ typedef struct {
     uint32_t flags;                  /* BGN_ENTRY_* */
 } BgnEntry;
 enum { BGN_ENTRY_WRITES_DEPTH = 1, BGN_ENTRY_WRITES_SAMPLE_MASK = 2, BGN_ENTRY_USES_IMMEDIATES = 4 };
+#define BGN_ENTRY_BUILTIN_INPUTS 8       /* from this bit on, one for each inter-stage variable that the built-in inputs of a fragment stage take */
 
 typedef struct {
     uint32_t name_off, name_len;

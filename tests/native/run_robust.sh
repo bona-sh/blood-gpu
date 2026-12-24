@@ -23,7 +23,7 @@ case $mode in
         vars=(TSAN_OPTIONS=exitcode=66:second_deadlock_stack=1${symbolizer:+:external_symbolizer_path=$symbolizer}) ;;
     # Shader validation slows a frame down ten to thirty times.
     metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_DEBUG_LAYER_WARNING_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150
-        bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Shader Validation Error' ;;
+        bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Shader Validation Error| Validation$' ;;
     leaks) vars=(MallocStackLogging=lite); before=(/usr/bin/leaks -q --atExit --); bad+='|leaks for [0-9]' ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

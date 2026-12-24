@@ -208,7 +208,7 @@ typedef struct { WGPUQueueWorkDoneCallbackInfo cb; uint64_t submit; } BgnDone;
 struct WGPUQueueImpl { BgnObj obj; };
 
 typedef struct { WGPUErrorFilter filter; WGPUErrorType type; char *message; } BgnScope;
-typedef struct { uint64_t tag; void *ptr; bool is_id; } BgnGrave;
+typedef struct { uint64_t tag; void *ptr; enum { GRAVE_OBJECT, GRAVE_ID, GRAVE_MTL } what; } BgnGrave;
 
 struct WGPUDeviceImpl {
     _Atomic uint32_t refs;   /* held by the user */
@@ -276,6 +276,7 @@ char *bgn_format_text(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 /* ---- Lifetime and the queue (life.m, queue.m) ------------------------------------------------ */
 void bgn_retire(WGPUDevice d, void *obj);     /* BgnObj with no references left */
 void bgn_retire_id(WGPUDevice d, id object);  /* a Metal object recorded work may still use */
+void bgn_retire_mtl(void *obj);               /* `mtl` of a destroyed buffer or texture; another thread may be recording with it */
 uint64_t bgn_epoch_begin(WGPUDevice d);
 void bgn_epoch_end(WGPUDevice d, uint64_t serial);
 void bgn_free_object(BgnObj *o);              /* runs the destructor */

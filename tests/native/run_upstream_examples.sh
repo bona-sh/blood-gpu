@@ -33,9 +33,9 @@ build() { # library directory, example, output
         "$src/examples/$2/main.c" "$src/examples/framework/framework.c" -L"$1" -lwgpu_native \
         -framework Foundation -framework CoreFoundation -framework QuartzCore -framework Metal -o "$3"
 }
-# Addresses change from run to run; only null or not is compared. The release always gives NULL for Metal's command
-# queue, "when the handle is unavailable" as the header puts it; the test library has one to give, so that is left out.
-steady() { sed -E 's/0x0([^0-9a-f]|$)/NULL\1/g; s/0x[0-9a-f]{6,}/ADDRESS/g; s/ native_queue=(NULL|ADDRESS)//; /native_queue is not available/d'; }
+# Addresses change from run to run; only null or not is compared. The queue is left out: the official library always
+# returns null for it ("wgpu-hal does not expose the raw MTLCommandQueue"), this one the real queue.
+steady() { sed -E 's/0x0([^0-9a-f]|$)/NULL\1/g; s/0x[0-9a-f]{6,}/ADDRESS/g; s/ native_queue=[A-Z]+//; /native_queue is not available/d'; }
 
 failed=0
 for x in "${examples[@]}"; do
