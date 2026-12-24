@@ -1,5 +1,5 @@
-/* Destroying a vertex buffer after SetVertexBuffer and before Draw (without submitting).
- * Under MTL_DEBUG_LAYER=1, ref exits 0; ours passes nil to setVertexBuffer and Metal aborts. */
+/* Destroying a vertex buffer between SetVertexBuffer and Draw must not hand Metal a missing buffer (its validation
+ * layer ends the process then). */
 #include "../common/bt.h"
 
 static const char *WGSL =

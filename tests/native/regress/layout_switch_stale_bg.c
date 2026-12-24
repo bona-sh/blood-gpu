@@ -1,7 +1,5 @@
-/* Stale b->applied[0] when switching pipeline layouts L1 ([bgl]) -> L2 ([empty, bgl]) with
- * SetBindGroup(0, NULL) -> L1 ([bgl]) inside one compute pass.
- * L2's group 1 overwrites Metal buffer slots 0..1; switching back to L1 sees applied[0] == bgA,
- * takes dyn_only=true, skips rebinding bgA, and silently overwrites dstB instead of dstA. */
+/* Pipeline layouts [group] and [empty, group] put different bind groups in the same Metal slots. Going from the
+ * first to the second and back must bind the first group again. */
 #include "../common/bt.h"
 
 static const char *WGSL_A =

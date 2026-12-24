@@ -1,18 +1,19 @@
 #!/bin/bash
-# Builds and runs the neon_review bug-reproduction programs on two builds of libwgpu_native.dylib
-# and compares exit codes and stdout.
-#   [GPU_RUN="wrapper args"] [OUT=dir] tests/native/run_neon_review.sh REF_LIB TEST_LIB [test...]
+# Builds and runs the programs in regress/, most of which once showed a bug, on two builds of
+# libwgpu_native.dylib and compares exit codes and stdout. Where NAME.expected exists the reference is
+# known to be wrong or to end the process, and the library under test must print exactly that instead.
+#   [GPU_RUN="wrapper args"] [OUT=dir] tests/native/run_regress.sh REF_LIB TEST_LIB [test...]
 # REF_LIB and TEST_LIB are the directories holding each libwgpu_native.dylib.
 # Exits 0 when every selected program matches, 1 when any differs or crashes.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 2 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 REF_LIB=$(cd "$1" && pwd) && TEST_LIB=$(cd "$2" && pwd) || exit 2
 shift 2
 for d in "$REF_LIB" "$TEST_LIB"; do
     [ -f "$d/libwgpu_native.dylib" ] || { echo "no libwgpu_native.dylib in $d" >&2; exit 2; }
 done
-OUT=${OUT:-$here/../../target/native-neon-review}
+OUT=${OUT:-$here/../../target/native-regress}
 mkdir -p "$OUT/bin" "$OUT/ref" "$OUT/test" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
@@ -23,14 +24,14 @@ tests=()
 if [ $# -gt 0 ]; then
     tests=("$@")
 else
-    for f in "$here"/neon_review/*.c; do
+    for f in "$here"/regress/*.c; do
         [ -f "$f" ] && tests+=("$(basename "$f" .c)")
     done
 fi
-[ ${#tests[@]} -gt 0 ] || { echo "no tests in $here/neon_review" >&2; exit 2; }
+[ ${#tests[@]} -gt 0 ] || { echo "no tests in $here/regress" >&2; exit 2; }
 
 for name in "${tests[@]}"; do
-    src="$here/neon_review/$name.c"
+    src="$here/regress/$name.c"
     [ -f "$src" ] || { echo "missing test source: $src" >&2; exit 2; }
     cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include" -I "$here/common" \
         "$src" "$OUT/bin/bt.o" -L"$REF_LIB" -lwgpu_native -lm -pthread -o "$OUT/bin/$name" || exit 2
@@ -64,7 +65,11 @@ for name in "${tests[@]}"; do
 
     rrc=$(cat "$OUT/ref/$name.rc")
     trc=$(cat "$OUT/test/$name.rc")
-    if [ "$rrc" != "$trc" ] || ! diff -q "$OUT/ref/$name.out" "$OUT/test/$name.out" >/dev/null; then
+    want=$here/regress/$name.expected
+    if [ -f "$want" ] && [ "$trc" = 0 ] && cmp -s "$want" "$OUT/test/$name.out"; then
+        same=$((same + 1))
+        printf 'OK    %-32s as expected; the reference differs (rc=%s)\n' "$name" "$rrc"
+    elif [ -f "$want" ] || [ "$rrc" != "$trc" ] || ! cmp -s "$OUT/ref/$name.out" "$OUT/test/$name.out"; then
         diff_count=$((diff_count + 1))
         printf 'DIFF  %-32s ref_rc=%-3s test_rc=%-3s\n' "$name" "$rrc" "$trc"
         printf '  ref:  %s\n' "$(tr '\n' ' | ' < "$OUT/ref/$name.out")"
@@ -76,5 +81,5 @@ for name in "${tests[@]}"; do
     fi
 done
 
-echo "$((same + diff_count)) tests: $same same, $diff_count different"
+echo "$((same + diff_count)) tests: $same ok, $diff_count different"
 [ "$diff_count" -eq 0 ]

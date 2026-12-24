@@ -1,6 +1,5 @@
-/* CopyTextureToTexture from sub-block compressed mip (BC1 8x8 mip 2 = 2x2) to BC1 4x4 mip 0.
- * Ours clamps copy size to MIN2(2, 4) = 2x2 which is not a multiple of BC1's 4x4 block size;
- * under MTL_DEBUG_LAYER=1, ref exits 0 and ours aborts on Metal API validation. */
+/* Copying a compressed mip smaller than one block (2x2 texels of a 4x4 block) into a full block. Metal wants the
+ * whole block as the size; its validation layer ends the process otherwise. */
 #include "../common/bt.h"
 
 static void on_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {

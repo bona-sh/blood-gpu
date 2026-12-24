@@ -1,6 +1,5 @@
-/* wgpuDeviceCreateBindGroup falsely rejects binding the same buffer as both ReadOnlyStorage
- * and Storage in one bind group (even with disjoint stage visibility). WebGPU checks usage
- * conflicts per usage scope (pass/dispatch), not at bind group creation. */
+/* One bind group may bind the same buffer as read-only and as writable storage: usage conflicts are checked per
+ * pass or dispatch, not when the group is made. */
 #include "../common/bt.h"
 
 static void on_pop(WGPUPopErrorScopeStatus s, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {

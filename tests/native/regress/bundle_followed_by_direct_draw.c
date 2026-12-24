@@ -1,7 +1,5 @@
-/* Stale p->b.applied[0] across wgpuRenderPassEncoderExecuteBundles followed by a direct draw:
- * reset(p) clears p->b.bg but leaves p->b.applied[0] pointing to bgRed. When the bundle uses
- * L2 ([empty, bgl]) to bind bgGrn at Metal slot 0, the subsequent direct draw with L1 ([bgl])
- * and bgRed takes dyn_only=true, skips rebinding bgRed, and draws GREEN instead of RED. */
+/* A bundle whose pipeline layout uses the same Metal slots for another group must not leave its bindings behind
+ * for a draw recorded after it. */
 #include "../common/bt.h"
 
 static const char *WGSL_A =
