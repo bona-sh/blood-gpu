@@ -61,7 +61,7 @@ pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptio
     w.put_type_definitions(m)?
     w.put_predeclared(m)?
     w.put_constants(m, info, options, pipeline)?
-    let ids = (namer_call(mut w.namer, "v_id"), namer_call(mut w.namer, "i_id"))
+    let pulling = w.put_unpackers(pipeline)?
     for i in 0..m.functions.data.len() { w.put_function(m, info, options, pipeline, i)? }
     let entry_point_names: Vec<EntryPointNameResult> = []
     let global_uses: Vec<Vec<u8>> = []
@@ -72,7 +72,7 @@ pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptio
             if found || wanted.name != ep.name || !same_stage(wanted.stage, ep.stage) { continue }
             found = true
         }
-        entry_point_names.push(w.put_entry_point(m, info, options, pipeline, i, ids)?)
+        entry_point_names.push(w.put_entry_point(m, info, options, pipeline, pulling, i)?)
         global_uses.push(info.entry_points[i].globals.clone())
     }
     if !found && pipeline.entry_point is .Some(wanted) {
@@ -95,19 +95,16 @@ fn same_stage(a: naga_ir_core.ShaderStage, b: naga_ir.ShaderStage) -> bool {
 }
 
 fn ModuleWriter.put_buffer_sizes(mut w: ModuleWriter, m: naga_ir.Module, pipeline: PipelineOptions) {
-    let any = false
+    let sizes: Vec<str> = []
     for i in 0..m.global_variables.data.len() {
         if !needs_array_length(m, m.global_variables.data[i].ty) { continue }
-        if !any { w.emit("struct _mslBufferSizes {\n") }
-        any = true
-        w.line(1, "uint size$i;")
+        sizes.push("size$i")
     }
-    if pulls_vertices(pipeline) {
-        if !any { w.emit("struct _mslBufferSizes {\n") }
-        any = true
-        for b in pipeline.vertex_buffer_mappings { w.line(1, "uint buffer_size${b.id};") }
-    }
-    if any { w.emit("};\n\n") }
+    for b in pipeline.vertex_buffer_mappings { sizes.push("buffer_size${b.id}") }
+    if sizes.is_empty() { return }
+    w.emit("struct _mslBufferSizes {\n")
+    for s in sizes { w.line(1, "uint $s;") }
+    w.emit("};\n\n")
 }
 
 // Types ---------------------------------------------------------------------------------------------------------------
@@ -633,8 +630,8 @@ fn ModuleWriter.put_entry_point(
     info: ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
+    pulling: VertexPulling,
     index: u64,
-    ids: (str, str),
 ) -> EntryPointNameResult fails { MslError } {
     let ep: view naga_ir.EntryPoint = m.entry_points[index]
     let f: view naga_ir.Function = ep.function
@@ -655,7 +652,7 @@ fn ModuleWriter.put_entry_point(
         .Compute => ("kernel", .Compute, .Compute)
         _ => fail unsupported("this shader stage")
     }
-    let pulls = ep.stage is .Vertex && pulls_vertices(pipeline)
+    let pulls = ep.stage is .Vertex && pulling.buffers.len() > 0
     let needs_sizes = pulls
     let clears_workgroup = false
     for g in 0..fi.globals.len() {
@@ -690,6 +687,9 @@ fn ModuleWriter.put_entry_point(
     let member = namer_call(mut w.namer, "member")
     w.put_output_struct(cx, f, output_name, member, modes.2)?
     let result = if f.result.is_some() { output_name.clone() } else { "void" }
+    if pulls {
+        for b in pulling.buffers { w.line(0, "struct ${b.type_name} { metal::uchar data[${b.mapping.stride}]; };") }
+    }
     w.emit("${modes.0} $result $name(\n")
 
     let separator = " "
@@ -698,16 +698,14 @@ fn ModuleWriter.put_entry_point(
         separator = ","
     }
     let local_id: Option<str> = .None
-    let vertex_id = ids.0.clone()
-    let instance_id = ids.1.clone()
-    let has_vertex_id = false
-    let has_instance_id = false
+    let vertex_id: Option<str> = .None
+    let instance_id: Option<str> = .None
     for a in arguments {
         let .Some(.BuiltIn { builtin }) = a.binding else { continue }
         if builtin is .Barycentric { .. } { continue }
         if builtin is .LocalInvocationId { local_id = .Some(a.name.clone()) }
-        if builtin is .VertexIndex && pulls { vertex_id = a.name.clone(); has_vertex_id = true }
-        if builtin is .InstanceIndex && pulls { instance_id = a.name.clone(); has_instance_id = true }
+        if builtin is .VertexIndex { vertex_id = .Some(a.name.clone()) }
+        if builtin is .InstanceIndex { instance_id = .Some(a.name.clone()) }
         let attribute = binding_attribute(options, .BuiltIn { builtin }, modes.1)?
         w.line(0, "$separator ${type_name(m, w.names, a.ty, 0, false)?} ${a.name}$attribute")
         separator = ","
@@ -720,21 +718,18 @@ fn ModuleWriter.put_entry_point(
         if fi.globals[g] == 0 || m.global_variables.data[g].space is .Private { continue }
         if w.put_resource(cx, ep, g, fi.globals[g], separator)? { separator = "," }
     }
-    let vertex_buffers: Vec<str> = []
     if pulls {
-        if steps_by(pipeline.vertex_buffer_mappings, .ByVertex) && !has_vertex_id {
-            w.line(0, "$separator uint $vertex_id [[vertex_id]]")
+        if vertex_id.is_none() && pulling.steps_by(.ByVertex) {
+            w.line(0, "$separator uint ${pulling.vertex_id} [[vertex_id]]")
             separator = ","
         }
-        if steps_by(pipeline.vertex_buffer_mappings, .ByInstance) && !has_instance_id {
-            w.line(0, "$separator uint $instance_id [[instance_id]]")
+        if instance_id.is_none() && pulling.steps_by(.ByInstance) {
+            w.line(0, "$separator uint ${pulling.instance_id} [[instance_id]]")
             separator = ","
         }
-        for b in pipeline.vertex_buffer_mappings {
-            let buffer = namer_call(mut w.namer, "vb_${b.id}_in")
-            w.line(0, "$separator const device uint* $buffer [[buffer(${b.id})]]")
+        for b in pulling.buffers {
+            w.line(0, "$separator const device ${b.type_name}* ${b.param} [[buffer(${b.mapping.id})]]")
             separator = ","
-            vertex_buffers.push(buffer)
         }
     }
     if needs_sizes {
@@ -743,21 +738,7 @@ fn ModuleWriter.put_entry_point(
     }
     w.emit(") {\n")
 
-    if pulls {
-        let inputs: Vec<PulledInput> = []
-        for a in arguments {
-            let .Some(.Location { location, .. }) = a.binding else { continue }
-            let (components, scalar) = match m.types.data[a.ty.index.to_u64()].inner {
-                .Scalar { scalar } => (1u32, scalar)
-                .Vector { size, scalar } => (size.count(), scalar)
-                _ => fail no_vector_input()
-            }
-            let type_name = type_name(m, w.names, a.ty, 0, false)?
-            inputs.push(PulledInput { location, name: a.name.clone(), type_name, components, width: scalar.width.to_u32() })
-        }
-        let text = vertex_pulling(mut w.namer, pipeline.vertex_buffer_mappings, inputs, vertex_id, instance_id, vertex_buffers)?
-        w.emit(text)
-    }
+    if pulls { w.put_pulled(cx, pulling, vertex_id ?? pulling.vertex_id, instance_id ?? pulling.instance_id, arguments)? }
     if clears_workgroup { w.put_workgroup_clear(m, fi.globals, local_id ?? "__local_invocation_id")? }
     for g in 0..fi.globals.len() {
         if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g)? }
@@ -800,15 +781,9 @@ fn is_varying(b: naga_ir.Binding) -> bool {
     }
 }
 
-fn ModuleWriter.flatten_arguments(
-    mut w: ModuleWriter,
-    m: naga_ir.Module,
-    f: naga_ir.Function,
-    index: u64,
-    pulls: bool,
-) -> Vec<FlatArgument> {
+fn ModuleWriter.flatten_arguments(mut w: ModuleWriter, m: naga_ir.Module, f: naga_ir.Function, index: u64, pulls: bool) -> Vec<FlatArgument> {
     let flat: Vec<FlatArgument> = []
-    // Members of the input struct have names of their own; vertices fetched by the function are its locals.
+    // Members of the input struct have names of their own.
     let varyings = new_namer()
     for i in 0..f.arguments.len() {
         let a: view naga_ir.FunctionArgument = f.arguments[i]

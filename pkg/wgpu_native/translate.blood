@@ -132,11 +132,16 @@ priv fn bounds_checks() -> naga_msl.BoundsCheckPolicies {
     naga_msl.BoundsCheckPolicies { index: .Restrict, buffer: .Restrict, image_load: .Restrict, binding_array: .Unchecked }
 }
 
-priv fn find_entry(module: naga_ir_core.Module, stage: naga_ir_core.ShaderStage, name: str) -> Option<u64> {
-    for i in 0..module.entry_points.len() {
-        if module.entry_points[i].stage == stage && module.entry_points[i].name == name { return .Some(i) }
+priv fn full_stage(stage: naga_ir_core.ShaderStage) -> naga_ir.ShaderStage {
+    match stage {
+        .Vertex => .Vertex
+        .Fragment => .Fragment
+        .Compute => .Compute
     }
-    .None
+}
+
+priv fn no_entry(name: str) -> CompileError {
+    CompileError { text: "Unable to find entry point '$name'" }
 }
 
 priv fn translate(m: ShaderModule, entry: [u8], req: [u32], strings: [u8]) -> CompileResult fails { CompileError } {
@@ -144,43 +149,33 @@ priv fn translate(m: ShaderModule, entry: [u8], req: [u32], strings: [u8]) -> Co
         std.Malformed { .. } => fail bad_request("the entry point name is not valid UTF-8")
     }
     let r = parse_request(req, strings)?
-    let .Some(at) = find_entry(m.ir, r.stage, name) else {
-        fail CompileError { text: "Unable to find entry point '$name'" }
+    let .Some(full) = m.full else {
+        if m.ir is .Some(ir) { return write_entry(ir, name, move r)? }
+        fail no_entry(name)
     }
-    if r.stage == .Compute { refuse_compute_varyings(m.ir, m.ir.entry_points[at])? }
-    for c in r.constants {
-        let known = for o in m.overrides {
-            if naga_wgsl.override_key_matches(c.key, o.name, o.id) { break true }
-        } else { false }
-        if !known { fail CompileError { text: "pipeline-overridable constant '${c.key}' not found in the shader" } }
+    let stage = full_stage(r.stage)
+    let at = for i in 0..full.entry_points.len() {
+        if full.entry_points[i].stage == stage && full.entry_points[i].name == name { break i }
+    } else { fail no_entry(name) }
+    if r.stage == .Compute { refuse_compute_varyings(full, full.entry_points[at].function)? }
+    let values: Vec<naga_ir.PipelineConstant> = []
+    for c in r.constants { values.push(naga_ir.PipelineConstant { key: c.key.clone(), value: c.value }) }
+    let ir = naga_ir.process_overrides(full, stage, name, values) catch { e => fail CompileError { text: e.message() } }
+    if full.overrides.len() > 0 {
+        if !m.source.is_empty() { let _ = lower_wgsl(m.source, m.capabilities, mut resolving_plan(r.constants, r.stage, name))? }
+        let _ = check_full_module(ir, m.capabilities, true)?
     }
-    let constants = std.mem.take(mut r.constants)
-    if m.full is .Some(full) {
-        if m.overrides.len() > 0 {
-            // Only for its checks: the values may not be possible for the shader.
-            let _ = lower_wgsl(m.source, m.capabilities, mut resolving_plan(constants, r.stage, name))?
-        }
-        let stage: naga_ir.ShaderStage = match r.stage {
-            .Vertex => .Vertex
-            .Fragment => .Fragment
-            .Compute => .Compute
-        }
-        let values: Vec<naga_ir.PipelineConstant> = []
-        for c in constants { values.push(naga_ir.PipelineConstant { key: c.key.clone(), value: c.value }) }
-        let ir = naga_ir.process_overrides(full, stage, name, values) catch { e => fail CompileError { text: e.message() } }
-        return write_full_entry(ir, name, move r)?
-    }
-    write_entry(m.ir, name, move r)?
+    write_full_entry(ir, name, move r)?
 }
 
 /// naga 29 accepts a compute entry point with user varyings, and no pipeline can be made of one.
-priv fn refuse_compute_varyings(module: naga_ir_core.Module, ep: naga_ir_core.EntryPoint) fails { CompileError } {
-    if ep.function.result.is_some() { fail CompileError { text: "Compute shader entry points cannot return a value" } }
-    for arg in ep.function.arguments {
+priv fn refuse_compute_varyings(m: naga_ir.Module, f: naga_ir.Function) fails { CompileError } {
+    if f.result.is_some() { fail CompileError { text: "Compute shader entry points cannot return a value" } }
+    for arg in f.arguments {
         if arg.binding is .Some(.Location { location, .. }) { fail missing_compute_input(location) }
-        if module.types[arg.ty.index.to_u64()].inner is .Struct { members, .. } {
-            for m in members {
-                if m.binding is .Some(.Location { location, .. }) { fail missing_compute_input(location) }
+        if m.types.data[arg.ty.index.to_u64()].inner is .Struct { members, .. } {
+            for member in members {
+                if member.binding is .Some(.Location { location, .. }) { fail missing_compute_input(location) }
             }
         }
     }
@@ -288,11 +283,11 @@ priv fn write_full_entry(module: naga_ir.Module, name: str, move r: TranslateReq
     CompileResult { ok: true, text: move out.source, words: move words, module: .None }
 }
 
-/// For modules of other languages.
+/// For GLSL.
 priv fn write_entry(module: naga_ir_core.Module, name: str, move r: TranslateRequest) -> CompileResult fails { CompileError } {
-    let .Some(at) = find_entry(module, r.stage, name) else {
-        fail CompileError { text: "Unable to find entry point '$name'" }
-    }
+    let at = for i in 0..module.entry_points.len() {
+        if module.entry_points[i].stage == r.stage && module.entry_points[i].name == name { break i }
+    } else { fail no_entry(name) }
     let WriterOptions { options, pipeline } = writer_options(name, mut r)
     let out = naga_msl.write_string(module, options, pipeline) catch {
         e => fail CompileError { text: msl_error_text(e) }
