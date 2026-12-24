@@ -162,7 +162,7 @@ test "texture_query_bundle_render_and_compute_passes" {
     let view = tex.create_view(TextureViewDescriptor { base_mip_level: 0, mip_level_count: .Some(1) })?
     let qs = dev.create_query_set(QuerySetDescriptor { ty: .Timestamp, count: 4 })?
     let shader = dev.create_shader_module(ShaderModuleDescriptor {
-        source: .Wgsl { source: "@compute @workgroup_size(64)\nfn main() {}\n" },
+        source: .Wgsl { source: "@compute @workgroup_size(64) fn main() {}\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(); }\n@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(); }\n" },
     })?
     let rp_pipe = dev.create_render_pipeline(RenderPipelineDescriptor {
         vertex: VertexState { module_id: shader.id },
@@ -238,4 +238,70 @@ test "ndjson_differential_protocol_extended" {
         assert lines[5] == "{\"ok\":true}"
         assert lines[6].contains("\"ok\":false")
     }
+}
+
+test "c_pass_end_keeps_every_recorded_command" {
+    let inst = wgpu_create_instance(BACKEND_BIT_ALL, 0)
+    let dev = wgpu_adapter_request_device(wgpu_instance_request_adapter(inst, 2, 0), 0)
+    let enc = wgpu_device_create_command_encoder(dev)
+    let render: Vec<u64> = [CMD_OP_DRAW | (3 << 8) | (1 << 32), 0, CMD_OP_DRAW | (6 << 8) | (1 << 32), 7]
+    let compute: Vec<u64> = [CMD_OP_DISPATCH | (8 << 8), 9]
+    assert wgpu_blood_commit_render_pass(enc, render, 2, 2) == ERR_OK
+    assert wgpu_blood_commit_compute_pass(enc, compute, 1, 1) == ERR_OK
+    let cb = wgpu_command_encoder_finish(enc)
+    let words = std.hot.try_with_box<CommandBuffer, Vec<u64>>(cb) { c => c.words.clone() } ?? []
+    assert words == [render[0], render[1], render[2], render[3], compute[0], compute[1]]
+}
+
+test "handles_and_buffers_are_checked_by_kind" {
+    let inst = wgpu_create_instance(BACKEND_BIT_ALL, 0)
+    let dev = wgpu_adapter_request_device(wgpu_instance_request_adapter(inst, 2, 0), 0)
+    let vertex = wgpu_types_core.BUFFER_USAGE_VERTEX
+    let buf = wgpu_device_create_buffer(dev, WgpuBufferDescriptorC { size: 64, usage: vertex, mapped_at_creation: 0 })
+    assert buf != 0
+    for kind in 1..6 {
+        assert wgpu_blood_check_handle(kind.to_u32(), buf) == ERR_INVALID_HANDLE
+        assert wgpu_blood_check_handle(kind.to_u32(), 0) == ERR_INVALID_HANDLE
+    }
+    assert wgpu_blood_check_buffer(buf, vertex, 0, 64) == ERR_OK
+    assert wgpu_blood_check_buffer(buf, vertex, 4, 64) == ERR_VALIDATION
+    assert wgpu_blood_check_buffer(buf, vertex, std.u64.MAX, 1) == ERR_VALIDATION
+    assert wgpu_blood_check_buffer(buf, wgpu_types_core.BUFFER_USAGE_INDEX, 0, 0) == ERR_VALIDATION
+    assert wgpu_blood_check_buffer(dev, vertex, 0, 0) == ERR_INVALID_HANDLE
+}
+
+test "every_creatable_format_has_one_id" {
+    for fmt in all_texture_formats() {
+        assert format_from_id(format_to_id(fmt)) == .Some(fmt)
+    }
+    assert format_from_id(49).is_none() && format_from_id(118).is_none()
+}
+
+test "draw_counts_past_the_packet_width_are_refused" {
+    assert try { check_draw_count(0xffffff)?; true } catch { WgpuError { .. } => false }
+    assert try { check_draw_count(0x1000000)?; false } catch { WgpuError { .. } => true }
+}
+
+test "shader_modules_are_compiled_from_wgsl_and_spirv" {
+    let dev = test_device(wgpu_types_core.default_limits())?
+    let wgsl = "@group(0) @binding(0) var<storage, read_write> v: array<u32>;\n@compute @workgroup_size(4) fn main(@builtin(global_invocation_id) id: vec3<u32>) { v[id.x] = id.x * 2u; }"
+    let spv = naga_spv.write_module(naga_wgsl.parse_str(wgsl)?)?
+    let from_spv = dev.create_shader_module(ShaderModuleDescriptor { source: .SpirV { words: spv } })?
+    assert from_spv.has_entry_point("main", .Compute) && !from_spv.has_entry_point("main", .Vertex)
+    for bad in ["not a shader", "@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }"] {
+        let refused = try {
+            let _ = dev.create_shader_module(ShaderModuleDescriptor { source: .Wgsl { source: bad.clone() } })?
+            false
+        } catch {
+            WgpuError { .. } => true
+        }
+        assert refused
+    }
+    let refused = try {
+        let _ = dev.create_shader_module(ShaderModuleDescriptor { source: .SpirV { words: [1, 2, 3] } })?
+        false
+    } catch {
+        WgpuError { .. } => true
+    }
+    assert refused
 }

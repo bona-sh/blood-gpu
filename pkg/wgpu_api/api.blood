@@ -93,11 +93,36 @@ pub fn validate_buffer_descriptor(
     }
 }
 
+/// A draw packet has 24 bits for the vertex or index count.
+priv fn check_draw_count(count: u32) fails { WgpuError } {
+    if count >= 1 << 24 { fail validation_error("Draws of 2^24 or more vertices or indices are not supported") }
+}
+
+priv fn f32_word(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
+
 pub fn format_requires_optional_feature(fmt: wgpu_types_core.TextureFormat) -> bool {
     match fmt {
         .R16Unorm | .R16Snorm | .Rg16Unorm | .Rg16Snorm |
         .Rgba16Unorm | .Rgba16Snorm | .Depth32FloatStencil8 => true
         _ => false
+    }
+}
+
+/// Bytes per sample a colour target counts for, from the WebGPU "render target pixel byte cost".
+priv fn target_pixel_byte_cost(fmt: wgpu_types_core.TextureFormat) -> u64 {
+    match fmt {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint => 1
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint |
+        .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R16Float => 2
+        .Rgba8Uint | .Rgba8Sint |
+        .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Float |
+        .R32Uint | .R32Sint | .R32Float => 4
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Bgra8Unorm | .Bgra8UnormSrgb |
+        .Rgba16Uint | .Rgba16Sint | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float |
+        .Rg32Uint | .Rg32Sint | .Rg32Float |
+        .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat => 8
+        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => 16
+        _ => 0
     }
 }
 
@@ -594,73 +619,60 @@ pub fn Device.create_render_bundle_encoder(
     }
 }
 
-fn extract_wgsl_entry_points(src: str) -> Vec<str> {
-    let entries: Vec<str> = []
-    let lines = src.lines()
-    let pending_entry = false
-    for raw_line in lines {
-        let line = raw_line.trim()
-        if line.contains("@compute") || line.contains("@vertex") || line.contains("@fragment") {
-            pending_entry = true
-        }
-        if pending_entry && line.contains("fn ") {
-            let fn_pos = try { line.find("fn ")? } catch { NotFound => 999999 }
-            if fn_pos < line.len() {
-                let rest = line[fn_pos + 3..line.len()]
-                let paren = try { rest.find("(")? } catch { NotFound => rest.len() }
-                let name = rest[0..paren].trim()
-                if !name.is_empty() {
-                    entries.push(name)
-                }
+/// Parse and validate a shader, and list its entry points.
+priv fn compile_shader_source(source: ShaderSource) -> (Vec<str>, Vec<naga_ir_core.ShaderStage>) fails { WgpuError } {
+    let names: Vec<str> = []
+    let stages: Vec<naga_ir_core.ShaderStage> = []
+    // Everything except control-flow uniformity, which Rust naga 31.0.1 doesn't enforce either.
+    let flags = naga_valid.ValidationFlags.from_bits(
+        naga_valid.VAL_EXPRESSIONS | naga_valid.VAL_BLOCKS | naga_valid.VAL_STRUCT_LAYOUTS
+        | naga_valid.VAL_CONSTANTS | naga_valid.VAL_BINDINGS,
+    )
+    let validator = naga_valid.Validator.new(flags, naga_valid.Capabilities.all())
+    match source {
+        .Wgsl { source: wgsl } => {
+            let module = naga_wgsl.parse_str(wgsl) catch {
+                e => fail shader_error(naga_wgsl.format_error(wgsl, e))
             }
-            pending_entry = false
+            naga_wgsl.normalize_module(mut module)
+            if validator.validate_check(module).is_err() { fail shader_error("WGSL shader failed validation") }
+            for ep in module.entry_points {
+                names.push(ep.name.clone())
+                stages.push(ep.stage)
+            }
+        }
+        .SpirV { words } => {
+            let module = naga_spv.read_module(words) catch { _ => fail shader_error("Invalid SPIR-V module") }
+            if validator.validate_check(module).is_err() { fail shader_error("SPIR-V shader failed validation") }
+            for ep in module.entry_points {
+                names.push(ep.name.clone())
+                stages.push(ep.stage)
+            }
+        }
+        .Naga { module } => {
+            if validator.validate_check(module).is_err() { fail shader_error("Shader module failed validation") }
+            for ep in module.entry_points {
+                names.push(ep.name.clone())
+                stages.push(ep.stage)
+            }
         }
     }
-    entries
+    (names, stages)
 }
 
 pub fn Device.create_shader_module(d: Device, desc: ShaderModuleDescriptor) -> ShaderModule fails { WgpuError } {
     if d.destroyed { fail device_lost_error("Cannot create shader module on destroyed device") }
-    match desc.source {
-        .Wgsl { source } => {
-            if source.trim().is_empty() { fail shader_error("WGSL shader source is empty") }
-            let eps = extract_wgsl_entry_points(source)
-            ShaderModule {
-                id: std.sync.next_unique_id(),
-                device_id: d.id,
-                label: desc.label.clone(),
-                source_wgsl: .Some(source.clone()),
-                entry_points: eps,
-                valid: true,
-            }
-        }
-        .SpirV { words } => {
-            if words.len() < 5 || words[0] != 119734787 {
-                fail shader_error("Invalid SPIR-V magic header")
-            }
-            ShaderModule {
-                id: std.sync.next_unique_id(),
-                device_id: d.id,
-                label: desc.label.clone(),
-                source_wgsl: .None,
-                entry_points: ["main"],
-                valid: true,
-            }
-        }
-        .Naga { module } => {
-            let eps: Vec<str> = []
-            for ep in module.entry_points {
-                eps.push(ep.name.clone())
-            }
-            ShaderModule {
-                id: std.sync.next_unique_id(),
-                device_id: d.id,
-                label: desc.label.clone(),
-                source_wgsl: .None,
-                entry_points: eps,
-                valid: true,
-            }
-        }
+    let (entry_points, stages) = compile_shader_source(desc.source)?
+    ShaderModule {
+        id: std.sync.next_unique_id(),
+        device_id: d.id,
+        label: desc.label.clone(),
+        source_wgsl: match desc.source {
+            .Wgsl { source } => .Some(source.clone())
+            _ => .None
+        },
+        entry_points,
+        stages,
     }
 }
 
@@ -698,16 +710,39 @@ pub fn Device.create_bind_group(
                 match lentry.ty {
                     .Buffer { ty, min_binding_size, .. } => {
                         match bentry.resource {
-                            .Buffer { offset, size, .. } => {
-                                let align: u64 = match ty {
-                                    .Uniform => d.limits.min_uniform_buffer_offset_alignment.to_u64()
-                                    .Storage { .. } => d.limits.min_storage_buffer_offset_alignment.to_u64()
+                            .Buffer { offset, size, buffer_size, buffer_usage, .. } => {
+                                let (usage, align, max_size) = match ty {
+                                    .Uniform => (
+                                        wgpu_types_core.BUFFER_USAGE_UNIFORM,
+                                        d.limits.min_uniform_buffer_offset_alignment.to_u64(),
+                                        d.limits.max_uniform_buffer_binding_size.to_u64(),
+                                    )
+                                    .Storage { .. } => (
+                                        wgpu_types_core.BUFFER_USAGE_STORAGE,
+                                        d.limits.min_storage_buffer_offset_alignment.to_u64(),
+                                        d.limits.max_storage_buffer_binding_size.to_u64(),
+                                    )
+                                }
+                                if (buffer_usage.bits & usage) == 0 {
+                                    fail validation_error("BindGroup buffer usage doesn't allow this binding type")
                                 }
                                 if (offset % align) != 0 {
                                     fail validation_error("BindGroup buffer offset is not aligned to device limit")
                                 }
-                                if min_binding_size > 0 && size < min_binding_size {
+                                if size == 0 {
+                                    fail validation_error("BindGroup buffer binding is empty")
+                                }
+                                if offset > buffer_size || size > buffer_size - offset {
+                                    fail validation_error("BindGroup buffer binding is out of bounds")
+                                }
+                                if size < min_binding_size {
                                     fail validation_error("BindGroup buffer binding size smaller than min_binding_size")
+                                }
+                                if size > max_size {
+                                    fail validation_error("BindGroup buffer binding exceeds the device limit")
+                                }
+                                if ty is .Storage { .. } && (size % 4) != 0 {
+                                    fail validation_error("BindGroup storage binding size must be a multiple of 4")
                                 }
                             }
                             _ => fail validation_error("BindGroup resource kind mismatch: expected Buffer")
@@ -809,11 +844,22 @@ pub fn Device.create_render_pipeline(
         if frag.targets.len() > d.limits.max_color_attachments.to_u64() {
             fail validation_error("RenderPipeline color targets exceed max_color_attachments")
         }
+        let bytes_per_sample: u64 = 0
         for t in frag.targets {
             let finfo = format_info(t.format)
             if !finfo.renderable || !finfo.has_color {
                 fail validation_error("RenderPipeline color target format is not a renderable color format")
             }
+            if desc.multisample.count > 1 && !finfo.multisample_supported {
+                fail validation_error("RenderPipeline color target format doesn't support multisampling")
+            }
+            if format_requires_optional_feature(t.format) {
+                fail validation_error("RenderPipeline color target format needs a feature the device doesn't have")
+            }
+            bytes_per_sample += target_pixel_byte_cost(t.format)
+        }
+        if bytes_per_sample > d.limits.max_color_attachment_bytes_per_sample.to_u64() {
+            fail validation_error("RenderPipeline color targets exceed max_color_attachment_bytes_per_sample")
         }
         target_count = frag.targets.len().to_u32()
     }
@@ -934,6 +980,12 @@ pub struct Buffer {
 }
 
 pub fn Buffer.size(b: Buffer) -> u64 { b.size }
+
+/// Bind `size` bytes of the buffer, starting at `offset`.
+pub fn Buffer.as_binding(b: Buffer, offset: u64, size: u64) -> BindingResource {
+    .Buffer { buffer_id: b.id, offset, size, buffer_size: b.size, buffer_usage: b.usage }
+}
+
 pub fn Buffer.usage(b: Buffer) -> wgpu_types_core.BufferUsages { b.usage }
 pub fn Buffer.map_state(b: Buffer) -> BufferMapState { b.map_state }
 
@@ -1127,7 +1179,15 @@ pub struct ShaderModule {
     pub label: Option<str>
     pub source_wgsl: Option<str>
     pub entry_points: Vec<str>
-    pub valid: bool
+    /// The stage of each entry point.
+    pub stages: Vec<naga_ir_core.ShaderStage>
+}
+
+pub fn ShaderModule.has_entry_point(m: ShaderModule, name: str, stage: naga_ir_core.ShaderStage) -> bool {
+    for i in 0..m.entry_points.len() {
+        if m.entry_points[i] == name && m.stages[i] == stage { return true }
+    }
+    false
 }
 
 pub struct BindGroupLayout {
@@ -1216,6 +1276,7 @@ pub fn RenderBundleEncoder.draw(
     if rbe.finished || !rbe.pipeline_set {
         fail validation_error("RenderBundleEncoder.draw requires active encoder and bound pipeline")
     }
+    check_draw_count(vertices)?
     rbe.draw_count += 1
     rbe.words.push(CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32))
     rbe.words.push(first_vertex.to_u64() | (first_instance.to_u64() << 32))
@@ -1558,13 +1619,17 @@ pub fn RenderPass.set_viewport(
         min_depth < 0.0 || max_depth > 1.0 || min_depth > max_depth {
         fail validation_error("Invalid viewport parameters")
     }
-    rp.words.push(CMD_OP_SET_VIEWPORT | (width.to_u64() << 8) | (height.to_u64() << 32))
-    rp.words.push((x.to_u64()) | (y.to_u64() << 32))
-    rp.command_count += 1
+    // Two packets of three floats. Bit 8 marks the second.
+    rp.words.push(CMD_OP_SET_VIEWPORT | (f32_word(x) << 32))
+    rp.words.push(f32_word(y) | (f32_word(width) << 32))
+    rp.words.push(CMD_OP_SET_VIEWPORT | (1 << 8) | (f32_word(height) << 32))
+    rp.words.push(f32_word(min_depth) | (f32_word(max_depth) << 32))
+    rp.command_count += 2
 }
 
 pub fn RenderPass.set_scissor_rect(mut rp: RenderPass, x: u32, y: u32, width: u32, height: u32) fails { WgpuError } {
     if rp.ended { fail validation_error("RenderPass already ended") }
+    if width >= (1 << 24) { fail validation_error("Scissor rect is wider than any render target") }
     rp.words.push(CMD_OP_SET_SCISSOR_RECT | (width.to_u64() << 8) | (height.to_u64() << 32))
     rp.words.push(x.to_u64() | (y.to_u64() << 32))
     rp.command_count += 1
@@ -1572,9 +1637,12 @@ pub fn RenderPass.set_scissor_rect(mut rp: RenderPass, x: u32, y: u32, width: u3
 
 pub fn RenderPass.set_blend_constant(mut rp: RenderPass, color: wgpu_types_core.Color) fails { WgpuError } {
     if rp.ended { fail validation_error("RenderPass already ended") }
-    rp.words.push(CMD_OP_SET_BLEND_CONSTANT | ((color.r * 255.0).to_u64() << 8))
-    rp.words.push((color.a * 255.0).to_u64())
-    rp.command_count += 1
+    // Two packets. Bit 8 marks the second.
+    rp.words.push(CMD_OP_SET_BLEND_CONSTANT)
+    rp.words.push(f32_word(color.r.to_f32()) | (f32_word(color.g.to_f32()) << 32))
+    rp.words.push(CMD_OP_SET_BLEND_CONSTANT | (1 << 8))
+    rp.words.push(f32_word(color.b.to_f32()) | (f32_word(color.a.to_f32()) << 32))
+    rp.command_count += 2
 }
 
 pub fn RenderPass.set_stencil_reference(mut rp: RenderPass, reference: u32) fails { WgpuError } {
@@ -1594,6 +1662,7 @@ pub fn RenderPass.draw(
     if rp.ended || !rp.pipeline_set {
         fail validation_error("RenderPass.draw requires an active pass and bound RenderPipeline")
     }
+    check_draw_count(vertices)?
     rp.draw_count += 1
     rp.command_count += 1
     rp.words.push(CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32))
@@ -1609,6 +1678,7 @@ pub fn RenderPass.draw_batch(
     if rp.ended || !rp.pipeline_set {
         fail validation_error("RenderPass.draw_batch requires an active pass and bound RenderPipeline")
     }
+    check_draw_count(vertices)?
     let w0 = CMD_OP_DRAW | (vertices.to_u64() << 8) | (instances.to_u64() << 32)
     for i in 0..count {
         rp.words.push(w0)
@@ -1629,10 +1699,11 @@ pub fn RenderPass.draw_indexed(
     if rp.ended { fail validation_error("RenderPass already ended") }
     if !rp.pipeline_set { fail validation_error("RenderPass.draw_indexed requires a bound RenderPipeline") }
     if !rp.index_buffer_set { fail validation_error("RenderPass.draw_indexed requires a bound index buffer") }
+    check_draw_count(indices)?
     rp.draw_count += 1
     rp.command_count += 1
     rp.words.push(CMD_OP_DRAW_INDEXED | (indices.to_u64() << 8) | (instances.to_u64() << 32))
-    rp.words.push(first_index.to_u64() | (first_instance.to_u64() << 32) ^ base_vertex.to_u64())
+    rp.words.push((first_index.to_u64() | (first_instance.to_u64() << 32)) ^ std.i32.cast_unsigned(base_vertex).to_u64())
 }
 
 pub fn RenderPass.draw_indirect(mut rp: RenderPass, indirect_buf: Buffer, offset: u64) fails { WgpuError } {

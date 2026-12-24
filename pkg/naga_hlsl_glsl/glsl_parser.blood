@@ -581,7 +581,7 @@ priv fn PpExprEval.eval_unary(mut ev: PpExprEval, pp_names: [str], pp_defs: [Mac
         while ev.pos < bytes.len() && is_ascii_ident_continue(bytes[ev.pos]) {
             ev.pos += 1
         }
-        return parse_i64_slice(bytes[start..ev.pos])
+        return (parse_u32_slice(bytes[start..ev.pos]) ?? 0).to_i64()
     }
     0
 }
@@ -1472,66 +1472,29 @@ priv fn lex_glsl_into(src: str, mut tokens: Vec<Token>) {
 
 // --- Zero-Alloc Byte Slice Number Parsers ---
 
-priv fn parse_u32_slice(bytes: [u8]) -> u32 {
-    let n = bytes.len()
-    if n == 0 { return 0 }
-    if n >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) {
-        let acc: u64 = 0
-        for i in 2..n {
-            let c = bytes[i]
-            let d: u64 = if c >= 48 && c <= 57 {
-                (c - 48).to_u64()
-            } else if c >= 65 && c <= 70 {
-                (c - 55).to_u64()
-            } else if c >= 97 && c <= 102 {
-                (c - 87).to_u64()
-            } else {
-                break
-            }
-            acc = (acc << 4) | d
-        }
-        return acc.to_u32()
-    }
-    if n >= 2 && bytes[0] == 48 {
-        let acc: u64 = 0
-        for i in 1..n {
-            let c = bytes[i]
-            if c >= 48 && c <= 55 {
-                acc = (acc << 3) | (c - 48).to_u64()
-            } else {
-                break
-            }
-        }
-        return acc.to_u32()
+/// `.None` when the digits are malformed or don't fit in 32 bits. A trailing `u` is allowed.
+priv fn parse_u32_slice(bytes: [u8]) -> Option<u32> {
+    let end = bytes.len()
+    if end > 1 && (bytes[end - 1] == 117 || bytes[end - 1] == 85) { end -= 1 }
+    if end == 0 { return .None }
+    let radix: u64 = 10
+    let i: u64 = 0
+    if end >= 2 && bytes[0] == 48 {
+        let hex = bytes[1] == 120 || bytes[1] == 88
+        radix = if hex { 16 } else { 8 }
+        i = if hex { 2 } else { 1 }
+        if i == end { return .None }
     }
     let acc: u64 = 0
-    for i in 0..n {
-        let c = bytes[i]
-        if c >= 48 && c <= 57 {
-            acc = acc * 10 + (c - 48).to_u64()
-        } else {
-            break
-        }
+    while i < end {
+        let c = bytes[i].to_u64()
+        let d: u64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 99 }
+        if d >= radix { return .None }
+        acc = acc * radix + d
+        if acc > 0xffffffff { return .None }
+        i += 1
     }
-    acc.to_u32()
-}
-
-priv fn parse_i64_slice(bytes: [u8]) -> i64 {
-    let n = bytes.len()
-    if n == 0 { return 0 }
-    if n >= 2 && bytes[0] == 48 {
-        return parse_u32_slice(bytes).to_i64()
-    }
-    let acc: i64 = 0
-    for i in 0..n {
-        let c = bytes[i]
-        if c >= 48 && c <= 57 {
-            acc = acc * 10 + (c - 48).to_i64()
-        } else {
-            break
-        }
-    }
-    acc
+    .Some(acc.to_u32())
 }
 
 // --- Parser & IR Lowering ---
@@ -1609,7 +1572,15 @@ priv struct LocalScopeEntry {
     pub depth: u32
 }
 
+/// `T name = value;` outside a function. The value is computed when `main` starts.
+priv struct GlobalInit {
+    pub global: naga_ir_core.Handle
+    /// Token after the `=`.
+    pub pos: u64
+}
+
 priv struct GlslParser {
+    pub global_inits: Vec<GlobalInit>
     pub src: str
     pub tokens: Vec<Token>
     pub pos: u64
@@ -1960,6 +1931,13 @@ priv fn GlslParser.resolve_type_tok(mut p: GlslParser, tok: Token, fmt: u32, acc
     .None
 }
 
+priv fn GlslParser.parse_u32_token(p: GlslParser, tok: Token) -> u32 fails { GlslParseError } {
+    let bytes: [u8] = p.src
+    parse_u32_slice(bytes[tok.start.to_u64()..tok.end.to_u64()]) ?? {
+        fail .SyntaxError { line: tok.line, message: "integer '${p.tok_view(tok)}' doesn't fit in 32 bits" }
+    }
+}
+
 priv fn GlslParser.parse_layout(mut p: GlslParser) -> LayoutSpec fails { GlslParseError } {
     let spec = default_layout()
     let _ = p.expect(.LParen, "'(' after layout")?
@@ -1968,8 +1946,10 @@ priv fn GlslParser.parse_layout(mut p: GlslParser) -> LayoutSpec fails { GlslPar
         if p.cur().kind == .Eq {
             let _ = p.bump()
             let val_tok = p.bump()
-            let bytes: [u8] = p.src
-            let v = parse_u32_slice(bytes[val_tok.start.to_u64()..val_tok.end.to_u64()])
+            if val_tok.kind != .IntLit && val_tok.kind != .UintLit {
+                fail .UnsupportedFeature { line: val_tok.line, message: "a layout value that isn't a number" }
+            }
+            let v = p.parse_u32_token(val_tok)?
             let key = p.tok_view(key_tok)
             if key == "location" {
                 spec.has_location = true
@@ -1989,6 +1969,8 @@ priv fn GlslParser.parse_layout(mut p: GlslParser) -> LayoutSpec fails { GlslPar
             } else if key == "local_size_z" {
                 spec.has_local_size = true
                 spec.local_size_z = v
+            } else {
+                fail .UnsupportedFeature { line: key_tok.line, message: "layout qualifier '$key'" }
             }
         } else {
             let key = p.tok_view(key_tok)
@@ -2000,6 +1982,8 @@ priv fn GlslParser.parse_layout(mut p: GlslParser) -> LayoutSpec fails { GlslPar
                 spec.is_push_constant = true
             } else if glsl_lookup_storage_format(key) is .Some(fmt) {
                 spec.storage_format = fmt
+            } else if key != "shared" && key != "packed" && key != "column_major" {
+                fail .UnsupportedFeature { line: key_tok.line, message: "layout qualifier '$key'" }
             }
         }
         if p.cur().kind == .Comma {
@@ -2015,25 +1999,60 @@ priv fn GlslParser.parse_optional_array_suffix(
     base_ty: naga_ir_core.Handle,
     is_std140: bool,
 ) -> naga_ir_core.Handle fails { GlslParseError } {
-    let ty = base_ty
-    let bytes: [u8] = p.src
+    let sizes: Vec<Option<u32>> = []
     while p.cur().kind == .LBracket {
         let _ = p.bump()
-        let arr_size: Option<u32> = if p.cur().kind == .RBracket {
-            .None
+        if p.cur().kind == .RBracket {
+            sizes.push(.None)
         } else {
-            let num_tok = p.bump()
-            .Some(parse_u32_slice(bytes[num_tok.start.to_u64()..num_tok.end.to_u64()]))
+            let tok = p.bump()
+            if tok.kind != .IntLit && tok.kind != .UintLit {
+                fail .UnsupportedFeature { line: tok.line, message: "an array size that isn't a number" }
+            }
+            sizes.push(.Some(p.parse_u32_token(tok)?))
         }
         let _ = p.expect(.RBracket, "']'")?
-        let elem_align = type_align(p.module, ty)
-        let elem_sz = type_size(p.module, ty)
-        let raw_stride = round_up(elem_sz, elem_align)
+    }
+    // `T a[2][3]` is two arrays of three.
+    let ty = base_ty
+    let i = sizes.len()
+    while i > 0 {
+        i -= 1
+        let raw_stride = round_up(type_size(p.module, ty), type_align(p.module, ty))
         let stride = if is_std140 { round_up(raw_stride, 16) } else { raw_stride }
-        let final_stride = if stride == 0 { 4 } else { stride }
-        ty = p.add_type(.None, .Array { base: ty, size: arr_size, stride: final_stride })
+        ty = p.intern_array(ty, sizes[i], if stride == 0 { 4 } else { stride })
     }
     ty
+}
+
+/// Two arrays with the same element and size are one type.
+priv fn GlslParser.intern_array(mut p: GlslParser, base: naga_ir_core.Handle, size: Option<u32>, stride: u32) -> naga_ir_core.Handle {
+    for i in 0..p.module.types.len() {
+        if p.module.types[i].inner is .Array { base: b, size: n, stride: st } {
+            if b == base && n == size && st == stride { return naga_ir_core.Handle { index: i.to_u32() } }
+        }
+    }
+    p.add_type(.None, .Array { base, size, stride })
+}
+
+/// Whether `ty`, laid out on its own, also has the layout std140 asks for. Structs are laid out where
+/// they are declared, before it is known that a std140 block uses them. Two-row matrices have a wider
+/// column stride in std140 than the IR gives them.
+priv fn GlslParser.fits_std140(p: GlslParser, ty: naga_ir_core.Handle) -> bool {
+    match p.module.types[ty.index.to_u64()].inner {
+        .Matrix { rows, .. } => rows != .Bi
+        .Array { base, stride, .. } => stride % 16 == 0 && p.fits_std140(base)
+        .Struct { members, span } => {
+            if span % 16 != 0 { return false }
+            for m in members {
+                let aggregate = p.module.types[m.ty.index.to_u64()].inner is .Array { .. } | .Struct { .. }
+                if aggregate && m.offset % 16 != 0 { return false }
+                if !p.fits_std140(m.ty) { return false }
+            }
+            true
+        }
+        _ => true
+    }
 }
 
 /// Fast-path IEEE-754 float32 literal parser for common shader constants before full strtod.
@@ -2074,7 +2093,9 @@ priv fn GlslParser.parse_struct_body(mut p: GlslParser, sname: str, is_std140: b
 
     while p.cur().kind != .RBrace && p.cur().kind != .Eof {
         while p.cur().kind == .Ident && (p.cur().sub == SUB_QUAL_PREC || p.cur().sub == SUB_QUAL_OTHER) {
-            let _ = p.bump()
+            if p.tok_str(p.bump()) == "row_major" {
+                fail .UnsupportedFeature { line: p.cur().line, message: "row_major" }
+            }
         }
         let ty_tok = p.expect(.Ident, "member type")?
         let base_ty = match p.resolve_type_tok(ty_tok, FMT_RGBA8_UNORM, 3) {
@@ -2109,6 +2130,42 @@ priv struct FnBuildCtx {
     pub locals: Vec<LocalScopeEntry>
     pub scope_depth: u32
     pub is_entry_point: bool
+    /// Expressions before this one have been emitted.
+    pub emitted: u32
+    /// Inside a `switch`, which becomes a loop, so `continue` would continue the wrong one.
+    pub in_switch: bool
+}
+
+/// Emit the expressions built since the last call. Those that are always in scope are left out.
+priv fn FnBuildCtx.flush(mut ctx: FnBuildCtx, mut stmts: Vec<naga_ir_core.Statement>) {
+    let end = ctx.func.expressions.len().to_u32()
+    let from = ctx.emitted
+    for i in ctx.emitted..end {
+        let in_scope = ctx.func.expressions[i.to_u64()] is (
+            .Literal { .. } | .Constant { .. } | .ZeroValue { .. } | .FunctionArgument { .. }
+            | .GlobalVariable { .. } | .LocalVariable { .. } | .CallResult { .. }
+        )
+        if in_scope {
+            if i > from { stmts.push(.Emit { start: from, end: i }) }
+            from = i + 1
+        }
+    }
+    if end > from { stmts.push(.Emit { start: from, end }) }
+    ctx.emitted = end
+}
+
+/// GLSL evaluates one side of `&&`, `||` and `?:` only when it is needed. Both sides become plain
+/// values here, so refuse them when `stmts` shows that they do more than compute one.
+priv fn GlslParser.check_no_side_effects(
+    p: GlslParser,
+    stmts: Vec<naga_ir_core.Statement>,
+    from: u64,
+) fails { GlslParseError } {
+    for i in from..stmts.len() {
+        if !(stmts[i] is .Emit { .. }) {
+            fail .UnsupportedFeature { line: p.cur().line, message: "a call or assignment inside '&&', '||' or '?:'" }
+        }
+    }
 }
 
 @inline(always)
@@ -2331,9 +2388,11 @@ priv fn GlslParser.parse_ternary(
     if p.cur().kind == .Question {
         let _ = p.bump()
         let c_val = p.load_if_ptr(mut ctx, cond)
+        let before = stmts.len()
         let acc = p.parse_expr_rvalue(mut ctx, mut stmts)?
         let _ = p.expect(.Colon, "':' in ternary expression")?
         let rej = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        p.check_no_side_effects(stmts, before)?
         return ctx.emit_expr(.Select { condition: c_val, accept: acc, reject: rej })
     }
     cond
@@ -2365,6 +2424,20 @@ priv fn binary_prec_and_op(kind: TokKind) -> Option<(u32, naga_ir_core.BinaryOpe
     }
 }
 
+/// GLSL also shifts by signed amounts. The IR only shifts by unsigned ones.
+priv fn GlslParser.shift_amount(
+    p: GlslParser,
+    mut ctx: FnBuildCtx,
+    op: naga_ir_core.BinaryOperator,
+    h: naga_ir_core.Handle,
+) -> naga_ir_core.Handle {
+    if op != .ShiftLeft && op != .ShiftRight { return h }
+    if resolved_scalar(resolve_expr_type(p.module, ctx.func, h)) is .Some(sc) && sc.kind == .Sint {
+        return ctx.emit_expr(.As { expr: h, kind: .Uint, convert: .Some(sc.width) })
+    }
+    h
+}
+
 priv fn GlslParser.parse_binary(
     mut p: GlslParser,
     mut ctx: FnBuildCtx,
@@ -2378,9 +2451,24 @@ priv fn GlslParser.parse_binary(
         if prec < min_prec { break }
         let _ = p.bump()
         let lval = p.load_if_ptr(mut ctx, left)
+        let before = stmts.len()
         let right_raw = p.parse_binary(mut ctx, mut stmts, prec + 1)?
-        let rval = p.load_if_ptr(mut ctx, right_raw)
+        if op == .LogicalAnd || op == .LogicalOr { p.check_no_side_effects(stmts, before)? }
+        let right = p.load_if_ptr(mut ctx, right_raw)
+        let rval = p.shift_amount(mut ctx, op, right)
         left = ctx.emit_expr(.Binary { op, left: lval, right: rval })
+        if op == .Equal || op == .NotEqual {
+            // Comparing vectors gives one bool.
+            if resolve_expr_type(p.module, ctx.func, lval) is .Vector { size, .. } {
+                let each = left
+                left = ctx.emit_expr(.AccessIndex { base: each, index: 0 })
+                for i in 1..vector_size_u32(size) {
+                    let next = ctx.emit_expr(.AccessIndex { base: each, index: i })
+                    let join: naga_ir_core.BinaryOperator = if op == .Equal { .LogicalAnd } else { .LogicalOr }
+                    left = ctx.emit_expr(.Binary { op: join, left, right: next })
+                }
+            }
+        }
     }
     left
 }
@@ -2422,6 +2510,7 @@ priv fn GlslParser.parse_unary(
             let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, cur_val))
             let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
             let next_val = ctx.emit_expr(.Binary { op, left: cur_val, right: one })
+            ctx.flush(mut stmts)
             stmts.push(.Store { pointer: target, value: next_val })
             next_val
         }
@@ -2533,6 +2622,7 @@ priv fn GlslParser.parse_postfix(
             let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, old_val))
             let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
             let next_val = ctx.emit_expr(.Binary { op, left: old_val, right: one })
+            ctx.flush(mut stmts)
             stmts.push(.Store { pointer: expr, value: next_val })
             expr = old_val
         } else {
@@ -2540,6 +2630,34 @@ priv fn GlslParser.parse_postfix(
         }
     }
     expr
+}
+
+/// The scalars in `args`, converted to `scalar`. Empty when one of them isn't a scalar or vector.
+priv fn GlslParser.scalars_as(
+    p: GlslParser,
+    mut ctx: FnBuildCtx,
+    args: Vec<naga_ir_core.Handle>,
+    scalar: naga_ir_core.Scalar,
+) -> Vec<naga_ir_core.Handle> {
+    let flat: Vec<naga_ir_core.Handle> = Vec.with_capacity(4)
+    for arg in args {
+        let rt = resolve_expr_type(p.module, ctx.func, arg)
+        let .Some(from) = resolved_scalar(rt) else { return [] }
+        let n: u32 = match rt {
+            .Scalar { .. } => 1
+            .Vector { size, .. } => vector_size_u32(size)
+            _ => return []
+        }
+        for i in 0..n {
+            let part = if rt is .Scalar { .. } { arg } else { ctx.emit_expr(.AccessIndex { base: arg, index: i }) }
+            flat.push(if from == scalar {
+                part
+            } else {
+                ctx.emit_expr(.As { expr: part, kind: scalar.kind, convert: .Some(scalar.width) })
+            })
+        }
+    }
+    flat
 }
 
 priv fn GlslParser.parse_call_args(
@@ -2609,12 +2727,13 @@ priv fn GlslParser.parse_primary(
         }
         .IntLit => {
             let _ = p.bump()
-            let v = parse_i64_slice(bytes[tok.start.to_u64()..tok.end.to_u64()]).to_i32()
+            // 0xffffffff is a valid way to write -1.
+            let v = std.u32.cast_signed(p.parse_u32_token(tok)?)
             ctx.emit_expr(.Literal { value: .I32 { v } })
         }
         .UintLit => {
             let _ = p.bump()
-            let v = parse_u32_slice(bytes[tok.start.to_u64()..tok.end.to_u64()])
+            let v = p.parse_u32_token(tok)?
             ctx.emit_expr(.Literal { value: .U32 { v } })
         }
         .FloatLit => {
@@ -2646,8 +2765,10 @@ priv fn GlslParser.parse_primary(
             if next_k == .LBracket && ((sub >= 50 && sub <= 99) || p.struct_names.len() > 0) {
                 if p.resolve_type_tok(tok, FMT_RGBA8_UNORM, 3) is .Some(base_ty) {
                     let arr_ty = p.parse_optional_array_suffix(base_ty, false)?
+                    let unsized = p.module.types[arr_ty.index.to_u64()].inner is .Array { size: .None, .. }
                     if p.cur().kind == .LParen {
                         let args = p.parse_call_args(mut ctx, mut stmts)?
+                        if unsized { fail .UnsupportedFeature { line: tok.line, message: "an array constructor without a size" } }
                         return ctx.emit_expr(.Compose { ty: arr_ty, components: args })
                     }
                 }
@@ -2706,52 +2827,50 @@ priv fn GlslParser.parse_primary(
                         if ti < p.module.types.len() {
                             match p.module.types[ti].inner {
                                 .Scalar { scalar } => {
-                                    if args.len() == 1 {
-                                        return ctx.emit_expr(.As { expr: args[0], kind: scalar.kind, convert: .Some(scalar.width) })
+                                    let flat = p.scalars_as(mut ctx, args, scalar)
+                                    if args.len() != 1 || flat.len() == 0 {
+                                        fail .SyntaxError { line: tok.line, message: "a scalar constructor takes one number" }
                                     }
-                                    return ctx.emit_expr(.ZeroValue { ty: ty_h })
+                                    return flat[0]
                                 }
                                 .Vector { size, scalar } => {
-                                    let n = vector_size_u32(size)
+                                    let n = vector_size_u32(size).to_u64()
                                     if args.len() == 1 {
-                                        let arg_rt = resolve_expr_type(p.module, ctx.func, args[0])
-                                        if arg_rt is .Scalar { .. } {
-                                            let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(n.to_u64())
-                                            for _ in 0..n { comps.push(args[0]) }
-                                            return ctx.emit_expr(.Compose { ty: ty_h, components: comps })
-                                        }
-                                        return ctx.emit_expr(.As { expr: args[0], kind: scalar.kind, convert: .Some(scalar.width) })
-                                    }
-                                    // Fast path: when args.len() == vector dimension, all args are scalars -> reuse `args` directly!
-                                    if args.len() == n.to_u64() {
-                                        return ctx.emit_expr(.Compose { ty: ty_h, components: args })
-                                    }
-                                    let flat: Vec<naga_ir_core.Handle> = Vec.with_capacity(n.to_u64())
-                                    for ai in 0..args.len() {
-                                        let art = resolve_expr_type(p.module, ctx.func, args[ai])
-                                        match art {
-                                            .Vector { size: vsz, .. } => {
-                                                let vn = vector_size_u32(vsz)
-                                                for ci in 0..vn {
-                                                    flat.push(ctx.emit_expr(.AccessIndex { base: args[ai], index: ci }))
-                                                }
+                                        match resolve_expr_type(p.module, ctx.func, args[0]) {
+                                            .Vector { size: from, .. } if from == size => {
+                                                return ctx.emit_expr(.As { expr: args[0], kind: scalar.kind, convert: .Some(scalar.width) })
                                             }
-                                            _ => flat.push(args[ai]),
+                                            _ => {}
                                         }
+                                    }
+                                    let flat = p.scalars_as(mut ctx, args, scalar)
+                                    if args.len() == 1 && flat.len() == 1 {
+                                        while flat.len() < n { flat.push(flat[0]) }
+                                    }
+                                    // One longer vector is cut short. Otherwise the counts must match.
+                                    while args.len() == 1 && flat.len() > n { let _ = flat.pop() catch { NotFound { .. } => break } }
+                                    if flat.len() != n {
+                                        fail .SyntaxError { line: tok.line, message: "'${p.tok_view(tok)}' got the wrong number of components" }
                                     }
                                     return ctx.emit_expr(.Compose { ty: ty_h, components: flat })
                                 }
                                 .Matrix { columns, rows, scalar } => {
-                                    if args.len() == 1 {
+                                    let diagonal = args.len() == 1
+                                        && !(resolve_expr_type(p.module, ctx.func, args[0]) is .Matrix { .. })
+                                    if diagonal {
+                                        let one = p.scalars_as(mut ctx, args, scalar)
+                                        if one.len() != 1 {
+                                            fail .SyntaxError { line: tok.line, message: "a matrix can't be built from one vector" }
+                                        }
                                         let c_n = vector_size_u32(columns)
                                         let r_n = vector_size_u32(rows)
                                         let col_ty = p.intern_vector(rows, scalar.kind, scalar.width)
-                                        let zero_h = ctx.emit_expr(.Literal { value: .F32 { v: 0u32 } })
+                                        let zero_h = ctx.emit_expr(.ZeroValue { ty: p.intern_scalar(scalar.kind, scalar.width) })
                                         let col_handles: Vec<naga_ir_core.Handle> = Vec.with_capacity(c_n.to_u64())
                                         for c in 0..c_n {
                                             let elems: Vec<naga_ir_core.Handle> = Vec.with_capacity(r_n.to_u64())
                                             for r in 0..r_n {
-                                                elems.push(if c == r { args[0] } else { zero_h })
+                                                elems.push(if c == r { one[0] } else { zero_h })
                                             }
                                             col_handles.push(ctx.emit_expr(.Compose { ty: col_ty, components: elems }))
                                         }
@@ -2781,9 +2900,11 @@ priv fn GlslParser.parse_primary(
                     let has_ret = fi < p.module.functions.len() && p.module.functions[fi].result.is_some()
                     if has_ret {
                         let res_h = ctx.emit_expr(.CallResult { function: fn_h })
+                        ctx.flush(mut stmts)
                         stmts.push(.Call { function: fn_h, arguments: args, result: .Some(res_h) })
                         return res_h
                     } else {
+                        ctx.flush(mut stmts)
                         stmts.push(.Call { function: fn_h, arguments: args, result: .None })
                         return ctx.emit_expr(.Literal { value: .I32 { v: 0 } })
                     }
@@ -2892,6 +3013,7 @@ priv fn GlslParser.parse_var_decl_no_semi(
             let _ = p.bump()
             let init_val = p.parse_expr_rvalue(mut ctx, mut stmts)?
             let ptr_expr = ctx.emit_expr(.LocalVariable { handle: lh })
+            ctx.flush(mut stmts)
             stmts.push(.Store { pointer: ptr_expr, value: init_val })
         }
         if p.cur().kind == .Comma {
@@ -2921,6 +3043,7 @@ priv fn GlslParser.parse_assign_or_expr(
                 let dst_ci = swizzle_component_idx(fb[si]) ?? 0u32
                 let dst_ptr = ctx.emit_expr(.AccessIndex { base: base_expr, index: dst_ci })
                 let src_comp = ctx.emit_expr(.AccessIndex { base: rhs, index: si.to_u32() })
+                ctx.flush(mut stmts)
                 stmts.push(.Store { pointer: dst_ptr, value: src_comp })
             }
             return
@@ -2931,12 +3054,15 @@ priv fn GlslParser.parse_assign_or_expr(
     if p.cur().kind == .Eq {
         let _ = p.bump()
         let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        ctx.flush(mut stmts)
         stmts.push(.Store { pointer: lhs, value: rhs })
     } else if compound_assign_op(p.cur().kind) is .Some(op) {
         let _ = p.bump()
-        let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let value = p.parse_expr_rvalue(mut ctx, mut stmts)?
+        let rhs = p.shift_amount(mut ctx, op, value)
         let lval = p.load_if_ptr(mut ctx, lhs)
         let combined = ctx.emit_expr(.Binary { op, left: lval, right: rhs })
+        ctx.flush(mut stmts)
         stmts.push(.Store { pointer: lhs, value: combined })
     }
 }
@@ -2972,6 +3098,8 @@ priv fn GlslParser.parse_switch_stmt(
     let _ = p.expect(.LParen, "'(' after switch")?
     let selector = p.parse_expr_rvalue(mut ctx, mut stmts)?
     let _ = p.expect(.RParen, "')' after switch selector")?
+    ctx.flush(mut stmts)
+    let outer_switch = std.mem.replace(mut ctx.in_switch, true)
     let _ = p.expect(.LBrace, "'{'")?
 
     let case_vals: Vec<Option<naga_ir_core.Handle>> = []
@@ -2983,6 +3111,7 @@ priv fn GlslParser.parse_switch_stmt(
             let _ = p.bump()
             let val = p.parse_expr_rvalue(mut ctx, mut stmts)?
             let _ = p.expect(.Colon, "':' after case")?
+            ctx.flush(mut stmts)
             let body: Vec<naga_ir_core.Statement> = []
             while p.cur().kind != .RBrace && p.cur().kind != .Eof && p.cur().sub != SUB_KW_CASE && p.cur().sub != SUB_KW_DEFAULT {
                 p.parse_stmt(mut ctx, mut body)?
@@ -3005,19 +3134,29 @@ priv fn GlslParser.parse_switch_stmt(
     }
     let _ = p.expect(.RBrace, "'}' after switch")?
 
+    ctx.in_switch = outer_switch
+
+    // A body that doesn't leave the switch runs on into the next one.
+    let ci = case_bodies.len()
+    while ci > 1 {
+        ci -= 1
+        let last = case_bodies[ci - 1].len()
+        let leaves = last > 0 && case_bodies[ci - 1][last - 1] is (.Break | .Continue | .Return { .. } | .Kill)
+        if !leaves { std.Vec.append_cloned(mut case_bodies[ci - 1], case_bodies[ci].clone()) }
+    }
     let chain: Vec<naga_ir_core.Statement> = []
-    let ci = case_vals.len()
+    for i in 0..case_vals.len() {
+        if case_vals[i].is_none() { chain = case_bodies[i].clone() }
+    }
+    ci = case_vals.len()
     while ci > 0 {
         ci -= 1
-        let cbody = case_bodies[ci].clone()
-        match case_vals[ci] {
-            .None => {
-                chain = cbody
-            }
-            .Some(cval) => {
-                let cmp = ctx.emit_expr(.Binary { op: .Equal, left: selector, right: cval })
-                chain = [.If { condition: cmp, accept: cbody, reject: chain }]
-            }
+        if case_vals[ci] is .Some(cval) {
+            let cmp = ctx.emit_expr(.Binary { op: .Equal, left: selector, right: cval })
+            let next: Vec<naga_ir_core.Statement> = []
+            ctx.flush(mut next)
+            next.push(.If { condition: cmp, accept: case_bodies[ci].clone(), reject: chain })
+            chain = next
         }
     }
     chain.push(.Break)
@@ -3036,6 +3175,7 @@ priv fn GlslParser.parse_stmt(
     }
     if tok.kind == .LBrace {
         let body = p.parse_block(mut ctx)?
+        ctx.flush(mut stmts)
         stmts.push(.Block { body })
         return
     }
@@ -3048,6 +3188,7 @@ priv fn GlslParser.parse_stmt(
                     let _ = p.expect(.LParen, "'(' after if")?
                     let cond = p.parse_expr_rvalue(mut ctx, mut stmts)?
                     let _ = p.expect(.RParen, "')' after if condition")?
+                    ctx.flush(mut stmts)
                     let accept: Vec<naga_ir_core.Statement> = []
                     if p.cur().kind == .LBrace {
                         p.parse_block_into(mut ctx, mut accept)?
@@ -3063,6 +3204,7 @@ priv fn GlslParser.parse_stmt(
                             p.parse_stmt(mut ctx, mut reject)?
                         }
                     }
+                    ctx.flush(mut stmts)
                     stmts.push(.If { condition: cond, accept, reject })
                     return
                 }
@@ -3072,22 +3214,27 @@ priv fn GlslParser.parse_stmt(
                     return
                 }
                 6 => { // while
+                    let outer_switch = std.mem.replace(mut ctx.in_switch, false)
                     let _ = p.bump()
                     let _ = p.expect(.LParen, "'(' after while")?
                     let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(4)
                     let cond = p.parse_expr_rvalue(mut ctx, mut body)?
                     let _ = p.expect(.RParen, "')' after while condition")?
                     let neg_cond = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                    ctx.flush(mut body)
                     body.push(.If { condition: neg_cond, accept: [.Break], reject: [] })
                     if p.cur().kind == .LBrace {
                         p.parse_block_into(mut ctx, mut body)?
                     } else {
                         p.parse_stmt(mut ctx, mut body)?
                     }
+                    ctx.in_switch = outer_switch
+                    ctx.flush(mut stmts)
                     stmts.push(.Loop { body, continuing: [], break_if: .None })
                     return
                 }
                 7 => { // do
+                    let outer_switch = std.mem.replace(mut ctx.in_switch, false)
                     let _ = p.bump()
                     let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(4)
                     if p.cur().kind == .LBrace {
@@ -3105,10 +3252,13 @@ priv fn GlslParser.parse_stmt(
                     let _ = p.expect(.RParen, "')'")?
                     let _ = p.expect(.Semicolon, "';'")?
                     let break_cond = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                    ctx.in_switch = outer_switch
+                    ctx.flush(mut cont)
                     stmts.push(.Loop { body, continuing: cont, break_if: .Some(break_cond) })
                     return
                 }
                 8 => { // for
+                    let outer_switch = std.mem.replace(mut ctx.in_switch, false)
                     let _ = p.bump()
                     let _ = p.expect(.LParen, "'(' after for")?
                     ctx.push_scope()
@@ -3117,6 +3267,7 @@ priv fn GlslParser.parse_stmt(
                             p.parse_var_decl_no_semi(mut ctx, mut stmts)?
                         } else {
                             p.parse_assign_or_expr(mut ctx, mut stmts)?
+                            ctx.flush(mut stmts)
                         }
                     }
                     let _ = p.expect(.Semicolon, "';' in for")?
@@ -3124,12 +3275,14 @@ priv fn GlslParser.parse_stmt(
                     if p.cur().kind != .Semicolon {
                         let cond = p.parse_expr_rvalue(mut ctx, mut body)?
                         let neg = ctx.emit_expr(.Unary { op: .LogicalNot, expr: cond })
+                        ctx.flush(mut body)
                         body.push(.If { condition: neg, accept: [.Break], reject: [] })
                     }
                     let _ = p.expect(.Semicolon, "';' in for")?
                     let continuing: Vec<naga_ir_core.Statement> = Vec.with_capacity(2)
                     if p.cur().kind != .RParen {
                         p.parse_assign_or_expr(mut ctx, mut continuing)?
+                        ctx.flush(mut continuing)
                     }
                     let _ = p.expect(.RParen, "')' in for")?
                     if p.cur().kind == .LBrace {
@@ -3138,24 +3291,32 @@ priv fn GlslParser.parse_stmt(
                         p.parse_stmt(mut ctx, mut body)?
                     }
                     ctx.pop_scope()
+                    ctx.in_switch = outer_switch
+                    ctx.flush(mut stmts)
                     stmts.push(.Loop { body, continuing, break_if: .None })
                     return
                 }
                 9 => { // break
                     let _ = p.bump()
                     let _ = p.expect(.Semicolon, "';'")?
+                    ctx.flush(mut stmts)
                     stmts.push(.Break)
                     return
                 }
                 10 => { // continue
                     let _ = p.bump()
                     let _ = p.expect(.Semicolon, "';'")?
+                    if ctx.in_switch {
+                        fail .UnsupportedFeature { line: tok.line, message: "'continue' inside 'switch'" }
+                    }
+                    ctx.flush(mut stmts)
                     stmts.push(.Continue)
                     return
                 }
                 11 => { // discard
                     let _ = p.bump()
                     let _ = p.expect(.Semicolon, "';'")?
+                    ctx.flush(mut stmts)
                     stmts.push(.Kill)
                     return
                 }
@@ -3163,12 +3324,13 @@ priv fn GlslParser.parse_stmt(
                     let _ = p.bump()
                     if p.cur().kind == .Semicolon {
                         let _ = p.bump()
-                        if !ctx.is_entry_point {
-                            stmts.push(.Return { value: .None })
-                        }
+                        // `return_outputs` adds the value in `main`.
+                        ctx.flush(mut stmts)
+                        stmts.push(.Return { value: .None })
                     } else {
                         let val = p.parse_expr_rvalue(mut ctx, mut stmts)?
                         let _ = p.expect(.Semicolon, "';'")?
+                        ctx.flush(mut stmts)
                         stmts.push(.Return { value: .Some(val) })
                     }
                     return
@@ -3185,6 +3347,7 @@ priv fn GlslParser.parse_stmt(
                         let _ = p.expect(.LParen, "'('")?
                         let _ = p.expect(.RParen, "')'")?
                         let _ = p.expect(.Semicolon, "';'")?
+                        ctx.flush(mut stmts)
                         stmts.push(.Barrier { flags })
                         return
                     }
@@ -3221,6 +3384,7 @@ priv fn GlslParser.parse_stmt(
     }
 
     p.parse_assign_or_expr(mut ctx, mut stmts)?
+    ctx.flush(mut stmts)
     let _ = p.expect(.Semicolon, "';'")?
 }
 
@@ -3242,6 +3406,9 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
         let storage_qual: u8 = 0 // 0=none, 1=in, 2=out, 3=uniform, 4=buffer, 5=shared
         let is_readonly = false
         let is_writeonly = false
+        let flat = false
+        let linear = false
+        let centroid = false
 
         while p.cur().kind == .Ident {
             match p.cur().sub {
@@ -3253,7 +3420,14 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
                 26 => { storage_qual = 5; let _ = p.bump() }
                 27 => { is_readonly = true; let _ = p.bump() }
                 28 => { is_writeonly = true; let _ = p.bump() }
-                29 | 30 | 31 => { let _ = p.bump() }
+                31 => {
+                    let word = p.tok_str(p.bump())
+                    if word == "flat" { flat = true }
+                    if word == "noperspective" { linear = true }
+                    if word == "centroid" { centroid = true }
+                    if word == "row_major" { fail .UnsupportedFeature { line: p.cur().line, message: "row_major" } }
+                }
+                29 | 30 => { let _ = p.bump() }
                 _ => break,
             }
         }
@@ -3284,6 +3458,9 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
             let blk_name = p.tok_str(blk_tok)
             let is_140 = layout.is_std140 || (storage_qual == 3 && !layout.is_std430)
             let sh = p.parse_struct_body(blk_name, is_140)?
+            if is_140 && !p.fits_std140(sh) {
+                fail .UnsupportedFeature { line: blk_tok.line, message: "a struct or two-row matrix in std140 block '$blk_name' that needs a different layout" }
+            }
             let inst_name: Option<str> = if p.cur().kind == .Ident {
                 .Some(p.tok_str(p.bump()))
             } else {
@@ -3378,25 +3555,41 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
 
         if p.cur().kind == .Eq {
             let _ = p.bump()
+            if storage_qual != 0 {
+                fail .UnsupportedFeature { line: p.cur().line, message: "an initializer on an 'in', 'out', 'uniform' or 'shared' variable" }
+            }
+            p.global_inits.push(GlobalInit {
+                global: naga_ir_core.Handle { index: p.module.global_variables.len().to_u32() },
+                pos: p.pos,
+            })
             while p.cur().kind != .Semicolon && p.cur().kind != .Eof {
                 let _ = p.bump()
             }
         }
         let _ = p.expect(.Semicolon, "';' after global declaration")?
 
+        let how: naga_ir_core.Interpolation = if flat {
+            .Flat
+        } else if linear {
+            if centroid { .LinearCentroid } else { .Linear }
+        } else if centroid {
+            .PerspectiveCentroid
+        } else {
+            .Default
+        }
         if storage_qual == 1 {
             let loc = if layout.has_location { layout.location } else { p.stage_inputs.len().to_u32() }
             p.stage_inputs.push(StageInputInfo {
                 name,
                 ty: full_ty,
-                binding: .Location { location: loc },
+                binding: .Location { location: loc, interpolation: how },
             })
         } else if storage_qual == 2 {
             let loc = if layout.has_location { layout.location } else { p.stage_outputs.len().to_u32() }
             p.stage_outputs.push(StageOutputInfo {
                 name,
                 ty: full_ty,
-                binding: .Location { location: loc },
+                binding: .Location { location: loc, interpolation: how },
                 local_handle: naga_ir_core.Handle { index: 0 },
             })
         } else {
@@ -3433,6 +3626,46 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
             })
             p.global_names.push(name)
             p.global_handles.push(gh)
+        }
+    }
+}
+
+/// Make each `return` in `main` return what the outputs hold there. Which outputs there are is only
+/// known at the end of the body.
+priv fn GlslParser.return_outputs(p: GlslParser, mut ctx: FnBuildCtx, mut body: Vec<naga_ir_core.Statement>) {
+    let old = std.mem.replace(mut body, [])
+    for i in 0..old.len() {
+        match std.mem.replace(mut old[i], .Break) {
+            .Return { .. } => {
+                let values: Vec<naga_ir_core.Handle> = Vec.with_capacity(p.stage_outputs.len())
+                for o in p.stage_outputs {
+                    let pointer = ctx.emit_expr(.LocalVariable { handle: o.local_handle })
+                    values.push(ctx.emit_expr(.Load { pointer }))
+                }
+                let value = values[0]
+                if values.len() > 1 {
+                    if ctx.func.result is .Some(res) {
+                        let ty = res.ty
+                        value = ctx.emit_expr(.Compose { ty, components: values })
+                    }
+                }
+                ctx.flush(mut body)
+                body.push(.Return { value: .Some(value) })
+            }
+            .Block { body: inner } => {
+                p.return_outputs(mut ctx, mut inner)
+                body.push(.Block { body: inner })
+            }
+            .If { condition, accept, reject } => {
+                p.return_outputs(mut ctx, mut accept)
+                p.return_outputs(mut ctx, mut reject)
+                body.push(.If { condition, accept, reject })
+            }
+            .Loop { body: inner, continuing, break_if } => {
+                p.return_outputs(mut ctx, mut inner)
+                body.push(.Loop { body: inner, continuing, break_if })
+            }
+            other => body.push(other)
         }
     }
 }
@@ -3523,6 +3756,8 @@ priv fn GlslParser.parse_function_def(
         locals: reused_locals,
         scope_depth: 0,
         is_entry_point: is_ep,
+        emitted: 0,
+        in_switch: false,
     }
 
     if is_ep {
@@ -3547,6 +3782,19 @@ priv fn GlslParser.parse_function_def(
     }
 
     let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(if is_ep { 8 } else { 2 })
+    if is_ep {
+        let after = p.pos
+        for i in 0..p.global_inits.len() {
+            let init = p.global_inits[i]
+            p.pos = init.pos
+            // Its names are the global ones: `main`'s own locals aren't declared yet.
+            let value = p.parse_expr_rvalue(mut ctx, mut body)?
+            let target = ctx.emit_expr(.GlobalVariable { handle: init.global })
+            ctx.flush(mut body)
+            body.push(.Store { pointer: target, value })
+        }
+        p.pos = after
+    }
     let blk_res = try p.parse_block_into(mut ctx, mut body)
     p.fn_locals = std.mem.replace(mut ctx.locals, [])
     match blk_res {
@@ -3559,12 +3807,8 @@ priv fn GlslParser.parse_function_def(
         if n_out == 1 {
             let o = p.stage_outputs[0]
             ctx.func.result = .Some(naga_ir_core.FunctionResult { ty: o.ty, binding: .Some(o.binding) })
-            let ptr_h = ctx.emit_expr(.LocalVariable { handle: o.local_handle })
-            let val_h = ctx.emit_expr(.Load { pointer: ptr_h })
-            body.push(.Return { value: .Some(val_h) })
         } else if n_out > 1 {
             let members: Vec<naga_ir_core.StructMember> = Vec.with_capacity(n_out)
-            let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(n_out)
             let cur_off: u32 = 0
             let max_a: u32 = 4
             for oi in 0..n_out {
@@ -3579,8 +3823,6 @@ priv fn GlslParser.parse_function_def(
                     offset: cur_off,
                 })
                 cur_off += type_size(p.module, o.ty)
-                let ptr_h = ctx.emit_expr(.LocalVariable { handle: o.local_handle })
-                comps.push(ctx.emit_expr(.Load { pointer: ptr_h }))
             }
             let span = round_up(cur_off, max_a)
             let sname = match p.stage {
@@ -3590,16 +3832,19 @@ priv fn GlslParser.parse_function_def(
             }
             let out_ty = p.add_type(.Some(sname), .Struct { members, span })
             ctx.func.result = .Some(naga_ir_core.FunctionResult { ty: out_ty, binding: .None })
-            let comp_h = ctx.emit_expr(.Compose { ty: out_ty, components: comps })
-            body.push(.Return { value: .Some(comp_h) })
+        }
+        if n_out > 0 {
+            let ends_in_return = body.len() > 0 && body[body.len() - 1] is .Return { .. }
+            if !ends_in_return { body.push(.Return { value: .None }) }
+            p.return_outputs(mut ctx, mut body)
         }
         ctx.func.body = body
         p.module.entry_points.push(naga_ir_core.EntryPoint {
             name: p.entry_point_name.clone(),
             stage: p.stage,
-            workgroup_size_x: p.wg_x,
-            workgroup_size_y: p.wg_y,
-            workgroup_size_z: p.wg_z,
+            workgroup_size_x: if p.stage == .Compute { p.wg_x } else { 0 },
+            workgroup_size_y: if p.stage == .Compute { p.wg_y } else { 0 },
+            workgroup_size_z: if p.stage == .Compute { p.wg_z } else { 0 },
             function: ctx.func,
         })
     } else {
@@ -3624,6 +3869,7 @@ pub struct GlslFrontend {
 pub fn GlslFrontend.new() -> GlslFrontend {
     GlslFrontend {
         parser: GlslParser {
+            global_inits: [],
             src: "",
             tokens: Vec.with_capacity(256),
             pos: 0,
@@ -3696,6 +3942,7 @@ pub fn GlslFrontend.parse(
     fe.parser.struct_names.clear()
     fe.parser.struct_handles.clear()
     fe.parser.global_names.clear()
+    fe.parser.global_inits.clear()
     fe.parser.global_handles.clear()
     fe.parser.anon_names.clear()
     fe.parser.anon_refs.clear()

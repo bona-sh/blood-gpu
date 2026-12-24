@@ -1,0 +1,194 @@
+namespace naga_wgsl
+
+@inline
+priv fn expr_needs_emit(expr: naga_ir_core.Expression) -> bool {
+    match expr {
+        .Literal { .. } => false
+        .Constant { .. } => false
+        .ZeroValue { .. } => false
+        .FunctionArgument { .. } => false
+        .GlobalVariable { .. } => false
+        .LocalVariable { .. } => false
+        .CallResult { .. } => false
+        _ => true
+    }
+}
+
+priv fn normalize_block_emits(
+    exprs: Vec<naga_ir_core.Expression>,
+    move stmts: Vec<naga_ir_core.Statement>,
+) -> Vec<naga_ir_core.Statement> {
+    let out: Vec<naga_ir_core.Statement> = Vec.with_capacity<naga_ir_core.Statement>(stmts.len())
+    let expr_len = exprs.len().to_u32()
+    for s in move stmts {
+        match s {
+            .Emit { start, end } => {
+                let lim = if end <= expr_len { end } else { expr_len }
+                let cur = start
+                while cur < lim {
+                    while cur < lim && !expr_needs_emit(exprs[cur.to_u64()]) {
+                        cur += 1u32
+                    }
+                    let run_start = cur
+                    while cur < lim && expr_needs_emit(exprs[cur.to_u64()]) {
+                        cur += 1u32
+                    }
+                    if cur > run_start {
+                        out.push(.Emit { start: run_start, end: cur })
+                    }
+                }
+            }
+            .Block { body } => {
+                out.push(.Block { body: normalize_block_emits(exprs, move body) })
+            }
+            .If { condition, accept, reject } => {
+                out.push(.If {
+                    condition,
+                    accept: normalize_block_emits(exprs, move accept),
+                    reject: normalize_block_emits(exprs, move reject),
+                })
+            }
+            .Loop { body, continuing, break_if } => {
+                out.push(.Loop {
+                    body: normalize_block_emits(exprs, move body),
+                    continuing: normalize_block_emits(exprs, move continuing),
+                    break_if,
+                })
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
+priv fn normalize_function_ir(mut fun: naga_ir_core.Function) {
+    let old_body = std.mem.replace(mut fun.body, [])
+    fun.body = normalize_block_emits(fun.expressions, move old_body)
+}
+
+@inline
+priv fn concretize_scalar(s: naga_ir_core.Scalar) -> naga_ir_core.Scalar {
+    match s.kind {
+        .AbstractFloat => naga_ir_core.Scalar { kind: .Float, width: 4u8 }
+        .AbstractInt => naga_ir_core.Scalar { kind: .Sint, width: 4u8 }
+        _ => s
+    }
+}
+
+@inline
+priv fn name_needs_sanitize(name: str) -> bool {
+    name == "_"
+        || name == "naga"
+        || name.contains("__")
+        || name.starts_with("_naga")
+        || name.starts_with("naga_")
+        || name.starts_with("NagaBufferLength")
+        || name.starts_with("gl_")
+}
+
+priv fn sanitize_ident_name(name: str) -> str {
+    if name.starts_with("__builtin_") {
+        return "wgsl_builtin_${name[10..name.len()]}"
+    }
+    let cleaned = name.replace("__", "_")
+    if cleaned == "_" {
+        return "u_anon"
+    }
+    if cleaned == "naga" || cleaned.starts_with("_naga") || cleaned.starts_with("naga_") || cleaned.starts_with("NagaBufferLength") || cleaned.starts_with("gl_") {
+        return "u_${cleaned}"
+    }
+    if cleaned.contains("__") {
+        return cleaned.replace("__", "_")
+    }
+    cleaned
+}
+
+priv fn sanitize_opt_name(mut opt: Option<str>) {
+    if opt is .Some(n) && name_needs_sanitize(n) {
+        let fixed = sanitize_ident_name(n)
+        opt = .Some(move fixed)
+    }
+}
+
+priv fn sanitize_function_names(mut fun: naga_ir_core.Function) {
+    sanitize_opt_name(mut fun.name)
+    for arg in mut fun.arguments {
+        sanitize_opt_name(mut arg.name)
+    }
+    for lv in mut fun.local_variables {
+        sanitize_opt_name(mut lv.name)
+    }
+}
+
+priv fn type_inner_needs_fix(inner: naga_ir_core.TypeInner) -> bool {
+    match inner {
+        .Scalar { scalar } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Vector { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Matrix { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .ValuePointer { scalar, .. } => scalar.kind == .AbstractFloat || scalar.kind == .AbstractInt
+        .Struct { members, .. } => for m in members {
+            if m.name is .Some(mn) && name_needs_sanitize(mn) {
+                break true
+            }
+        } else { false }
+        _ => false
+    }
+}
+
+priv fn fix_type_inner(inner: naga_ir_core.TypeInner) -> naga_ir_core.TypeInner {
+    match inner {
+        .Scalar { scalar } => .Scalar { scalar: concretize_scalar(scalar) }
+        .Vector { size, scalar } => .Vector { size, scalar: concretize_scalar(scalar) }
+        .Matrix { columns, rows, scalar } => .Matrix { columns, rows, scalar: concretize_scalar(scalar) }
+        .ValuePointer { size, scalar, space } => .ValuePointer { size, scalar: concretize_scalar(scalar), space }
+        .Struct { members, span } => {
+            let fixed_members: Vec<naga_ir_core.StructMember> = Vec.with_capacity<naga_ir_core.StructMember>(members.len())
+            for m in members {
+                let mname: Option<str> = match m.name {
+                    .Some(mn) => if name_needs_sanitize(mn) { .Some(sanitize_ident_name(mn)) } else { .Some(mn.clone()) }
+                    .None => .None
+                }
+                fixed_members.push(naga_ir_core.StructMember {
+                    name: move mname,
+                    ty: m.ty,
+                    binding: m.binding,
+                    offset: m.offset,
+                })
+            }
+            .Struct { members: move fixed_members, span }
+        }
+        _ => .Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 4u8 } }
+    }
+}
+
+priv fn normalize_module_types(mut types: Vec<naga_ir_core.Type>) {
+    for ty in mut types {
+        sanitize_opt_name(mut ty.name)
+        if type_inner_needs_fix(ty.inner) {
+            let old_name: Option<str> = match ty.name {
+                .Some(n) => .Some(n.clone())
+                .None => .None
+            }
+            let new_inner = fix_type_inner(ty.inner)
+            ty = naga_ir_core.Type { name: move old_name, inner: move new_inner }
+        }
+    }
+}
+
+/// Tidy a module from `parse_str` for `naga_valid` and the backends: split `Emit` ranges around
+/// expressions that are never emitted, give abstract types a concrete one, and rename identifiers
+/// that the output languages reserve.
+pub fn normalize_module(mut module: naga_ir_core.Module) {
+    normalize_module_types(mut module.types)
+    for gv in mut module.global_variables {
+        sanitize_opt_name(mut gv.name)
+    }
+    for fun in mut module.functions {
+        sanitize_function_names(mut fun)
+        normalize_function_ir(mut fun)
+    }
+    for ep in mut module.entry_points {
+        sanitize_function_names(mut ep.function)
+        normalize_function_ir(mut ep.function)
+    }
+}

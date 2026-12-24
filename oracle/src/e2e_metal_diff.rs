@@ -1,7 +1,8 @@
-use crate::differential::{blood_db_dir, oracle_blood_out_dir, workspace_root};
+use crate::differential::{blood_db_dir, is_newer_than_sources, oracle_blood_out_dir, workspace_root};
+use crate::gpu_exec_diff::{run_gpu_exec_diff, GpuExecSummary};
 use crate::metal_gpu::{run_metal_gpu_oracle_and_bench, MetalGpuBenchResult};
-use crate::naga_suite::{bench_naga_throughput, shader_corpus, NagaBenchResult, ShaderCase};
-use naga::back::msl;
+use crate::naga_suite::{shader_corpus, ShaderCase};
+use naga::back::{glsl, hlsl, msl, spv};
 use naga::front::wgsl as wgsl_in;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 static METAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -94,6 +95,8 @@ pub struct WgslDiffSummary {
     pub accept_reject_matched: usize,
     pub accept_reject_mismatches: usize,
     pub blood_msl_emitted: usize,
+    /// Shaders whose SPIR-V, HLSL and GLSL were all written. The rest use a WGSL built-in one of them refuses.
+    pub blood_all_backends: usize,
     pub blood_xcrun_metal_checked: usize,
     pub blood_xcrun_metal_passed: usize,
     pub blood_xcrun_metal_failed: usize,
@@ -103,22 +106,20 @@ pub struct WgslDiffSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NagaHeadToHeadBench {
-    pub rust_parse_validate_us_per_shader: f64,
-    pub rust_parse_validate_mb_per_sec: f64,
-    pub rust_wgsl_to_msl_us_per_shader: f64,
-    pub rust_wgsl_to_msl_mb_per_sec: f64,
-    pub rust_full_4backend_us_per_shader: f64,
-    pub rust_full_4backend_mb_per_sec: f64,
-    pub blood_parse_validate_us_per_shader: Option<f64>,
-    pub blood_parse_validate_mb_per_sec: Option<f64>,
-    pub blood_full_4backend_us_per_shader: Option<f64>,
-    pub blood_full_4backend_mb_per_sec: Option<f64>,
-    pub blood_wgsl_to_msl_us_per_shader: Option<f64>,
-    pub blood_wgsl_to_msl_mb_per_sec: Option<f64>,
-    pub parse_validate_speedup_vs_rust: Option<f64>,
-    pub full_4backend_speedup_vs_rust: Option<f64>,
-    pub wgsl_to_msl_speedup_vs_rust: Option<f64>,
-    pub raw_blood_bench: serde_json::Value,
+    /// Shaders timed for parsing, validation and MSL, the same ones on both sides.
+    pub shaders: usize,
+    /// Shaders every Blood backend accepts: the only ones timed for all four backends.
+    pub four_backend_shaders: usize,
+    pub parse_validate: StageBench,
+    pub wgsl_to_msl: StageBench,
+    pub full_4backend: StageBench,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageBench {
+    pub rust_us_per_shader: f64,
+    pub blood_us_per_shader: f64,
+    pub speedup_vs_rust: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +131,7 @@ pub struct E2eMetalDiffReport {
     pub saxpy: Option<SaxpyDiffResult>,
     pub triangle: Option<TriangleDiffResult>,
     pub wgsl_diff: Option<WgslDiffSummary>,
+    pub gpu_exec: Option<GpuExecSummary>,
     pub naga_bench: Option<NagaHeadToHeadBench>,
     pub mismatches: Vec<String>,
     pub all_passed: bool,
@@ -247,25 +249,6 @@ fn bad_ret() -> vec4<f32> { return vec3<f32>(1.0, 2.0, 3.0); }
     corpus
 }
 
-fn newest_blood_source_mtime(dir: &Path) -> Option<SystemTime> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut newest: Option<SystemTime> = None;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("blood") {
-            if let Ok(meta) = p.metadata() {
-                if let Ok(mt) = meta.modified() {
-                    newest = Some(match newest {
-                        Some(cur) if cur >= mt => cur,
-                        _ => mt,
-                    });
-                }
-            }
-        }
-    }
-    newest
-}
-
 fn blood_gpu_has_main_entry(pkg_dir: &Path) -> bool {
     if let Ok(entries) = std::fs::read_dir(pkg_dir) {
         for entry in entries.flatten() {
@@ -305,14 +288,13 @@ pub fn discover_or_build_blood_gpu_cli(
 
     let root = workspace_root()?;
     let pkg_dir = root.join("pkg/blood_gpu");
-    let src_mtime = newest_blood_source_mtime(&pkg_dir);
 
     let prebuilt_candidates = [
         root.join(".blood/out/blood_gpu_cli"),
         pkg_dir.join(".blood/out/blood_gpu_cli"),
     ];
     for c in &prebuilt_candidates {
-        if c.exists() {
+        if is_newer_than_sources(&root, c) {
             return Ok(BloodGpuCliStatus::Available(c.clone()));
         }
     }
@@ -324,14 +306,8 @@ pub fn discover_or_build_blood_gpu_cli(
     }
 
     let cached_out = oracle_blood_out_dir().join("blood_gpu_cli");
-    if cached_out.exists() {
-        let is_fresh = match (cached_out.metadata().and_then(|m| m.modified()).ok(), src_mtime) {
-            (Some(bin_t), Some(src_t)) => bin_t >= src_t,
-            _ => true,
-        };
-        if is_fresh {
-            return Ok(BloodGpuCliStatus::Available(cached_out));
-        }
+    if is_newer_than_sources(&root, &cached_out) {
+        return Ok(BloodGpuCliStatus::Available(cached_out));
     }
 
     if !blood_gpu_has_main_entry(&pkg_dir) {
@@ -744,60 +720,68 @@ fn extract_blood_wgsl_response(resp: &serde_json::Value) -> (bool, Option<String
     (valid, msl, error)
 }
 
-pub fn run_wgsl_ndjson_diff(blood_cli: &Path) -> Result<WgslDiffSummary, String> {
-    let corpus = e2e_wgsl_corpus();
-    let mut payload = String::with_capacity(corpus.len() * 512);
-    for case in &corpus {
-        let req = serde_json::json!({
-            "id": case.name,
-            "name": case.name,
-            "wgsl": case.wgsl,
-        });
-        payload.push_str(&serde_json::to_string(&req).map_err(|e| e.to_string())?);
-        payload.push('\n');
-    }
+/// Runs `blood_gpu_cli` with `args`, sending it one `{"id", "wgsl"}` line for each shader.
+fn run_blood_on_shaders(blood_cli: &Path, args: &[&str], shaders: &[(&str, &str)]) -> Result<String, String> {
+    let requests: Vec<_> = shaders.iter().map(|(id, wgsl)| serde_json::json!({ "id": id, "wgsl": wgsl })).collect();
+    run_blood_on_requests(blood_cli, args, &requests)
+}
 
+fn run_blood_on_requests(blood_cli: &Path, args: &[&str], requests: &[serde_json::Value]) -> Result<String, String> {
+    let payload: String = requests.iter().map(|r| format!("{r}\n")).collect();
     let mut child = Command::new(blood_cli)
-        .arg("--wgsl-ndjson")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {} --wgsl-ndjson: {e}", blood_cli.display()))?;
+        .map_err(|e| format!("failed to run {} {args:?}: {e}", blood_cli.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(payload.as_bytes())
-            .map_err(|e| format!("stdin write to --wgsl-ndjson failed: {e}"))?;
+            .map_err(|e| format!("write to blood_gpu_cli {args:?} failed: {e}"))?;
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("wait for --wgsl-ndjson failed: {e}"))?;
+        .map_err(|e| format!("wait for blood_gpu_cli {args:?} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "blood_gpu_cli --wgsl-ndjson exited {}: {}",
+            "blood_gpu_cli {args:?} exited {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut responses: Vec<serde_json::Value> = Vec::with_capacity(corpus.len());
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("bad --wgsl-ndjson line `{trimmed}`: {e}"))?;
-        responses.push(v);
+/// Blood's `--wgsl-ndjson` answer for each `(id, wgsl)`, in order.
+pub fn blood_wgsl_responses(blood_cli: &Path, shaders: &[(&str, &str)]) -> Result<Vec<serde_json::Value>, String> {
+    let stdout = run_blood_on_shaders(blood_cli, &["--wgsl-ndjson"], shaders)?;
+    parse_responses(&stdout, shaders.len())
+}
+
+/// Blood's `--to-msl-ndjson` answer for each request, in order. A request holds `spv` or `glsl`.
+pub fn blood_to_msl_responses(blood_cli: &Path, requests: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, String> {
+    let stdout = run_blood_on_requests(blood_cli, &["--to-msl-ndjson"], requests)?;
+    parse_responses(&stdout, requests.len())
+}
+
+fn parse_responses(stdout: &str, expected: usize) -> Result<Vec<serde_json::Value>, String> {
+    let responses = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|line| serde_json::from_str(line).map_err(|e| format!("bad NDJSON line from Blood `{line}`: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if responses.len() != expected {
+        return Err(format!("NDJSON count mismatch: sent {expected}, received {}", responses.len()));
     }
-    if responses.len() != corpus.len() {
-        return Err(format!(
-            "--wgsl-ndjson count mismatch: sent {}, received {}",
-            corpus.len(),
-            responses.len()
-        ));
-    }
+    Ok(responses)
+}
+
+pub fn run_wgsl_ndjson_diff(blood_cli: &Path) -> Result<WgslDiffSummary, String> {
+    let corpus = e2e_wgsl_corpus();
+    let shaders: Vec<_> = corpus.iter().map(|c| (c.name.as_str(), c.wgsl.as_str())).collect();
+    let responses = blood_wgsl_responses(blood_cli, &shaders)?;
 
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let mut entries = Vec::with_capacity(corpus.len());
@@ -901,6 +885,10 @@ pub fn run_wgsl_ndjson_diff(blood_cli: &Path) -> Result<WgslDiffSummary, String>
         accept_reject_matched,
         accept_reject_mismatches: corpus.len() - accept_reject_matched,
         blood_msl_emitted,
+        blood_all_backends: entries
+            .iter()
+            .filter(|e| e.blood_msl_bytes > 0 && e.blood_spv_words > 0 && e.blood_hlsl_bytes > 0 && e.blood_glsl_bytes > 0)
+            .count(),
         blood_xcrun_metal_checked,
         blood_xcrun_metal_passed,
         blood_xcrun_metal_failed,
@@ -909,165 +897,101 @@ pub fn run_wgsl_ndjson_diff(blood_cli: &Path) -> Result<WgslDiffSummary, String>
     })
 }
 
-fn bench_rust_wgsl_to_msl(iterations_per_shader: u64) -> (f64, f64) {
-    let valid_shaders: Vec<ShaderCase> = shader_corpus()
-        .into_iter()
-        .filter(|s| s.expected_valid)
-        .collect();
-    let corpus_bytes: usize = valid_shaders.iter().map(|s| s.wgsl.len()).sum();
-    let total_compiles = iterations_per_shader * valid_shaders.len() as u64;
-    let total_bytes = iterations_per_shader * corpus_bytes as u64;
+const BENCH_ROUNDS: usize = 5;
 
+/// Rust's median microseconds per shader for `[parse+validate, +MSL, +all four backends]`. The first
+/// two are timed on `shaders`, the last on `four`.
+fn bench_rust_naga(shaders: &[ShaderCase], four: &[ShaderCase], iters: usize) -> [f64; 3] {
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-    let msl_opts = msl::Options {
-        lang_version: (2, 4),
-        ..Default::default()
-    };
+    let msl_opts = msl::Options { lang_version: (3, 1), ..Default::default() };
     let msl_pipe = msl::PipelineOptions::default();
+    let spv_opts = spv::Options::default();
+    let hlsl_opts = hlsl::Options::default();
+    let hlsl_pipe = hlsl::PipelineOptions::default();
+    let glsl_opts = glsl::Options { version: glsl::Version::Desktop(450), ..Default::default() };
 
-    let t0 = Instant::now();
-    for _ in 0..iterations_per_shader {
-        for s in &valid_shaders {
-            let m = wgsl_in::parse_str(&s.wgsl).expect("valid wgsl");
-            let info = validator.validate(&m).expect("valid module");
-            let (msl_s, _) = msl::write_string(&m, &info, &msl_opts, &msl_pipe).expect("msl");
-            black_box(msl_s.len());
-        }
-    }
-    let secs = t0.elapsed().as_secs_f64();
-    let us_per_shader = (secs * 1e6) / (total_compiles as f64);
-    let mb_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / secs;
-    (us_per_shader, mb_per_sec)
+    [(shaders, 0), (shaders, 1), (four, 2)].map(|(set, stage)| {
+        let mut rounds: Vec<f64> = (0..BENCH_ROUNDS)
+            .map(|_| {
+                let t0 = Instant::now();
+                for s in std::iter::repeat_n(set, iters).flatten() {
+                    let m = wgsl_in::parse_str(&s.wgsl).expect("valid wgsl");
+                    let info = validator.validate(&m).expect("valid module");
+                    if stage >= 1 {
+                        black_box(msl::write_string(&m, &info, &msl_opts, &msl_pipe).expect("msl"));
+                    }
+                    if stage >= 2 {
+                        black_box(spv::write_vec(&m, &info, &spv_opts, None).expect("spv"));
+                        let mut out = String::new();
+                        hlsl::Writer::new(&mut out, &hlsl_opts, &hlsl_pipe).write(&m, &info, None).expect("hlsl");
+                        black_box(&out);
+                        // Blood writes GLSL for every entry point, so this does too.
+                        for ep in &m.entry_points {
+                            let pipe = glsl::PipelineOptions {
+                                shader_stage: ep.stage,
+                                entry_point: ep.name.clone(),
+                                multiview: None,
+                            };
+                            let mut out = String::new();
+                            glsl::Writer::new(&mut out, &m, &info, &glsl_opts, &pipe, Default::default())
+                                .and_then(|mut w| w.write())
+                                .expect("glsl");
+                            black_box(&out);
+                        }
+                    }
+                    black_box((&m, &info));
+                }
+                t0.elapsed().as_secs_f64() * 1e6 / (iters * set.len().max(1)) as f64
+            })
+            .collect();
+        rounds.sort_by(f64::total_cmp);
+        rounds[BENCH_ROUNDS / 2]
+    })
 }
 
-pub fn parse_blood_naga_bench(
-    blood_json: serde_json::Value,
-    rust_naga: &NagaBenchResult,
-    rust_msl_us: f64,
-    rust_msl_mbs: f64,
-) -> NagaHeadToHeadBench {
-    let blood_pv_us = first_f64(
-        &blood_json,
-        &[
-            "parse_validate_us_per_shader",
-            "pv_us_per_shader",
-            "parse_us_per_shader",
-            "us_per_shader",
-        ],
-    );
-    let blood_pv_mbs = first_f64(
-        &blood_json,
-        &[
-            "parse_validate_mb_per_sec",
-            "pv_mb_per_sec",
-            "parse_mb_per_sec",
-            "mb_per_sec",
-        ],
-    );
-    let blood_full4_us = first_f64(
-        &blood_json,
-        &[
-            "full_4backend_us_per_shader",
-            "full_msl_spv_hlsl_glsl_us_per_shader",
-            "full_us_per_shader",
-        ],
-    );
-    let blood_full4_mbs = first_f64(
-        &blood_json,
-        &[
-            "full_4backend_mb_per_sec",
-            "full_pipeline_mb_per_sec",
-            "full_mb_per_sec",
-        ],
-    );
-    let blood_msl_us = first_f64(
-        &blood_json,
-        &[
-            "wgsl_to_msl_us_per_shader",
-            "full_msl_us_per_shader",
-            "msl_us_per_shader",
-        ],
-    );
-    let blood_msl_mbs = first_f64(
-        &blood_json,
-        &[
-            "wgsl_to_msl_mb_per_sec",
-            "full_msl_mb_per_sec",
-            "msl_mb_per_sec",
-        ],
-    );
-
-    let pv_speedup = blood_pv_us.and_then(|b| {
-        if b > 0.0 {
-            Some(rust_naga.parse_validate_us_per_shader / b)
-        } else {
-            None
+/// Times both compilers on the same shaders: the valid ones in the 48-shader corpus.
+fn run_bench_naga_step(blood_cli: &Path, diff: &WgslDiffSummary) -> Result<NagaHeadToHeadBench, String> {
+    let (mut shaders, mut four) = (Vec::new(), Vec::new());
+    for (case, e) in e2e_wgsl_corpus().into_iter().zip(&diff.entries) {
+        if !(e.rust_valid && e.blood_msl_bytes > 0) {
+            continue;
         }
-    });
-    let full4_speedup = blood_full4_us.and_then(|b| {
-        if b > 0.0 {
-            Some(rust_naga.full_msl_spv_hlsl_glsl_us_per_shader / b)
-        } else {
-            None
+        if e.blood_spv_words > 0 && e.blood_hlsl_bytes > 0 && e.blood_glsl_bytes > 0 {
+            four.push(case.clone());
         }
-    });
-    let msl_speedup = blood_msl_us.and_then(|b| {
-        if b > 0.0 {
-            Some(rust_msl_us / b)
-        } else {
-            None
-        }
-    });
-
-    NagaHeadToHeadBench {
-        rust_parse_validate_us_per_shader: rust_naga.parse_validate_us_per_shader,
-        rust_parse_validate_mb_per_sec: rust_naga.parse_validate_mb_per_sec,
-        rust_wgsl_to_msl_us_per_shader: rust_msl_us,
-        rust_wgsl_to_msl_mb_per_sec: rust_msl_mbs,
-        rust_full_4backend_us_per_shader: rust_naga.full_msl_spv_hlsl_glsl_us_per_shader,
-        rust_full_4backend_mb_per_sec: rust_naga.full_pipeline_mb_per_sec,
-        blood_parse_validate_us_per_shader: blood_pv_us,
-        blood_parse_validate_mb_per_sec: blood_pv_mbs,
-        blood_full_4backend_us_per_shader: blood_full4_us,
-        blood_full_4backend_mb_per_sec: blood_full4_mbs,
-        blood_wgsl_to_msl_us_per_shader: blood_msl_us,
-        blood_wgsl_to_msl_mb_per_sec: blood_msl_mbs,
-        parse_validate_speedup_vs_rust: pv_speedup,
-        full_4backend_speedup_vs_rust: full4_speedup,
-        wgsl_to_msl_speedup_vs_rust: msl_speedup,
-        raw_blood_bench: blood_json,
+        shaders.push(case);
     }
-}
-
-fn run_bench_naga_step(
-    blood_cli: &Path,
-    rust_naga: &NagaBenchResult,
-) -> Result<NagaHeadToHeadBench, String> {
-    let out = Command::new(blood_cli)
-        .arg("--bench-naga")
-        .output()
-        .map_err(|e| format!("failed to run {} --bench-naga: {e}", blood_cli.display()))?;
-    if !out.status.success() {
+    let input: Vec<_> = shaders.iter().map(|c| (c.name.as_str(), c.wgsl.as_str())).collect();
+    let val = parse_json_payload(&run_blood_on_shaders(blood_cli, &["--bench-naga", "40", "-"], &input)?)?;
+    let count = |k: &str| val[k].as_u64().unwrap_or(u64::MAX) as usize;
+    if count("corpus_shaders") != shaders.len() || count("four_backend_shaders") != four.len() {
         return Err(format!(
-            "blood_gpu_cli --bench-naga exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
+            "Blood timed a different set of shaders than Rust ({} and {}): {val}",
+            shaders.len(),
+            four.len()
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let val = parse_json_payload(&stdout)?;
-    let (rust_msl_us, rust_msl_mbs) = bench_rust_wgsl_to_msl(50);
-    Ok(parse_blood_naga_bench(val, rust_naga, rust_msl_us, rust_msl_mbs))
+    let rust = bench_rust_naga(&shaders, &four, 40);
+    let stage = |rust_us: f64, key: &str| -> Result<StageBench, String> {
+        let blood_us = val[key].as_f64().filter(|v| *v > 0.0).ok_or(format!("--bench-naga gave no {key}"))?;
+        Ok(StageBench { rust_us_per_shader: rust_us, blood_us_per_shader: blood_us, speedup_vs_rust: rust_us / blood_us })
+    };
+    Ok(NagaHeadToHeadBench {
+        shaders: shaders.len(),
+        four_backend_shaders: four.len(),
+        parse_validate: stage(rust[0], "parse_validate_us_per_shader")?,
+        wgsl_to_msl: stage(rust[1], "wgsl_to_msl_us_per_shader")?,
+        full_4backend: stage(rust[2], "full_4backend_us_per_shader")?,
+    })
 }
 
 /// Runs Suite (f): Live End-to-End WGSL -> Naga -> Metal Differential Verification & Benchmark.
-/// Optionally reuses already-measured `rust_metal` and `rust_naga` results (e.g. from `all`).
+/// Optionally reuses an already-measured `rust_metal` result (e.g. from `all`).
 /// When `allow_build_unavailable` is true, missing/unbuildable `blood_gpu.main` yields
 /// `available: false` instead of an error.
 pub fn run_e2e_metal_diff(
     custom_bin: Option<&Path>,
     existing_rust_metal: Option<&MetalGpuBenchResult>,
-    existing_rust_naga: Option<&NagaBenchResult>,
     auto_build: bool,
     allow_build_unavailable: bool,
 ) -> Result<E2eMetalDiffReport, String> {
@@ -1083,6 +1007,7 @@ pub fn run_e2e_metal_diff(
                 saxpy: None,
                 triangle: None,
                 wgsl_diff: None,
+                gpu_exec: None,
                 naga_bench: None,
                 mismatches: Vec::new(),
                 all_passed: false,
@@ -1099,19 +1024,12 @@ pub fn run_e2e_metal_diff(
         }
     };
 
-    let owned_naga;
-    let rust_naga = match existing_rust_naga {
-        Some(n) => n,
-        None => {
-            owned_naga = bench_naga_throughput(50);
-            &owned_naga
-        }
-    };
-
     let (saxpy, triangle, mut mismatches) = run_live_metal_diff_step(&blood_cli, rust_metal)?;
     let wgsl_diff = run_wgsl_ndjson_diff(&blood_cli)?;
     mismatches.extend(wgsl_diff.mismatches.iter().cloned());
-    let naga_bench = run_bench_naga_step(&blood_cli, rust_naga)?;
+    let gpu_exec = run_gpu_exec_diff(&blood_cli)?;
+    mismatches.extend(gpu_exec.mismatches.iter().cloned());
+    let naga_bench = run_bench_naga_step(&blood_cli, &wgsl_diff)?;
 
     let saxpy_ok = saxpy.as_ref().map(|s| s.passed).unwrap_or(false);
     let triangle_ok = triangle.as_ref().map(|t| t.passed).unwrap_or(false);
@@ -1129,6 +1047,7 @@ pub fn run_e2e_metal_diff(
         saxpy,
         triangle,
         wgsl_diff: Some(wgsl_diff),
+        gpu_exec: Some(gpu_exec),
         naga_bench: Some(naga_bench),
         mismatches,
         all_passed,
@@ -1198,51 +1117,39 @@ pub fn print_e2e_report(report: &E2eMetalDiffReport) {
         );
     }
 
-    if let Some(ref b) = report.naga_bench {
+    if let Some(ref g) = report.gpu_exec {
         println!(
-            "    Head-to-Head Naga Parse+Validate       : Rust {:.2} us/sh ({:.2} MB/s) vs Blood {} ({}) [{}]",
-            b.rust_parse_validate_us_per_shader,
-            b.rust_parse_validate_mb_per_sec,
-            b.blood_parse_validate_us_per_shader
-                .map(|v| format!("{v:.2} us/sh"))
-                .unwrap_or_else(|| "n/a".into()),
-            b.blood_parse_validate_mb_per_sec
-                .map(|v| format!("{v:.2} MB/s"))
-                .unwrap_or_else(|| "n/a".into()),
-            b.parse_validate_speedup_vs_rust
-                .map(|v| format!("{v:.2}x"))
-                .unwrap_or_else(|| "n/a".into()),
+            "    GPU Results vs Rust naga ({} sh)       : MSL identical={}/{} | {} rejected as unsupported | read back through naga: WGSL={} SPIR-V={} GLSL={}",
+            g.cases,
+            g.msl_identical,
+            g.cases - g.unsupported,
+            g.unsupported,
+            g.wgsl_identical,
+            g.spv_identical,
+            g.glsl_identical
         );
-        if b.blood_full_4backend_us_per_shader.is_some() {
-            println!(
-                "    Head-to-Head Naga Full 4-Backend       : Rust {:.2} us/sh ({:.2} MB/s) vs Blood {} ({}) [{}]",
-                b.rust_full_4backend_us_per_shader,
-                b.rust_full_4backend_mb_per_sec,
-                b.blood_full_4backend_us_per_shader
-                    .map(|v| format!("{v:.2} us/sh"))
-                    .unwrap_or_else(|| "n/a".into()),
-                b.blood_full_4backend_mb_per_sec
-                    .map(|v| format!("{v:.2} MB/s"))
-                    .unwrap_or_else(|| "n/a".into()),
-                b.full_4backend_speedup_vs_rust
-                    .map(|v| format!("{v:.2}x"))
-                    .unwrap_or_else(|| "n/a".into()),
-            );
+        println!(
+            "    Read By Blood, Blood's / Rust's output : SPIR-V={}/{} GLSL={}/{} | {} refused",
+            g.own_spv_identical,
+            g.rust_spv_identical,
+            g.own_glsl_identical,
+            g.rust_glsl_identical,
+            g.input_refused.len()
+        );
+        for m in &g.mismatches {
+            println!("      MISMATCH {m}");
         }
-        if b.blood_wgsl_to_msl_us_per_shader.is_some() {
+    }
+
+    if let Some(ref b) = report.naga_bench {
+        for (what, n, s) in [
+            ("Parse+Validate   ", b.shaders, &b.parse_validate),
+            ("WGSL->MSL        ", b.shaders, &b.wgsl_to_msl),
+            ("Full 4-Backend   ", b.four_backend_shaders, &b.full_4backend),
+        ] {
             println!(
-                "    Head-to-Head Naga WGSL->MSL            : Rust {:.2} us/sh ({:.2} MB/s) vs Blood {} ({}) [{}]",
-                b.rust_wgsl_to_msl_us_per_shader,
-                b.rust_wgsl_to_msl_mb_per_sec,
-                b.blood_wgsl_to_msl_us_per_shader
-                    .map(|v| format!("{v:.2} us/sh"))
-                    .unwrap_or_else(|| "n/a".into()),
-                b.blood_wgsl_to_msl_mb_per_sec
-                    .map(|v| format!("{v:.2} MB/s"))
-                    .unwrap_or_else(|| "n/a".into()),
-                b.wgsl_to_msl_speedup_vs_rust
-                    .map(|v| format!("{v:.2}x"))
-                    .unwrap_or_else(|| "n/a".into()),
+                "    Same {n} Shaders, {what}         : Rust {:.2} us/sh vs Blood {:.2} us/sh [{:.2}x]",
+                s.rust_us_per_shader, s.blood_us_per_shader, s.speedup_vs_rust
             );
         }
     }
@@ -1390,7 +1297,7 @@ mod tests {
     #[test]
     fn e2e_live_metal_diff_if_blood_gpu_cli_available() {
         let strict_live = std::env::var("BLOOD_GPU_E2E_LIVE").is_ok();
-        let report = run_e2e_metal_diff(None, None, None, strict_live, true)
+        let report = run_e2e_metal_diff(None, None, strict_live, true)
             .expect("e2e_metal_diff probe must not error");
         let serialized =
             serde_json::to_string(&report).expect("E2eMetalDiffReport must serialize to JSON");
@@ -1411,17 +1318,6 @@ mod tests {
             report.naga_bench.is_some(),
             "naga_bench must populate when blood_gpu_cli is available"
         );
-        if strict_live {
-            assert!(
-                report.all_passed,
-                "Live E2E Metal diff failed: {:?}",
-                report.mismatches
-            );
-        } else if !report.all_passed {
-            eprintln!(
-                "Live E2E Metal diff ran against blood_gpu_cli with {} in-progress parity mismatch(es) (run `cargo run --release -- e2e` or set BLOOD_GPU_E2E_LIVE=1 to enforce strictly)",
-                report.mismatches.len()
-            );
-        }
+        assert!(report.all_passed, "Live E2E Metal diff failed: {:?}", report.mismatches);
     }
 }

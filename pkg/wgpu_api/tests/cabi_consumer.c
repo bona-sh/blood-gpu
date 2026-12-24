@@ -108,8 +108,51 @@ int main(void) {
     assert(pl != 0);
     uint64_t cp = wgpuDeviceCreateComputePipeline(dev, pl, sm, (const uint8_t *)"main", 4);
     assert(cp != 0);
-    uint64_t rp_pipe = wgpuDeviceCreateRenderPipeline(dev, pl, sm, sm, 21);
+    const char *draw_wgsl =
+        "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n"
+        "    return vec4<f32>(f32(i), 0.0, 0.0, 1.0);\n"
+        "}\n"
+        "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n";
+    uint64_t draw_sm = wgpuDeviceCreateShaderModule(dev, (const uint8_t *)draw_wgsl, strlen(draw_wgsl));
+    assert(draw_sm != 0);
+    uint64_t rp_pipe = wgpuDeviceCreateRenderPipeline(dev, pl, draw_sm, draw_sm, 21);
     assert(rp_pipe != 0);
+
+    /* Bad input is refused when the object is created. */
+    const char *bad_wgsl = "this is not a shader";
+    assert(wgpuDeviceCreateShaderModule(dev, (const uint8_t *)bad_wgsl, strlen(bad_wgsl)) == 0);
+    assert(wgpuDeviceCreateRenderPipeline(dev, pl, sm, sm, 21) == 0);          /* compute-only module */
+    assert(wgpuDeviceCreateRenderPipeline(dev, pl, draw_sm, draw_sm, 999) == 0); /* no such format */
+    assert(wgpuDeviceCreateComputePipeline(dev, pl, draw_sm, (const uint8_t *)"vs_main", 7) == 0);
+    assert(wgpuDeviceCreateComputePipeline(dev, pl, 0xdeadbeef, (const uint8_t *)"main", 4) == 0);
+    assert(wgpuDeviceCreateComputePipeline(dev, 0xdeadbeef, sm, (const uint8_t *)"main", 4) == 0);
+    assert(wgpuDeviceCreatePipelineLayout(dev, 0xdeadbeef) == 0);
+
+    /* Every creatable format keeps its id. Formats 49 to 117 can be queried, not created. */
+    /* The 16-bit normalized formats and Depth32FloatStencil8 need features this device lacks. */
+    for (uint32_t f = 0; f < 49; f++) {
+        int needs_feature = f == 6 || f == 7 || f == 18 || f == 19 || f == 37 || f == 38 || f == 48;
+        wgpu_api_WgpuTextureDescriptorC ftd = td;
+        ftd.mip_level_count = 1;
+        ftd.format = f;
+        ftd.usage = 4;
+        uint64_t ft = wgpuDeviceCreateTexture(dev, &ftd);
+        assert(needs_feature ? ft == 0 : ft != 0 && wgpuTextureGetFormat(ft) == f);
+    }
+    wgpu_api_WgpuTextureDescriptorC bad_td = td;
+    bad_td.format = 52;
+    assert(wgpuDeviceCreateTexture(dev, &bad_td) == 0);
+
+    /* Bind groups: the buffer must exist, fit the range and have the usage. */
+    wgpu_api_WgpuBufferDescriptorC storage_bd = { .size = 512, .usage = 128, .mapped_at_creation = 0 };
+    uint64_t storage = wgpuDeviceCreateBuffer(dev, &storage_bd);
+    assert(storage != 0);
+    uint64_t bg = wgpuDeviceCreateBindGroup(dev, bgl, 0, storage, 256, 256);
+    assert(bg != 0);
+    assert(wgpuDeviceCreateBindGroup(dev, bgl, 0, storage, 256, 512) == 0);     /* past the end */
+    assert(wgpuDeviceCreateBindGroup(dev, bgl, 0, storage, 4, 64) == 0);        /* misaligned */
+    assert(wgpuDeviceCreateBindGroup(dev, bgl, 0, src, 0, 64) == 0);            /* no STORAGE usage */
+    assert(wgpuDeviceCreateBindGroup(dev, bgl, 0, 0xdeadbeef, 0, 64) == 0);
 
     uint64_t rbe = wgpuDeviceCreateRenderBundleEncoder(dev, 21, 1);
     assert(rbe != 0);
@@ -129,10 +172,15 @@ int main(void) {
 
     uint64_t cpass = wgpuCommandEncoderBeginComputePass(enc);
     assert(cpass != 0);
+    assert(wgpuComputePassEncoderSetPipeline(cpass, 0xdeadbeef) == 7);
+    assert(wgpuComputePassEncoderSetPipeline(cpass, rp_pipe) == 7);
     assert(wgpuComputePassEncoderSetPipeline(cpass, cp) == 0);
+    assert(wgpuComputePassEncoderSetBindGroup(cpass, 0, bg) == 0);
+    assert(wgpuComputePassEncoderSetBindGroup(cpass, 0, 0xdeadbeef) == 7);
     assert(wgpuComputePassEncoderDispatchWorkgroups(cpass, 64, 1, 1) == 0);
     assert(wgpuComputePassEncoderEnd(cpass, enc) == 0);
 
+    assert(wgpuCommandEncoderBeginRenderPass(enc, 0xdeadbeef) == 0);
     uint64_t rpass = wgpuCommandEncoderBeginRenderPass(enc, view);
     assert(rpass != 0);
     assert(wgpuRenderPassEncoderSetPipeline(rpass, rp_pipe) == 0);
@@ -141,6 +189,15 @@ int main(void) {
     assert(wgpuRenderPassEncoderSetStencilReference(rpass, 1) == 0);
     assert(wgpuRenderPassEncoderDraw(rpass, 3, 1, 0, 0) == 0);
     assert(wgpuRenderPassEncoderExecuteBundle(rpass, rb) == 0);
+    assert(wgpuRenderPassEncoderExecuteBundle(rpass, 0xdeadbeef) == 7);
+    assert(wgpuRenderPassEncoderSetPipeline(rpass, 0xdeadbeef) == 7);
+    assert(wgpuRenderPassEncoderSetVertexBuffer(rpass, 0, src, 0) == 1);        /* no VERTEX usage */
+    assert(wgpuRenderPassEncoderSetBlendConstant(rpass, 0.1, 0.2, 0.3, 0.4) == 0);
+    /* A draw packet holds counts below 2^24. */
+    assert(wgpuRenderPassEncoderDraw(rpass, 1u << 24, 1, 0, 0) == 1);
+    assert(wgpuRenderPassEncoderDrawBatch(rpass, 2, 1u << 24, 1) == 1);
+    const uint32_t big_multi[8] = { 3, 1, 0, 0, 1u << 24, 1, 0, 0 };
+    assert(wgpuRenderPassEncoderDrawMulti(rpass, big_multi, 8) == 1);
     assert(wgpuRenderPassEncoderEnd(rpass, enc) == 0);
 
     uint64_t cb = wgpuCommandEncoderFinish(enc);

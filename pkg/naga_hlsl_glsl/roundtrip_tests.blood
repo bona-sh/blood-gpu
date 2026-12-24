@@ -69,7 +69,8 @@ void main() {
     assert wgsl.contains("@location(0) in_pos: vec3<f32>")
     assert wgsl.contains("@location(1) in_uv: vec2<f32>")
     assert wgsl.contains("@builtin(position)")
-    assert wgsl.contains("cam.view_proj * world_pos")
+    assert wgsl.contains("let _e12 = cam.view_proj;")
+    assert wgsl.contains("gl_Position = (_e12 * _e14);")
 
     // 2. Emit HLSL SM 5.1
     let hlsl = write_hlsl(module, HlslOptions.default())?
@@ -78,7 +79,7 @@ void main() {
     assert hlsl.contains("SV_Position")
     assert hlsl.contains("LOC0")
     assert hlsl.contains("LOC1")
-    assert hlsl.contains("mul(world_pos, cam.view_proj)")
+    assert hlsl.contains("mul(_e14, _e12)")
 
     // 3. Emit GLSL 450 & re-parse emitted GLSL!
     let glsl_out = write_glsl(module, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" })?
@@ -131,8 +132,9 @@ void main() {
     assert wgsl.contains("@builtin(front_facing)")
     assert wgsl.contains("discard;")
     assert wgsl.contains("select(0.75f, 1.5f, gl_FrontFacing)")
-    assert wgsl.contains("bitcast<u32>(lit.x)")
-    assert wgsl.contains("bitcast<f32>(bits)")
+    assert wgsl.contains("let _e29 = lit.x;")
+    assert wgsl.contains("bitcast<u32>(_e29)")
+    assert wgsl.contains("bitcast<f32>(_e33)")
 
     // HLSL
     let hlsl = write_hlsl(module, HlslOptions.default())?
@@ -141,8 +143,9 @@ void main() {
     assert hlsl.contains("SV_Target0")
     assert hlsl.contains("discard;")
     // `lit` is an HLSL intrinsic so HlslNamer escapes it to `lit_`
-    assert hlsl.contains("asuint(lit_.x)")
-    assert hlsl.contains("asfloat(bits)")
+    assert hlsl.contains("float _e29 = lit_.x;")
+    assert hlsl.contains("asuint(_e29)")
+    assert hlsl.contains("asfloat(_e33)")
 
     // GLSL ES 310 round-trip
     let es_opts = GlslOptions.default()
@@ -151,8 +154,8 @@ void main() {
     assert glsl_es.contains("#version 310 es")
     assert glsl_es.contains("precision highp float;")
     assert glsl_es.contains("discard;")
-    assert glsl_es.contains("floatBitsToUint(lit.x)")
-    assert glsl_es.contains("uintBitsToFloat(bits)")
+    assert glsl_es.contains("floatBitsToUint(_e29)")
+    assert glsl_es.contains("uintBitsToFloat(_e33)")
 
     let reparsed = parse_glsl(glsl_es, .Fragment)?
     assert reparsed.functions.len() == 1
@@ -211,8 +214,9 @@ void main() {
     assert hlsl.contains("[numthreads(64, 1, 1)]")
     assert hlsl.contains("SV_DispatchThreadID")
     assert hlsl.contains("SV_GroupIndex")
-    assert hlsl.contains("asfloat(in_buf.Load((gid) * 4))")
-    assert hlsl.contains("out_buf.Store((gid) * 4, asuint(")
+    assert hlsl.contains("asfloat(in_buf.Load((_e8) * 4))")
+    assert hlsl.contains("tile = (float[64])0;")
+    assert hlsl.contains("out_buf.Store((_e36) * 4, asuint(")
     assert hlsl.contains("GroupMemoryBarrierWithGroupSync();")
 
     // GLSL 450 round-trip
@@ -309,4 +313,47 @@ void main() {
     let glsl = write_glsl(module, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" })?
     assert glsl.contains("inout float x")
     assert glsl.contains("while(true)")
+}
+
+/// Why `body`, the statements of a compute `main`, is refused. Empty when it isn't.
+priv fn glsl_refusal(globals: str, body: str) -> str {
+    let src = "#version 450 core\nlayout(local_size_x = 1) in;\n$globals\nvoid main() { $body }\n"
+    match (try parse_glsl(src, .Compute)) {
+        .Ok(_) => ""
+        .Err(.UnsupportedFeature { message, .. }) => message
+        .Err(_) => "another error"
+    }
+}
+
+test "glsl_parser_refuses_what_it_would_get_wrong" {
+    assert glsl_refusal("const int n = 2;", "float a[n];") == "an array size that isn't a number"
+    assert glsl_refusal("layout(row_major) uniform;", "") == "layout qualifier 'row_major'"
+    assert glsl_refusal("layout(std140, binding = 0) uniform B { layout(offset = 16) float a; } b;", "") != ""
+    assert glsl_refusal("struct S { float a; };\nlayout(std140, binding = 0) uniform B { S s[2]; } b;", "").contains("std140")
+    assert glsl_refusal("", "for (int i = 0; i < 2; i++) { switch (i) { case 0: continue; default: break; } }") == "'continue' inside 'switch'"
+    assert glsl_refusal("const float k = 2.0;", "float a[2]; a[0] = k;") == ""
+}
+
+test "glsl_parser_nested_arrays_returns_and_interpolation" {
+    let src = """
+#version 450 core
+layout(location = 0) flat in float id;
+layout(location = 1) noperspective centroid in vec2 uv;
+layout(location = 0) out vec4 color;
+const float k = 2.0;
+void main() {
+    float a[2][3];
+    a[1][2] = k;
+    color = vec4(uv, a[1][2], 1);
+    if (id < 1.0) { return; }
+    color = vec4(1 << 2);
+}
+"""
+    let wgsl = write_wgsl(parse_glsl(src, .Fragment)?)?
+    assert wgsl.contains("@location(0) @interpolate(flat) id: f32")
+    assert wgsl.contains("@location(1) @interpolate(linear, centroid) uv: vec2<f32>")
+    assert wgsl.contains("var a: array<array<f32, 3>, 2>;")
+    assert wgsl.contains("k = 2.0f;")
+    // The early return and the last one both return `color`.
+    assert wgsl.split("return ").len() == 3
 }

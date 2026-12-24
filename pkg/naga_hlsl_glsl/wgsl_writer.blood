@@ -252,6 +252,7 @@ pub struct WgslWriter {
     pub arg_names: Vec<str>
     pub arg_is_ptr: Vec<bool>
     pub local_names: Vec<str>
+    pub temps: Vec<u8>
 }
 
 pub fn WgslWriter.new() -> WgslWriter {
@@ -268,6 +269,7 @@ pub fn WgslWriter.new() -> WgslWriter {
         arg_names: Vec.with_capacity(16),
         arg_is_ptr: Vec.with_capacity(16),
         local_names: Vec.with_capacity(16),
+        temps: Vec.with_capacity(64),
     }
 }
 
@@ -316,6 +318,11 @@ priv fn WgslWriter.reset(mut w: WgslWriter, module: naga_ir_core.Module) {
 
     for i in 0..module.functions.len() {
         let f = module.functions[i]
+        // Built-ins are called by their own name, and need no definition.
+        if naga_ir_core.wgsl_builtin_name(f) is .Some(b) {
+            w.func_names.push(b)
+            continue
+        }
         let raw = match f.name {
             .Some(n) => n,
             .None => "function_${i}",
@@ -609,12 +616,23 @@ priv fn wgsl_push_binding_attr(
             out.push_str(wgsl_builtin_str(builtin))
             out.push_str(") ")
         }
-        .Location { location } => {
+        .Location { location, interpolation } => {
             out.push_str("@location(")
             out.push_u64(location.to_u64())
             out.push_str(") ")
-            if needs_flat_check && is_integer_type(module, ty) {
-                out.push_str("@interpolate(flat) ")
+            if interpolation == .Default {
+                if needs_flat_check && is_integer_type(module, ty) { out.push_str("@interpolate(flat) ") }
+            } else {
+                out.push_str("@interpolate(")
+                out.push_str(match interpolation {
+                    .Flat | .Default => "flat"
+                    .Linear => "linear"
+                    .LinearCentroid => "linear, centroid"
+                    .LinearSample => "linear, sample"
+                    .PerspectiveCentroid => "perspective, centroid"
+                    .PerspectiveSample => "perspective, sample"
+                })
+                out.push_str(") ")
             }
         }
     }
@@ -710,6 +728,7 @@ priv fn WgslWriter.prepare_func_ctx(mut w: WgslWriter, module: naga_ir_core.Modu
     w.arg_names.clear()
     w.arg_is_ptr.clear()
     w.local_names.clear()
+    reset_temps(mut w.temps, func)
     for i in 0..func.arguments.len() {
         let a = func.arguments[i]
         let raw = match a.name {
@@ -777,6 +796,10 @@ priv fn wgsl_write_expr(
     let idx = expr_handle.index.to_u64()
     if idx >= func.expressions.len() {
         fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
+    }
+    if idx < w.temps.len() && w.temps[idx] == TEMP_SET {
+        push_temp_ident(mut out, expr_handle.index)
+        return
     }
     match func.expressions[idx] {
         .Literal { value } => wgsl_push_literal(mut out, value),
@@ -924,7 +947,7 @@ priv fn wgsl_write_expr(
 
 priv fn wgsl_write_block(
     module: naga_ir_core.Module,
-    w: WgslWriter,
+    mut w: WgslWriter,
     flags: u32,
     func: naga_ir_core.Function,
     mut out: std.bytes.Bytes,
@@ -932,13 +955,13 @@ priv fn wgsl_write_block(
     indent: u32,
 ) fails { WgslError } {
     for i in 0..stmts.len() {
-        wgsl_write_stmt(module, w, flags, func, mut out, stmts[i], indent)?
+        wgsl_write_stmt(module, mut w, flags, func, mut out, stmts[i], indent)?
     }
 }
 
 priv fn wgsl_write_stmt(
     module: naga_ir_core.Module,
-    w: WgslWriter,
+    mut w: WgslWriter,
     flags: u32,
     func: naga_ir_core.Function,
     mut out: std.bytes.Bytes,
@@ -946,11 +969,24 @@ priv fn wgsl_write_stmt(
     indent: u32,
 ) fails { WgslError } {
     match stmt {
-        .Emit { .. } => {}
+        .Emit { start, end } => for e in start..end {
+            let i = e.to_u64()
+            if i >= func.expressions.len() { fail .InvalidHandle { kind: "Expression", index: e } }
+            if load_needs_temp(module, func, i) {
+                push_indent_bytes(mut out, indent)
+                out.push_str("let ")
+                push_temp_ident(mut out, e)
+                push_eq_sp(mut out)
+                w.temps[i] = TEMP_NONE
+                wgsl_write_expr(module, w, func, mut out, naga_ir_core.Handle { index: e })?
+                out.push_str(";\n")
+                w.temps[i] = TEMP_SET
+            }
+        }
         .Block { body } => {
             push_indent_bytes(mut out, indent)
             out.push_str("{\n")
-            wgsl_write_block(module, w, flags, func, mut out, body, indent + 1)?
+            wgsl_write_block(module, mut w, flags, func, mut out, body, indent + 1)?
             push_indent_bytes(mut out, indent)
             out.push_str("}\n")
         }
@@ -959,11 +995,11 @@ priv fn wgsl_write_stmt(
             out.push_str("if ")
             wgsl_write_expr(module, w, func, mut out, condition)?
             out.push_str(" {\n")
-            wgsl_write_block(module, w, flags, func, mut out, accept, indent + 1)?
+            wgsl_write_block(module, mut w, flags, func, mut out, accept, indent + 1)?
             if reject.len() > 0 {
                 push_indent_bytes(mut out, indent)
                 out.push_str("} else {\n")
-                wgsl_write_block(module, w, flags, func, mut out, reject, indent + 1)?
+                wgsl_write_block(module, mut w, flags, func, mut out, reject, indent + 1)?
             }
             push_indent_bytes(mut out, indent)
             out.push_str("}\n")
@@ -971,11 +1007,11 @@ priv fn wgsl_write_stmt(
         .Loop { body, continuing, break_if } => {
             push_indent_bytes(mut out, indent)
             out.push_str("loop {\n")
-            wgsl_write_block(module, w, flags, func, mut out, body, indent + 1)?
+            wgsl_write_block(module, mut w, flags, func, mut out, body, indent + 1)?
             if continuing.len() > 0 || break_if.is_some() {
                 push_indent_bytes(mut out, indent + 1)
                 out.push_str("continuing {\n")
-                wgsl_write_block(module, w, flags, func, mut out, continuing, indent + 2)?
+                wgsl_write_block(module, mut w, flags, func, mut out, continuing, indent + 2)?
                 if break_if is .Some(cond) {
                     push_indent_bytes(mut out, indent + 2)
                     out.push_str("break if ")
@@ -1128,7 +1164,7 @@ priv fn wgsl_write_function(
         push_semi_nl(mut out)
     }
 
-    wgsl_write_block(module, w, flags, func, mut out, func.body, 1)?
+    wgsl_write_block(module, mut w, flags, func, mut out, func.body, 1)?
     push_rbrace_nl(mut out)
 }
 
@@ -1145,6 +1181,7 @@ pub fn WgslWriter.write_into(
     wgsl_write_globals(module, w, mut out)?
 
     for fi in 0..module.functions.len() {
+        if naga_ir_core.wgsl_builtin_name(module.functions[fi]).is_some() { continue }
         let fname = w.func_names[fi].clone()
         wgsl_write_function(module, mut w, flags, module.functions[fi], fname, .None, mut out)?
         out.push_byte(10)

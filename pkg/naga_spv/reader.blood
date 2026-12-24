@@ -66,6 +66,11 @@ priv struct MemberDecorEntry {
     slot: u32
 }
 
+priv const INTERP_FLAT: u8 = 1
+priv const INTERP_LINEAR: u8 = 2
+priv const INTERP_CENTROID: u8 = 4
+priv const INTERP_SAMPLE: u8 = 8
+
 @derive(Copy, Eq)
 priv struct DecorInfo {
     name_start: u32
@@ -80,6 +85,8 @@ priv struct DecorInfo {
     is_block: bool
     is_buffer_block: bool
     is_row_major: bool
+    /// `INTERP_*` bits.
+    interp: u8
     non_readable: bool
     non_writable: bool
 }
@@ -99,6 +106,7 @@ priv fn decor_empty() -> DecorInfo {
         is_block: false,
         is_buffer_block: false,
         is_row_major: false,
+        interp: 0,
         non_readable: false,
         non_writable: false,
     }
@@ -209,6 +217,7 @@ pub struct SpvDecoder {
     priv id_ssa_expr: Vec<u32>      // Naga Expression handle index
     priv id_aux_gen: Vec<u32>       // (fn_epoch << 3) | AUX_*
     priv id_aux_val: Vec<u32>       // local_var / io_slot / phi_local / sampler_ty
+    priv id_ty: Vec<u32>            // result type id, for ids defined in this module
 
     // Flat pools (reused via .clear())
     priv decor_pool: Vec<DecorInfo>
@@ -227,6 +236,9 @@ pub struct SpvDecoder {
     priv raw_fns: Vec<RawFnSpan>
     priv swapped_buf: Vec<u32>
     priv phi_stores: Vec<PhiStore>
+    priv local_inits: Vec<(u32, u32)> // (local variable, initializer id) of the current function
+    priv switch_merges: Vec<u32>     // merge labels of the switches being rebuilt
+    priv in_branch: bool             // rebuilding a block that may not run exactly once
     priv local_size_ids: Vec<(u32, u32, u32, u32)>
     priv out_io_indices: Vec<u64>
     priv str_scratch: std.bytes.Bytes
@@ -259,6 +271,7 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
     let id_ssa_expr = Vec.with_capacity<u32>(cap)
     let id_aux_gen = Vec.with_capacity<u32>(cap)
     let id_aux_val = Vec.with_capacity<u32>(cap)
+    let id_ty = Vec.with_capacity<u32>(cap)
     for _ in 0..cap {
         id_mod_gen.push(0)
         id_val.push(0)
@@ -274,6 +287,7 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
         id_ssa_expr.push(0)
         id_aux_gen.push(0)
         id_aux_val.push(0)
+        id_ty.push(0)
     }
     SpvDecoder {
         opts,
@@ -293,6 +307,7 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
         id_ssa_expr,
         id_aux_gen,
         id_aux_val,
+        id_ty,
         decor_pool: Vec.with_capacity<DecorInfo>(64),
         member_decors: Vec.with_capacity<MemberDecorEntry>(16),
         ptr_pool: Vec.with_capacity<PointerEntry>(64),
@@ -309,6 +324,9 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
         raw_fns: Vec.with_capacity<RawFnSpan>(16),
         swapped_buf: Vec.new<u32>(),
         phi_stores: Vec.with_capacity<PhiStore>(16),
+        switch_merges: [],
+        local_inits: [],
+        in_branch: false,
         local_size_ids: Vec.with_capacity<(u32, u32, u32, u32)>(4),
         out_io_indices: Vec.with_capacity<u64>(8),
         str_scratch: std.bytes.Bytes.with_capacity(64),
@@ -347,6 +365,7 @@ priv fn SpvDecoder.ensure_cap(mut r: SpvDecoder, bound: u32) {
         r.id_ssa_expr.push(0)
         r.id_aux_gen.push(0)
         r.id_aux_val.push(0)
+        r.id_ty.push(0)
     }
 }
 
@@ -712,7 +731,20 @@ priv fn decor_to_binding(d: DecorInfo) -> Option<naga_ir_core.Binding> {
         }
     }
     if d.location is .Some(loc) {
-        return .Some(.Location { location: loc })
+        let centroid = d.interp & INTERP_CENTROID != 0
+        let sample = d.interp & INTERP_SAMPLE != 0
+        let how: naga_ir_core.Interpolation = if d.interp & INTERP_FLAT != 0 {
+            .Flat
+        } else if d.interp & INTERP_LINEAR != 0 {
+            if centroid { .LinearCentroid } else if sample { .LinearSample } else { .Linear }
+        } else if centroid {
+            .PerspectiveCentroid
+        } else if sample {
+            .PerspectiveSample
+        } else {
+            .Default
+        }
+        return .Some(.Location { location: loc, interpolation: how })
     }
     .None
 }
@@ -770,9 +802,9 @@ priv fn spv_to_binary_op(op: u32) -> Option<naga_ir_core.BinaryOperator> {
     match op {
         128 | 129 => .Some(.Add),
         130 | 131 => .Some(.Subtract),
-        132 | 133 | 142 | 143 | 144 | 145 | 146 | 147 | 148 | 4450 | 4451 | 4452 => .Some(.Multiply),
+        132 | 133 | 142 | 143 | 144 | 145 | 146 => .Some(.Multiply),
         134 | 135 | 136 => .Some(.Divide),
-        137 | 138 | 139 | 140 | 141 => .Some(.Modulo),
+        137 | 138 | 140 => .Some(.Modulo),
         164 | 170 | 180 | 181 => .Some(.Equal),
         165 | 171 | 182 | 183 => .Some(.NotEqual),
         176 | 177 | 184 | 185 => .Some(.Less),
@@ -872,10 +904,9 @@ priv fn SpvDecoder.eval_spec_constant_op(
     id: u32,
     start: u64,
     wc: u64,
-) {
+) fails { ReadError } {
     if wc < 5 {
-        r.set_id(id, R_CONST_NULL, ty_h)
-        return
+        fail .InvalidWordCount { op: OP_SPEC_CONSTANT_OP, wc: wc.to_u32() }
     }
     let sub_op = words[start + 3]
     let sc = module_type_scalar(out, ty_h) ?? naga_ir_core.Scalar { kind: .Uint, width: 4 }
@@ -894,15 +925,13 @@ priv fn SpvDecoder.eval_spec_constant_op(
                 }
             }
         }
-        r.set_id(id, R_CONST_NULL, ty_h)
-        return
+        fail .UnsupportedInstruction { op: words[start + 3] }
     }
 
     // Unary ops: SNegate, Not, LogicalNot, SConvert, UConvert, Bitcast
     if wc == 5 {
         let .Some(a) = r.const_u32_val(words[start + 4], bound) else {
-            r.set_id(id, R_CONST_NULL, ty_h)
-            return
+            fail .UnsupportedInstruction { op: words[start + 3] }
         }
         let res_w: u32 = match sub_op {
             126 => (0 - a.to_i32()).to_u32(),
@@ -910,8 +939,7 @@ priv fn SpvDecoder.eval_spec_constant_op(
             168 => if a == 0 { 1 } else { 0 },
             113 | 114 | 124 => a,
             _ => {
-                r.set_id(id, R_CONST_NULL, ty_h)
-                return
+                fail .UnsupportedInstruction { op: words[start + 3] }
             }
         }
         let lit = decode_scalar_literal(sc, res_w, 0)
@@ -925,27 +953,23 @@ priv fn SpvDecoder.eval_spec_constant_op(
     // Select: OpSpecConstantOp %ty %id OpSelect %cond %a %b
     if sub_op == OP_SELECT && wc >= 7 {
         let .Some(cond) = r.const_u32_val(words[start + 4], bound) else {
-            r.set_id(id, R_CONST_NULL, ty_h)
-            return
+            fail .UnsupportedInstruction { op: words[start + 3] }
         }
         let chosen = if cond != 0 { words[start + 5] } else { words[start + 6] }
         if chosen > 0 && chosen < bound && r.get_id_kind(chosen) == R_CONST_LIT {
             r.set_id(id, R_CONST_LIT, r.id_val[chosen.to_u64()])
             return
         }
-        r.set_id(id, R_CONST_NULL, ty_h)
-        return
+        fail .UnsupportedInstruction { op: words[start + 3] }
     }
 
     // Binary integer/bitwise/comparison/logical ops
     if wc >= 6 {
         let .Some(a) = r.const_u32_val(words[start + 4], bound) else {
-            r.set_id(id, R_CONST_NULL, ty_h)
-            return
+            fail .UnsupportedInstruction { op: words[start + 3] }
         }
         let .Some(b) = r.const_u32_val(words[start + 5], bound) else {
-            r.set_id(id, R_CONST_NULL, ty_h)
-            return
+            fail .UnsupportedInstruction { op: words[start + 3] }
         }
         let sa = a.to_i32()
         let sb = b.to_i32()
@@ -957,7 +981,7 @@ priv fn SpvDecoder.eval_spec_constant_op(
             134 => if b != 0 { a / b } else { 0 },
             135 => if sb != 0 && !(sa == -2147483648 && sb == -1) { (sa / sb).to_u32() } else { 0 },
             137 => if b != 0 { a % b } else { 0 },
-            138 | 139 => if sb != 0 && !(sa == -2147483648 && sb == -1) { (sa % sb).to_u32() } else { 0 },
+            138 => if sb != 0 && !(sa == -2147483648 && sb == -1) { (sa % sb).to_u32() } else { 0 },
             197 => a | b,
             198 => a ^ b,
             199 => a & b,
@@ -987,7 +1011,7 @@ priv fn SpvDecoder.eval_spec_constant_op(
             return
         }
     }
-    r.set_id(id, R_CONST_NULL, ty_h)
+    fail .UnsupportedInstruction { op: sub_op }
 }
 
 // ============================================================================
@@ -1002,6 +1026,10 @@ priv fn apply_decor_to_idx(mut r: SpvDecoder, didx: u64, dec: u32, words: [u32],
         6 => { if arg_pos < end { r.decor_pool[didx].array_stride = words[arg_pos] } }
         7 => { if arg_pos < end { r.decor_pool[didx].matrix_stride = words[arg_pos] } }
         11 => { if arg_pos < end { r.decor_pool[didx].builtin = .Some(words[arg_pos]) } }
+        13 => { r.decor_pool[didx].interp |= INTERP_LINEAR }
+        14 => { r.decor_pool[didx].interp |= INTERP_FLAT }
+        16 => { r.decor_pool[didx].interp |= INTERP_CENTROID }
+        17 => { r.decor_pool[didx].interp |= INTERP_SAMPLE }
         24 => { r.decor_pool[didx].non_writable = true }
         25 => { r.decor_pool[didx].non_readable = true }
         30 => { if arg_pos < end { r.decor_pool[didx].location = .Some(words[arg_pos]) } }
@@ -1016,6 +1044,7 @@ priv fn copy_decor_fields(mut r: SpvDecoder, src_idx: u64, dst_idx: u64) {
     if r.decor_pool[src_idx].is_block { r.decor_pool[dst_idx].is_block = true }
     if r.decor_pool[src_idx].is_buffer_block { r.decor_pool[dst_idx].is_buffer_block = true }
     if r.decor_pool[src_idx].is_row_major { r.decor_pool[dst_idx].is_row_major = true }
+    r.decor_pool[dst_idx].interp |= r.decor_pool[src_idx].interp
     if r.decor_pool[src_idx].non_readable { r.decor_pool[dst_idx].non_readable = true }
     if r.decor_pool[src_idx].non_writable { r.decor_pool[dst_idx].non_writable = true }
     if r.decor_pool[src_idx].array_stride != 0 { r.decor_pool[dst_idx].array_stride = r.decor_pool[src_idx].array_stride }
@@ -1120,7 +1149,10 @@ priv fn SpvDecoder.parse_declaration(
             let fmt_w = words[start + 8]
             let sc = module_type_scalar(out, sampled_h) ?? naga_ir_core.Scalar { kind: .Float, width: 4 }
             let class: naga_ir_core.ImageClass = if sampled_w == 2 {
-                .Storage { format: fmt_w, access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE }
+                let .Some(format) = storage_format_from_spv(fmt_w) else {
+                    fail .InvalidOperand { detail: "Unsupported storage image format $fmt_w" }
+                }
+                .Storage { format, access: naga_ir_core.STORAGE_ACCESS_LOAD | naga_ir_core.STORAGE_ACCESS_STORE }
             } else if depth_w == 1 {
                 .Depth { multi: ms_w != 0 }
             } else {
@@ -1154,6 +1186,10 @@ priv fn SpvDecoder.parse_declaration(
                 .Some(ds) => r.decor_pool[ds].array_stride,
                 .None => 0,
             }
+            if stride == 0 {
+                let (size, align) = type_layout(out.types, naga_ir_core.Handle { index: elem_h })
+                stride = round_up(size, align)
+            }
             let h = push_module_type(mut out, .None, .Array { base: naga_ir_core.Handle { index: elem_h }, size: .Some(arr_len), stride })
             r.set_id(id, R_TYPE, h)
         }
@@ -1165,6 +1201,10 @@ priv fn SpvDecoder.parse_declaration(
             let stride: u32 = match r.find_decor(id) {
                 .Some(ds) => r.decor_pool[ds].array_stride,
                 .None => 0,
+            }
+            if stride == 0 {
+                let (size, align) = type_layout(out.types, naga_ir_core.Handle { index: elem_h })
+                stride = round_up(size, align)
             }
             let h = push_module_type(mut out, .None, .Array { base: naga_ir_core.Handle { index: elem_h }, size: .None, stride })
             r.set_id(id, R_TYPE, h)
@@ -1180,17 +1220,25 @@ priv fn SpvDecoder.parse_declaration(
             }
             let members = r.take_members(wc - 2)
             let mi: u32 = 0
+            let span: u32 = 0
+            let struct_align: u32 = 1
             let k: u64 = 2
             while k < wc {
                 let mty_h = r.lookup_type_handle(words[start + k], bound)?
                 let mname: Option<str> = .None
                 let mbinding: Option<naga_ir_core.Binding> = .None
-                let moffset: u32 = 0
+                let (msize, malign) = type_layout(out.types, naga_ir_core.Handle { index: mty_h })
+                let moffset = round_up(span, malign)
                 if r.find_member_decor(id, mi) is .Some(mslot) {
                     let md = r.decor_pool[mslot]
                     mname = r.decode_opt_name(words, md.name_start, md.name_end)
                     mbinding = decor_to_binding(md)
-                    moffset = md.offset ?? 0
+                    moffset = md.offset ?? moffset
+                    if md.is_row_major { fail .InvalidOperand { detail: "Row-major matrices aren't supported" } }
+                    let column = column_stride(out.types, naga_ir_core.Handle { index: mty_h })
+                    if md.matrix_stride != 0 && column != 0 && md.matrix_stride != column {
+                        fail .InvalidOperand { detail: "Matrix stride ${md.matrix_stride} isn't supported here" }
+                    }
                 }
                 members.push(naga_ir_core.StructMember {
                     name: mname,
@@ -1198,6 +1246,8 @@ priv fn SpvDecoder.parse_declaration(
                     binding: mbinding,
                     offset: moffset,
                 })
+                span = moffset + msize
+                struct_align = std.num.max(struct_align, malign)
                 mi += 1
                 k += 1
             }
@@ -1205,7 +1255,7 @@ priv fn SpvDecoder.parse_declaration(
                 r.id_wrapped_gen[id.to_u64()] = r.mod_epoch
                 r.id_wrapped_inner[id.to_u64()] = members[0].ty.index
             }
-            let span: u32 = if members.is_empty() { 0 } else { members[members.len() - 1].offset + 16 }
+            span = round_up(span, struct_align)
             let h = push_module_type(mut out, move sname, .Struct { members, span })
             r.set_id(id, R_TYPE, h)
         }
@@ -1283,7 +1333,7 @@ priv fn SpvDecoder.parse_declaration(
             let ty_h = r.lookup_type_handle(words[start + 1], bound)?
             let id = words[start + 2]
             if id == 0 || id >= bound { fail .InvalidId { id } }
-            r.eval_spec_constant_op(out, words, bound, ty_h, id, start, wc)
+            r.eval_spec_constant_op(out, words, bound, ty_h, id, start, wc)?
         }
         46 | 1 => {
             if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
@@ -1348,6 +1398,9 @@ priv fn SpvDecoder.parse_declaration(
                     var_ty_h + 1
                 } else {
                     0
+                }
+                if wc >= 5 && (words[start + 4] >= bound || r.get_id_kind(words[start + 4]) != R_CONST_NULL) {
+                    fail .InvalidOperand { detail: "Module variables with an initializer aren't supported" }
                 }
                 let gidx = out.global_variables.len().to_u32()
                 out.global_variables.push(naga_ir_core.GlobalVariable {
@@ -1519,11 +1572,12 @@ priv fn SpvDecoder.build_entry_return_stmt(mut r: SpvDecoder, mut fb: FnBuild) -
     }
     if fb.output_struct_ty is .Some(sty) {
         let comps = r.take_handles(nout)
-        for slot in fb.output_slot_exprs {
-            match slot {
+        for i in 0..nout {
+            match fb.output_slot_exprs[i] {
                 .Some(e) => comps.push(naga_ir_core.Handle { index: e }),
                 .None => {
-                    let z = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: sty } })
+                    let ty = r.io_var_pool[r.out_io_indices[i]].value_ty_handle
+                    let z = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty } })
                     comps.push(naga_ir_core.Handle { index: z })
                 }
             }
@@ -1532,6 +1586,150 @@ priv fn SpvDecoder.build_entry_return_stmt(mut r: SpvDecoder, mut fb: FnBuild) -
         return .Return { value: .Some(naga_ir_core.Handle { index: ce }) }
     }
     .Return { value: .None }
+}
+
+/// Note the type of every id, so instructions can check their operands.
+@overflow(wrap)
+priv fn SpvDecoder.record_result_types(mut r: SpvDecoder, words: [u32], bound: u32) {
+    let at: u64 = 5
+    while at < words.len() {
+        let wc = (words[at] >> 16).to_u64()
+        if wc == 0 { return }
+        if wc >= 3 && at + 2 < words.len() && words[at + 2] < bound && opcode_has_result_type(words[at] & 0xFFFF) {
+            r.id_ty[words[at + 2].to_u64()] = words[at + 1]
+        }
+        at += wc
+    }
+}
+
+/// The type of a value that has already been resolved.
+priv fn SpvDecoder.value_type(r: SpvDecoder, id: u32, bound: u32) -> naga_ir_core.Handle fails { ReadError } {
+    naga_ir_core.Handle { index: r.lookup_type_handle(r.id_ty[id.to_u64()], bound)? }
+}
+
+/// SPIR-V puts the signedness in the instruction, and the IR takes it from the operand type. Refuse
+/// the instruction when they differ.
+priv fn SpvDecoder.check_operand_kind(
+    r: SpvDecoder,
+    out: naga_ir_core.Module,
+    id: u32,
+    bound: u32,
+    op: u32,
+    kind: naga_ir_core.ScalarKind,
+) fails { ReadError } {
+    let scalar = module_type_scalar(out, r.value_type(id, bound)?.index)
+    if scalar is .Some(sc) && sc.kind == kind { return }
+    fail .UnsupportedInstruction { op }
+}
+
+/// The kind of operand a sign-dependent instruction works on.
+priv fn signed_operand_kind(op: u32) -> Option<naga_ir_core.ScalarKind> {
+    match op {
+        112 | 113 | 134 | 137 | 172 | 174 | 176 | 178 | 194 => .Some(.Uint)
+        111 | 114 | 135 | 138 | 173 | 175 | 177 | 179 | 195 => .Some(.Sint)
+        _ => .None
+    }
+}
+
+/// A copy of `base` with the part at `path` replaced by `value`.
+priv fn SpvDecoder.replace_part(
+    mut r: SpvDecoder,
+    out: naga_ir_core.Module,
+    mut fb: FnBuild,
+    base: u32,
+    ty: naga_ir_core.Handle,
+    path: [u32],
+    value: u32,
+) -> u32 fails { ReadError } {
+    let count: u32 = match out.types[ty.index.to_u64()].inner {
+        .Vector { size, .. } => vector_len(size)
+        .Matrix { columns, .. } => vector_len(columns)
+        .Array { size: .Some(n), .. } if n <= 64 => n
+        .Struct { members, .. } => members.len().to_u32()
+        _ => 0
+    }
+    if path.len() == 0 || path[0] >= count { fail .UnsupportedInstruction { op: OP_COMPOSITE_INSERT } }
+    let parts = r.take_handles(count.to_u64())
+    for i in 0..count {
+        let part = if i == path[0] && path.len() == 1 {
+            value
+        } else {
+            fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: base }, index: i })
+        }
+        if i == path[0] && path.len() > 1 {
+            let part_ty = match out.types[ty.index.to_u64()].inner {
+                .Array { base: elem, .. } => elem
+                .Struct { members, .. } => members[i.to_u64()].ty
+                _ => fail .UnsupportedInstruction { op: OP_COMPOSITE_INSERT }
+            }
+            part = r.replace_part(out, mut fb, part, part_ty, path[1..path.len()], value)?
+        }
+        parts.push(naga_ir_core.Handle { index: part })
+    }
+    fb.push_expr(.Compose { ty, components: parts })
+}
+
+priv fn round_up(value: u32, align: u32) -> u32 { (value + align - 1) / align * align }
+
+/// The WGSL size and alignment of a type.
+priv fn type_layout(types: Vec<naga_ir_core.Type>, ty: naga_ir_core.Handle) -> (u32, u32) {
+    match types[ty.index.to_u64()].inner {
+        .Scalar { scalar } | .Atomic { scalar } => (scalar.width.to_u32(), scalar.width.to_u32())
+        .Vector { size, scalar } => vector_layout(size, scalar)
+        .Matrix { columns, rows, scalar } => {
+            let (size, align) = vector_layout(rows, scalar)
+            (round_up(size, align) * vector_len(columns), align)
+        }
+        .Array { base, size, stride } => (stride * (size ?? 1), type_layout(types, base).1)
+        .Struct { members, span } => {
+            let align: u32 = 1
+            for m in members { align = std.num.max(align, type_layout(types, m.ty).1) }
+            (span, align)
+        }
+        .Pointer { .. } | .ValuePointer { .. } | .Image { .. } | .Sampler { .. } => (0, 1)
+    }
+}
+
+/// Bytes from one column to the next in a matrix or an array of them, or 0 for other types.
+priv fn column_stride(types: Vec<naga_ir_core.Type>, ty: naga_ir_core.Handle) -> u32 {
+    match types[ty.index.to_u64()].inner {
+        .Matrix { rows, scalar, .. } => {
+            let (size, align) = vector_layout(rows, scalar)
+            round_up(size, align)
+        }
+        .Array { base, .. } => column_stride(types, base)
+        _ => 0
+    }
+}
+
+priv fn vector_len(size: naga_ir_core.VectorSize) -> u32 {
+    match size { .Bi => 2, .Tri => 3, .Quad => 4 }
+}
+
+priv fn vector_layout(size: naga_ir_core.VectorSize, scalar: naga_ir_core.Scalar) -> (u32, u32) {
+    let width = scalar.width.to_u32()
+    (width * vector_len(size), width * (if size == .Bi { 2 } else { 4 }))
+}
+
+/// Emit the expressions in `start..end`, leaving out the ones that are always in scope.
+priv fn push_emits(
+    mut stmts: Vec<naga_ir_core.Statement>,
+    expressions: Vec<naga_ir_core.Expression>,
+    start: u32,
+    end: u32,
+) {
+    let from = start
+    for i in start..end {
+        let in_scope = expressions[i.to_u64()] is (
+            .Literal { .. } | .Constant { .. } | .ZeroValue { .. } | .FunctionArgument { .. }
+            | .GlobalVariable { .. } | .LocalVariable { .. } | .CallResult { .. }
+        )
+        if in_scope {
+            if i > from { stmts.push(.Emit { start: from, end: i }) }
+            from = i + 1
+        }
+    }
+    if end > from { stmts.push(.Emit { start: from, end }) }
 }
 
 priv fn SpvDecoder.flush_phi_stores_for_block(
@@ -1552,7 +1750,7 @@ priv fn SpvDecoder.flush_phi_stores_for_block(
             let ptr_e = fb.push_expr(.LocalVariable { handle: naga_ir_core.Handle { index: ps.local_var } })
             let emit_e = fb.func.expressions.len().to_u32()
             if emit_e > emit_s {
-                stmts.push(.Emit { start: emit_s, end: emit_e })
+                push_emits(mut stmts, fb.func.expressions, emit_s, emit_e)
             }
             stmts.push(.Store {
                 pointer: naga_ir_core.Handle { index: ptr_e },
@@ -1575,6 +1773,17 @@ priv fn SpvDecoder.emit_glsl_ext_inst(
     let ty_h = r.lookup_type_handle(words[s + 1], bound)?
     let rid = words[s + 2]
     let glsl_op = words[s + 4]
+    let kind: Option<naga_ir_core.ScalarKind> = match glsl_op {
+        38 | 41 | 44 => .Some(.Uint)
+        5 | 39 | 42 | 45 => .Some(.Sint)
+        _ => .None
+    }
+    if kind is .Some(k) {
+        for i in 5..wc {
+            let _ = r.resolve_ssa(mut fb, words[s + i], bound)?
+            r.check_operand_kind(out, words[s + i], bound, OP_EXT_INST, k)?
+        }
+    }
     let eh: u32 = match glsl_op {
         37 | 38 | 39 | 79 => {
             if wc < 7 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
@@ -1604,8 +1813,9 @@ priv fn SpvDecoder.emit_glsl_ext_inst(
             if wc < 6 { fail .InvalidWordCount { op: OP_EXT_INST, wc: wc.to_u32() } }
             let x = r.resolve_ssa(mut fb, words[s + 5], bound)?
             let z = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-            let nx = fb.push_expr(.Unary { op: .Negate, expr: naga_ir_core.Handle { index: x } })
-            let cmp = fb.push_expr(.Binary { op: .Less, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: z } })
+            // `0 - x` for `x <= 0` also turns -0.0 into 0.0.
+            let nx = fb.push_expr(.Binary { op: .Subtract, left: naga_ir_core.Handle { index: z }, right: naga_ir_core.Handle { index: x } })
+            let cmp = fb.push_expr(.Binary { op: .LessEqual, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: z } })
             fb.push_expr(.Select { condition: naga_ir_core.Handle { index: cmp }, accept: naga_ir_core.Handle { index: nx }, reject: naga_ir_core.Handle { index: x } })
         }
         50 => {
@@ -1625,20 +1835,7 @@ priv fn SpvDecoder.emit_glsl_ext_inst(
             let scaled = fb.push_expr(.Binary { op: .Multiply, left: naga_ir_core.Handle { index: diff }, right: naga_ir_core.Handle { index: a } })
             fb.push_expr(.Binary { op: .Add, left: naga_ir_core.Handle { index: x }, right: naga_ir_core.Handle { index: scaled } })
         }
-        _ => {
-            let k: u64 = 5
-            let first_e: Option<u32> = .None
-            while k < wc {
-                let oe = r.resolve_ssa(mut fb, words[s + k], bound)?
-                if first_e.is_none() { first_e = .Some(oe) }
-                k += 1
-            }
-            let _ = out.types.len()
-            match first_e {
-                .Some(fe) => fe,
-                .None => fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } }),
-            }
-        }
+        _ => fail .InvalidOperand { detail: "GLSL.std.450 instruction ${glsl_op} isn't supported" }
     }
     r.bind_ssa(rid, eh)
 }
@@ -1669,25 +1866,25 @@ priv fn decode_expr_run_slices(
         let wc = (head >> 16).to_u64()
         let op = head & 0xFFFF
         if wc == 5 && op >= 128 && op <= 199 && s + 5 <= body_end {
+            // Sign-dependent instructions take the slow path, which checks their operands.
             let bop: naga_ir_core.BinaryOperator = match op {
                 128 | 129 => .Add,
                 130 | 131 => .Subtract,
-                132 | 133 | 142 | 143 | 144 | 145 | 146 | 147 | 148 => .Multiply,
-                134 | 135 | 136 => .Divide,
-                137 | 138 | 139 | 140 | 141 => .Modulo,
+                132 | 133 | 142 | 143 | 144 | 145 | 146 => .Multiply,
+                136 => .Divide,
+                140 => .Modulo,
                 164 | 170 | 180 | 181 => .Equal,
                 165 | 171 | 182 | 183 => .NotEqual,
-                176 | 177 | 184 | 185 => .Less,
-                178 | 179 | 188 | 189 => .LessEqual,
-                172 | 173 | 186 | 187 => .Greater,
-                174 | 175 | 190 | 191 => .GreaterEqual,
+                184 | 185 => .Less,
+                188 | 189 => .LessEqual,
+                186 | 187 => .Greater,
+                190 | 191 => .GreaterEqual,
                 199 => .And,
                 198 => .ExclusiveOr,
                 197 => .InclusiveOr,
                 167 => .LogicalAnd,
                 166 => .LogicalOr,
                 196 => .ShiftLeft,
-                194 | 195 => .ShiftRight,
                 _ => return s,
             }
             let rid = words[s + 2]
@@ -1823,7 +2020,8 @@ priv fn SpvDecoder.emit_block_instructions(
         if op == OP_STORE || op == OP_ATOMIC_STORE || op == OP_IMAGE_WRITE || op == OP_COPY_MEMORY || op == OP_FUNCTION_CALL || op == OP_CONTROL_BARRIER || op == OP_MEMORY_BARRIER {
             let cur_len = fb.func.expressions.len().to_u32()
             if cur_len > emit_start {
-                stmts.push(.Emit { start: emit_start, end: cur_len })
+                push_emits(mut stmts, fb.func.expressions, emit_start, cur_len)
+                emit_start = cur_len
             }
         }
 
@@ -1833,6 +2031,9 @@ priv fn SpvDecoder.emit_block_instructions(
                 let rid = words[s + 2]
                 let ptr_id = words[s + 3]
                 if (ptr_id - 1) < bound_m1 && r.get_id_kind(ptr_id) == R_IO_VAR && r.get_aux_kind(ptr_id) == AUX_IO_SLOT {
+                    if r.io_var_pool[r.id_val[ptr_id.to_u64()].to_u64()].storage_class != STORAGE_CLASS_INPUT {
+                        fail .InvalidOperand { detail: "Reading an output variable isn't supported" }
+                    }
                     let eh = fb.push_expr(.FunctionArgument { index: r.id_aux_val[ptr_id.to_u64()] })
                     r.bind_ssa(rid, eh)
                 } else {
@@ -1849,6 +2050,9 @@ priv fn SpvDecoder.emit_block_instructions(
                 let ptr_id = words[s + 1]
                 let val_e = r.resolve_ssa(mut fb, words[s + 2], bound)?
                 if (ptr_id - 1) < bound_m1 && r.get_id_kind(ptr_id) == R_IO_VAR && r.get_aux_kind(ptr_id) == AUX_IO_SLOT {
+                    if r.in_branch {
+                        fail .InvalidOperand { detail: "Writing an output variable inside a branch or loop isn't supported" }
+                    }
                     let slot = r.id_aux_val[ptr_id.to_u64()].to_u64()
                     if slot < fb.output_slot_exprs.len() {
                         fb.output_slot_exprs[slot] = .Some(val_e)
@@ -1857,7 +2061,7 @@ priv fn SpvDecoder.emit_block_instructions(
                     let ptr_e = r.resolve_ssa(mut fb, ptr_id, bound)?
                     let cur_len = fb.func.expressions.len().to_u32()
                     if cur_len > emit_start {
-                        stmts.push(.Emit { start: emit_start, end: cur_len })
+                        push_emits(mut stmts, fb.func.expressions, emit_start, cur_len)
                     }
                     stmts.push(.Store { pointer: naga_ir_core.Handle { index: ptr_e }, value: naga_ir_core.Handle { index: val_e } })
                 }
@@ -1917,7 +2121,7 @@ priv fn SpvDecoder.emit_block_instructions(
                 }
                 let cur_len = fb.func.expressions.len().to_u32()
                 if cur_len > emit_start {
-                    stmts.push(.Emit { start: emit_start, end: cur_len })
+                    push_emits(mut stmts, fb.func.expressions, emit_start, cur_len)
                 }
                 let is_void = (ret_ty_id - 1) < bound_m1 && r.get_id_kind(ret_ty_id) == R_VOID
                 let res_opt: Option<naga_ir_core.Handle> = if is_void {
@@ -1951,28 +2155,8 @@ priv fn SpvDecoder.emit_block_instructions(
                 if set_id == r.glsl_ext_id && r.glsl_ext_id != 0 {
                     r.emit_glsl_ext_inst(out, words, bound, s, wc, mut fb)?
                 } else {
-                    let ty_h = r.lookup_type_handle(words[s + 1], bound)?
-                    let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-                    r.bind_ssa(words[s + 2], eh)
+                    fail .UnsupportedInstruction { op }
                 }
-            }
-            227 => {
-                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let rid = words[s + 2]
-                let ptr_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let eh = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
-                r.bind_ssa(rid, eh)
-            }
-            228 => {
-                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let ptr_e = r.resolve_ssa(mut fb, words[s + 1], bound)?
-                let val_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
-                let cur_len = fb.func.expressions.len().to_u32()
-                if cur_len > emit_start {
-                    stmts.push(.Emit { start: emit_start, end: cur_len })
-                }
-                stmts.push(.Store { pointer: naga_ir_core.Handle { index: ptr_e }, value: naga_ir_core.Handle { index: val_e } })
-                emit_start = fb.func.expressions.len().to_u32()
             }
             63 => {
                 if wc < 3 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
@@ -1980,25 +2164,9 @@ priv fn SpvDecoder.emit_block_instructions(
                 let src_e = r.resolve_ssa(mut fb, words[s + 2], bound)?
                 let loaded = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: src_e } })
                 let cur_len = fb.func.expressions.len().to_u32()
-                if cur_len > emit_start { stmts.push(.Emit { start: emit_start, end: cur_len }) }
+                if cur_len > emit_start { push_emits(mut stmts, fb.func.expressions, emit_start, cur_len) }
                 stmts.push(.Store { pointer: naga_ir_core.Handle { index: dst_e }, value: naga_ir_core.Handle { index: loaded } })
                 emit_start = fb.func.expressions.len().to_u32()
-            }
-            60 => {
-                // OpImageTexelPointer %ty %id %image %coord %sample
-                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let img_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let coord_e = r.resolve_ssa(mut fb, words[s + 4], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 5], bound)?
-                let eh = fb.push_expr(.Access { base: naga_ir_core.Handle { index: img_e }, index: naga_ir_core.Handle { index: coord_e } })
-                r.bind_ssa(words[s + 2], eh)
-            }
-            68 => {
-                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-                r.bind_ssa(words[s + 2], eh)
             }
             79 => {
                 if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
@@ -2006,11 +2174,15 @@ priv fn SpvDecoder.emit_block_instructions(
                 let rid = words[s + 2]
                 let v1 = r.resolve_ssa(mut fb, words[s + 3], bound)?
                 let v2 = r.resolve_ssa(mut fb, words[s + 4], bound)?
-                let v1_len: u32 = 4
+                let v1_len: u32 = match out.types[r.value_type(words[s + 3], bound)?.index.to_u64()].inner {
+                    .Vector { size, .. } => vector_len(size)
+                    _ => fail .InvalidOperand { detail: "OpVectorShuffle needs vectors" }
+                }
                 let comps = r.take_handles(wc - 5)
                 let k: u64 = 5
                 while k < wc {
-                    let ci = words[s + k]
+                    // 0xFFFFFFFF asks for any value.
+                    let ci = if words[s + k] == 0xFFFF_FFFF { 0 } else { words[s + k] }
                     let ce = if ci < v1_len {
                         fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: v1 }, index: ci })
                     } else {
@@ -2044,69 +2216,19 @@ priv fn SpvDecoder.emit_block_instructions(
                 let eh = fb.push_expr(.Access { base: naga_ir_core.Handle { index: vec_e }, index: naga_ir_core.Handle { index: idx_e } })
                 r.bind_ssa(rid, eh)
             }
-            78 | 82 => {
-                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let rid = words[s + 2]
-                let comp_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 4], bound)?
-                r.bind_ssa(rid, comp_e)
+            82 => {
+                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let ty = naga_ir_core.Handle { index: r.lookup_type_handle(words[s + 1], bound)? }
+                let value = r.resolve_ssa(mut fb, words[s + 3], bound)?
+                let base = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                let eh = r.replace_part(out, mut fb, base, ty, words[s + 5..s + wc], value)?
+                r.bind_ssa(words[s + 2], eh)
             }
-            83 | 400 | 84 => {
+            83 | 400 => {
                 if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
                 let rid = words[s + 2]
                 let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
                 r.bind_ssa(rid, src_e)
-            }
-            86 => {
-                // OpSampledImage %ty %id %img %sampler -> propagate sampler type handle for Dref comparison upgrade!
-                if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let rid = words[s + 2]
-                let img_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let samp_id = words[s + 4]
-                let _ = r.resolve_ssa(mut fb, samp_id, bound)?
-                r.bind_ssa(rid, img_e)
-                if (samp_id - 1) < bound_m1 && r.get_aux_kind(samp_id) == AUX_SAMPLER_TY {
-                    r.set_aux(rid, AUX_SAMPLER_TY, r.id_aux_val[samp_id.to_u64()])
-                }
-            }
-            100 => {
-                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                r.bind_ssa(words[s + 2], src_e)
-            }
-            // Dref image ops: auto-upgrade associated Sampler type to `comparison: true` (naga 31.0.1 parity!)
-            89 | 90 | 93 | 94 | 97 => {
-                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
-                let rid = words[s + 2]
-                let si_id = words[s + 3]
-                let _ = r.resolve_ssa(mut fb, si_id, bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 4], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 5], bound)?
-                if (si_id - 1) < bound_m1 && r.get_aux_kind(si_id) == AUX_SAMPLER_TY {
-                    let sty = r.id_aux_val[si_id.to_u64()].to_u64()
-                    if sty < out.types.len() {
-                        out.types[sty].inner = .Sampler { comparison: true }
-                    }
-                }
-                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-                r.bind_ssa(rid, eh)
-            }
-            87 | 88 | 91 | 92 | 95 | 96 | 98 | 103 | 104 | 105 | 106 | 107 => {
-                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
-                let rid = words[s + 2]
-                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                if wc >= 5 { let _ = r.resolve_ssa(mut fb, words[s + 4], bound)? }
-                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-                r.bind_ssa(rid, eh)
-            }
-            99 => {
-                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let _ = r.resolve_ssa(mut fb, words[s + 1], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 2], bound)?
-                let _ = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                emit_start = fb.func.expressions.len().to_u32()
             }
             126 | 127 => {
                 if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
@@ -2143,23 +2265,14 @@ priv fn SpvDecoder.emit_block_instructions(
                 let dst_ty_h = r.lookup_type_handle(words[s + 1], bound)?
                 let src_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
                 let dst_sc = module_type_scalar(out, dst_ty_h) ?? naga_ir_core.Scalar { kind: .Float, width: 4 }
+                if signed_operand_kind(op) is .Some(kind) { r.check_operand_kind(out, words[s + 3], bound, op, kind)? }
+                if (op == 109 && dst_sc.kind != .Uint) || (op == 110 && dst_sc.kind != .Sint) {
+                    fail .UnsupportedInstruction { op }
+                }
                 let convert: Option<u8> = if op == OP_BITCAST { .None } else { .Some(dst_sc.width) }
                 let eh = fb.push_expr(.As { expr: naga_ir_core.Handle { index: src_e }, kind: dst_sc.kind, convert })
                 r.bind_ssa(words[s + 2], eh)
                 if dst_sc.kind is .Sint { r.set_aux(words[s + 2], AUX_SINT_VAL, 1) }
-            }
-            229 | 230 | 232 | 233 | 234 | 235 | 236 | 237 | 238 | 239 | 240 | 241 | 242 => {
-                if wc < 6 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let rid = words[s + 2]
-                let ptr_e = r.resolve_ssa(mut fb, words[s + 3], bound)?
-                let old_e = fb.push_expr(.Load { pointer: naga_ir_core.Handle { index: ptr_e } })
-                r.bind_ssa(rid, old_e)
-            }
-            154 | 155 | 156 | 157 | 201 | 202 | 203 | 204 | 205 | 207 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 333 | 334 | 335 | 336 | 337 | 338 | 339 | 345 | 346 | 347 | 348 | 349 | 350 | 351 | 352 | 353 | 354 | 355 | 356 | 357 | 358 | 359 | 360 | 361 | 362 | 363 | 364 | 365 | 366 => {
-                if wc < 4 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
-                let ty_h = r.lookup_type_handle(words[s + 1], bound)?
-                let eh = fb.push_expr(.ZeroValue { ty: naga_ir_core.Handle { index: ty_h } })
-                r.bind_ssa(words[s + 2], eh)
             }
             5380 => {
                 stmts.push(.Kill)
@@ -2180,6 +2293,10 @@ priv fn SpvDecoder.emit_block_instructions(
                     if wc < 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
                     let le = r.resolve_ssa(mut fb, words[s + 3], bound)?
                     let re = r.resolve_ssa(mut fb, words[s + 4], bound)?
+                    if signed_operand_kind(op) is .Some(kind) {
+                        r.check_operand_kind(out, words[s + 3], bound, op, kind)?
+                        if op != 194 && op != 195 { r.check_operand_kind(out, words[s + 4], bound, op, kind)? }
+                    }
                     let eh = fb.push_expr(.Binary {
                         op: bop,
                         left: naga_ir_core.Handle { index: le },
@@ -2196,7 +2313,7 @@ priv fn SpvDecoder.emit_block_instructions(
 
     let final_len = fb.func.expressions.len().to_u32()
     if final_len > emit_start {
-        stmts.push(.Emit { start: emit_start, end: final_len })
+        push_emits(mut stmts, fb.func.expressions, emit_start, final_len)
     }
 }
 
@@ -2224,6 +2341,9 @@ priv fn SpvDecoder.reconstruct_cfg(
         if steps > 10_000 {
             fail .InvalidControlFlow { detail: "Unbounded block traversal in CFG reconstruction" }
         }
+        if !r.switch_merges.is_empty() && r.switch_merges[r.switch_merges.len() - 1] == cur_label {
+            fail .InvalidControlFlow { detail: "Leaving a switch from inside another block isn't supported" }
+        }
         if cur_label == break_label && break_label != 0 {
             out_stmts.push(.Break)
             return
@@ -2237,8 +2357,17 @@ priv fn SpvDecoder.reconstruct_cfg(
         }
         let bidx = r.id_blk_idx[cur_label.to_u64()].to_u64()
         let blk = r.raw_blocks[bidx]
-        r.emit_block_instructions(mut out, words, bound, blk, mut fb, mut out_stmts)?
-        r.flush_phi_stores_for_block(cur_label, bound, mut fb, mut out_stmts)?
+        let is_loop = blk.merge_start != 0 && (words[blk.merge_start.to_u64()] & 0xFFFF) == OP_LOOP_MERGE
+        r.in_branch = depth > 0 || is_loop
+        // A loop header runs on every iteration, so it belongs in the loop's body.
+        let loop_body: Vec<naga_ir_core.Statement> = if is_loop { r.take_stmts(8) } else { [] }
+        if is_loop {
+            r.emit_block_instructions(mut out, words, bound, blk, mut fb, mut loop_body)?
+            r.flush_phi_stores_for_block(cur_label, bound, mut fb, mut loop_body)?
+        } else {
+            r.emit_block_instructions(mut out, words, bound, blk, mut fb, mut out_stmts)?
+            r.flush_phi_stores_for_block(cur_label, bound, mut fb, mut out_stmts)?
+        }
 
         let ts = blk.term_start.to_u64()
         if ts >= blk.word_end.to_u64() {
@@ -2288,12 +2417,13 @@ priv fn SpvDecoder.reconstruct_cfg(
             let merge_lbl = words[ms + 1]
             let sel_id = words[ts + 1]
             let sel_e = r.resolve_ssa(mut fb, sel_id, bound)?
-            let is_signed = sel_id < bound && r.get_aux_kind(sel_id) == AUX_SINT_VAL
+            let is_signed = module_type_scalar(out, r.value_type(sel_id, bound)?.index) is .Some(sc) && sc.kind is .Sint
+            r.switch_merges.push(merge_lbl)
             let def_lbl = words[ts + 2]
 
             let cur_else = if def_lbl != merge_lbl {
                 let v = r.take_stmts(4)
-                r.reconstruct_cfg(mut out, words, bound, def_lbl, merge_lbl, merge_lbl, cont_label, mut fb, mut v, depth + 1)?
+                r.reconstruct_cfg(mut out, words, bound, def_lbl, merge_lbl, break_label, cont_label, mut fb, mut v, depth + 1)?
                 v
             } else {
                 []
@@ -2315,16 +2445,17 @@ priv fn SpvDecoder.reconstruct_cfg(
                 let emit_e = fb.func.expressions.len().to_u32()
                 let case_body = if case_lbl != merge_lbl {
                     let v = r.take_stmts(4)
-                    r.reconstruct_cfg(mut out, words, bound, case_lbl, merge_lbl, merge_lbl, cont_label, mut fb, mut v, depth + 1)?
+                    r.reconstruct_cfg(mut out, words, bound, case_lbl, merge_lbl, break_label, cont_label, mut fb, mut v, depth + 1)?
                     v
                 } else {
                     []
                 }
                 let next_chain = r.take_stmts(2)
-                next_chain.push(.Emit { start: emit_s, end: emit_e })
+                push_emits(mut next_chain, fb.func.expressions, emit_s, emit_e)
                 next_chain.push(.If { condition: naga_ir_core.Handle { index: eq_e }, accept: case_body, reject: cur_else })
                 cur_else = next_chain
             }
+            let _ = r.switch_merges.pop() catch { NotFound { .. } => 0 }
             for st in move cur_else {
                 out_stmts.push(st)
             }
@@ -2339,11 +2470,13 @@ priv fn SpvDecoder.reconstruct_cfg(
             let loop_cont_lbl = words[ms + 2]
             let header_lbl = cur_label
 
-            let body = r.take_stmts(8)
+            let body = loop_body
+            // A switch around this loop can't be left from inside it.
+            let outer_switches = std.mem.take(mut r.switch_merges)
             if top == OP_BRANCH && twc >= 2 {
                 let body_start = words[ts + 1]
                 r.reconstruct_cfg(mut out, words, bound, body_start, loop_cont_lbl, merge_lbl, loop_cont_lbl, mut fb, mut body, depth + 1)?
-            } else if top == OP_BRANCH_CONDITIONAL && twc >= 4 {
+            } else if top == OP_BRANCH_CONDITIONAL && twc >= 4 && (words[ts + 2] == merge_lbl || words[ts + 3] == merge_lbl) {
                 let cond_e = r.resolve_ssa(mut fb, words[ts + 1], bound)?
                 let true_lbl = words[ts + 2]
                 let false_lbl = words[ts + 3]
@@ -2358,37 +2491,44 @@ priv fn SpvDecoder.reconstruct_cfg(
                     body.push(.If { condition: naga_ir_core.Handle { index: cond_e }, accept: brk_v, reject: [] })
                     r.reconstruct_cfg(mut out, words, bound, false_lbl, loop_cont_lbl, merge_lbl, loop_cont_lbl, mut fb, mut body, depth + 1)?
                 }
+            } else {
+                fail .InvalidControlFlow { detail: "Unsupported loop header" }
             }
 
             let continuing: Vec<naga_ir_core.Statement> = []
             let break_if: Option<naga_ir_core.Handle> = .None
-            if loop_cont_lbl < bound && r.id_blk_gen[loop_cont_lbl.to_u64()] == r.fn_epoch {
+            if loop_cont_lbl != header_lbl {
+                if loop_cont_lbl >= bound || r.id_blk_gen[loop_cont_lbl.to_u64()] != r.fn_epoch {
+                    fail .InvalidControlFlow { detail: "Unknown continue label %${loop_cont_lbl}" }
+                }
+                continuing = r.take_stmts(4)
+                r.in_branch = true
                 let cblk = r.raw_blocks[r.id_blk_idx[loop_cont_lbl.to_u64()].to_u64()]
-                if cblk.word_start < cblk.term_start || !r.phi_stores.is_empty() {
-                    continuing = r.take_stmts(4)
+                let cts = cblk.term_start.to_u64()
+                if cts >= cblk.word_end.to_u64() { fail .InvalidControlFlow { detail: "Continue block has no terminator" } }
+                let ctop = words[cts] & 0xFFFF
+                let ctwc = (words[cts] >> 16).to_u64()
+                if ctop == OP_BRANCH_CONDITIONAL && ctwc >= 4 && cblk.merge_start == 0 {
                     r.emit_block_instructions(mut out, words, bound, cblk, mut fb, mut continuing)?
                     r.flush_phi_stores_for_block(loop_cont_lbl, bound, mut fb, mut continuing)?
-                }
-                let cts = cblk.term_start.to_u64()
-                if cts < cblk.word_end.to_u64() {
-                    let chead = words[cts]
-                    let ctop = chead & 0xFFFF
-                    let ctwc = (chead >> 16).to_u64()
-                    if ctop == OP_BRANCH_CONDITIONAL && ctwc >= 4 {
-                        let cond_e = r.resolve_ssa(mut fb, words[cts + 1], bound)?
-                        let t_lbl = words[cts + 2]
-                        let f_lbl = words[cts + 3]
-                        if t_lbl == merge_lbl && f_lbl == header_lbl {
-                            break_if = .Some(naga_ir_core.Handle { index: cond_e })
-                        } else if f_lbl == merge_lbl && t_lbl == header_lbl {
-                            let not_c = fb.push_expr(.Unary { op: .LogicalNot, expr: naga_ir_core.Handle { index: cond_e } })
-                            if continuing.cap() == 0 { continuing = r.take_stmts(2) }
-                            continuing.push(.Emit { start: not_c, end: not_c + 1 })
-                            break_if = .Some(naga_ir_core.Handle { index: not_c })
-                        }
+                    let cond_e = r.resolve_ssa(mut fb, words[cts + 1], bound)?
+                    let t_lbl = words[cts + 2]
+                    let f_lbl = words[cts + 3]
+                    if t_lbl == merge_lbl && f_lbl == header_lbl {
+                        break_if = .Some(naga_ir_core.Handle { index: cond_e })
+                    } else if f_lbl == merge_lbl && t_lbl == header_lbl {
+                        let not_c = fb.push_expr(.Unary { op: .LogicalNot, expr: naga_ir_core.Handle { index: cond_e } })
+                        continuing.push(.Emit { start: not_c, end: not_c + 1 })
+                        break_if = .Some(naga_ir_core.Handle { index: not_c })
+                    } else {
+                        fail .InvalidControlFlow { detail: "Unsupported branch at the end of a loop" }
                     }
+                } else {
+                    // The continue construct can be several blocks. It ends where it returns to the header.
+                    r.reconstruct_cfg(mut out, words, bound, loop_cont_lbl, header_lbl, merge_lbl, 0, mut fb, mut continuing, depth + 1)?
                 }
             }
+            r.switch_merges = outer_switches
 
             out_stmts.push(.Loop { body, continuing, break_if })
             cur_label = merge_lbl
@@ -2460,6 +2600,9 @@ priv fn SpvDecoder.reconstruct_function(
 ) -> naga_ir_core.Function fails { ReadError } {
     let _ = r.bump_fn_epoch()
     r.phi_stores.clear()
+    r.switch_merges.clear()
+    r.local_inits.clear()
+    r.in_branch = false
 
     let fname: Option<str> = r.take_decor_name(words, rf.fn_id)
     let result: Option<naga_ir_core.FunctionResult> = .None
@@ -2649,6 +2792,7 @@ priv fn SpvDecoder.reconstruct_function(
                         init: .None,
                     })
                     r.set_aux(vid, AUX_LOCAL_VAR, lidx)
+                    if wc >= 5 { r.local_inits.push((lidx, words[s + 4])) }
                 }
                 s += wc
             }
@@ -2709,6 +2853,14 @@ priv fn SpvDecoder.reconstruct_function(
     }
 
     let body = r.take_stmts(8)
+    for i in 0..r.local_inits.len() {
+        let (local, init_id) = r.local_inits[i]
+        let start = fb.func.expressions.len().to_u32()
+        let value = r.resolve_ssa(mut fb, init_id, bound)?
+        let pointer = fb.push_expr(.LocalVariable { handle: naga_ir_core.Handle { index: local } })
+        push_emits(mut body, fb.func.expressions, start, fb.func.expressions.len().to_u32())
+        body.push(.Store { pointer: naga_ir_core.Handle { index: pointer }, value: naga_ir_core.Handle { index: value } })
+    }
     if rf.block_start < rf.block_end {
         let entry_lbl = r.raw_blocks[rf.block_start.to_u64()].label_id
         r.reconstruct_cfg(mut out, words, bound, entry_lbl, 0, 0, 0, mut fb, mut body, 0)?
@@ -2846,7 +2998,7 @@ priv fn SpvDecoder.try_decode_single_block_helper(
     let body = r.take_stmts(2)
     let elen = expressions.len().to_u32()
     if elen > 0 {
-        body.push(.Emit { start: 0, end: elen })
+        push_emits(mut body, expressions, 0, elen)
     }
     body.push(.Return { value: ret_val_opt })
 
@@ -2915,6 +3067,7 @@ pub fn SpvDecoder.decode_into(
         r.ensure_cap(bound)
     }
     r.recycle_module(mut out)
+    r.record_result_types(words, bound)
 
     let cur_sec: u32 = 0
     let cursor: u64 = 5

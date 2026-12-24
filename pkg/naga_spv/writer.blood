@@ -877,6 +877,27 @@ priv fn SpvEncoder.member_decorate1(mut w: SpvEncoder, target: u32, member: u32,
     w.annotations.emit4(OP_MEMBER_DECORATE, target, member, dec, arg)
 }
 
+/// SPIR-V needs the layout of a member that is a matrix, or an array of them at any depth.
+priv fn SpvEncoder.decorate_matrix_member(
+    mut w: SpvEncoder,
+    m: naga_ir_core.Module,
+    target: u32,
+    member: u32,
+    ty: naga_ir_core.Handle,
+) {
+    if ty.index.to_u64() >= m.types.len() { return }
+    match m.types[ty.index.to_u64()].inner {
+        .Matrix { rows, scalar, .. } => {
+            let rcount = vec_size_count(rows)
+            let col_stride = (if rcount == 3 { 4 } else { rcount }) * scalar_byte_size(scalar)
+            w.member_decorate0(target, member, DEC_COL_MAJOR)
+            w.member_decorate1(target, member, DEC_MATRIX_STRIDE, col_stride)
+        }
+        .Array { base, .. } => w.decorate_matrix_member(m, target, member, base)
+        _ => {}
+    }
+}
+
 // ============================================================================
 // Mapping Helpers
 // ============================================================================
@@ -1409,14 +1430,7 @@ priv fn SpvEncoder.get_module_type_id(mut w: SpvEncoder, m: naga_ir_core.Module,
                     w.emit_member_name(sid, mi, mname)
                 }
                 w.member_decorate1(sid, mi, DEC_OFFSET, mem.offset)
-                if mem.ty.index.to_u64() < m.types.len() {
-                    if m.types[mem.ty.index.to_u64()].inner is .Matrix { rows, scalar, .. } {
-                        w.member_decorate0(sid, mi, DEC_COL_MAJOR)
-                        let rcount = vec_size_count(rows)
-                        let col_stride = (if rcount == 3 { 4 } else { rcount }) * scalar_byte_size(scalar)
-                        w.member_decorate1(sid, mi, DEC_MATRIX_STRIDE, col_stride)
-                    }
-                }
+                w.decorate_matrix_member(m, sid, mi, mem.ty)
                 mi += 1
             }
             sid
@@ -1449,13 +1463,21 @@ priv fn SpvEncoder.get_module_type_id(mut w: SpvEncoder, m: naga_ir_core.Module,
                     sampled = 1
                 }
                 .Storage { format: fmt, .. } => {
-                    sampled_ty = w.get_f32_type()
+                    sampled_ty = match fmt {
+                        2 | 4 | 9 | 11 | 14 | 19 | 22 | 26 | 29 | 32 => w.get_u32_type()
+                        3 | 5 | 10 | 12 | 15 | 20 | 27 | 30 | 33 => w.get_i32_type()
+                        25 => w.get_scalar_type(naga_ir_core.Scalar { kind: .Uint, width: 8 })
+                        _ => w.get_f32_type()
+                    }
                     depth = 0
                     ms = 0
                     sampled = 2
-                    format = fmt
-                    if fmt != IMG_FMT_UNKNOWN {
+                    format = storage_format_to_spv(fmt)
+                    if format != IMG_FMT_UNKNOWN {
                         w.require_cap(CAP_STORAGE_IMAGE_EXTENDED_FORMATS)
+                    } else {
+                        w.require_cap(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
+                        w.require_cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
                     }
                 }
             }
@@ -1631,12 +1653,7 @@ priv fn SpvEncoder.write_global_variable(
         w.declarations.emit2(OP_TYPE_STRUCT, wrap_ty_id, inner_ty_id)
         w.decorate0(wrap_ty_id, DEC_BLOCK)
         w.member_decorate1(wrap_ty_id, 0, DEC_OFFSET, 0)
-        if m.types[gv.ty.index.to_u64()].inner is .Matrix { rows, scalar, .. } {
-            w.member_decorate0(wrap_ty_id, 0, DEC_COL_MAJOR)
-            let rcount = vec_size_count(rows)
-            let col_stride = (if rcount == 3 { 4 } else { rcount }) * scalar_byte_size(scalar)
-            w.member_decorate1(wrap_ty_id, 0, DEC_MATRIX_STRIDE, col_stride)
-        }
+        w.decorate_matrix_member(m, wrap_ty_id, 0, gv.ty)
         w.get_pointer_type(class, wrap_ty_id)
     } else {
         inner_ptr_ty_id
@@ -1830,7 +1847,7 @@ priv fn SpvEncoder.emit_binding_decorations(
             }
             w.decorate1(var_id, DEC_BUILT_IN, spv_bi)
         }
-        .Location { location } => {
+        .Location { location, interpolation } => {
             w.decorate1(var_id, DEC_LOCATION, location)
             if (stage is .Fragment && is_input) || (stage is .Vertex && !is_input) {
                 let meta = (w.type_info[ty_idx.to_u64()] >> 32).to_u32()
@@ -1838,6 +1855,16 @@ priv fn SpvEncoder.emit_binding_decorations(
                 let sc_c = (meta >> 3) & 3
                 if (kind == META_SCALAR || kind == META_VECTOR) && (sc_c == 0 || sc_c == 1) {
                     w.decorate0(var_id, DEC_FLAT)
+                    return
+                }
+                if interpolation == .Flat { w.decorate0(var_id, DEC_FLAT) }
+                if interpolation is .Linear | .LinearCentroid | .LinearSample {
+                    w.decorate0(var_id, DEC_NO_PERSPECTIVE)
+                }
+                if interpolation is .LinearCentroid | .PerspectiveCentroid { w.decorate0(var_id, DEC_CENTROID) }
+                if interpolation is .LinearSample | .PerspectiveSample {
+                    w.require_cap(CAP_SAMPLE_RATE_SHADING)
+                    w.decorate0(var_id, DEC_SAMPLE)
                 }
             }
         }
@@ -3344,6 +3371,10 @@ pub fn SpvEncoder.encode_into(
 ) fails { WriteError } {
     if w.opts.lang_version_major != 1 || w.opts.lang_version_minor > 6 {
         fail .UnsupportedVersion { major: w.opts.lang_version_major, minor: w.opts.lang_version_minor }
+    }
+    // An empty body would verify and then return an undefined value.
+    if naga_ir_core.first_wgsl_builtin(m) is .Some(name) {
+        fail .UnsupportedExpression { detail: "the SPIR-V backend can't translate the WGSL built-in '$name' yet" }
     }
 
     w.reset()

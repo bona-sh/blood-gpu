@@ -106,27 +106,9 @@ fn c_to_texture_dimension(d: u32) -> wgpu_types_core.TextureDimension {
     }
 }
 
-fn c_to_texture_format(f: u32) -> wgpu_types_core.TextureFormat {
-    match f {
-        0 => .R8Unorm
-        1 => .R8Snorm
-        2 => .R8Uint
-        3 => .R8Sint
-        15 => .R32Float
-        21 => .Rgba8Unorm
-        22 => .Rgba8UnormSrgb
-        26 => .Bgra8Unorm
-        27 => .Bgra8UnormSrgb
-        39 => .Rgba16Float
-        42 => .Rgba32Float
-        43 => .Stencil8
-        44 => .Depth16Unorm
-        45 => .Depth24Plus
-        46 => .Depth24PlusStencil8
-        47 => .Depth32Float
-        48 => .Depth32FloatStencil8
-        _ => .Rgba8Unorm
-    }
+fn c_to_texture_format(id: u32) -> wgpu_types_core.TextureFormat fails { WgpuError } {
+    let .Some(format) = format_from_id(id) else { fail validation_error("Unsupported texture format") }
+    format
 }
 
 fn c_to_present_mode(m: u32) -> PresentMode {
@@ -453,21 +435,21 @@ pub fn wgpu_device_create_buffer(device: u64, desc: WgpuBufferDescriptorC) -> u6
 
 @export("wgpuDeviceCreateTexture")
 pub fn wgpu_device_create_texture(device: u64, desc: WgpuTextureDescriptorC) -> u64 {
-    let td = TextureDescriptor {
-        label: .None,
-        size: wgpu_types_core.Extent3d {
-            width: desc.width,
-            height: desc.height,
-            depth_or_array_layers: desc.depth_or_array_layers,
-        },
-        mip_level_count: desc.mip_level_count,
-        sample_count: desc.sample_count,
-        dimension: c_to_texture_dimension(desc.dimension),
-        format: c_to_texture_format(desc.format),
-        usage: wgpu_types_core.TextureUsages { bits: desc.usage },
-    }
     let res = std.hot.try_with_box_mut<Device, Option<Texture>>(device) { mut d =>
         try {
+            let td = TextureDescriptor {
+                label: .None,
+                size: wgpu_types_core.Extent3d {
+                    width: desc.width,
+                    height: desc.height,
+                    depth_or_array_layers: desc.depth_or_array_layers,
+                },
+                mip_level_count: desc.mip_level_count,
+                sample_count: desc.sample_count,
+                dimension: c_to_texture_dimension(desc.dimension),
+                format: c_to_texture_format(desc.format)?,
+                usage: wgpu_types_core.TextureUsages { bits: desc.usage },
+            }
             .Some(d.create_texture(td)?)
         } catch {
             WgpuError { code, .. } => {
@@ -556,12 +538,12 @@ pub fn wgpu_device_create_render_bundle_encoder(
     color_format: u32,
     sample_count: u32,
 ) -> u64 {
-    let desc = RenderBundleEncoderDescriptor {
-        color_formats: [c_to_texture_format(color_format)],
-        sample_count: if sample_count == 0 { 1 } else { sample_count },
-    }
     let res = std.hot.try_with_box_mut<Device, Option<RenderBundleEncoder>>(device) { mut d =>
         try {
+            let desc = RenderBundleEncoderDescriptor {
+                color_formats: [c_to_texture_format(color_format)?],
+                sample_count: if sample_count == 0 { 1 } else { sample_count },
+            }
             .Some(d.create_render_bundle_encoder(desc)?)
         } catch {
             WgpuError { code, .. } => {
@@ -651,10 +633,9 @@ pub fn wgpu_device_create_bind_group(
 ) -> u64 {
     let bgl_opt = std.hot.try_with_box<BindGroupLayout, BindGroupLayout>(layout) { l => l.clone() }
     let .Some(bgl) = bgl_opt else { return 0 }
-    let entry = BindGroupEntry {
-        binding: binding,
-        resource: .Buffer { buffer_id: buffer, offset: offset, size: size },
-    }
+    let resource_opt = std.hot.try_with_box<Buffer, BindingResource>(buffer) { b => b.as_binding(offset, size) }
+    let .Some(resource) = resource_opt else { return 0 }
+    let entry = BindGroupEntry { binding, resource }
     let res = std.hot.try_with_box_mut<Device, Option<BindGroup>>(device) { mut d =>
         try {
             let desc = BindGroupDescriptor {
@@ -678,7 +659,12 @@ pub fn wgpu_device_create_bind_group(
 
 @export("wgpuDeviceCreatePipelineLayout")
 pub fn wgpu_device_create_pipeline_layout(device: u64, bind_group_layout: u64) -> u64 {
-    let ids: Vec<u64> = if bind_group_layout != 0 { [bind_group_layout] } else { [] }
+    let ids: Vec<u64> = []
+    if bind_group_layout != 0 {
+        let id = std.hot.try_with_box<BindGroupLayout, u64>(bind_group_layout) { l => l.id }
+        let .Some(id) = id else { return 0 }
+        ids.push(id)
+    }
     let res = std.hot.try_with_box_mut<Device, Option<PipelineLayout>>(device) { mut d =>
         try {
             let desc = PipelineLayoutDescriptor {
@@ -699,6 +685,21 @@ pub fn wgpu_device_create_pipeline_layout(device: u64, bind_group_layout: u64) -
     }
 }
 
+/// The id of the shader module behind `handle`, if it has this entry point.
+priv fn module_with_entry(handle: u64, name: str, stage: naga_ir_core.ShaderStage) -> Option<u64> {
+    std.hot.try_with_box<ShaderModule, Option<u64>>(handle) { m =>
+        if m.has_entry_point(name, stage) { .Some(m.id) } else { .None }
+    } ?? .None
+}
+
+/// The layout's id. `0` is "no layout", and stays `.None`; a bad handle fails.
+priv fn pipeline_layout_id(handle: u64) -> Option<u64> fails { WgpuError } {
+    if handle == 0 { return .None }
+    let id = std.hot.try_with_box<PipelineLayout, u64>(handle) { l => l.id }
+    if id.is_none() { fail validation_error("Invalid PipelineLayout handle") }
+    id
+}
+
 @export("wgpuDeviceCreateComputePipeline")
 pub fn wgpu_device_create_compute_pipeline(
     device: u64,
@@ -711,15 +712,18 @@ pub fn wgpu_device_create_compute_pipeline(
     } catch {
         std.Malformed { .. } => "main"
     }
-    let ep_opt: Option<str> = if ep_str.is_empty() { .None } else { .Some(ep_str) }
-    let layout_opt: Option<u64> = if layout == 0 { .None } else { .Some(layout) }
+    let entry = if ep_str.is_empty() { "main" } else { ep_str }
+    let module = module_with_entry(shader_module, entry, .Compute)
     let res = std.hot.try_with_box_mut<Device, Option<ComputePipeline>>(device) { mut d =>
         try {
+            let .Some(module_id) = module else {
+                fail validation_error("ComputePipeline needs a shader module with this compute entry point")
+            }
             let desc = ComputePipelineDescriptor {
                 label: .None,
-                layout_id: layout_opt,
-                module_id: shader_module,
-                entry_point: ep_opt.clone(),
+                layout_id: pipeline_layout_id(layout)?,
+                module_id,
+                entry_point: .Some(entry.clone()),
             }
             .Some(d.create_compute_pipeline(desc)?)
         } catch {
@@ -743,27 +747,29 @@ pub fn wgpu_device_create_render_pipeline(
     fragment_module: u64,
     color_format: u32,
 ) -> u64 {
-    let layout_opt: Option<u64> = if layout == 0 { .None } else { .Some(layout) }
-    let frag_opt: Option<FragmentState> = if fragment_module == 0 {
-        .None
-    } else {
-        .Some(FragmentState {
-            module_id: fragment_module,
-            entry_point: .Some("fs_main"),
-            targets: [ColorTargetState { format: c_to_texture_format(color_format) }],
-        })
-    }
+    let vertex = module_with_entry(vertex_module, "vs_main", .Vertex)
+    let fragment = module_with_entry(fragment_module, "fs_main", .Fragment)
     let res = std.hot.try_with_box_mut<Device, Option<RenderPipeline>>(device) { mut d =>
         try {
+            let .Some(vertex_id) = vertex else {
+                fail validation_error("RenderPipeline needs a vertex shader module with a 'vs_main' entry point")
+            }
+            if fragment_module != 0 && fragment.is_none() {
+                fail validation_error("RenderPipeline needs a fragment shader module with a 'fs_main' entry point")
+            }
+            let target = ColorTargetState { format: c_to_texture_format(color_format)? }
             let desc = RenderPipelineDescriptor {
                 label: .None,
-                layout_id: layout_opt,
+                layout_id: pipeline_layout_id(layout)?,
                 vertex: VertexState {
-                    module_id: vertex_module,
+                    module_id: vertex_id,
                     entry_point: .Some("vs_main"),
                     buffers: [],
                 },
-                fragment: frag_opt.clone(),
+                fragment: match fragment {
+                    .Some(module_id) => .Some(FragmentState { module_id, entry_point: .Some("fs_main"), targets: [target] })
+                    .None => .None
+                },
             }
             .Some(d.create_render_pipeline(desc)?)
         } catch {
@@ -1060,6 +1066,7 @@ pub fn wgpu_render_pipeline_release(pipeline: u64) -> u32 {
 
 @export("wgpuRenderBundleEncoderSetPipeline")
 pub fn wgpu_render_bundle_encoder_set_pipeline(enc: u64, pipeline: u64) -> u32 {
+    if wgpu_blood_check_handle(HANDLE_RENDER_PIPELINE, pipeline) != ERR_OK { return ERR_INVALID_HANDLE }
     std.hot.try_with_box_mut<RenderBundleEncoder, u32>(enc) { mut rbe =>
         try { rbe.set_pipeline(pipeline)?; ERR_OK } catch { WgpuError { code, .. } => code }
     } ?? ERR_INVALID_HANDLE
@@ -1282,6 +1289,44 @@ pub fn wgpu_blood_validate_encoder_open(encoder: u64) -> u32 {
     } ?? ERR_INVALID_HANDLE
 }
 
+const HANDLE_RENDER_PIPELINE: u32 = 1
+const HANDLE_COMPUTE_PIPELINE: u32 = 2
+const HANDLE_BIND_GROUP: u32 = 3
+const HANDLE_TEXTURE_VIEW: u32 = 4
+const HANDLE_RENDER_BUNDLE: u32 = 5
+
+/// Whether `handle` is a live object of this kind. The C pass recorder has no other way to tell.
+@export("wgpuBloodCheckHandle")
+pub fn wgpu_blood_check_handle(kind: u32, handle: u64) -> u32 {
+    let live = match kind {
+        HANDLE_RENDER_PIPELINE => std.hot.try_with_box<RenderPipeline, bool>(handle) { _ => true } ?? false
+        HANDLE_COMPUTE_PIPELINE => std.hot.try_with_box<ComputePipeline, bool>(handle) { _ => true } ?? false
+        HANDLE_BIND_GROUP => std.hot.try_with_box<BindGroup, bool>(handle) { _ => true } ?? false
+        HANDLE_TEXTURE_VIEW => std.hot.try_with_box<TextureView, bool>(handle) { _ => true } ?? false
+        HANDLE_RENDER_BUNDLE => std.hot.try_with_box<RenderBundle, bool>(handle) { _ => true } ?? false
+        _ => false
+    }
+    if live { ERR_OK } else { ERR_INVALID_HANDLE }
+}
+
+/// Whether `handle` is a live buffer with this usage, and room for `size` bytes at `offset`.
+@export("wgpuBloodCheckBuffer")
+pub fn wgpu_blood_check_buffer(handle: u64, usage: u32, offset: u64, size: u64) -> u32 {
+    std.hot.try_with_box<Buffer, u32>(handle) { b =>
+        if b.destroyed || (b.usage.bits & usage) == 0 || offset > b.size || size > b.size - offset {
+            ERR_VALIDATION
+        } else {
+            ERR_OK
+        }
+    } ?? ERR_INVALID_HANDLE
+}
+
+priv fn append_words(mut v: Vec<u64>, words: [u64]) {
+    let used = v.len()
+    v.items.reserve(words.len())
+    v.items.copy_from_slice(used, words, 0, words.len())
+}
+
 @export("wgpuBloodCommitRenderPass")
 pub fn wgpu_blood_commit_render_pass(
     encoder: u64,
@@ -1295,11 +1340,7 @@ pub fn wgpu_blood_commit_render_pass(
         } else {
             enc.command_count += command_count
             enc.draw_count += draw_count
-            // Record summary marker into Blood's encoder stream (full word stream owned by fast slab)
-            if words.len() > 0 {
-                enc.words.push(words[0])
-                enc.words.push(words.len())
-            }
+            append_words(mut enc.words, words)
             ERR_OK
         }
     } ?? ERR_INVALID_HANDLE
@@ -1318,10 +1359,7 @@ pub fn wgpu_blood_commit_compute_pass(
         } else {
             enc.command_count += command_count
             enc.dispatch_count += dispatch_count
-            if words.len() > 0 {
-                enc.words.push(words[0])
-                enc.words.push(words.len())
-            }
+            append_words(mut enc.words, words)
             ERR_OK
         }
     } ?? ERR_INVALID_HANDLE
@@ -1346,37 +1384,6 @@ pub fn wgpu_command_encoder_finish(encoder: u64) -> u64 {
 @export("wgpuCommandEncoderRelease")
 pub fn wgpu_command_encoder_release(encoder: u64) -> u32 {
     if std.hot.try_box_drop<CommandEncoder>(encoder) { 1 } else { 0 }
-}
-
-@export("wgpuComputePassEncoderDispatchWorkgroupsIndirect")
-pub fn wgpu_compute_pass_encoder_dispatch_workgroups_indirect(
-    pass: u64,
-    indirect_buf: u64,
-    offset: u64,
-) -> u32 {
-    let b_opt = std.hot.try_with_box<Buffer, Buffer>(indirect_buf) { b => b.clone() }
-    let .Some(b) = b_opt else { return ERR_INVALID_HANDLE }
-    std.hot.try_with_box_mut<ComputePass, u32>(pass) { mut cp =>
-        try { cp.dispatch_workgroups_indirect(b, offset)?; ERR_OK } catch { WgpuError { code, .. } => code }
-    } ?? ERR_INVALID_HANDLE
-}
-
-@export("wgpuRenderPassEncoderDrawIndirect")
-pub fn wgpu_render_pass_encoder_draw_indirect(pass: u64, indirect_buf: u64, offset: u64) -> u32 {
-    let b_opt = std.hot.try_with_box<Buffer, Buffer>(indirect_buf) { b => b.clone() }
-    let .Some(b) = b_opt else { return ERR_INVALID_HANDLE }
-    std.hot.try_with_box_mut<RenderPass, u32>(pass) { mut rp =>
-        try { rp.draw_indirect(b, offset)?; ERR_OK } catch { WgpuError { code, .. } => code }
-    } ?? ERR_INVALID_HANDLE
-}
-
-@export("wgpuRenderPassEncoderDrawIndexedIndirect")
-pub fn wgpu_render_pass_encoder_draw_indexed_indirect(pass: u64, indirect_buf: u64, offset: u64) -> u32 {
-    let b_opt = std.hot.try_with_box<Buffer, Buffer>(indirect_buf) { b => b.clone() }
-    let .Some(b) = b_opt else { return ERR_INVALID_HANDLE }
-    std.hot.try_with_box_mut<RenderPass, u32>(pass) { mut rp =>
-        try { rp.draw_indexed_indirect(b, offset)?; ERR_OK } catch { WgpuError { code, .. } => code }
-    } ?? ERR_INVALID_HANDLE
 }
 
 @export("wgpuCommandBufferGetCommandCount")
@@ -1466,15 +1473,20 @@ pub fn wgpu_queue_release(queue: u64) -> u32 {
 pub fn wgpu_surface_configure(surface: u64, device: u64, cfg: WgpuSurfaceConfigC) -> u32 {
     let dev_opt = std.hot.try_with_box<Device, Device>(device) { d => d.clone() }
     let .Some(dev) = dev_opt else { return ERR_INVALID_HANDLE }
-    let sc = SurfaceConfiguration {
-        usage: wgpu_types_core.TextureUsages { bits: cfg.usage },
-        format: c_to_texture_format(cfg.format),
-        width: cfg.width,
-        height: cfg.height,
-        present_mode: c_to_present_mode(cfg.present_mode),
-    }
     std.hot.try_with_box_mut<Surface, u32>(surface) { mut s =>
-        try { s.configure(dev, sc)?; ERR_OK } catch { WgpuError { code, .. } => code }
+        try {
+            let sc = SurfaceConfiguration {
+                usage: wgpu_types_core.TextureUsages { bits: cfg.usage },
+                format: c_to_texture_format(cfg.format)?,
+                width: cfg.width,
+                height: cfg.height,
+                present_mode: c_to_present_mode(cfg.present_mode),
+            }
+            s.configure(dev, sc)?
+            ERR_OK
+        } catch {
+            WgpuError { code, .. } => code
+        }
     } ?? ERR_INVALID_HANDLE
 }
 

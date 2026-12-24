@@ -214,33 +214,128 @@ pub fn handle_wgsl_ndjson_line(mut sc: ShaderCompiler, line: str) -> str {
         return out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"json\"}" }
     }
 
-    let r = try sc.compile_all_into(wgsl, true)
-    match r {
-        .Ok(sz) => {
-            let msl_src = sc.msl_str()
-            out.push_str("{\"id\":")
-            push_json_escaped(mut out, id)
-            out.push_str(",\"ok\":true,\"msl_bytes\":")
-            out.push_u64(sz.msl_bytes)
-            out.push_str(",\"spv_words\":")
-            out.push_u64(sz.spv_words)
-            out.push_str(",\"hlsl_bytes\":")
-            out.push_u64(sz.hlsl_bytes)
-            out.push_str(",\"glsl_bytes\":")
-            out.push_u64(sz.glsl_bytes)
-            out.push_str(",\"msl\":")
-            push_json_escaped(mut out, msl_src)
-            out.push_str(",\"error\":\"\"}")
-        }
+    out.push_str("{\"id\":")
+    push_json_escaped(mut out, id)
+    let msl_result = try {
+        let m = sc.parse_and_validate(wgsl)?
+        let _ = sc.compile_msl_into(m)?
+        m
+    }
+    let module = match msl_result {
+        .Ok(m) => m
         .Err(e) => {
-            out.push_str("{\"id\":")
-            push_json_escaped(mut out, id)
             out.push_str(",\"ok\":false,\"msl_bytes\":0,\"spv_words\":0,\"hlsl_bytes\":0,\"glsl_bytes\":0,\"msl\":\"\",\"error\":")
             push_json_escaped(mut out, pipeline_error_message(e))
             out.push_str("}")
+            return out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
         }
     }
+    let msl_src = sc.msl_str()
+    out.push_str(",\"ok\":true,\"msl_bytes\":")
+    out.push_u64(msl_src.len())
+    // The other backends refuse some shaders Metal output supports. Report each refusal instead of
+    // failing the whole shader.
+    let refused: Vec<str> = []
+    out.push_str(",\"spv_words\":")
+    let spv_words = size_or_refusal(try sc.compile_spv_into(module), mut refused)
+    out.push_u64(spv_words)
+    out.push_str(",\"spv_valid\":")
+    push_bool(mut out, refused.is_empty() && sc.spv_verifier.verify_fast(sc.spv_buf))
+    out.push_str(",\"hlsl_bytes\":")
+    let hlsl_bytes = size_or_refusal(try sc.compile_hlsl_into(module), mut refused)
+    out.push_u64(hlsl_bytes)
+    out.push_str(",\"glsl_bytes\":")
+    let glsl_bytes = size_or_refusal(try sc.compile_glsl_into(module), mut refused)
+    out.push_u64(glsl_bytes)
+    let wgsl_out = match (try naga_hlsl_glsl.write_wgsl(module)) {
+        .Ok(text) => text
+        .Err(_) => {
+            refused.push("WGSL writer refused the module")
+            ""
+        }
+    }
+    out.push_str(",\"refused\":[")
+    for i in 0..refused.len() {
+        if i > 0 { out.push_str(",") }
+        push_json_escaped(mut out, refused[i])
+    }
+    out.push_str("],\"msl\":")
+    push_json_escaped(mut out, msl_src)
+    out.push_str(",\"spv\":[")
+    if spv_words > 0 {
+        for i in 0..sc.spv_buf.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_u64(sc.spv_buf[i].to_u64())
+        }
+    }
+    out.push_str("],\"hlsl\":")
+    push_json_escaped(mut out, if hlsl_bytes > 0 { sc.hlsl_str() } else { "" })
+    out.push_str(",\"glsl\":")
+    push_json_escaped(mut out, if glsl_bytes > 0 { sc.glsl_str() } else { "" })
+    out.push_str(",\"wgsl\":")
+    push_json_escaped(mut out, wgsl_out)
+    out.push_str(",\"error\":\"\"}")
     out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
+}
+
+/// The size of a backend's output, or 0 with the reason added to `refused`.
+priv fn size_or_refusal(res: Result<u64, PipelineError>, mut refused: Vec<str>) -> u64 {
+    match res {
+        .Ok(n) => n
+        .Err(e) => {
+            refused.push(pipeline_error_message(e))
+            0
+        }
+    }
+}
+
+/// `{"id":..,"spv":[words]}` or `{"id":..,"glsl":..,"stage":..}` in,
+/// `{"id":..,"ok":..,"msl":..,"error":..}` out.
+pub fn handle_to_msl_ndjson_line(mut sc: ShaderCompiler, line: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let id = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => "unknown" }
+    let glsl: Option<str> = try { c.opt_str("glsl")? } catch { std.json.Bad { .. } => .None }
+    let words: Vec<u32> = try { c.field("spv")?.decode<Vec<u32>>()? } catch { std.json.Bad { .. } => [] }
+    let stage: naga_ir_core.ShaderStage = match (try { c.field("stage")?.as_str()? } catch { std.json.Bad { .. } => "compute" }) {
+        "vertex" => .Vertex
+        "fragment" => .Fragment
+        _ => .Compute
+    }
+    let compiled = try {
+        let module = match glsl {
+            .Some(text) => sc.parse_and_validate_glsl(text, stage)?
+            .None => sc.read_and_validate_spv(words)?
+        }
+        sc.compile_msl_into(module)?
+    }
+    let failure = match compiled {
+        .Ok(_) => ""
+        .Err(e) => pipeline_error_message(e)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    push_json_escaped(mut out, id)
+    out.push_str(",\"ok\":")
+    push_bool(mut out, failure.is_empty())
+    out.push_str(",\"msl\":")
+    push_json_escaped(mut out, if failure.is_empty() { sc.msl_str() } else { "" })
+    out.push_str(",\"error\":")
+    push_json_escaped(mut out, failure)
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
+}
+
+pub fn run_to_msl_ndjson(input: str) -> str {
+    let sc = ShaderCompiler.new()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    for line in input.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push_str(handle_to_msl_ndjson_line(mut sc, trimmed))
+            out.push_byte(10u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}\n" }
 }
 
 pub fn run_wgsl_ndjson(input: str) -> str {
@@ -260,10 +355,17 @@ pub fn run_wgsl_ndjson(input: str) -> str {
 // Mode 3: `--bench-naga`
 // ============================================================================
 
+/// Each figure is the median of this many equal rounds.
+priv const BENCH_ROUNDS: u64 = 5
+
 pub struct NagaBenchSummary {
+    /// Shaders timed for parsing, validation and MSL.
     pub corpus_shaders: u64
+    /// Shaders that didn't compile to MSL. They aren't timed.
+    pub failed_shaders: u64
+    /// Shaders all four backends accept: the only ones the 4-backend figure times.
+    pub four_backend_shaders: u64
     pub iterations_per_shader: u64
-    pub total_compiles: u64
     pub total_input_bytes: u64
     pub parse_validate_us_per_shader: f64
     pub parse_validate_mb_per_sec: f64
@@ -273,99 +375,96 @@ pub struct NagaBenchSummary {
     pub full_4backend_mb_per_sec: f64
 }
 
-pub fn run_naga_corpus_benchmark(iters_per_shader: u64) -> NagaBenchSummary {
-    let corpus = naga_bench_corpus()
-    let sc = ShaderCompiler.new_fast_bench()
-    let iters = if iters_per_shader > 0u64 { iters_per_shader } else { 1u64 }
+@derive(Copy, Eq)
+priv enum BenchStage { ParseValidate, Msl, AllBackends }
 
-    let single_pass_bytes: u64 = 0u64
-    let warmup_acc: u64 = 0u64
-    for s in corpus {
-        single_pass_bytes += s.len()
-        // Warmup all scratch arenas
-        if (try sc.compile_all_into(s, false)) is .Ok(sz) {
-            warmup_acc = warmup_acc.wrapping_add(sz.msl_bytes)
-        }
-    }
-    let _ = warmup_acc.black_box()
-    let total_compiles = corpus.len() * iters
-    let total_input_bytes = single_pass_bytes * iters
-
-    // 1. Parse + Validate throughput
-    let acc_pv: u64 = 0u64
-    let t0 = std.perf.now_ns()
-    for _ in 0..iters {
-        for s in corpus {
-            let r = try sc.parse_and_validate(s)
-            if r is .Ok(m) {
-                acc_pv = acc_pv.wrapping_add(m.types.len() + m.entry_points.len())
-            }
-        }
-    }
-    let t1 = std.perf.now_ns()
-    let _ = acc_pv.black_box()
-    let pv_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
-
-    // 2. WGSL -> Validate -> MSL throughput
-    let acc_msl: u64 = 0u64
-    let tm0 = std.perf.now_ns()
-    for _ in 0..iters {
-        for s in corpus {
-            if (try sc.parse_and_validate(s)) is .Ok(m) {
-                if (try sc.compile_msl_into(m)) is .Ok(sz) {
-                    acc_msl = acc_msl.wrapping_add(sz)
+/// Median nanoseconds for one pass over `corpus`.
+priv fn bench_stage(mut sc: ShaderCompiler, corpus: Vec<str>, iters: u64, stage: BenchStage) -> f64 {
+    let rounds: Vec<u64> = []
+    for _ in 0..BENCH_ROUNDS {
+        let acc: u64 = 0
+        let t0 = std.perf.now_ns()
+        for _ in 0..iters {
+            for s in corpus {
+                let r = try {
+                    let m = sc.parse_and_validate(s)?
+                    let n = m.types.len()
+                    if stage != .ParseValidate {
+                        let _ = sc.compile_msl_into(m)?
+                        n += sc.msl_str().len()
+                    }
+                    if stage == .AllBackends {
+                        n += sc.compile_spv_into(m)? + sc.compile_hlsl_into(m)? + sc.compile_glsl_into(m)?
+                    }
+                    n
                 }
+                acc = acc.wrapping_add(r.ok().unwrap_or(0))
             }
         }
+        rounds.push(std.perf.now_ns() - t0)
+        let _ = acc.black_box()
     }
-    let tm1 = std.perf.now_ns()
-    let _ = acc_msl.black_box()
-    let msl_ns = if tm1 > tm0 { tm1 - tm0 } else { 1u64 }
+    rounds.sort()
+    std.num.max(rounds[BENCH_ROUNDS / 2], 1).to_f64() / iters.to_f64()
+}
 
-    // 3. Full 4-backend (WGSL -> Validate -> MSL + SPV + HLSL + GLSL) throughput
-    let acc_full: u64 = 0u64
-    let t2 = std.perf.now_ns()
-    for _ in 0..iters {
-        for s in corpus {
-            let r = try sc.compile_all_into(s, false)
-            if r is .Ok(sz) {
-                acc_full = acc_full.wrapping_add(sz.msl_bytes + sz.spv_words + sz.hlsl_bytes + sz.glsl_bytes)
-            }
+priv fn corpus_bytes(corpus: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for s in corpus { n += s.len() }
+    n
+}
+
+/// Time the compiler on `corpus`. MSL is timed as a caller would use it: with real resource
+/// bindings, and copied out as a finished `str`.
+pub fn run_naga_benchmark(corpus: Vec<str>, iters_per_shader: u64) -> NagaBenchSummary {
+    let iters = std.num.max(iters_per_shader, 1)
+    let sc = ShaderCompiler.new()
+    let ok: Vec<str> = []
+    let all4: Vec<str> = []
+    for s in corpus {
+        let compiled = try {
+            let m = sc.parse_and_validate(s)?
+            let _ = sc.compile_msl_into(m)?
+            m
+        }
+        if compiled is .Ok(_) {
+            ok.push(s.clone())
+            if (try sc.compile_all_into(s, true)) is .Ok(sz) && sz.spv_valid { all4.push(s.clone()) }
         }
     }
-    let t3 = std.perf.now_ns()
-    let _ = acc_full.black_box()
-    let full_ns = if t3 > t2 { t3 - t2 } else { 1u64 }
-
-    let pv_us = (pv_ns.to_f64() / total_compiles.to_f64()) / 1000.0
-    let pv_mbs = (total_input_bytes.to_f64() * 1000.0) / pv_ns.to_f64()
-    let msl_us = (msl_ns.to_f64() / total_compiles.to_f64()) / 1000.0
-    let msl_mbs = (total_input_bytes.to_f64() * 1000.0) / msl_ns.to_f64()
-    let full_us = (full_ns.to_f64() / total_compiles.to_f64()) / 1000.0
-    let full_mbs = (total_input_bytes.to_f64() * 1000.0) / full_ns.to_f64()
-
+    let pv = bench_stage(mut sc, ok, iters, .ParseValidate)
+    let msl = bench_stage(mut sc, ok, iters, .Msl)
+    let full = bench_stage(mut sc, all4, iters, .AllBackends)
+    let n = std.num.max(ok.len(), 1).to_f64()
+    let n4 = std.num.max(all4.len(), 1).to_f64()
+    let bytes = corpus_bytes(ok).to_f64()
     NagaBenchSummary {
-        corpus_shaders: corpus.len(),
-        iterations_per_shader: iters,
-        total_compiles,
-        total_input_bytes,
-        parse_validate_us_per_shader: pv_us,
-        parse_validate_mb_per_sec: pv_mbs,
-        wgsl_to_msl_us_per_shader: msl_us,
-        wgsl_to_msl_mb_per_sec: msl_mbs,
-        full_4backend_us_per_shader: full_us,
-        full_4backend_mb_per_sec: full_mbs,
+        corpus_shaders: ok.len(),
+        failed_shaders: corpus.len() - ok.len(),
+        four_backend_shaders: all4.len(),
+        iterations_per_shader: iters * BENCH_ROUNDS,
+        total_input_bytes: corpus_bytes(ok) * iters * BENCH_ROUNDS,
+        parse_validate_us_per_shader: pv / n / 1000.0,
+        parse_validate_mb_per_sec: bytes * 1000.0 / pv,
+        wgsl_to_msl_us_per_shader: msl / n / 1000.0,
+        wgsl_to_msl_mb_per_sec: bytes * 1000.0 / msl,
+        full_4backend_us_per_shader: full / n4 / 1000.0,
+        full_4backend_mb_per_sec: corpus_bytes(all4).to_f64() * 1000.0 / full,
     }
 }
 
 pub fn format_bench_naga_json(b: NagaBenchSummary) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"ok\":true,\"corpus_shaders\":")
+    out.push_str("{\"ok\":")
+    push_bool(mut out, b.failed_shaders == 0 && b.corpus_shaders > 0)
+    out.push_str(",\"corpus_shaders\":")
     out.push_u64(b.corpus_shaders)
+    out.push_str(",\"failed_shaders\":")
+    out.push_u64(b.failed_shaders)
+    out.push_str(",\"four_backend_shaders\":")
+    out.push_u64(b.four_backend_shaders)
     out.push_str(",\"iterations_per_shader\":")
     out.push_u64(b.iterations_per_shader)
-    out.push_str(",\"total_compiles\":")
-    out.push_u64(b.total_compiles)
     out.push_str(",\"total_input_bytes\":")
     out.push_u64(b.total_input_bytes)
     out.push_str(",\"parse_validate_us_per_shader\":")
@@ -392,7 +491,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, wgpu_hal_metal.MetalHost } {
         let args = std.os.args()
         if args.len() == 0 {
-            let msg = "{\"ok\":true,\"usage\":\"blood_gpu_cli [--live-metal-diff | --wgsl-ndjson | --bench-naga]\",\"version\":\"${version()}\"}\n"
+            let msg = "{\"ok\":true,\"usage\":\"blood_gpu_cli [--live-metal-diff | --wgsl-ndjson | --to-msl-ndjson | --bench-naga]\",\"version\":\"${version()}\"}\n"
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
@@ -402,7 +501,7 @@ pub fn main() -> u8 {
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))? } catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
-        if cmd == "--wgsl-ndjson" {
+        if cmd == "--wgsl-ndjson" || cmd == "--to-msl-ndjson" {
             let buf = std.bytes.Bytes.new()
             let read_ok = try {
                 while std.sys.Stdio.read_in(mut buf)? > 0 {}
@@ -413,20 +512,33 @@ pub fn main() -> u8 {
             if !read_ok { return 1 }
             let text_opt: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
             let .Some(text) = text_opt else { return 2 }
-            let resp = run_wgsl_ndjson(text)
+            let resp = if cmd == "--to-msl-ndjson" { run_to_msl_ndjson(text) } else { run_wgsl_ndjson(text) }
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(resp))? } catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if cmd == "--bench-naga" {
-            let iters: u64 = 200u64
+            let iters: u64 = 40u64
             if args.len() > 1 {
                 iters = try { std.num.parse_u64(args[1])? } catch {
-                    std.Malformed { .. } => 200u64
-                    std.Overflow { .. } => 200u64
+                    std.Malformed { .. } => 40u64
+                    std.Overflow { .. } => 40u64
                 }
             }
-            let summary = run_naga_corpus_benchmark(iters)
-            let line = format_bench_naga_json(summary)
+            // `-` reads the shaders from stdin, one `{"wgsl": ...}` a line, so another compiler can
+            // be timed on the same set.
+            let corpus = naga_bench_corpus()
+            if args.len() > 2 && args[2] == "-" {
+                let buf = std.bytes.Bytes.new()
+                let _ = try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => return 1 }
+                let text = buf.to_str() catch { std.Malformed { .. } => return 2 }
+                corpus = []
+                for line in text.lines() {
+                    if line.trim().is_empty() { continue }
+                    let c = std.json.Cursor.new(std.bytes.of_str(line))
+                    corpus.push(try { c.field("wgsl")?.as_str()? } catch { std.json.Bad { .. } => return 2 })
+                }
+            }
+            let line = format_bench_naga_json(run_naga_benchmark(corpus, iters))
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))? } catch { std.sys.IoError { .. } => return 1 }
             return 0
         }

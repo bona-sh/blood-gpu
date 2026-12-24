@@ -1,6 +1,9 @@
 # blood-gpu Benchmarks & Methodology
 
-This document records the exact hardware, compiler toolchains, benchmark methodology, **Round 1 → Final** optimization progression, head-to-head results against **Rust `wgpu 31.0.1` + `naga 31.0.1`**, and an honest breakdown of what does and does not translate to real-world game frame times.
+This document records the exact hardware, compiler toolchains, benchmark methodology, **Round 1 → Final** optimization progression, head-to-head results against **Rust `wgpu 31.0.1` + `naga 31.0.1`**, and what does and does not translate to real-world game frame times.
+
+> [!NOTE]
+> These figures come from an earlier version of the code. Later fixes changed what some of it does: the shader writers and readers now handle more or refuse, and the C library checks handles and buffers and copies its recorded commands. Some figures got faster and some slower. Current ones are in the [README](../README.md#benchmarks).
 
 ---
 
@@ -107,7 +110,7 @@ Saved baseline snapshots (`pkg/*/.blood/bench/baseline.jsonl` and `v1_baseline.j
 | Compute dispatch (sync unretained submit+wait) | **186.38 µs/dispatch** | Includes full macOS kernel submit + completion wake |
 | Compute dispatch (pipelined 256 separate CBs) | **23.44 µs/dispatch** | Amortizes completion wait across 256 in-flight CBs |
 | Compute dispatch (concurrent batched, 1,024×) | **0.75 µs/dispatch** wall (`0.33 µs` GPU) | Single `MTLDispatchTypeConcurrent` encoder |
-| 1M `float4` SAXPY (12 MiB traffic, untracked private) | **543.26 GB/s** (`90.54 GFLOP/s`, `23.16 µs` GPU) | **99.5%** of M4 Max 546 GB/s theoretical DRAM peak |
+| 1M `float4` SAXPY (12 MiB traffic, untracked private) | **543.26 GB/s** (`90.54 GFLOP/s`, `23.16 µs` GPU) | Later runs exceed the 546 GB/s DRAM peak because the data fits in on-chip cache |
 | 1M `float4` FMA-4096 (1.07 GFLOP/dispatch) | **10.73 TFLOP/s** (`100.05 µs` GPU) | Sustained FP32 ALU throughput |
 | Live Metal draw encode — Direct lock-free FFI (10k) | **17.32M draws/s** | Individual `drawPrimitives:` calls |
 | Live Metal draw encode — Cached-IMP stream (10k) | **24.33M draws/s** | Flat Blood stream flushed in 1 FFI call |
@@ -128,7 +131,7 @@ Saved baseline snapshots (`pkg/*/.blood/bench/baseline.jsonl` and `v1_baseline.j
 | 256×256 triangle render + readback | 0.160 ms (`6,239 FPS`) | `FNV-1a = 0x26c852ec2ad5d53d` |
 | 512×512 depth + 100-quad instanced render + readback | 0.163 ms (`6,140 FPS`) | `FNV-1a = 0x7879f28c0118e838` |
 
-*Methodology note:* The Rust oracle's SAXPY numbers time a **single** dispatch including host-side command buffer submission and GPU→CPU completion wait (~180–200 µs fixed floor), whereas `wgpu_hal_metal`'s SAXPY benchmark times GPU-side execution over a 64-dispatch concurrent batch on private untracked buffers to measure true hardware memory bandwidth saturation (543.26 GB/s).
+*Methodology note:* The Rust oracle's SAXPY numbers time a **single** dispatch including host-side command buffer submission and GPU→CPU completion wait (~180–200 µs fixed floor), whereas `wgpu_hal_metal`'s SAXPY benchmark times GPU-side execution over a 64-dispatch concurrent batch on private untracked buffers. That is partly on-chip cache speed, not a DRAM figure.
 
 ---
 
@@ -138,15 +141,15 @@ It is critical to separate **CPU-side API overhead** from **GPU hardware executi
 
 ### Where `blood-gpu` Translates Directly to Real Game Gains
 1. **CPU-bound, draw-call-heavy scenes (frame-time headroom):**
-   - Encoding 50,000 draw calls on the CPU takes ~1.3 ms in Rust `wgpu-core 31.0.1` vs. **~0.17 ms** via `libblood_gpu.dylib` per-call C11 FFI (or **~0.044 ms** via `DrawMulti`). At 120 FPS (8.33 ms total frame budget), reclaiming ~1.1 ms of render-thread CPU time directly improves 1% low FPS in dense scenes (foliage, cityscapes, complex 2D/UI batches, editor viewports).
+   - Encoding 50,000 draw calls on the CPU takes ~1.3 ms in Rust `wgpu-core 31.0.1` vs. about **0.10 ms** via `libblood_gpu.dylib` per-call C11 FFI. The two do different work: Rust's time includes validating and replaying the pass, and Blood's library doesn't send its draws to a GPU yet. We haven't measured frame times in a game. The scenes that could gain are dense ones (foliage, cityscapes, complex 2D/UI batches, editor viewports).
 2. **Reduced micro-stutter & allocation jitter (p99 / p99.9 frame times):**
    - LIFO-recycled 64-byte pass slabs, generational flat-array hubs, and zero-allocation reusable shader compiler workspaces eliminate per-frame allocator churn. Peak RSS stays at **1.6–2.6 MiB** per subsystem.
 3. **Faster shader translation on load and hot-reload:**
-   - Validating IR in `~0.1–0.5 µs` and emitting MSL/SPIR-V/HLSL/GLSL in `~1–4 µs` per shader makes the Naga front/middle/backend stage effectively free during asset hot-reload and level streaming.
+   - Validating IR in `~0.1–0.5 µs` and emitting MSL/SPIR-V/HLSL/GLSL in `~1–4 µs` per shader makes the Naga front/middle/backend stage a small part of the cost of asset hot-reload and level streaming.
 
 ### What Remains Bounded by Fixed Silicon & OS Drivers
 1. **GPU memory bandwidth (546 GB/s on M4 Max):**
-   - Once a frame is bandwidth-bound (G-buffer writes, volumetric fog, full-screen post-processing, large compute sweeps), GPU execution time is identical across Blood, Rust, C++, and Swift. Reaching 543.26 GB/s proves `blood-gpu` introduces no driver-side memory stalls, not that it exceeds hardware bandwidth.
+   - Once a frame is bandwidth-bound (G-buffer writes, volumetric fog, full-screen post-processing, large compute sweeps), GPU execution time is identical across Blood, Rust, C++, and Swift. The SAXPY benchmark is small enough to run partly from cache, so it says little about this limit.
 2. **Shader ALU, rasterization & ray-tracing throughput:**
    - Fragment shader cost, vertex transform rate, overdraw, and ray-tracing traversal execute on the same 40 GPU cores via the same Metal/Vulkan/DX12 hardware pipelines.
 3. **OS shader compiler & pipeline state object (PSO) creation:**

@@ -33,7 +33,7 @@ priv enum ResolvedBinding {
     BuiltIn { builtin: naga_ir_core.BuiltIn }
     Attribute { index: u32 }
     Color { location: u32 }
-    User { spirv_cross: bool, index: u32, flat: bool, has_interp: bool }
+    User { spirv_cross: bool, index: u32, interpolation: naga_ir_core.Interpolation, has_interp: bool }
     Fake
     Resource { target: BindTarget }
 }
@@ -716,7 +716,7 @@ priv fn resolve_local_binding(
             }
             ResolvedBinding.BuiltIn { builtin: builtin }
         }
-        naga_ir_core.Binding.Location { location } => {
+        naga_ir_core.Binding.Location { location, interpolation } => {
             match mode {
                 LocationMode.VertexInput => ResolvedBinding.Attribute { index: location }
                 LocationMode.FragmentOutput => ResolvedBinding.Color { location: location }
@@ -724,7 +724,7 @@ priv fn resolve_local_binding(
                     ResolvedBinding.User {
                         spirv_cross: options.spirv_cross_compatibility,
                         index: location,
-                        flat: is_integer_type,
+                        interpolation: if is_integer_type { .Flat } else { interpolation },
                         has_interp: true,
                     }
                 }
@@ -733,6 +733,18 @@ priv fn resolve_local_binding(
                 }
             }
         }
+    }
+}
+
+priv fn msl_interpolation(interpolation: naga_ir_core.Interpolation) -> str {
+    match interpolation {
+        .Default => "center_perspective"
+        .Flat => "flat"
+        .Linear => "center_no_perspective"
+        .LinearCentroid => "centroid_no_perspective"
+        .LinearSample => "sample_no_perspective"
+        .PerspectiveCentroid => "centroid_perspective"
+        .PerspectiveSample => "sample_perspective"
     }
 }
 
@@ -783,8 +795,8 @@ priv fn put_resolved_binding(mut out: std.bytes.Bytes, rb: ResolvedBinding) fail
                 }
             }
         }
-        ResolvedBinding.User { spirv_cross, index, flat, has_interp } => {
-            if !spirv_cross && has_interp && !flat && index <= 3 {
+        ResolvedBinding.User { spirv_cross, index, interpolation, has_interp } => {
+            if !spirv_cross && has_interp && index <= 3 && interpolation == .Default {
                 match index {
                     0 => { out.push_str(" [[user(loc0), center_perspective]]"); return }
                     1 => { out.push_str(" [[user(loc1), center_perspective]]"); return }
@@ -795,7 +807,9 @@ priv fn put_resolved_binding(mut out: std.bytes.Bytes, rb: ResolvedBinding) fail
             out.push_str(if spirv_cross { " [[user(locn" } else { " [[user(loc" })
             out.push_u64(index.to_u64())
             if has_interp {
-                out.push_str(if flat { "), flat]]" } else { "), center_perspective]]" })
+                out.push_str("), ")
+                out.push_str(msl_interpolation(interpolation))
+                out.push_str("]]")
             } else {
                 out.push_str(")]]")
             }
@@ -2388,6 +2402,10 @@ priv fn emit_stmt_loop(
     if has_gate {
         hoist_continuing_deps(mut w, module, fun, expr_types, mut expr_flags, level, body, continuing, break_if)?
     }
+    // Metal may assume every loop ends, and delete or misplace code around one that doesn't. A
+    // volatile read each time round stops it from assuming that. Rust naga 31 counts down a
+    // `uint2` instead, but Apple's compiler (metalfe-32023.928.1, macOS 26.6) miscompiles that
+    // form: a counted loop with a `continue` stops after its first iteration.
     let loop_bound_name = if ctx.force_loop_bounding {
         namer_call_clean_hashed(mut w.namer, "loop_bound", HASH_LOOP_BOUND)
     } else {
@@ -2395,9 +2413,9 @@ priv fn emit_stmt_loop(
     }
     if ctx.force_loop_bounding {
         push_indent(mut w.out, level)
-        emit(mut w.out, "uint2 ")
+        emit(mut w.out, "volatile bool ")
         emit(mut w.out, loop_bound_name)
-        emit(mut w.out, " = uint2(4294967295u);\n")
+        emit(mut w.out, " = true;\n")
     }
     if has_gate {
         push_indent(mut w.out, level)
@@ -2409,14 +2427,9 @@ priv fn emit_stmt_loop(
     emit(mut w.out, "while(true) {\n")
     if ctx.force_loop_bounding {
         push_indent(mut w.out, level + 1)
-        emit(mut w.out, "if (metal::all(")
+        emit(mut w.out, "if (!")
         emit(mut w.out, loop_bound_name)
-        emit(mut w.out, " == uint2(0u))) { break; }\n")
-        push_indent(mut w.out, level + 1)
-        emit(mut w.out, loop_bound_name)
-        emit(mut w.out, " -= uint2(")
-        emit(mut w.out, loop_bound_name)
-        emit(mut w.out, ".y == 0u, 1u);\n")
+        emit(mut w.out, ") { break; }\n")
     }
     if has_gate {
         push_indent(mut w.out, level + 1)
@@ -2864,6 +2877,12 @@ priv fn write_helper_functions(
         }
 
         w.out.push_str(") {\n")
+        if naga_ir_core.wgsl_builtin_name(fun) is .Some(bname) {
+            put_builtin_body(mut w.out, module, w.names, origin, fun, bname, options.bounds_check_policies.image_load)?
+            w.out.push_str("}\n")
+            f_i += 1
+            continue
+        }
         let expr_flags = std.mem.replace(mut w.expr_flags, [])
         expr_flags.clear()
         expr_flags.reserve(analysis.expr_flags.len())

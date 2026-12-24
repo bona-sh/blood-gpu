@@ -74,6 +74,27 @@ fn wgpu_api_pkg_dir() -> Result<PathBuf, String> {
     Ok(workspace_root()?.join("pkg/wgpu_api"))
 }
 
+/// Whether `bin` exists and no package has changed since it was built.
+pub fn is_newer_than_sources(root: &Path, bin: &Path) -> bool {
+    fn newest(dir: &Path) -> Option<std::time::SystemTime> {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name();
+                if p.is_dir() {
+                    // Build outputs, not sources.
+                    return if name == ".blood" { None } else { newest(&p) };
+                }
+                p.metadata().ok()?.modified().ok()
+            })
+            .max()
+    }
+    let built = bin.metadata().and_then(|m| m.modified()).ok();
+    matches!((built, newest(&root.join("pkg"))), (Some(b), Some(s)) if b >= s)
+}
+
 pub fn ensure_blood_cli(custom_bin: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = custom_bin {
         if p.exists() {
@@ -87,7 +108,7 @@ pub fn ensure_blood_cli(custom_bin: Option<&Path>) -> Result<PathBuf, String> {
         oracle_blood_out_dir().join("wgpu_api_cli"),
     ];
     for c in &candidates {
-        if c.exists() {
+        if is_newer_than_sources(&root, c) {
             return Ok(c.clone());
         }
     }
@@ -136,7 +157,7 @@ pub fn run_cabi_consumer_benchmark(
     let umbrella_header = pkg_dir.join("include/webgpu.h");
     let bin = out_dir.join("cabi_consumer");
 
-    if !blood_core_dylib.exists() || !core_header.exists() {
+    if !is_newer_than_sources(&root, &blood_core_dylib) || !core_header.exists() {
         let out = Command::new("blood")
             .current_dir(&root)
             .args([
@@ -163,7 +184,7 @@ pub fn run_cabi_consumer_benchmark(
         }
     }
 
-    if !umbrella_dylib.exists() {
+    if !is_newer_than_sources(&root, &umbrella_dylib) {
         let fast_c = pkg_dir.join("csrc/wgpu_fast_cabi.c");
         let reexport = format!(
             "-Wl,-reexport_library,{}",
@@ -201,7 +222,7 @@ pub fn run_cabi_consumer_benchmark(
         .filter(|l| l.starts_with("extern ") && l.contains(" wgpu"))
         .count();
 
-    if !bin.exists() {
+    if !is_newer_than_sources(&root, &bin) {
         let c_src = pkg_dir.join("tests/cabi_consumer.c");
         let inc_dir = pkg_dir.join("include");
         let out = Command::new("cc")

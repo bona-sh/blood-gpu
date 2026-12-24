@@ -296,6 +296,7 @@ pub struct HlslWriter {
     pub mat_helpers: Vec<HlslMatHelper>
     pub arg_names: Vec<str>
     pub local_names: Vec<str>
+    pub temps: Vec<u8>
     pub arg_flags: Vec<u8>
     pub ep_arg_is_struct_io: Vec<bool>
     pub needs_bounds_helper: bool
@@ -330,6 +331,7 @@ pub fn HlslWriter.new() -> HlslWriter {
         mat_helpers: Vec.with_capacity(4),
         arg_names: Vec.with_capacity(16),
         local_names: Vec.with_capacity(16),
+        temps: Vec.with_capacity(64),
         arg_flags: Vec.with_capacity(16),
         ep_arg_is_struct_io: Vec.with_capacity(16),
         needs_bounds_helper: false,
@@ -1040,6 +1042,7 @@ priv fn hlsl_write_globals(
                 hlsl_push_array_suffix(module, mut out, g.ty)
                 out.push_str(" = (")
                 hlsl_push_type(module, options, w, mut out, g.ty)?
+                hlsl_push_array_suffix(module, mut out, g.ty)
                 out.push_str(")0;\n")
             }
             .Function => {}
@@ -1629,12 +1632,17 @@ priv fn hlsl_write_expr(
     if idx >= func.expressions.len() {
         fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
     }
+    if idx < w.temps.len() && w.temps[idx] == TEMP_SET {
+        push_temp_ident(mut out, expr_handle.index)
+        return
+    }
     match func.expressions[idx] {
         .Literal { value } => hlsl_push_literal(mut out, value),
         .Constant { handle } => hlsl_write_expr(module, options, w, func, fctx, mut out, handle)?,
         .ZeroValue { ty } => {
             out.push_byte(40)
             hlsl_push_type(module, options, w, mut out, ty)?
+            hlsl_push_array_suffix(module, mut out, ty)
             out.push_str(")0")
         }
         .Compose { ty, components } => {
@@ -1920,6 +1928,50 @@ priv fn hlsl_write_expr(
     }
 }
 
+/// Write `T _eN`, the declaration of a temporary.
+priv fn hlsl_push_temp_decl(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    w: HlslWriter,
+    func: naga_ir_core.Function,
+    mut out: std.bytes.Bytes,
+    index: u32,
+) fails { HlslError } {
+    let rt = resolve_expr_type(module, func, naga_ir_core.Handle { index })
+    hlsl_push_resolved_type(module, options, w, mut out, rt)?
+    out.push_byte(32)
+    push_temp_ident(mut out, index)
+    if rt is .Handle { ty } { hlsl_push_array_suffix(module, mut out, ty) }
+}
+
+priv fn hlsl_write_emit(
+    module: naga_ir_core.Module,
+    options: HlslOptions,
+    mut w: HlslWriter,
+    func: naga_ir_core.Function,
+    fctx: HlslFnMode,
+    mut out: std.bytes.Bytes,
+    start: u32,
+    end: u32,
+    indent: u32,
+) fails { HlslError } {
+    for e in start..end {
+        let i = e.to_u64()
+        if i >= func.expressions.len() { fail .InvalidHandle { kind: "Expression", index: e } }
+        if load_needs_temp(module, func, i) {
+            push_indent_bytes(mut out, indent)
+            let declared = w.temps[i] != TEMP_NONE
+            if declared { push_temp_ident(mut out, e) } else { hlsl_push_temp_decl(module, options, w, func, mut out, e)? }
+            push_eq_sp(mut out)
+            // Print the load itself, not the name it is about to get.
+            w.temps[i] = TEMP_NONE
+            hlsl_write_expr(module, options, w, func, fctx, mut out, naga_ir_core.Handle { index: e })?
+            out.push_str(";\n")
+            w.temps[i] = TEMP_SET
+        }
+    }
+}
+
 priv fn hlsl_write_block(
     module: naga_ir_core.Module,
     options: HlslOptions,
@@ -1946,7 +1998,7 @@ priv fn hlsl_write_stmt(
     indent: u32,
 ) fails { HlslError } {
     match stmt {
-        .Emit { .. } => {}
+        .Emit { start, end } => hlsl_write_emit(module, options, mut w, func, fctx, mut out, start, end, indent)?
         .Block { body } => {
             push_indent_bytes(mut out, indent)
             out.push_str("{\n")
@@ -1979,6 +2031,15 @@ priv fn hlsl_write_stmt(
                 out.push_str(" = uint2(4294967295u, 4294967295u);\n")
             }
             if has_cont {
+                mark_continuing_temps(func, mut w.temps, continuing, break_if)
+                for e in 0..func.expressions.len() {
+                    if !take_continuing_temp(module, func, mut w.temps, e) { continue }
+                    push_indent_bytes(mut out, indent)
+                    hlsl_push_temp_decl(module, options, w, func, mut out, e.to_u32())?
+                    out.push_str(";\n")
+                    // The continuing block comes first in the text, and has to print the name.
+                    w.temps[e] = TEMP_SET
+                }
                 push_indent_bytes(mut out, indent)
                 out.push_str("bool loop_init_")
                 out.push_u64(lid.to_u64())
@@ -2117,11 +2178,11 @@ priv fn hlsl_write_stmt(
             }
             push_indent_bytes(mut out, indent)
             if result is .Some(res_h) {
-                let res_ty = resolve_expr_type(module, func, res_h)
-                out.push_str("const ")
-                hlsl_push_resolved_type(module, options, w, mut out, res_ty)?
-                out.push_str(" _e")
-                out.push_u64(res_h.index.to_u64())
+                if w.temps[res_h.index.to_u64()] == TEMP_NONE {
+                    hlsl_push_temp_decl(module, options, w, func, mut out, res_h.index)?
+                } else {
+                    push_temp_ident(mut out, res_h.index)
+                }
                 push_eq_sp(mut out)
             }
             out.push_str(w.func_names[fi])
@@ -2139,6 +2200,7 @@ priv fn HlslWriter.prepare_func_ctx(mut w: HlslWriter, module: naga_ir_core.Modu
     w.local_namer.clear()
     w.arg_names.clear()
     w.local_names.clear()
+    reset_temps(mut w.temps, func)
     w.arg_flags.clear()
     for i in 0..func.arguments.len() {
         let a = func.arguments[i]
@@ -2186,6 +2248,7 @@ priv fn hlsl_write_locals(
             .None => {
                 out.push_byte(40)
                 hlsl_push_type(module, options, w, mut out, lv.ty)?
+                hlsl_push_array_suffix(module, mut out, lv.ty)
                 out.push_str(")0")
             }
         }
@@ -2231,6 +2294,23 @@ priv fn hlsl_write_helper_functions(
     }
 }
 
+/// HLSL refuses integer fragment inputs without `nointerpolation`.
+priv fn hlsl_push_interpolation(
+    module: naga_ir_core.Module,
+    mut out: std.bytes.Bytes,
+    binding: Option<naga_ir_core.Binding>,
+    ty: naga_ir_core.Handle,
+    stage: naga_ir_core.ShaderStage,
+    is_output: bool,
+) {
+    let between_stages = (stage == .Vertex && is_output) || (stage == .Fragment && !is_output)
+    if !between_stages { return }
+    if binding is .Some(.Location { interpolation, .. }) {
+        let flat = "nointerpolation "
+        out.push_str(if is_integer_type(module, ty) { flat } else { interpolation_qualifier(interpolation, flat) })
+    }
+}
+
 priv fn hlsl_push_binding_semantic(
     mut out: std.bytes.Bytes,
     binding: naga_ir_core.Binding,
@@ -2240,7 +2320,7 @@ priv fn hlsl_push_binding_semantic(
     out.push_str(" : ")
     match binding {
         .BuiltIn { builtin } => out.push_str(hlsl_builtin_semantic(builtin)?),
-        .Location { location } => {
+        .Location { location, .. } => {
             if is_output && stage == .Fragment {
                 out.push_str("SV_Target")
             } else {
@@ -2289,6 +2369,7 @@ priv fn hlsl_write_entry_points(
                     for mi in 0..members.len() {
                         let m = members[mi]
                         push_indent_bytes(mut out, 1)
+                        hlsl_push_interpolation(module, mut out, m.binding, m.ty, ep.stage, true)
                         hlsl_push_type(module, options, w, mut out, m.ty)?
                         out.push_byte(32)
                         w.push_member_name(mut out, res.ty.index, mi.to_u32())
@@ -2325,6 +2406,7 @@ priv fn hlsl_write_entry_points(
                     for mi in 0..members.len() {
                         let m = members[mi]
                         out.push_str("    ")
+                        hlsl_push_interpolation(module, mut out, m.binding, m.ty, ep.stage, false)
                         hlsl_push_type(module, options, w, mut out, m.ty)?
                         out.push_byte(32)
                         w.push_member_name(mut out, a.ty.index, mi.to_u32())
@@ -2391,6 +2473,7 @@ priv fn hlsl_write_entry_points(
                 out.push_str(w.arg_names[ai])
                 out.push_str("_in")
             } else {
+                hlsl_push_interpolation(module, mut out, a.binding, a.ty, ep.stage, false)
                 hlsl_push_type(module, options, w, mut out, a.ty)?
                 out.push_byte(32)
                 out.push_str(w.arg_names[ai])
@@ -2450,6 +2533,7 @@ priv fn hlsl_write_entry_points(
                     out.push_str(w.global_names[gi])
                     out.push_str(" = (")
                     hlsl_push_type(module, options, w, mut out, g.ty)?
+                    hlsl_push_array_suffix(module, mut out, g.ty)
                     out.push_str(")0;\n")
                 }
             }
@@ -2550,6 +2634,9 @@ pub fn HlslWriter.write_into(
     options: HlslOptions,
     mut out: std.bytes.Bytes,
 ) fails { HlslError } {
+    if naga_ir_core.first_wgsl_builtin(module) is .Some(name) {
+        fail .Custom { message: "the HLSL backend can't translate the WGSL built-in '$name' yet" }
+    }
     w.reset(module, options)
     hlsl_write_structs(module, options, w, mut out)?
     hlsl_write_helpers(options, w, mut out)?

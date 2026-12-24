@@ -1,6 +1,6 @@
 # blood-gpu Architecture
 
-`blood-gpu` is a standalone, modular implementation of the **WebGPU (`wgpu 31.0.1`)** runtime and **Naga (`naga 31.0.1`)** shader compiler written in Blood. It is organized as a single 15-package Blood workspace (`workspace.blood`) with strict layered dependencies, explicit capability boundaries, and a drop-in C11 `webgpu.h` ABI.
+`blood-gpu` is a standalone, modular implementation of the **WebGPU (`wgpu 31.0.1`)** runtime and **Naga (`naga 31.0.1`)** shader compiler written in Blood. It is organized as a single 15-package Blood workspace (`workspace.blood`) with strict layered dependencies, explicit capability boundaries, and a C11 library whose function names follow `webgpu.h`. That library isn't a drop-in for `wgpu-native`; see the [README](../README.md#from-c-c-rust-or-zig).
 
 ---
 
@@ -8,25 +8,25 @@
 
 All packages live under `pkg/` and compile together in `workspace.blood`:
 
-| Layer | Package | LOC (`.blood`) | Tests | Role |
-|---|---|---:|---:|---|
-| **Core Contracts** | `pkg/wgpu_types_core` | 377 | 1 | Frozen core enums, structs, `Limits`, `Extent3d`, usage bitmasks |
-| | `pkg/naga_ir_core` | 263 | 1 | Frozen shared Naga IR `Module`, `Handle`, `ShaderStage`, `Scalar`, `Expression` |
-| **Types** | `pkg/wgpu_types` | 10,778 | 133 | All 118 `TextureFormat`s (packed 64-bit LUT), 46 `VertexFormat`s, 61 `Limits`, bitflags, transfer math, C ABI structs |
-| **Shader Compiler (Naga 31.0.1)** | `pkg/naga_ir` | 12,340 | 54 | `UniqueArena`, `Layouter` (std140/std430/WGSL alignment), `Typifier`, `ConstEval`, IR `Compactor` |
-| | `pkg/naga_wgsl` | 11,933 | 93 | WGSL 1.0 + wgpu extension lexer, parser, name resolver, and IR lowering with reusable scratch `Frontend` |
-| | `pkg/naga_valid` | 14,357 | 259 | Zero-allocation reusable IR `Validator` (24B `CompactType`, 64-bit packed keys, single-pass expression/stmt/interface checks) |
-| | `pkg/naga_msl` | 11,703 | 64 | Metal Shading Language backend (namer, analysis, bounds checks, MSL 2.x/3.x writer) |
-| | `pkg/naga_spv` | 14,692 | 42 | SPIR-V binary reader, structural verifier, and writer |
-| | `pkg/naga_hlsl_glsl` | 14,315 | 72 | GLSL 450 frontend; HLSL (SM 5.1/6.x), GLSL (Core/ES), and WGSL writers |
-| **HAL** | `pkg/wgpu_hal` | 14,279 | 119 | HAL traits/abstractions + Direct3D 12 (CPU descriptor pool, general heap, root sig, barriers), OpenGL ES (state cache), and Noop tape HAL |
-| | `pkg/wgpu_hal_metal` | 9,042 | 37 | Live Apple Silicon Metal HAL + Objective-C/ARC bridge (`metal_bridge.m`): unretained CBs, concurrent compute, cached-IMP render streams, `MTLParallelRenderCommandEncoder`, `MTLIndirectCommandBuffer`, TBDR memoryless depth |
-| | `pkg/wgpu_hal_vulkan` | 15,046 | 48 | Vulkan 1.3 HAL: Sync2 (`VK_KHR_synchronization2`) batched barrier lowering, TLSF GPU memory allocator, packetized command streams |
-| **Runtime & API** | `pkg/wgpu_core` | 12,690 | 51 | Generational `HubStorage` (`O(1)` alive validation), `BufferTracker` / `TextureTracker` barrier synthesis, binding model, command encoder, full WebGPU validation |
-| | `pkg/wgpu_api` | 5,760 | 8 | Public WebGPU API, `148`-export C ABI (`cabi.blood` + `csrc/wgpu_fast_cabi.c` + `include/webgpu.h`), NDJSON differential protocol (`protocol.blood`) |
-| **Umbrella** | `pkg/blood_gpu` | 44 | 1 | Unified umbrella package wiring all 14 internal packages for single-`Dep` Blood consumers |
+| Layer | Package | Role |
+|---|---|---|
+| **Core Contracts** | `pkg/wgpu_types_core` | Frozen core enums, structs, `Limits`, `Extent3d`, usage bitmasks |
+| | `pkg/naga_ir_core` | Frozen shared Naga IR `Module`, `Handle`, `ShaderStage`, `Scalar`, `Expression` |
+| **Types** | `pkg/wgpu_types` | All 118 `TextureFormat`s (packed 64-bit LUT), 46 `VertexFormat`s, 61 `Limits`, bitflags, transfer math, C ABI structs |
+| **Shader Compiler (Naga 31.0.1)** | `pkg/naga_ir` | `UniqueArena`, `Layouter` (std140/std430/WGSL alignment), `Typifier`, `ConstEval`, IR `Compactor` |
+| | `pkg/naga_wgsl` | WGSL 1.0 + wgpu extension lexer, parser, name resolver, and IR lowering with reusable scratch `Frontend` |
+| | `pkg/naga_valid` | Zero-allocation reusable IR `Validator` (24B `CompactType`, 64-bit packed keys, single-pass expression/stmt/interface checks) |
+| | `pkg/naga_msl` | Metal Shading Language backend (namer, analysis, bounds checks, MSL 2.x/3.x writer) |
+| | `pkg/naga_spv` | SPIR-V reader (partial), structural verifier, and writer |
+| | `pkg/naga_hlsl_glsl` | GLSL 450 reader (partial); HLSL (SM 5.1/6.x), GLSL (Core/ES), and WGSL writers |
+| **HAL** | `pkg/wgpu_hal` | HAL traits/abstractions + Direct3D 12 (CPU descriptor pool, general heap, root sig, barriers), OpenGL ES (state cache), and Noop tape HAL |
+| | `pkg/wgpu_hal_metal` | Live Apple Silicon Metal HAL + Objective-C/ARC bridge (`metal_bridge.m`): unretained CBs, concurrent compute, cached-IMP render streams, `MTLParallelRenderCommandEncoder`, `MTLIndirectCommandBuffer`, TBDR memoryless depth |
+| | `pkg/wgpu_hal_vulkan` | Vulkan 1.3 HAL: Sync2 (`VK_KHR_synchronization2`) batched barrier lowering, TLSF GPU memory allocator, packetized command streams |
+| **Runtime & API** | `pkg/wgpu_core` | Generational `HubStorage` (`O(1)` alive validation), `BufferTracker` / `TextureTracker` barrier synthesis, binding model, command encoder, full WebGPU validation |
+| | `pkg/wgpu_api` | Public WebGPU API, `150`-export C ABI (`cabi.blood` + `csrc/wgpu_fast_cabi.c` + `include/webgpu.h`), NDJSON differential protocol (`protocol.blood`) |
+| **Umbrella** | `pkg/blood_gpu` | WGSL-to-Metal pipeline (`ShaderCompiler`), live Metal checks and the `blood-gpu` command-line tool |
 
-Total: **~147.6k LOC** of Blood + Objective-C/C11 bridges (~151.8k LOC total), **883** Blood unit/integration/fuzz tests, and **109** `blood bench` microbenchmarks.
+Line and test counts are in the [README](../README.md#architecture).
 
 ### Dependency & Capability Isolation
 
@@ -52,7 +52,7 @@ Pure algorithmic packages (`wgpu_types`, `wgpu_core`, `wgpu_hal`, `wgpu_hal_vulk
 ## 2. Core Runtime Design (`wgpu_core` & `wgpu_types`)
 
 ### Packed Metadata Tables
-All **118 `TextureFormat`s** (uncompressed, depth/stencil, multi-planar, BCn, ETC2/EAC, and full ASTC 4×4–12×12) and **46 `VertexFormat`s** are stored in flat bit-packed `u64` lookup tables (`block_copy_size`, `block_width`, `block_height`, `components`, `sRGB`, `color`/`depth`/`stencil`, `compressed`, `BCn`/`ASTC`/`multi-planar`). This eliminates branch-heavy `match` ladders on hot texture validation and copy-footprint paths, dropping lookup cost to **0.90 ns** in Blood and **0.235 ns** across C11.
+All **118 `TextureFormat`s** (uncompressed, depth/stencil, multi-planar, BCn, ETC2/EAC, and full ASTC 4×4–12×12) and **46 `VertexFormat`s** are stored in flat bit-packed `u64` lookup tables (`block_copy_size`, `block_width`, `block_height`, `components`, `sRGB`, `color`/`depth`/`stencil`, `compressed`, `BCn`/`ASTC`/`multi-planar`). This eliminates branch-heavy `match` ladders on hot texture validation and copy-footprint paths, dropping lookup cost to about a nanosecond or less.
 
 ### Generational Handle Hub (`HubStorage`)
 Every GPU object (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `PipelineLayout`, `ShaderModule`, `RenderPipeline`, `ComputePipeline`, `CommandEncoder`, `CommandBuffer`, `RenderBundle`, `QuerySet`, `Surface`) is addressed by a generation-tagged handle (`(index, generation)`). Validation checks a single flat slot entry in **1.03 ns**, rejecting stale, freed, or cross-type handles deterministically without reference-counting contention.
@@ -111,7 +111,7 @@ Targets live Apple Silicon hardware through a thin Objective-C ARC bridge (`meta
 2. **`libblood_gpu.dylib`** (compiled from `pkg/wgpu_api/csrc/wgpu_fast_cabi.c` with `-Wl,-reexport_library,libblood_gpu_core.dylib`):
    - Re-exports every symbol from `libblood_gpu_core.dylib` so consumers link only `-lblood_gpu`.
    - Provides a **lock-free, generation-checked, 64-byte cache-line-aligned** (`_Static_assert(sizeof(WgpuFastPass) == 64)`) bump-pointer command recorder for hot per-draw/per-dispatch calls (`wgpuRenderPassEncoderDraw`, `DrawIndexed`, `DrawMulti`, `DrawBatch`, `ComputePassEncoderDispatchWorkgroups`) and `O(1)` packed format metadata queries.
-   - Uses LIFO slab recycling (zero `malloc`/page-fault churn across frames) and commits the exact command stream and draw/dispatch counts into Blood on `wgpuRenderPassEncoderEnd` / `wgpuComputePassEncoderEnd`.
+   - Uses LIFO slab recycling (zero `malloc`/page-fault churn across frames) and copies the recorded packets and the draw/dispatch counts into Blood on `wgpuRenderPassEncoderEnd` / `wgpuComputePassEncoderEnd`.
 
 ---
 
@@ -121,3 +121,4 @@ The `oracle/` crate pins exact upstream crates (`wgpu = "=31.0.1"`, `wgpu-core =
 - Checks `118/118` texture format descriptors, `46/46` vertex format sizes, and all `Limits` fields for exact equality.
 - Runs `2,250` fuzzed positive & negative validation vectors across 11 subsystems (buffers, textures, samplers, bind group layouts, bind groups, pipeline layouts, render pipelines, copies, clears, compute/render passes, error scopes) and asserts identical accept/reject decisions (`0` mismatches).
 - Executes head-to-head microbenchmarks and live Apple Metal GPU compute/render verification with FNV-1a framebuffer hashing.
+- Runs the shaders in `oracle/gpu/cases.txt` on the GPU as compiled by Rust `naga` and by Blood, and compares what they write (`cargo run --release -- e2e`).

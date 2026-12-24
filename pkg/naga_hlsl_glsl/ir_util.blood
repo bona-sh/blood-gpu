@@ -769,3 +769,123 @@ pub fn binary_op_str(op: naga_ir_core.BinaryOperator) -> str {
         .ShiftRight => " >> ",
     }
 }
+
+// ============================================================================
+// Named temporaries for loads
+// ============================================================================
+
+// A load happens where its `Emit` statement is, not where its value is used: in
+// `let t = a; a = b; b = t;` the read of `a` has to come first. So the text writers store each
+// emitted load in a temporary `_eN`, and later uses print that name.
+
+/// The expression isn't in a temporary, and is printed where it is used.
+pub const TEMP_NONE: u8 = 0
+/// The expression has a temporary, and uses print `_eN`.
+pub const TEMP_SET: u8 = 1
+
+pub fn reset_temps(mut temps: Vec<u8>, func: naga_ir_core.Function) {
+    temps.clear()
+    for _ in 0..func.expressions.len() { temps.push(TEMP_NONE) }
+}
+
+/// Whether `e` is a load that needs a temporary. Textures and samplers can't be copied to one.
+pub fn load_needs_temp(module: naga_ir_core.Module, func: naga_ir_core.Function, e: u64) -> bool {
+    if !(func.expressions[e] is .Load { .. }) { return false }
+    match resolve_expr_type(module, func, naga_ir_core.Handle { index: e.to_u32() }) {
+        .Unknown => false
+        .Handle { ty } => match module.types[ty.index.to_u64()].inner {
+            .Image { .. } | .Sampler { .. } => false
+            _ => true
+        }
+        _ => true
+    }
+}
+
+pub fn push_temp_ident(mut out: std.bytes.Bytes, index: u32) {
+    out.push_str("_e")
+    out.push_u64(index.to_u64())
+}
+
+// Scratch bits in `temps`, set only while a loop header is written.
+priv const TEMP_READ: u8 = 2
+priv const TEMP_DEFINED: u8 = 4
+
+priv fn mark_uses(func: naga_ir_core.Function, h: naga_ir_core.Handle, mut temps: Vec<u8>) {
+    let i = h.index.to_u64()
+    if i >= func.expressions.len() || (temps[i] & TEMP_READ) != 0 { return }
+    temps[i] |= TEMP_READ
+    match func.expressions[i] {
+        .Compose { components, .. } => for c in components { mark_uses(func, c, mut temps) }
+        .Access { base, index } => {
+            mark_uses(func, base, mut temps)
+            mark_uses(func, index, mut temps)
+        }
+        .AccessIndex { base, .. } => mark_uses(func, base, mut temps)
+        .Load { pointer } => mark_uses(func, pointer, mut temps)
+        .Unary { expr, .. } => mark_uses(func, expr, mut temps)
+        .As { expr, .. } => mark_uses(func, expr, mut temps)
+        .Binary { left, right, .. } => {
+            mark_uses(func, left, mut temps)
+            mark_uses(func, right, mut temps)
+        }
+        .Select { condition, accept, reject } => {
+            mark_uses(func, condition, mut temps)
+            mark_uses(func, accept, mut temps)
+            mark_uses(func, reject, mut temps)
+        }
+        _ => {}
+    }
+}
+
+/// Mark what `stmts` uses, and what it defines itself.
+priv fn mark_block(func: naga_ir_core.Function, stmts: [naga_ir_core.Statement], mut temps: Vec<u8>) {
+    for s in stmts {
+        match s {
+            .Emit { start, end } => for e in start..end {
+                if e.to_u64() < temps.len() { temps[e.to_u64()] |= TEMP_DEFINED }
+            }
+            .Block { body } => mark_block(func, body, mut temps)
+            .If { condition, accept, reject } => {
+                mark_uses(func, condition, mut temps)
+                mark_block(func, accept, mut temps)
+                mark_block(func, reject, mut temps)
+            }
+            .Loop { body, continuing, break_if } => {
+                mark_block(func, body, mut temps)
+                mark_block(func, continuing, mut temps)
+                if break_if is .Some(b) { mark_uses(func, b, mut temps) }
+            }
+            .Return { value } => if value is .Some(v) { mark_uses(func, v, mut temps) }
+            .Store { pointer, value } => {
+                mark_uses(func, pointer, mut temps)
+                mark_uses(func, value, mut temps)
+            }
+            .Call { arguments, result, .. } => {
+                for a in arguments { mark_uses(func, a, mut temps) }
+                if result is .Some(r) && r.index.to_u64() < temps.len() { temps[r.index.to_u64()] |= TEMP_DEFINED }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Find the temporaries set in a loop's body and read in its `continuing` block. HLSL and GLSL have
+/// no `continuing`, so it is written at the top of the loop, where names declared in the body are
+/// out of scope. These have to be declared before the loop: pass every expression to
+/// `take_continuing_temp` afterwards.
+pub fn mark_continuing_temps(
+    func: naga_ir_core.Function,
+    mut temps: Vec<u8>,
+    continuing: [naga_ir_core.Statement],
+    break_if: Option<naga_ir_core.Handle>,
+) {
+    mark_block(func, continuing, mut temps)
+    if break_if is .Some(b) { mark_uses(func, b, mut temps) }
+}
+
+/// Whether `mark_continuing_temps` found `e`. Clears its marks.
+pub fn take_continuing_temp(module: naga_ir_core.Module, func: naga_ir_core.Function, mut temps: Vec<u8>, e: u64) -> bool {
+    let marks = temps[e]
+    temps[e] = marks & TEMP_SET
+    marks == TEMP_READ && (func.expressions[e] is .CallResult { .. } || load_needs_temp(module, func, e))
+}

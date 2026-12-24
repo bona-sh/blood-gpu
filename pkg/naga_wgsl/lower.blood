@@ -96,9 +96,22 @@ priv struct FnOut {
     local_vars: Vec<naga_ir_core.LocalVariable>
     emit_start: u32
     expected_return_ty: Option<naga_ir_core.Handle>
+    // `switch` lowers to a one-pass loop, so a `continue` inside it has to be forwarded to the
+    // enclosing loop: set this flag, leave the switch, then continue. NONE_U32 outside a switch.
+    switch_continue_flag: u32
+    switch_continue_used: bool
+}
+
+/// The IR has nowhere to keep a global's initial value, so each entry point starts by storing it.
+@derive(Copy)
+priv struct PrivateInit {
+    global: naga_ir_core.Handle
+    ty: naga_ir_core.Handle
+    val: ConstVal
 }
 
 priv struct Lowerer {
+    private_inits: Vec<PrivateInit>
     tu: TranslationUnit
     module: naga_ir_core.Module
     type_descs: Vec<TypeDesc>
@@ -256,6 +269,39 @@ priv fn append_fn_expr(
     f.expressions.push(expr)
     lw.f_expr_meta.push(ExprMeta { ty: ty.index, const_idx, is_ptr, pad0: 0, pad1: 0 })
     naga_ir_core.Handle { index: idx }
+}
+
+/// Add a compiler-made `bool` variable and return a pointer to it.
+priv fn new_bool_local(mut lw: Lowerer, mut f: FnOut, name: str) -> naga_ir_core.Handle {
+    let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
+    let idx = f.local_vars.len().to_u32()
+    f.local_vars.push(naga_ir_core.LocalVariable { name: .Some(name.clone()), ty: bool_ty, init: .None })
+    local_bool_ptr(mut lw, mut f, idx)
+}
+
+priv fn local_bool_ptr(mut lw: Lowerer, mut f: FnOut, idx: u32) -> naga_ir_core.Handle {
+    let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
+    let ptr_ty = intern_pointer(mut lw, bool_ty, .Function)
+    append_fn_expr(mut lw, mut f, .LocalVariable { handle: naga_ir_core.Handle { index: idx } }, ptr_ty, true, NONE_U32)
+}
+
+priv fn store_bool(mut lw: Lowerer, mut f: FnOut, mut stmts: Vec<naga_ir_core.Statement>, ptr: naga_ir_core.Handle, v: bool) {
+    let c = emit_const_as_fn_expr(mut lw, mut f, cv_bool(v))
+    flush_emit(mut f, mut stmts)
+    stmts.push(.Store { pointer: ptr, value: c })
+}
+
+/// Lower `continue`, forwarding it through any enclosing `switch`.
+priv fn lower_continue(mut lw: Lowerer, mut f: FnOut, mut out: Vec<naga_ir_core.Statement>) {
+    flush_emit(mut f, mut out)
+    if f.switch_continue_flag == NONE_U32 {
+        out.push(.Continue)
+        return
+    }
+    f.switch_continue_used = true
+    let flag = local_bool_ptr(mut lw, mut f, f.switch_continue_flag)
+    store_bool(mut lw, mut f, mut out, flag, true)
+    out.push(.Break)
 }
 
 @inline(always)
@@ -704,7 +750,19 @@ priv fn lower_binding_attr(source: str, mut lw: Lowerer, attr: Option<BindingAtt
     let .Some(b) = attr else { return .None }
     match b {
         .BuiltIn { builtin, .. } => .Some(.BuiltIn { builtin })
-        .Location { location, span, .. } => .Some(.Location { location: const_val_as_u32(eval_const_expr(source, mut lw, location, false)?, span)? })
+        .Location { location, interpolation, sampling, blend_src, span } => {
+            if blend_src.is_some() { fail wgsl_error(.InconsistentBinding, span, "@blend_src isn't supported") }
+            if interpolation is .Some(.PerVertex) { fail wgsl_error(.InconsistentBinding, span, "@interpolate(per_vertex) isn't supported") }
+            let centroid = sampling is .Some(.Centroid)
+            let sample = sampling is .Some(.Sample)
+            let how: naga_ir_core.Interpolation = match interpolation {
+                .Some(.Flat) => .Flat
+                .Some(.Linear) => if centroid { .LinearCentroid } else if sample { .LinearSample } else { .Linear }
+                _ => if centroid { .PerspectiveCentroid } else if sample { .PerspectiveSample } else { .Default }
+            }
+            let loc = const_val_as_u32(eval_const_expr(source, mut lw, location, false)?, span)?
+            .Some(.Location { location: loc, interpolation: how })
+        }
     }
 }
 
@@ -846,6 +904,18 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     let handle = naga_ir_core.Handle { index: lw.module.global_variables.len().to_u32() }
     let vname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
     lw.module.global_variables.push(naga_ir_core.GlobalVariable { name: .Some(vname), space, binding, ty, init: .None })
+    if has_init {
+        if !(space is .Private) { fail wgsl_error(.TypeMismatch, decl.name_span, "only var<private> can have an initializer") }
+        let .Some(goal) = type_inner_scalar(lw.module.types[ty.index.to_u64()].inner) else {
+            fail wgsl_error(.TypeMismatch, decl.name_span, "global initializer doesn't match the variable's type")
+        }
+        let conc = const_val_cast_scalar(init_val, goal)
+        let conc_ty = intern_type_for_const(mut lw, conc)
+        if !scalar_auto_converts_to(init_val.scalar, goal) || !types_compatible_fast(lw.type_descs, lw.module.types, conc_ty, ty) {
+            fail wgsl_error(.TypeMismatch, decl.name_span, "global initializer doesn't match the variable's type")
+        }
+        lw.private_inits.push(PrivateInit { global: handle, ty, val: conc })
+    }
     let vidx = lw.global_vars.len().to_u32()
     lw.global_vars.push(GlobalVarEntry { handle, ty, space })
     lw.global_kind[decl.sym.to_u64()] = GK_VAR
@@ -1506,6 +1576,9 @@ priv fn lower_call_phrase(
         let a = lw.call_args_scratch[amark + j]
         let fa = if j == 0 && is_ptr_first { a }
             else if overload.has_consensus { convert_to_scalar(mut lw, mut f, a, conc_cons, span)? }
+            else if texture_arg_scalar(source, lw, bid, sym, lw.call_tys_scratch.view_of()[tmark..lw.call_tys_scratch.len()], j) is .Some(goal) {
+                convert_to_scalar(mut lw, mut f, a, goal, span)?
+            }
             else { concretize_fn_expr(mut lw, mut f, a, span)? }
         final_args.push(fa)
         lw.call_tys_scratch[tmark + j] = expr_ty(lw, fa)
@@ -1535,6 +1608,80 @@ priv fn lower_call_phrase(
     }
 }
 
+/// The scalar type a texture built-in needs for argument `i`, if it isn't an integer the caller can
+/// choose. Arguments after the coordinates move along when the texture is an array.
+priv fn texture_arg_scalar(source: str, lw: Lowerer, bid: u8, sym: u32, arg_tys: [naga_ir_core.Handle], i: u64) -> Option<naga_ir_core.Scalar> {
+    if bid < BI_TEX_SAMPLE || bid > BI_TEX_GATHER || bid == BI_TEX_LOAD { return .None }
+    // `textureGather` on a colour texture leads with the component index.
+    let t: u64 = if lw.module.types[arg_tys[0].index.to_u64()].inner is .Image { .. } { 0 } else { 1 }
+    if t >= arg_tys.len() { return .None }
+    let .Image { arrayed, class, .. } = lw.module.types[arg_tys[t].index.to_u64()].inner else { return .None }
+    if bid == BI_TEX_STORE {
+        let .Storage { format, .. } = class else { return .None }
+        return if i + 1 == arg_tys.len() { .Some(storage_format_scalar(format)) } else { .None }
+    }
+    if i == t + 2 { return .Some(SCALAR_F32) }
+    let extra = t + 3 + (if arrayed { 1 } else { 0 })
+    if i < extra { return .None }
+    let name: view str = sym_text(source, lw.tu.syms, sym)
+    let floats: u64 = if name == "textureSampleGrad" { 2 }
+        else if name == "textureSampleBias" || name.contains("Compare") { 1 }
+        else if name == "textureSampleLevel" && !(class is .Depth { .. }) { 1 }
+        else { 0 }
+    if i < extra + floats { .Some(SCALAR_F32) } else { .None }
+}
+
+/// Lower `a && b` / `a || b`. WGSL evaluates `b` only when `a` doesn't settle the answer, so a
+/// right side that calls a function or indexes memory goes behind a branch. A right side without
+/// either can't be observed, and stays a plain binary operator.
+priv fn lower_logical_expr(
+    source: str,
+    mut lw: Lowerer,
+    mut f: FnOut,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    op: naga_ir_core.BinaryOperator,
+    lval: naga_ir_core.Handle,
+    right: u32,
+    span: Span,
+) -> naga_ir_core.Handle fails { WgslError } {
+    flush_emit(mut f, mut stmts)
+    let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
+    let first = f.expressions.len()
+    let rhs: Vec<naga_ir_core.Statement> = []
+    let rval = lower_expr_val(source, mut lw, mut f, mut rhs, right)?
+    let ld = lw.type_descs[lw.f_expr_meta[lval.index.to_u64()].ty.to_u64()]
+    let rd = lw.type_descs[lw.f_expr_meta[rval.index.to_u64()].ty.to_u64()]
+    if ld.kind != TD_SCALAR || ld.scalar != 0 || rd.kind != TD_SCALAR || rd.scalar != 0 {
+        fail wgsl_error(.TypeMismatch, span, "logical operator requires bool operands")
+    }
+    let observable = rhs.len() > 0
+    let i = first
+    while i < f.expressions.len() && !observable {
+        if f.expressions[i] is .Access { .. } { observable = true }
+        i += 1
+    }
+    if !observable {
+        return append_fn_expr(mut lw, mut f, .Binary { op, left: lval, right: rval }, bool_ty, false, NONE_U32)
+    }
+    let is_and = op is .LogicalAnd
+    // Each block makes its own pointer to the result, because an expression is only in scope in
+    // the block that emits it.
+    let slot = f.local_vars.len().to_u32()
+    let set = new_bool_local(mut lw, mut f, "logical_result")
+    flush_emit(mut f, mut rhs)
+    rhs.push(.Store { pointer: set, value: rval })
+    let settled: Vec<naga_ir_core.Statement> = []
+    let settled_ptr = local_bool_ptr(mut lw, mut f, slot)
+    store_bool(mut lw, mut f, mut settled, settled_ptr, !is_and)
+    if is_and {
+        stmts.push(.If { condition: lval, accept: rhs, reject: settled })
+    } else {
+        stmts.push(.If { condition: lval, accept: settled, reject: rhs })
+    }
+    let result = local_bool_ptr(mut lw, mut f, slot)
+    append_fn_expr(mut lw, mut f, .Load { pointer: result }, bool_ty, false, NONE_U32)
+}
+
 @inline(never)
 priv fn lower_binary_expr(
     source: str,
@@ -1547,6 +1694,11 @@ priv fn lower_binary_expr(
     span: Span,
 ) -> naga_ir_core.Handle fails { WgslError } {
     let lval = lower_expr_val(source, mut lw, mut f, mut stmts, left)?
+    if op is .LogicalAnd || op is .LogicalOr {
+        if lw.f_expr_meta[lval.index.to_u64()].const_idx == NONE_U32 {
+            return lower_logical_expr(source, mut lw, mut f, mut stmts, op, lval, right, span)?
+        }
+    }
     let rval = lower_expr_val(source, mut lw, mut f, mut stmts, right)?
     let lem = lw.f_expr_meta[lval.index.to_u64()]
     let rem = lw.f_expr_meta[rval.index.to_u64()]
@@ -1977,6 +2129,12 @@ priv fn lower_stmt(
             let sel_sc = scalar_from_slot(sd.scalar)
             let bool_ty = intern_scalar(mut lw, SCALAR_BOOL)
             flush_emit(mut f, mut out)
+            let outer_flag = f.switch_continue_flag
+            let outer_used = f.switch_continue_used
+            let flag_idx = f.local_vars.len().to_u32()
+            f.local_vars.push(naga_ir_core.LocalVariable { name: .Some("switch_continue"), ty: bool_ty, init: .None })
+            f.switch_continue_flag = flag_idx
+            f.switch_continue_used = false
             let default_body: Vec<naga_ir_core.Statement> = []
             let non_default: Vec<(naga_ir_core.Handle, Vec<naga_ir_core.Statement>)> = []
 
@@ -2022,10 +2180,29 @@ priv fn lower_stmt(
                 chain = next_chain
             }
             chain.push(.Break)
+            let continues = f.switch_continue_used
+            f.switch_continue_flag = outer_flag
+            f.switch_continue_used = outer_used
+            if continues {
+                let clear = local_bool_ptr(mut lw, mut f, flag_idx)
+                store_bool(mut lw, mut f, mut out, clear, false)
+            } else if f.local_vars.len().to_u32() == flag_idx + 1 {
+                let _ = std.Vec.pop(mut f.local_vars) catch { std.NotFound { .. } => return }
+            }
             out.push(.Loop { body: chain, continuing: [], break_if: .None })
+            if continues {
+                let flag = local_bool_ptr(mut lw, mut f, flag_idx)
+                let was_set = append_fn_expr(mut lw, mut f, .Load { pointer: flag }, bool_ty, false, NONE_U32)
+                flush_emit(mut f, mut out)
+                let forward: Vec<naga_ir_core.Statement> = []
+                lower_continue(mut lw, mut f, mut forward)
+                out.push(.If { condition: was_set, accept: forward, reject: [] })
+            }
         }
         .Loop { body, continuing, break_if } => {
             flush_emit(mut f, mut out)
+            let outer_flag = f.switch_continue_flag
+            f.switch_continue_flag = NONE_U32
             let b_stmts = Vec.with_capacity<naga_ir_core.Statement>(body.len.to_u64() + 1)
             lower_stmt_range(source, mut lw, mut f, body, mut b_stmts)?
             flush_emit(mut f, mut b_stmts)
@@ -2040,10 +2217,11 @@ priv fn lower_stmt(
                 .Some(bh)
             } else { .None }
             flush_emit(mut f, mut c_stmts)
+            f.switch_continue_flag = outer_flag
             out.push(.Loop { body: b_stmts, continuing: c_stmts, break_if: bif_h })
         }
         .Break => { flush_emit(mut f, mut out); out.push(.Break) }
-        .Continue => { flush_emit(mut f, mut out); out.push(.Continue) }
+        .Continue => lower_continue(mut lw, mut f, mut out)
         .Discard => { flush_emit(mut f, mut out); out.push(.Kill) }
         .Return { value } => {
             if value != NONE_U32 {
@@ -2116,6 +2294,19 @@ priv fn lower_inc_dec(
     out.push(.Store { pointer: ptr, value: next_v })
 }
 
+priv fn lower_private_inits(mut lw: Lowerer, mut f: FnOut, mut stmts: Vec<naga_ir_core.Statement>) {
+    let i: u64 = 0
+    while i < lw.private_inits.len() {
+        let pi = lw.private_inits[i]
+        let ptr_ty = intern_pointer(mut lw, pi.ty, .Private)
+        let ptr = append_fn_expr(mut lw, mut f, .GlobalVariable { handle: pi.global }, ptr_ty, true, NONE_U32)
+        let val = emit_const_as_fn_expr(mut lw, mut f, pi.val)
+        flush_emit(mut f, mut stmts)
+        stmts.push(.Store { pointer: ptr, value: val })
+        i += 1
+    }
+}
+
 @inline(never)
 priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslError } {
     let f_sym: u32 = 0
@@ -2172,6 +2363,8 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
         local_vars: [],
         emit_start: 0,
         expected_return_ty: expected_ret,
+        switch_continue_flag: NONE_U32,
+        switch_continue_used: false,
     }
 
     let ai: u64 = 0
@@ -2186,6 +2379,7 @@ priv fn lower_fn_decl(source: str, mut lw: Lowerer, decl_idx: u64) fails { WgslE
     f.emit_start = f.expressions.len().to_u32()
 
     let body_stmts = Vec.with_capacity<naga_ir_core.Statement>(blen + ec / 5 + 4)
+    if f_ep.is_some() { lower_private_inits(mut lw, mut f, mut body_stmts) }
     lower_stmt_range(source, mut lw, mut f, f_body, mut body_stmts)?
     flush_emit(mut f, mut body_stmts)
 
@@ -2363,6 +2557,7 @@ pub fn lower_from_workspaces(
     let ccs = std.mem.take(mut ws.call_consts_scratch); ccs.clear()
 
     let lw = Lowerer {
+        private_inits: [],
         tu,
         module: naga_ir_core.Module {
             types: Vec.with_capacity<naga_ir_core.Type>(40),
@@ -2454,6 +2649,7 @@ pub fn lower_ast_with_source(source: str, move tu: TranslationUnit) -> naga_ir_c
     }
 
     let lw = Lowerer {
+        private_inits: [],
         tu,
         module: naga_ir_core.Module {
             types: Vec.with_capacity<naga_ir_core.Type>(40),

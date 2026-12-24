@@ -159,6 +159,11 @@ priv fn make_bgl_entry(binding: u32, visibility: u32, kind: str) -> BindGroupLay
     }
 }
 
+priv fn test_device(lim: wgpu_types_core.Limits) -> Device fails { WgpuError } {
+    let adapter = Instance.default().request_adapter(RequestAdapterOptions {})?
+    adapter.request_device(DeviceDescriptor { required_limits: lim })?.0
+}
+
 priv fn validate_bind_group_case(
     is_storage: bool,
     min_binding_size: u64,
@@ -168,44 +173,23 @@ priv fn validate_bind_group_case(
     bind_size: u64,
     binding_match: bool,
     lim: wgpu_types_core.Limits,
-) -> bool {
-    if !binding_match { return false }
-    let req_usage = if is_storage { wgpu_types_core.BUFFER_USAGE_STORAGE } else { wgpu_types_core.BUFFER_USAGE_UNIFORM }
-    if (buf_usage & req_usage) == 0 { return false }
-    let align: u64 = if is_storage {
-        lim.min_storage_buffer_offset_alignment.to_u64()
-    } else {
-        lim.min_uniform_buffer_offset_alignment.to_u64()
+) fails { WgpuError } {
+    let dev = test_device(lim)?
+    let buf = dev.create_buffer(BufferDescriptor {
+        size: buf_size,
+        usage: wgpu_types_core.BufferUsages { bits: buf_usage },
+    })?
+    let entry = make_bgl_entry(0, wgpu_types_core.SHADER_STAGE_COMPUTE, if is_storage { "storage_rw" } else { "uniform" })
+    entry.ty = .Buffer {
+        ty: if is_storage { .Storage { read_only: false } } else { .Uniform },
+        has_dynamic_offset: false,
+        min_binding_size,
     }
-    if (offset % align) != 0 { return false }
-    if bind_size == 0 { return false }
-    if offset > buf_size || bind_size > buf_size - offset { return false }
-    if min_binding_size > 0 && bind_size < min_binding_size { return false }
-    let max_bind: u64 = if is_storage {
-        lim.max_storage_buffer_binding_size.to_u64()
-    } else {
-        lim.max_uniform_buffer_binding_size.to_u64()
-    }
-    if bind_size > max_bind { return false }
-    if is_storage && (bind_size % 4) != 0 { return false }
-    true
-}
-
-priv fn target_pixel_byte_cost(fmt: wgpu_types_core.TextureFormat) -> u64 {
-    match fmt {
-        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint => 1
-        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint |
-        .R16Uint | .R16Sint | .R16Unorm | .R16Snorm | .R16Float => 2
-        .Rgba8Uint | .Rgba8Sint |
-        .Rg16Uint | .Rg16Sint | .Rg16Unorm | .Rg16Snorm | .Rg16Float |
-        .R32Uint | .R32Sint | .R32Float => 4
-        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Bgra8Unorm | .Bgra8UnormSrgb |
-        .Rgba16Uint | .Rgba16Sint | .Rgba16Unorm | .Rgba16Snorm | .Rgba16Float |
-        .Rg32Uint | .Rg32Sint | .Rg32Float |
-        .Rgb10a2Uint | .Rgb10a2Unorm | .Rg11b10Ufloat => 8
-        .Rgba32Uint | .Rgba32Sint | .Rgba32Float => 16
-        _ => 0
-    }
+    let layout = dev.create_bind_group_layout(BindGroupLayoutDescriptor { entries: [entry] })?
+    let _ = dev.create_bind_group(layout, BindGroupDescriptor {
+        layout_id: layout.id,
+        entries: [BindGroupEntry { binding: if binding_match { 0 } else { 1 }, resource: buf.as_binding(offset, bind_size) }],
+    })?
 }
 
 priv fn validate_render_pipeline_case(
@@ -216,25 +200,62 @@ priv fn validate_render_pipeline_case(
     color_targets: u64,
     color_format: str,
     lim: wgpu_types_core.Limits,
-) -> bool {
-    if vb_count > lim.max_vertex_buffers.to_u64() { return false }
-    if vb_count > 0 {
-        if stride > lim.max_vertex_buffer_array_stride.to_u64() { return false }
-        if (stride % VERTEX_ALIGNMENT) != 0 { return false }
+) fails { WgpuError } {
+    let .Some(format) = format_from_name(color_format) else { fail validation_error("unknown texture format") }
+    let buffers: Vec<VertexBufferLayout> = []
+    for i in 0..vb_count {
+        let attributes: Vec<VertexAttribute> = []
+        if i == 0 {
+            for a in 0..attrs {
+                attributes.push(VertexAttribute { format: .Float32x4, offset: 0, shader_location: a.to_u32() })
+            }
+        }
+        buffers.push(VertexBufferLayout { array_stride: stride, attributes })
     }
-    if attrs > lim.max_vertex_attributes.to_u64() { return false }
-    if sample_count != 1 && sample_count != 4 { return false }
-    if color_targets > lim.max_color_attachments.to_u64() { return false }
-    if color_targets > 0 {
-        let .Some(fmt) = format_from_name(color_format) else { return false }
-        let finfo = format_info(fmt)
-        if !finfo.renderable || !finfo.has_color { return false }
-        if sample_count > 1 && !finfo.multisample_supported { return false }
-        if format_requires_optional_feature(fmt) { return false }
-        let cost = target_pixel_byte_cost(fmt)
-        if cost == 0 || color_targets * cost > lim.max_color_attachment_bytes_per_sample.to_u64() { return false }
+    let targets: Vec<ColorTargetState> = []
+    for _ in 0..color_targets { targets.push(ColorTargetState { format }) }
+    let dev = test_device(lim)?
+    let shader = dev.create_shader_module(ShaderModuleDescriptor {
+        source: .Wgsl { source: "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(); } @fragment fn fs() {}" },
+    })?
+    let _ = dev.create_render_pipeline(RenderPipelineDescriptor {
+        vertex: VertexState { module_id: shader.id, entry_point: .Some("vs"), buffers },
+        multisample: MultisampleState { count: sample_count },
+        fragment: .Some(FragmentState { module_id: shader.id, entry_point: .Some("fs"), targets }),
+    })?
+}
+
+priv fn validate_pipeline_layout_case(bgl_count: u64, lim: wgpu_types_core.Limits) fails { WgpuError } {
+    let ids: Vec<u64> = []
+    for i in 0..bgl_count { ids.push(i + 1) }
+    let _ = test_device(lim)?.create_pipeline_layout(PipelineLayoutDescriptor { bind_group_layout_ids: ids })?
+}
+
+priv fn validate_render_draw_case(
+    has_pipeline: bool,
+    indexed: bool,
+    has_index_buffer: bool,
+    bind_group_index: u32,
+    width: f32,
+    min_depth: f32,
+    max_depth: f32,
+    lim: wgpu_types_core.Limits,
+) fails { WgpuError } {
+    let enc = test_device(lim)?.create_command_encoder(CommandEncoderDescriptor {})?
+    let rp = enc.begin_render_pass(RenderPassDescriptor { color_attachments: [RenderPassColorAttachment { view_id: 1 }] })?
+    if has_pipeline { rp.set_pipeline(1)? }
+    if has_index_buffer { rp.set_index_buffer(1, .Uint16, 0)? }
+    rp.set_bind_group(bind_group_index, 1)?
+    rp.set_viewport(0.0, 0.0, width, 64.0, min_depth, max_depth)?
+    if indexed { rp.draw_indexed(3, 1, 0, 0, 0)? } else { rp.draw(3, 1, 0, 0)? }
+}
+
+/// The harness reply for one validation case.
+priv fn case_json(res: Result<(), WgpuError>) -> str {
+    match res {
+        .Ok(_) => result_json(true, "")
+        .Err(e) => result_json(false, e.message)
     }
-    true
 }
 
 fn parse_dim_str(s: str) -> wgpu_types_core.TextureDimension {
@@ -572,13 +593,11 @@ pub fn handle_protocol_line(line: str) -> str needs { std.sys.Clock } {
         let offset = try { c.field("offset")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
         let bind_size = try { c.field("bind_size")?.as_u64()? } catch { std.json.Bad { .. } => 64 }
         let binding_match = try { c.bool_or("binding_match", true)? } catch { std.json.Bad { .. } => true }
-        let ok = validate_bind_group_case(is_storage, min_sz, buf_size, buf_usage.to_u32(), offset, bind_size, binding_match, lim)
-        return result_json(ok, if ok { "" } else { "bind group validation failed" })
+        return case_json(try validate_bind_group_case(is_storage, min_sz, buf_size, buf_usage.to_u32(), offset, bind_size, binding_match, lim))
     }
     if op == "validate_pipeline_layout" {
         let bgl_count = try { c.field("bgl_count")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
-        let ok = bgl_count <= lim.max_bind_groups.to_u64()
-        return result_json(ok, if ok { "" } else { "bind group layout count exceeds max_bind_groups" })
+        return case_json(try validate_pipeline_layout_case(bgl_count, lim))
     }
     if op == "validate_render_pipeline" {
         let vb_count = try { c.field("vb_count")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
@@ -587,8 +606,7 @@ pub fn handle_protocol_line(line: str) -> str needs { std.sys.Clock } {
         let samples = try { c.field("sample_count")?.as_u64()? } catch { std.json.Bad { .. } => 1 }
         let targets = try { c.field("color_targets")?.as_u64()? } catch { std.json.Bad { .. } => 1 }
         let fmt_s = try { c.str_or("color_format", "Rgba8Unorm")? } catch { std.json.Bad { .. } => "Rgba8Unorm" }
-        let ok = validate_render_pipeline_case(vb_count, stride, attrs, samples.to_u32(), targets, fmt_s, lim)
-        return result_json(ok, if ok { "" } else { "render pipeline validation failed" })
+        return case_json(try validate_render_pipeline_case(vb_count, stride, attrs, samples.to_u32(), targets, fmt_s, lim))
     }
     if op == "validate_render_draw" {
         let has_pipe = try { c.bool_or("has_pipeline", true)? } catch { std.json.Bad { .. } => true }
@@ -598,9 +616,7 @@ pub fn handle_protocol_line(line: str) -> str needs { std.sys.Clock } {
         let vp_w = try { c.f64_or("vp_w", 64.0)? } catch { std.json.Bad { .. } => 64.0 }
         let vp_min_d = try { c.f64_or("vp_min_d", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
         let vp_max_d = try { c.f64_or("vp_max_d", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
-        let ok = has_pipe && (!indexed || has_idx) && bg_idx < lim.max_bind_groups.to_u64() &&
-            vp_w >= 0.0 && vp_min_d >= 0.0 && vp_max_d <= 1.0 && vp_min_d <= vp_max_d
-        return result_json(ok, if ok { "" } else { "render draw validation failed" })
+        return case_json(try validate_render_draw_case(has_pipe, indexed, has_idx, bg_idx.to_u32(), vp_w.to_f32(), vp_min_d.to_f32(), vp_max_d.to_f32(), lim))
     }
     if op == "validate_error_scope" {
         let bad_usage = try { c.bool_or("trigger_error", false)? } catch { std.json.Bad { .. } => false }

@@ -3,7 +3,7 @@
 `blood-gpu` is completely standalone and has zero dependencies on any external game engine. You can consume it in two ways:
 
 1. **Native Blood dependency** — import `blood_gpu` (or any individual `wgpu_*` / `naga_*` package) directly in `package.blood`.
-2. **Drop-in C11 shared library** — link `dist/lib/libblood_gpu.dylib` (or `.so`) and `#include "webgpu.h"` from **C, C++, Rust, Zig, or Swift**, including as a drop-in replacement for `libwgpu_native.dylib`.
+2. **C11 shared library** — link `dist/lib/libblood_gpu.dylib` (or `.so`) and `#include "webgpu.h"` from **C, C++, Rust, Zig, or Swift**. It isn't a drop-in for `libwgpu_native.dylib`, and it doesn't run GPU work yet.
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### Option 1A: Git Dependency (`package.blood`)
 
-Add `blood_gpu` via `.Git` (Blood supports `tag`, `branch`, or 40-char `rev`, plus `path` for workspace subdirectories):
+There is no tagged release yet, so replace `<commit>` with the full 40-character commit you want. Add `blood_gpu` via `.Git` (Blood supports `tag`, `branch`, or 40-char `rev`, plus `path` for workspace subdirectories):
 
 ```blood
 Package {
@@ -22,7 +22,7 @@ Package {
             name: "blood_gpu"
             source: .Git {
                 url: "https://github.com/julionav/blood-gpu"
-                tag: "v0.1.0"
+                rev: "<commit>"
                 path: "pkg/blood_gpu"
             }
             caps: [.Stdio, .Env, .Clock]
@@ -30,37 +30,22 @@ Package {
         }
     ]
     caps: [.Stdio, .Env, .Clock]
+    grants: [Grant { via: ["blood_gpu", "wgpu_hal_metal"], allow_ffi: true }]
 }
 ```
 
-Or via the Blood CLI:
+`blood_gpu` depends on the Metal backend, which contains Objective-C, so Blood needs the `Grant` as well. Then run `blood pkg lock`.
+
+### Option 1B: Local Checkout
+
+A `.Path` dependency only works inside one workspace, so it can't reach into a `blood-gpu` checkout. Use the same Git dependency with a `file://` URL to a local clone, and allow local sources:
 
 ```sh
-blood pkg add github:julionav/blood-gpu@v0.1.0 \
-    --path pkg/blood_gpu \
-    --caps Stdio,Env,Clock \
-    --allow-ffi
-blood pkg lock
+# in package.blood: url: "file:///path/to/blood-gpu", rev: "<commit>"
+BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock
 ```
 
-### Option 1B: Local Path Dependency (Monorepo / Local Checkout)
-
-If you have `blood-gpu` checked out alongside your project (for example `../blood-gpu`), add the needed packages to your `workspace.blood` or reference them via `.Path`:
-
-```blood
-Package {
-    name: "my_engine_gpu"
-    deps: [
-        Dep {
-            name: "blood_gpu"
-            source: .Path { path: "../blood-gpu/pkg/blood_gpu" }
-            caps: [.Stdio, .Env, .Clock]
-            allow_ffi: true
-        }
-    ]
-    caps: [.Stdio, .Env, .Clock]
-}
-```
+Only committed changes are visible this way.
 
 ### Importing Individual Pure Packages (Zero Capabilities Required)
 
@@ -72,15 +57,15 @@ Package {
     deps: [
         Dep {
             name: "naga_wgsl"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", tag: "v0.1.0", path: "pkg/naga_wgsl" }
+            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_wgsl" }
         }
         Dep {
             name: "naga_valid"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", tag: "v0.1.0", path: "pkg/naga_valid" }
+            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_valid" }
         }
         Dep {
             name: "naga_msl"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", tag: "v0.1.0", path: "pkg/naga_msl" }
+            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_msl" }
         }
     ]
 }
@@ -102,7 +87,7 @@ This produces a self-contained, relocatable `dist/` tree and automatically verif
 dist/
 ├── include/
 │   ├── webgpu.h                 # Umbrella header (includes webgpu_blood_core.h)
-│   └── webgpu_blood_core.h      # Generated Blood core C ABI declarations (148 wgpu* exports total)
+│   └── webgpu_blood_core.h      # Generated Blood core C ABI declarations (150 wgpu* exports total)
 ├── lib/
 │   ├── libblood_gpu.dylib       # Public shared library (@rpath/libblood_gpu.dylib)
 │   └── libblood_gpu_core.dylib  # Re-exported Blood core (@rpath/libblood_gpu_core.dylib)
@@ -187,9 +172,9 @@ exe.addRPath(.{ .cwd_relative = "../blood-gpu/dist/lib" });
 
 ---
 
-## 3. Replacing `libwgpu_native.dylib` (e.g., Zomi's `zomi_gpu_hal`)
+## 3. Porting from `libwgpu_native.dylib` (e.g., Zomi's `zomi_gpu_hal`)
 
-Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can switch to `blood-gpu` with four concrete steps:
+Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can try `blood-gpu` with the steps below. **Your app won't render:** `wgpuQueueSubmit` doesn't run GPU work yet. Handles are `uint64_t` and many signatures differ, so calls need changes as well.
 
 1. **Build `dist/` from `blood-gpu`:**
    ```sh
@@ -202,9 +187,9 @@ Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can switch
 3. **Wire thread lifecycle hooks:**
    - Call `blood_thread_enter()` once on your render thread (and any worker thread recording command encoders) during HAL initialization, and `blood_thread_leave()` on shutdown.
 4. **Use the high-throughput draw paths where beneficial:**
-   - Standard single-call `wgpuRenderPassEncoderDraw` / `DrawIndexed` already runs at **~3.4 ns/call (293M draws/s)** across the C ABI.
+   - Standard single-call `wgpuRenderPassEncoderDraw` / `DrawIndexed` runs at about **2 ns/call (500M draws/s)** across the C ABI.
    - Pre-reserving expected draw counts per pass (`wgpuRenderPassEncoderReserveDraws(pass, count)`) avoids mid-pass slab growth.
-   - For ECS batch submitters (like instanced scene renderers), `wgpuRenderPassEncoderDrawMulti(pass, args, len)` submits packed `{vertex_count, instance_count, first_vertex, first_instance}` arrays in a single FFI crossing at **~0.88 ns/draw (1.14B draws/s)**.
+   - For ECS batch submitters (like instanced scene renderers), `wgpuRenderPassEncoderDrawMulti(pass, args, len)` submits packed `{vertex_count, instance_count, first_vertex, first_instance}` arrays in a single FFI crossing at about **1.6 ns/draw (639M draws/s)**.
 
 ### Key ABI Notes vs. Upstream `wgpu-native`
 

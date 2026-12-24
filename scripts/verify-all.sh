@@ -6,7 +6,7 @@
 #      (with MTL_DEBUG_LAYER=1 for wgpu_hal_metal and blood_gpu)
 #   4. blood test --engine native --release pkg/wgpu_types
 #   5. scripts/build-dist.sh + C11 header & consumer check
-#   6. oracle Rust wgpu 31.0.1 cargo test --release + differential verification
+#   6. oracle Rust wgpu 31.0.1 cargo test --release + API differential + live GPU differential
 #
 # Environment variables:
 #   BLOOD_BIN  - Path to blood compiler binary (default: blood)
@@ -84,12 +84,14 @@ BLOOD_BIN="$BLOOD_BIN" BLOOD_DB="${BLOOD_DB:-}" "$ROOT_DIR/scripts/build-dist.sh
 
 echo ""
 echo "================================================================================"
-echo "  [6/6] Rust wgpu 31.0.1 differential oracle (cargo test --release + diff)"
+echo "  [6/6] Rust wgpu 31.0.1 differential oracle (cargo test --release + diff + e2e)"
 echo "================================================================================"
 (
     cd "$ROOT_DIR/oracle"
     cargo test --release
     cargo run --release -- diff
+    # Shader accept/reject, SAXPY and triangle parity, and the GPU results of gpu/cases.txt.
+    cargo run --release -- e2e
 )
 
 echo ""

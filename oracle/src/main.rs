@@ -75,7 +75,7 @@ fn main() {
         }
         "e2e" => {
             let blood_gpu_bin = positional.get(1).map(PathBuf::from);
-            match run_e2e_metal_diff(blood_gpu_bin.as_deref(), None, None, true, false) {
+            match run_e2e_metal_diff(blood_gpu_bin.as_deref(), None, true, false) {
                 Ok(report) => {
                     if json_only {
                         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -119,8 +119,7 @@ fn main() {
             let differential = run_differential_comparison(None, 5_000_000, 200_000)
                 .expect("Differential verification failed");
             let e2e_metal_diff = if cmd == "all" {
-                let auto_build = std::env::var("BLOOD_GPU_E2E_LIVE").is_ok();
-                match run_e2e_metal_diff(None, Some(&metal_gpu), Some(&naga_bench), auto_build, true) {
+                match run_e2e_metal_diff(None, Some(&metal_gpu), true, false) {
                     Ok(rep) => Some(rep),
                     Err(e) => {
                         eprintln!("Suite (f) E2E Metal diff failed: {e}");
@@ -133,7 +132,7 @@ fn main() {
 
             let e2e_failed = e2e_metal_diff
                 .as_ref()
-                .map(|r| r.available && !r.all_passed)
+                .map(|r| !r.all_passed)
                 .unwrap_or(false);
 
             let report = FullBenchReport {

@@ -349,6 +349,7 @@ pub struct GlslWriter {
     pub func_names: Vec<str>
     pub arg_names: Vec<str>
     pub local_names: Vec<str>
+    pub temps: Vec<u8>
     pub block_counter: u32
     pub loop_counter: u32
 }
@@ -366,6 +367,7 @@ pub fn GlslWriter.new() -> GlslWriter {
         func_names: Vec.with_capacity(16),
         arg_names: Vec.with_capacity(16),
         local_names: Vec.with_capacity(16),
+        temps: Vec.with_capacity(64),
         block_counter: 0,
         loop_counter: 0,
     }
@@ -917,6 +919,7 @@ priv fn GlslWriter.prepare_func_ctx(mut w: GlslWriter, module: naga_ir_core.Modu
     w.local_namer.clear()
     w.arg_names.clear()
     w.local_names.clear()
+    reset_temps(mut w.temps, func)
     for i in 0..func.arguments.len() {
         let a = func.arguments[i]
         let raw = match a.name {
@@ -1034,6 +1037,10 @@ priv fn glsl_write_expr(
     let idx = expr_handle.index.to_u64()
     if idx >= func.expressions.len() {
         fail .InvalidHandle { kind: "Expression", index: expr_handle.index }
+    }
+    if idx < w.temps.len() && w.temps[idx] == TEMP_SET {
+        push_temp_ident(mut out, expr_handle.index)
+        return
     }
     match func.expressions[idx] {
         .Literal { value } => glsl_push_literal(mut out, value),
@@ -1247,6 +1254,50 @@ priv fn glsl_write_expr(
     }
 }
 
+/// Write `T _eN`, the declaration of a temporary.
+priv fn glsl_push_temp_decl(
+    module: naga_ir_core.Module,
+    options: GlslOptions,
+    w: GlslWriter,
+    func: naga_ir_core.Function,
+    mut out: std.bytes.Bytes,
+    index: u32,
+) fails { GlslError } {
+    let rt = resolve_expr_type(module, func, naga_ir_core.Handle { index })
+    glsl_push_resolved_type(module, w, mut out, rt)?
+    out.push_byte(32)
+    push_temp_ident(mut out, index)
+    if rt is .Handle { ty } { glsl_push_array_suffix(module, mut out, ty) }
+}
+
+priv fn glsl_write_emit(
+    module: naga_ir_core.Module,
+    options: GlslOptions,
+    mut w: GlslWriter,
+    func: naga_ir_core.Function,
+    fctx: GlslFnMode,
+    mut out: std.bytes.Bytes,
+    start: u32,
+    end: u32,
+    indent: u32,
+) fails { GlslError } {
+    for e in start..end {
+        let i = e.to_u64()
+        if i >= func.expressions.len() { fail .InvalidHandle { kind: "Expression", index: e } }
+        if load_needs_temp(module, func, i) {
+            push_indent_bytes(mut out, indent)
+            let declared = w.temps[i] != TEMP_NONE
+            if declared { push_temp_ident(mut out, e) } else { glsl_push_temp_decl(module, options, w, func, mut out, e)? }
+            push_eq_sp(mut out)
+            // Print the load itself, not the name it is about to get.
+            w.temps[i] = TEMP_NONE
+            glsl_write_expr(module, options, w, func, fctx, mut out, naga_ir_core.Handle { index: e })?
+            out.push_str(";\n")
+            w.temps[i] = TEMP_SET
+        }
+    }
+}
+
 priv fn glsl_write_block(
     module: naga_ir_core.Module,
     options: GlslOptions,
@@ -1366,7 +1417,7 @@ priv fn glsl_write_stmt(
     indent: u32,
 ) fails { GlslError } {
     match stmt {
-        .Emit { .. } => {}
+        .Emit { start, end } => glsl_write_emit(module, options, mut w, func, fctx, mut out, start, end, indent)?
         .Block { body } => {
             push_indent_bytes(mut out, indent)
             out.push_str("{\n")
@@ -1393,6 +1444,15 @@ priv fn glsl_write_stmt(
             w.loop_counter += 1
             let has_cont = continuing.len() > 0 || break_if.is_some()
             if has_cont {
+                mark_continuing_temps(func, mut w.temps, continuing, break_if)
+                for e in 0..func.expressions.len() {
+                    if !take_continuing_temp(module, func, mut w.temps, e) { continue }
+                    push_indent_bytes(mut out, indent)
+                    glsl_push_temp_decl(module, options, w, func, mut out, e.to_u32())?
+                    out.push_str(";\n")
+                    // The continuing block comes first in the text, and has to print the name.
+                    w.temps[e] = TEMP_SET
+                }
                 push_indent_bytes(mut out, indent)
                 out.push_str("bool loop_init_")
                 out.push_u64(lid.to_u64())
@@ -1484,10 +1544,11 @@ priv fn glsl_write_stmt(
             }
             push_indent_bytes(mut out, indent)
             if result is .Some(res_h) {
-                let res_ty = resolve_expr_type(module, func, res_h)
-                glsl_push_resolved_type(module, w, mut out, res_ty)?
-                out.push_str(" _e")
-                out.push_u64(res_h.index.to_u64())
+                if w.temps[res_h.index.to_u64()] == TEMP_NONE {
+                    glsl_push_temp_decl(module, options, w, func, mut out, res_h.index)?
+                } else {
+                    push_temp_ident(mut out, res_h.index)
+                }
                 push_eq_sp(mut out)
             }
             out.push_str(w.func_names[fi])
@@ -1525,6 +1586,19 @@ priv fn glsl_write_locals(
     }
 }
 
+/// Qualifiers that GLSL and HLSL share. They differ in the name for flat.
+priv fn interpolation_qualifier(interpolation: naga_ir_core.Interpolation, flat: str) -> str {
+    match interpolation {
+        .Default => ""
+        .Flat => flat.clone()
+        .Linear => "noperspective "
+        .LinearCentroid => "noperspective centroid "
+        .LinearSample => "noperspective sample "
+        .PerspectiveCentroid => "centroid "
+        .PerspectiveSample => "sample "
+    }
+}
+
 priv fn glsl_write_varying_decl(
     module: naga_ir_core.Module,
     w: GlslWriter,
@@ -1532,16 +1606,15 @@ priv fn glsl_write_varying_decl(
     stage: naga_ir_core.ShaderStage,
     is_output: bool,
     location: u32,
+    interpolation: naga_ir_core.Interpolation,
     ty: naga_ir_core.Handle,
 ) fails { GlslError } {
     out.push_str("layout(location = ")
     out.push_u64(location.to_u64())
     out.push_str(") ")
-    // GLSL requires `flat` on integer inter-stage varyings (VS out / FS in)
-    let needs_flat = is_integer_type(module, ty)
-        && ((stage == .Vertex && is_output) || (stage == .Fragment && !is_output))
-    if needs_flat {
-        out.push_str("flat ")
+    if (stage == .Vertex && is_output) || (stage == .Fragment && !is_output) {
+        // GLSL requires `flat` on integers passed between stages.
+        out.push_str(if is_integer_type(module, ty) { "flat " } else { interpolation_qualifier(interpolation, "flat ") })
     }
     out.push_str(if is_output { "out " } else { "in " })
     glsl_push_type(module, w, mut out, ty)?
@@ -1567,15 +1640,15 @@ priv fn glsl_write_varyings(
                 .Struct { members, .. } => {
                     for mi in 0..members.len() {
                         let m = members[mi]
-                        if m.binding is .Some(.Location { location }) {
-                            glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, m.ty)?
+                        if m.binding is .Some(.Location { location, interpolation }) {
+                            glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, interpolation, m.ty)?
                             count += 1
                         }
                     }
                 }
                 _ => {
-                    if a.binding is .Some(.Location { location }) {
-                        glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, a.ty)?
+                    if a.binding is .Some(.Location { location, interpolation }) {
+                        glsl_write_varying_decl(module, w, mut out, ep.stage, false, location, interpolation, a.ty)?
                         count += 1
                     }
                 }
@@ -1590,15 +1663,15 @@ priv fn glsl_write_varyings(
                 .Struct { members, .. } => {
                     for mi in 0..members.len() {
                         let m = members[mi]
-                        if m.binding is .Some(.Location { location }) {
-                            glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, m.ty)?
+                        if m.binding is .Some(.Location { location, interpolation }) {
+                            glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, interpolation, m.ty)?
                             count += 1
                         }
                     }
                 }
                 _ => {
-                    if res.binding is .Some(.Location { location }) {
-                        glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, res.ty)?
+                    if res.binding is .Some(.Location { location, interpolation }) {
+                        glsl_write_varying_decl(module, w, mut out, ep.stage, true, location, interpolation, res.ty)?
                         count += 1
                     }
                 }
@@ -1660,6 +1733,9 @@ pub fn GlslWriter.write_into(
 ) -> GlslReflectionInfo fails { GlslError } {
     if !options.version.is_supported() {
         fail .VersionNotSupported
+    }
+    if naga_ir_core.first_wgsl_builtin(module) is .Some(name) {
+        fail .UnsupportedFeature { message: "the GLSL backend can't translate the WGSL built-in '$name' yet" }
     }
 
     let found_idx: Option<u64> = .None

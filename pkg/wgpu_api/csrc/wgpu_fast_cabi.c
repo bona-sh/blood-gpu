@@ -28,11 +28,15 @@ typedef uint32_t (*WgpuCommitRenderPassFn)(uint64_t, const uint64_t *, size_t, u
 typedef uint32_t (*WgpuCommitComputePassFn)(uint64_t, const uint64_t *, size_t, uint64_t, uint64_t);
 typedef uint32_t (*WgpuValidateEncoderFn)(uint64_t);
 typedef uint64_t (*WgpuBundleDrawCountFn)(uint64_t);
+typedef uint32_t (*WgpuCheckHandleFn)(uint32_t, uint64_t);
+typedef uint32_t (*WgpuCheckBufferFn)(uint64_t, uint32_t, uint64_t, uint64_t);
 
 static WgpuCommitRenderPassFn g_fn_commit_rp = NULL;
 static WgpuCommitComputePassFn g_fn_commit_cp = NULL;
 static WgpuValidateEncoderFn g_fn_validate_enc = NULL;
 static WgpuBundleDrawCountFn g_fn_bundle_draws = NULL;
+static WgpuCheckHandleFn g_fn_check_handle = NULL;
+static WgpuCheckBufferFn g_fn_check_buffer = NULL;
 static int g_blood_hooks_resolved = 0;
 
 static WGPU_NOINLINE void resolve_blood_hooks_once(void) {
@@ -42,10 +46,33 @@ static WGPU_NOINLINE void resolve_blood_hooks_once(void) {
     g_fn_commit_cp = (WgpuCommitComputePassFn)dlsym(RTLD_DEFAULT, "wgpuBloodCommitComputePass");
     g_fn_validate_enc = (WgpuValidateEncoderFn)dlsym(RTLD_DEFAULT, "wgpuBloodValidateEncoderOpen");
     g_fn_bundle_draws = (WgpuBundleDrawCountFn)dlsym(RTLD_DEFAULT, "wgpuBloodBundleGetDrawCount");
+    g_fn_check_handle = (WgpuCheckHandleFn)dlsym(RTLD_DEFAULT, "wgpuBloodCheckHandle");
+    g_fn_check_buffer = (WgpuCheckBufferFn)dlsym(RTLD_DEFAULT, "wgpuBloodCheckBuffer");
+}
+
+/* Kinds for wgpuBloodCheckHandle. */
+#define HANDLE_RENDER_PIPELINE  1u
+#define HANDLE_COMPUTE_PIPELINE 2u
+#define HANDLE_BIND_GROUP       3u
+#define HANDLE_TEXTURE_VIEW     4u
+#define HANDLE_RENDER_BUNDLE    5u
+
+static uint32_t check_handle(uint32_t kind, uint64_t handle) {
+    return g_fn_check_handle ? g_fn_check_handle(kind, handle) : 0u;
+}
+
+#define BUFFER_USAGE_INDEX    0x010u
+#define BUFFER_USAGE_VERTEX   0x020u
+#define BUFFER_USAGE_INDIRECT 0x100u
+
+static uint32_t check_buffer(uint64_t handle, uint32_t usage, uint64_t offset, uint64_t size) {
+    return g_fn_check_buffer ? g_fn_check_buffer(handle, usage, offset, size) : 0u;
 }
 
 #define CMD_OP_DRAW                 1ULL
 #define CMD_OP_DRAW_INDEXED         2ULL
+#define CMD_OP_DRAW_INDIRECT        3ULL
+#define CMD_OP_DRAW_INDEXED_INDIRECT 4ULL
 #define CMD_OP_SET_RENDER_PIPELINE  5ULL
 #define CMD_OP_SET_COMPUTE_PIPELINE 6ULL
 #define CMD_OP_SET_BIND_GROUP       7ULL
@@ -56,6 +83,7 @@ static WGPU_NOINLINE void resolve_blood_hooks_once(void) {
 #define CMD_OP_SET_BLEND_CONSTANT   12ULL
 #define CMD_OP_SET_STENCIL_REF      13ULL
 #define CMD_OP_DISPATCH             14ULL
+#define CMD_OP_DISPATCH_INDIRECT    15ULL
 #define CMD_OP_BEGIN_RENDER_PASS    21ULL
 #define CMD_OP_END_RENDER_PASS      22ULL
 #define CMD_OP_BEGIN_COMPUTE_PASS   23ULL
@@ -65,6 +93,9 @@ static WGPU_NOINLINE void resolve_blood_hooks_once(void) {
 #define ERR_OK              0u
 #define ERR_VALIDATION      1u
 #define ERR_INVALID_HANDLE  7u
+
+/* A draw packet has 24 bits for the vertex or index count. */
+#define DRAW_COUNT_TOO_BIG(n) (((n) >> 24) != 0)
 
 #define FAST_PASS_SLOTS 1024u
 #define FAST_PASS_MASK  (FAST_PASS_SLOTS - 1u)
@@ -132,6 +163,12 @@ static inline int fast_pass_push_non_draw(WgpuFastPass *p, uint64_t w0, uint64_t
     return 1;
 }
 
+static inline uint64_t f32_word(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
 static uint64_t fast_pass_alloc(uint8_t is_compute, size_t initial_cap) {
     uint32_t slot = FAST_PASS_SLOTS;
     /* LIFO recycle hot, already-page-faulted slabs first (zero malloc/page-fault churn) */
@@ -178,7 +215,8 @@ static uint64_t fast_pass_alloc(uint8_t is_compute, size_t initial_cap) {
 
 WGPU_EXPORT uint64_t wgpuCommandEncoderBeginRenderPass(uint64_t encoder, uint64_t color_view) {
     resolve_blood_hooks_once();
-    if (WGPU_UNLIKELY(color_view == 0 || (g_fn_validate_enc && g_fn_validate_enc(encoder) != ERR_OK))) {
+    if (WGPU_UNLIKELY(check_handle(HANDLE_TEXTURE_VIEW, color_view) != ERR_OK ||
+                      (g_fn_validate_enc && g_fn_validate_enc(encoder) != ERR_OK))) {
         return 0;
     }
     uint64_t h = fast_pass_alloc(0, 1024);
@@ -212,7 +250,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderReserveDraws(uint64_t pass, uint64_t e
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetPipeline(uint64_t pass, uint64_t pipeline) {
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
-    if (WGPU_UNLIKELY(rp->ended || pipeline == 0)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(rp->ended)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(check_handle(HANDLE_RENDER_PIPELINE, pipeline) != ERR_OK)) return ERR_INVALID_HANDLE;
     rp->pipeline_set = 1;
     rp->draw_ready_handle = pass;
     if (WGPU_UNLIKELY(!fast_pass_push_non_draw(rp, CMD_OP_SET_RENDER_PIPELINE, pipeline))) return ERR_VALIDATION;
@@ -223,6 +262,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetBindGroup(uint64_t pass, uint32_t i
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
     if (WGPU_UNLIKELY(rp->ended || index >= 4u)) return ERR_VALIDATION;
+    /* 0 unbinds the slot. */
+    if (WGPU_UNLIKELY(group != 0 && check_handle(HANDLE_BIND_GROUP, group) != ERR_OK)) return ERR_INVALID_HANDLE;
     return fast_pass_push_non_draw(rp, CMD_OP_SET_BIND_GROUP | ((uint64_t)index << 8), group) ? ERR_OK : ERR_VALIDATION;
 }
 
@@ -230,6 +271,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetVertexBuffer(uint64_t pass, uint32_
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
     if (WGPU_UNLIKELY(rp->ended || slot >= 8u || (offset & 3ULL) != 0)) return ERR_VALIDATION;
+    uint32_t bad = check_buffer(buffer, BUFFER_USAGE_VERTEX, offset, 0);
+    if (WGPU_UNLIKELY(bad != ERR_OK)) return bad;
     return fast_pass_push_non_draw(rp, CMD_OP_SET_VERTEX_BUFFER | ((uint64_t)slot << 8) | (offset << 16), buffer) ? ERR_OK : ERR_VALIDATION;
 }
 
@@ -238,6 +281,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetIndexBuffer(uint64_t pass, uint64_t
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
     uint64_t mask = is_u32 ? 3ULL : 1ULL;
     if (WGPU_UNLIKELY(rp->ended || (offset & mask) != 0)) return ERR_VALIDATION;
+    uint32_t bad = check_buffer(buffer, BUFFER_USAGE_INDEX, offset, 0);
+    if (WGPU_UNLIKELY(bad != ERR_OK)) return bad;
     rp->index_buffer_set = 1;
     return fast_pass_push_non_draw(rp, CMD_OP_SET_INDEX_BUFFER | ((mask + 1) << 8) | (offset << 16), buffer) ? ERR_OK : ERR_VALIDATION;
 }
@@ -250,17 +295,17 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetViewport(
                       min_depth < 0.0f || max_depth > 1.0f || min_depth > max_depth)) {
         return ERR_VALIDATION;
     }
-    return fast_pass_push_non_draw(
-        rp,
-        CMD_OP_SET_VIEWPORT | ((uint64_t)(uint32_t)width << 8) | ((uint64_t)(uint32_t)height << 32),
-        (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32)) ? ERR_OK : ERR_VALIDATION;
+    /* Two packets of three floats. Bit 8 marks the second. */
+    return fast_pass_push_non_draw(rp, CMD_OP_SET_VIEWPORT | (f32_word(x) << 32), f32_word(y) | (f32_word(width) << 32)) &&
+           fast_pass_push_non_draw(rp, CMD_OP_SET_VIEWPORT | (1ULL << 8) | (f32_word(height) << 32),
+                                   f32_word(min_depth) | (f32_word(max_depth) << 32)) ? ERR_OK : ERR_VALIDATION;
 }
 
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetScissorRect(
     uint64_t pass, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
-    if (WGPU_UNLIKELY(rp->ended)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(rp->ended || (width >> 24) != 0)) return ERR_VALIDATION;
     return fast_pass_push_non_draw(
         rp,
         CMD_OP_SET_SCISSOR_RECT | ((uint64_t)width << 8) | ((uint64_t)height << 32),
@@ -269,14 +314,13 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetScissorRect(
 
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetBlendConstant(
     uint64_t pass, double r, double g, double b, double a) {
-    (void)g; (void)b;
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
     if (WGPU_UNLIKELY(rp->ended)) return ERR_VALIDATION;
-    return fast_pass_push_non_draw(
-        rp,
-        CMD_OP_SET_BLEND_CONSTANT | ((uint64_t)(r * 255.0) << 8),
-        (uint64_t)(a * 255.0)) ? ERR_OK : ERR_VALIDATION;
+    /* Two packets. Bit 8 marks the second. */
+    return fast_pass_push_non_draw(rp, CMD_OP_SET_BLEND_CONSTANT, f32_word((float)r) | (f32_word((float)g) << 32)) &&
+           fast_pass_push_non_draw(rp, CMD_OP_SET_BLEND_CONSTANT | (1ULL << 8),
+                                   f32_word((float)b) | (f32_word((float)a) << 32)) ? ERR_OK : ERR_VALIDATION;
 }
 
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderSetStencilReference(uint64_t pass, uint32_t reference) {
@@ -290,7 +334,7 @@ static WGPU_NOINLINE uint32_t wgpu_draw_slow(
     uint64_t pass, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (!rp) return ERR_INVALID_HANDLE;
-    if (rp->ended || !rp->pipeline_set) return ERR_VALIDATION;
+    if (rp->ended || !rp->pipeline_set || DRAW_COUNT_TOO_BIG(vc)) return ERR_VALIDATION;
     size_t len = (size_t)(rp->cur - rp->words);
     if (!fast_pass_grow(rp, len + 2)) return ERR_VALIDATION;
     uint64_t *cur = rp->cur;
@@ -309,7 +353,7 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderDraw(
     uint32_t first_instance) {
     WgpuFastPass *rp = &g_passes[(uint32_t)pass & FAST_PASS_MASK];
     uint64_t *cur = rp->cur;
-    if (WGPU_UNLIKELY(rp->draw_ready_handle != pass || cur >= rp->end)) {
+    if (WGPU_UNLIKELY(rp->draw_ready_handle != pass || cur >= rp->end || DRAW_COUNT_TOO_BIG(vertex_count))) {
         return wgpu_draw_slow(pass, vertex_count, instance_count, first_vertex, first_instance);
     }
     cur[0] = CMD_OP_DRAW | ((uint64_t)vertex_count << 8) | ((uint64_t)instance_count << 32);
@@ -325,6 +369,7 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawIndexed(
     uint32_t first_index,
     int32_t base_vertex,
     uint32_t first_instance) {
+    if (WGPU_UNLIKELY(DRAW_COUNT_TOO_BIG(index_count))) return ERR_VALIDATION;
     WgpuFastPass *rp = &g_passes[(uint32_t)pass & FAST_PASS_MASK];
     uint64_t *cur = rp->cur;
     if (WGPU_UNLIKELY(rp->draw_ready_handle != pass || !rp->index_buffer_set || cur >= rp->end)) {
@@ -341,11 +386,43 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawIndexed(
     return ERR_OK;
 }
 
+/* Append a draw or dispatch whose arguments the GPU reads from `buffer`. */
+static uint32_t push_indirect(WgpuFastPass *p, uint64_t op, uint64_t buffer, uint64_t offset, uint64_t size) {
+    if (p->ended || !p->pipeline_set || (offset & 3ULL) != 0) return ERR_VALIDATION;
+    uint32_t bad = check_buffer(buffer, BUFFER_USAGE_INDIRECT, offset, size);
+    if (bad != ERR_OK) return bad;
+    size_t len = (size_t)(p->cur - p->words);
+    if (len + 2 > p->cap && !fast_pass_grow(p, len + 2)) return ERR_VALIDATION;
+    p->cur[0] = op | (offset << 8);
+    p->cur[1] = buffer;
+    p->cur += 2;
+    return ERR_OK;
+}
+
+WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawIndirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
+    WgpuFastPass *rp = fast_pass_get(pass, 0);
+    if (!rp) return ERR_INVALID_HANDLE;
+    return push_indirect(rp, CMD_OP_DRAW_INDIRECT, buffer, offset, 16);
+}
+
+WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawIndexedIndirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
+    WgpuFastPass *rp = fast_pass_get(pass, 0);
+    if (!rp) return ERR_INVALID_HANDLE;
+    if (!rp->index_buffer_set) return ERR_VALIDATION;
+    return push_indirect(rp, CMD_OP_DRAW_INDEXED_INDIRECT, buffer, offset, 20);
+}
+
+WGPU_EXPORT uint32_t wgpuComputePassEncoderDispatchWorkgroupsIndirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
+    WgpuFastPass *cp = fast_pass_get(pass, 1);
+    if (!cp) return ERR_INVALID_HANDLE;
+    return push_indirect(cp, CMD_OP_DISPATCH_INDIRECT, buffer, offset, 12);
+}
+
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawBatch(
     uint64_t pass, uint64_t draw_count, uint32_t vertex_count, uint32_t instance_count) {
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
-    if (WGPU_UNLIKELY(rp->ended || !rp->pipeline_set)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(rp->ended || !rp->pipeline_set || DRAW_COUNT_TOO_BIG(vertex_count))) return ERR_VALIDATION;
     size_t len = (size_t)(rp->cur - rp->words);
     size_t need = len + (size_t)draw_count * 2;
     if (WGPU_UNLIKELY(need > rp->cap)) {
@@ -373,11 +450,14 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawMulti(
         if (!fast_pass_grow(rp, need)) return ERR_VALIDATION;
     }
     uint64_t *dst = rp->cur;
+    uint32_t all_counts = 0;
     for (size_t i = 0; i < n; i++) {
         const uint32_t *a = draw_args + i * 4;
+        all_counts |= a[0];
         dst[i * 2] = CMD_OP_DRAW | ((uint64_t)a[0] << 8) | ((uint64_t)a[1] << 32);
         dst[i * 2 + 1] = (uint64_t)a[2] | ((uint64_t)a[3] << 32);
     }
+    if (WGPU_UNLIKELY(DRAW_COUNT_TOO_BIG(all_counts))) return ERR_VALIDATION; /* nothing recorded */
     rp->cur = dst + n * 2;
     return ERR_OK;
 }
@@ -385,7 +465,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderDrawMulti(
 WGPU_EXPORT uint32_t wgpuRenderPassEncoderExecuteBundle(uint64_t pass, uint64_t bundle) {
     WgpuFastPass *rp = fast_pass_get(pass, 0);
     if (WGPU_UNLIKELY(!rp)) return ERR_INVALID_HANDLE;
-    if (WGPU_UNLIKELY(rp->ended || bundle == 0)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(rp->ended)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(check_handle(HANDLE_RENDER_BUNDLE, bundle) != ERR_OK)) return ERR_INVALID_HANDLE;
     uint64_t dc = g_fn_bundle_draws ? g_fn_bundle_draws(bundle) : 1ULL;
     if (WGPU_UNLIKELY(!fast_pass_push_non_draw(rp, CMD_OP_EXECUTE_BUNDLES | (dc << 8), bundle))) return ERR_VALIDATION;
     rp->extra_bundle_draws += dc;
@@ -425,7 +506,8 @@ WGPU_EXPORT uint32_t wgpuRenderPassEncoderRelease(uint64_t pass) {
 WGPU_EXPORT uint32_t wgpuComputePassEncoderSetPipeline(uint64_t pass, uint64_t pipeline) {
     WgpuFastPass *cp = fast_pass_get(pass, 1);
     if (WGPU_UNLIKELY(!cp)) return ERR_INVALID_HANDLE;
-    if (WGPU_UNLIKELY(cp->ended || pipeline == 0)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(cp->ended)) return ERR_VALIDATION;
+    if (WGPU_UNLIKELY(check_handle(HANDLE_COMPUTE_PIPELINE, pipeline) != ERR_OK)) return ERR_INVALID_HANDLE;
     cp->pipeline_set = 1;
     return fast_pass_push_non_draw(cp, CMD_OP_SET_COMPUTE_PIPELINE, pipeline) ? ERR_OK : ERR_VALIDATION;
 }
@@ -434,6 +516,8 @@ WGPU_EXPORT uint32_t wgpuComputePassEncoderSetBindGroup(uint64_t pass, uint32_t 
     WgpuFastPass *cp = fast_pass_get(pass, 1);
     if (WGPU_UNLIKELY(!cp)) return ERR_INVALID_HANDLE;
     if (WGPU_UNLIKELY(cp->ended || index >= 4u)) return ERR_VALIDATION;
+    /* 0 unbinds the slot. */
+    if (WGPU_UNLIKELY(group != 0 && check_handle(HANDLE_BIND_GROUP, group) != ERR_OK)) return ERR_INVALID_HANDLE;
     return fast_pass_push_non_draw(cp, CMD_OP_SET_BIND_GROUP | ((uint64_t)index << 8), group) ? ERR_OK : ERR_VALIDATION;
 }
 

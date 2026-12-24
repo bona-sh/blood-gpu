@@ -64,27 +64,94 @@ test "pipeline_wgsl_triangle_vs_fs_all_4_backends_and_spv_verify" {
     assert fs_glsl.contains("#version 450")
 }
 
-test "pipeline_reusable_shader_compiler_full_corpus_spv_verified" {
+test "pipeline_reusable_shader_compiler_full_corpus" {
     let corpus = naga_bench_corpus()
     let sc = ShaderCompiler.new()
     assert corpus.len() == 8
-    for i in 0..corpus.len() {
-        let sz = sc.compile_all_into(corpus[i], true) catch { e => {
-            assert false && pipeline_error_message(e).len() > 0
+    let all4: u64 = 0
+    // The second pass reuses every buffer.
+    for pass in 0..2 {
+        for i in 0..corpus.len() {
+            let m = sc.parse_and_validate(corpus[i])?
+            assert sc.compile_msl_into(m)? > 100
+            let r = try sc.compile_all_into(corpus[i], true)
+            match r {
+                .Ok(sz) => {
+                    assert sz.msl_bytes > 100
+                    assert sz.spv_words >= 15
+                    assert sz.spv_valid
+                    assert sz.hlsl_bytes > 50
+                    assert sz.glsl_bytes > 50
+                    assert sz.entry_point_count >= 1
+                    if pass == 0 { all4 += 1 }
+                }
+                // Only a WGSL built-in may be refused, and by name.
+                .Err(e) => assert pipeline_error_message(e).contains("built-in")
+            }
+        }
+    }
+    assert all4 >= 5
+}
+
+priv fn builtin_source() -> str {
+    """
+@group(0) @binding(0) var<storage, read_write> o: array<f32, 4>;
+var<workgroup> n: atomic<u32>;
+@compute @workgroup_size(1)
+fn main() {
+    o[0] = max(o[1], sqrt(o[2]));
+    atomicStore(&n, 3u);
+}
+"""
+}
+
+// Every WGSL built-in lowers to a function without a body. A backend has to write one or refuse.
+test "builtins_have_msl_bodies_through_the_pipeline_and_the_libraries" {
+    let src = builtin_source()
+    let module = naga_wgsl.parse_str(src)?
+    let direct = naga_msl.write_string(module, naga_msl.default_options(), naga_msl.default_pipeline_options())?
+    let piped = compile_wgsl_to_msl(src)?
+    for msl in [direct.source, piped.source] {
+        assert msl.contains("metal::max(")
+        assert msl.contains("metal::sqrt(")
+        assert msl.contains("atomic_store_explicit(")
+    }
+}
+
+test "spv_hlsl_and_glsl_refuse_builtins_by_name" {
+    let src = builtin_source()
+    let results: Vec<Option<str>> = [
+        (try compile_wgsl_to_spv(src)).err().map { move e => pipeline_error_message(e) },
+        (try compile_wgsl_to_hlsl(src)).err().map { move e => pipeline_error_message(e) },
+        (try compile_wgsl_to_glsl(src)).err().map { move e => pipeline_error_message(e) },
+    ]
+    for r in results {
+        let .Some(msg) = r else {
+            assert false
             return
-        } }
-        assert sz.msl_bytes > 100
-        assert sz.spv_words >= 15
-        assert sz.spv_valid
-        assert sz.hlsl_bytes > 50
-        assert sz.glsl_bytes > 50
-        assert sz.entry_point_count >= 1
+        }
+        assert msg.contains("can't translate the WGSL built-in '")
     }
-    // Second pass reuses all buffers cleanly with identical results
-    for i in 0..corpus.len() {
-        let sz = sc.compile_all_into(corpus[i], true) catch { _ => { assert false; return } }
-        assert sz.spv_valid && sz.msl_bytes > 100
-    }
+}
+
+// `let a = o[0]` reads once, where it is written. HLSL and GLSL used to read `o[0]` again at the
+// last line, after it had changed.
+test "text_backends_read_a_value_before_it_is_overwritten" {
+    let src = """
+@group(0) @binding(0) var<storage, read_write> o: array<u32, 4>;
+@compute @workgroup_size(1)
+fn main() {
+    let a = o[0];
+    o[0] = o[1];
+    o[1] = a;
+}
+"""
+    let hlsl = compile_wgsl_to_hlsl(src)?
+    let glsl = compile_wgsl_to_glsl(src)?
+    assert hlsl.find("= o.Load(0)")? < hlsl.find("o.Store(0")?
+    assert !hlsl[hlsl.find("o.Store(0")?..hlsl.len()].contains("o.Load(0)")
+    assert glsl.find("= o._inner[0]")? < glsl.find("o._inner[0] =")?
+    assert !glsl[glsl.find("o._inner[0] =")?..glsl.len()].contains("= o._inner[0]")
 }
 
 test "pipeline_rejects_invalid_wgsl_syntax_and_semantics" {
@@ -240,13 +307,14 @@ test "cli_wgsl_ndjson_roundtrip_positive_and_negative" {
 }
 
 test "cli_bench_naga_json_contract" {
-    let summary = run_naga_corpus_benchmark(5u64)
+    let summary = run_naga_benchmark(naga_bench_corpus(), 1)
     let json_line = format_bench_naga_json(summary)
     let bytes = std.bytes.of_str(json_line)
     let c = std.json.Cursor.new(bytes)
     assert c.field("ok")?.as_bool()?
     assert c.field("corpus_shaders")?.as_u64()? == 8u64
-    assert c.field("total_compiles")?.as_u64()? == 40u64
+    assert c.field("failed_shaders")?.as_u64()? == 0
+    assert c.field("four_backend_shaders")?.as_u64()? >= 5
     assert c.field("parse_validate_us_per_shader")?.as_f64()? > 0.0
     assert c.field("parse_validate_mb_per_sec")?.as_f64()? > 0.0
     assert c.field("full_4backend_us_per_shader")?.as_f64()? > 0.0
@@ -264,4 +332,93 @@ test "all_12_packages_integration_sanity" {
     assert wgpu_api.version() == 31u32
     let fmt = wgpu_api.format_info(.Rgba8Unorm)
     assert fmt.components == 4u8 && fmt.has_color && !fmt.is_srgb
+}
+
+test "spirv_reads_back_as_a_valid_module_with_the_same_loops" {
+    let sc = ShaderCompiler.new()
+    let wgsl = """
+struct Item { pos: vec3<f32>, count: u32, tail: array<vec2<f32>, 3> }
+@group(0) @binding(0) var<storage, read_write> items: array<Item>;
+fn step(x: u32) -> u32 { return x * 2u; }
+@compute @workgroup_size(4) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var sum = 0u;
+    var i = 0u;
+    while (i < 8u && sum < 100u) {
+        i += 1u;
+        if (i == 3u) { continue; }
+        sum += step(i);
+    }
+    items[id.x].count = sum;
+    items[id.x].tail[1].y = f32(sum);
+}
+"""
+    let module = sc.parse_and_validate(wgsl)?
+    let _ = sc.compile_spv_into(module)?
+    let words = sc.spv_buf.clone()
+    let back = sc.read_and_validate_spv(words)?
+    // The condition has to be inside the loop, not computed once before it.
+    let _ = sc.compile_msl_into(back)?
+    let msl = sc.msl_str()
+    let loop_at = msl.find("while(true)")?
+    assert msl.find_from("< 8u", loop_at)? > loop_at
+}
+
+test "interpolation_reaches_msl_and_survives_spirv" {
+    let sc = ShaderCompiler.new()
+    let wgsl = """
+@fragment fn main(
+    @location(0) @interpolate(flat) a: f32,
+    @location(1) @interpolate(linear) b: f32,
+    @location(2) @interpolate(perspective, centroid) c: f32,
+    @location(3) @interpolate(linear, sample) d: f32,
+    @location(4) e: f32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(a, b, c, d + e);
+}
+"""
+    let module = sc.parse_and_validate(wgsl)?
+    let _ = sc.compile_spv_into(module)?
+    let back = sc.read_and_validate_spv(sc.spv_buf.clone())?
+    for m in [module, back] {
+        let _ = sc.compile_msl_into(m)?
+        let msl = sc.msl_str()
+        for want in [
+            "[[user(loc0), flat]]",
+            "[[user(loc1), center_no_perspective]]",
+            "[[user(loc2), centroid_perspective]]",
+            "[[user(loc3), sample_no_perspective]]",
+            "[[user(loc4), center_perspective]]",
+        ] {
+            assert msl.contains(want)
+        }
+    }
+}
+
+test "spirv_with_another_matrix_layout_is_refused" {
+    let sc = ShaderCompiler.new()
+    let wgsl = """
+@group(0) @binding(0) var<storage, read_write> m: array<mat3x2<f32>, 2>;
+@compute @workgroup_size(1) fn main() { m[1][2].x = 5.0; }
+"""
+    let module = sc.parse_and_validate(wgsl)?
+    let _ = sc.compile_spv_into(module)?
+    let words = sc.spv_buf.clone()
+    let _ = sc.read_and_validate_spv(words)?
+    let changed: u32 = 0
+    for i in 5..words.len() - 4 {
+        // OpMemberDecorate, whose fourth word is the decoration: 5 is ColMajor and 7 is MatrixStride.
+        if words[i] & 0xffff != 72 { continue }
+        let other = words.clone()
+        if words[i] >> 16 == 4 && words[i + 3] == 5 {
+            other[i + 3] = 4
+        } else if words[i] >> 16 == 5 && words[i + 3] == 7 {
+            other[i + 4] = 16
+        } else {
+            continue
+        }
+        changed += 1
+        let read = try sc.read_and_validate_spv(other)
+        assert read is .Err(_)
+    }
+    assert changed == 2
 }

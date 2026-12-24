@@ -26,6 +26,8 @@ extern uint32_t wgpuRenderPassEncoderDraw(uint64_t pass, uint32_t vertex_count, 
 extern uint32_t wgpuRenderPassEncoderDrawIndexed(uint64_t pass, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t base_vertex, uint32_t first_instance);
 extern uint32_t wgpuRenderPassEncoderDrawBatch(uint64_t pass, uint64_t draw_count, uint32_t vertex_count, uint32_t instance_count);
 extern uint32_t wgpuRenderPassEncoderDrawMulti(uint64_t pass, const uint32_t *draw_args, size_t draw_args_len);
+extern uint32_t wgpuRenderPassEncoderDrawIndirect(uint64_t pass, uint64_t indirect_buffer, uint64_t offset);
+extern uint32_t wgpuRenderPassEncoderDrawIndexedIndirect(uint64_t pass, uint64_t indirect_buffer, uint64_t offset);
 extern uint32_t wgpuRenderPassEncoderExecuteBundle(uint64_t pass, uint64_t bundle);
 extern uint32_t wgpuRenderPassEncoderEnd(uint64_t pass, uint64_t encoder);
 extern uint32_t wgpuRenderPassEncoderRelease(uint64_t pass);
@@ -33,6 +35,7 @@ extern uint32_t wgpuRenderPassEncoderRelease(uint64_t pass);
 extern uint32_t wgpuComputePassEncoderSetPipeline(uint64_t pass, uint64_t pipeline);
 extern uint32_t wgpuComputePassEncoderSetBindGroup(uint64_t pass, uint32_t index, uint64_t group);
 extern uint32_t wgpuComputePassEncoderDispatchWorkgroups(uint64_t pass, uint32_t x, uint32_t y, uint32_t z);
+extern uint32_t wgpuComputePassEncoderDispatchWorkgroupsIndirect(uint64_t pass, uint64_t indirect_buffer, uint64_t offset);
 extern uint32_t wgpuComputePassEncoderEnd(uint64_t pass, uint64_t encoder);
 extern uint32_t wgpuComputePassEncoderRelease(uint64_t pass);
 
