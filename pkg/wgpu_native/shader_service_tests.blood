@@ -128,10 +128,7 @@ test "bad translation requests" {
 
 test "SPIR-V modules reflect and translate" {
     provide { Threads } {
-        let plan = naga_wgsl.override_plan(.Defaults)
-        let ir = lower_wgsl("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }", ALL_CAPABILITIES, mut plan) catch {
-            CompileError { .. } => { assert false; return }
-        }
+        let ir = naga_wgsl.parse_str("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }")?
         let bytes = naga_spv.write_module_bytes(ir)?
         let m = compile(SOURCE_SPIRV, 0, ALL_CAPABILITIES, bytes)
         assert m.text == ""
@@ -161,9 +158,9 @@ test "memory decorations" {
         assert ta.text.contains("coherent device type_2& a [[buffer(2)]]")
         assert ta.text.contains("metal::atomic_fetch_add_explicit(&a[")
         release_result(ha)
-        assert compile(SOURCE_WGSL, 0, 0, source).text.contains("`@coherent` requires the MEMORY_DECORATION_COHERENT capability")
+        assert compile(SOURCE_WGSL, 0, 0, source).text.contains("Capability MEMORY_DECORATION_COHERENT is required")
         let volatile_var = source.replace("@coherent", "@volatile")
-        assert compile(SOURCE_WGSL, 0, 0, volatile_var).text.contains("`@volatile` requires the MEMORY_DECORATION_VOLATILE capability")
+        assert compile(SOURCE_WGSL, 0, 0, volatile_var).text.contains("Capability MEMORY_DECORATION_VOLATILE is required")
         let private_var = "@coherent var<private> a: u32;\n@compute @workgroup_size(1) fn main() { a = 1u; }\n"
         assert compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, private_var).text.contains("only valid for variables in the `storage` address space")
     }
@@ -235,8 +232,7 @@ fn unused_helper(i: u32) { atomicStore(&a[i], 0u); }
 "
 
 test "atomics are checked with either policy, and unreached functions left out" {
-    let plan = naga_wgsl.override_plan(.Defaults)
-    let ir = lower_wgsl(ATOMICS, ALL_CAPABILITIES, mut plan) catch { CompileError { .. } => { assert false; return } }
+    let ir = naga_wgsl.parse_str(ATOMICS)?
     let options = naga_msl.default_options()
     let pipeline = naga_msl.default_pipeline_options()
     pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: .Compute, name: "main" })
@@ -287,5 +283,59 @@ test "vertex buffers are read by the shader" {
         req[13] = 42
         assert translate_result(h, "main", req, "").text.contains("vertex format 42")
         release_result(h)
+    }
+}
+
+/// The Metal text of a compute shader that writes `out: array<u32>`.
+priv fn metal_of(body: str) -> str needs { Threads } {
+    let source = "enable f16;\n@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n$body"
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source)
+    if !m.ok { return m.text }
+    translate_main(store_result(m), 7, "", 0.0).text
+}
+
+test "a variable of a loop body is zero in every iteration" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { for (var i = 0u; i < 4u; i++) { var sum: u32; sum += i; out[i] = sum; } }")
+        assert text.contains("            sum = uint {};\n")
+    }
+}
+
+test "firstLeadingBit of an unsigned number has no special case for all ones" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { out[0] = firstLeadingBit(out[1]); out[2] = u32(firstLeadingBit(i32(out[3]))); }")
+        assert text.contains("uint(-1), _e4 == 0);")
+        assert text.contains("int(-1), _e11 == 0 || _e11 == -1)")
+    }
+}
+
+test "bitcast changes the number of components" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { out[0] = bitcast<u32>(vec2<f16>(f16(out[1]), 1.0h)); let h = bitcast<vec4<f16>>(vec2(out[1], out[2])); out[3] = u32(h.w); }")
+        assert text.contains("as_type<uint>(")
+        assert text.contains("as_type<metal::half4>(")
+        let bad = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "fn f(v: vec3<u32>) -> vec2<u32> { return bitcast<vec2<u32>>(v); }")
+        assert !bad.ok
+    }
+}
+
+test "constants of every kind of built-in" {
+    provide { Threads } {
+        let text = metal_of("
+const parts = frexp(6.0);
+const whole = modf(3.75).whole;
+const mixed: f32 = mix(1.0, 5.0, 0.25);
+const turned = transpose(mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0));
+const bits: u32 = bitcast<u32>(1.0f);
+const packed = pack4x8unorm(vec4(1.0, 0.0, 1.0, 0.0));
+@compute @workgroup_size(1) fn main() {
+    out[0] = u32(parts.exp) + 100u;
+    out[1] = u32(whole) + 200u;
+    out[2] = u32(mixed) + 300u;
+    out[3] = u32(turned[1].y) + 400u;
+    out[4] = bits;
+    out[5] = packed;
+}")
+        for number in ["103u", "203u", "302u", "405u", "1065353216u", "16711935u"] { assert text.contains(number) }
     }
 }

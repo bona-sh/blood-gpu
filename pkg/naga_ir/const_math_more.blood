@@ -1,0 +1,297 @@
+/// Built-in functions naga 29 leaves to the GPU, which WGSL wants to have a value at compile time too.
+namespace naga_ir
+
+/// `fun` on constants. The arguments of one call have the same kind of scalar where the function asks for it.
+fn Evaluator.other_math(mut ev: Evaluator, fun: MathFunction, args: Vec<Handle>) -> Handle fails { EvalError } {
+    match fun {
+        .Mix | .SmoothStep | .FaceForward | .Reflect | .Refract | .QuantizeToF16 => ev.float_vectors(fun, args)?
+        .Modf | .Frexp => ev.split_float(fun, args[0])?
+        .Ldexp => {
+            let (x, _) = ev.vector_literals(args[0], true)?
+            let (by, _) = ev.vector_literals(args[1], true)?
+            if x.len() != by.len() { fail invalid_math_arg() }
+            let s = x[0].scalar()
+            // One more than the exponent bias of the type.
+            let most: i64 = match s.width { 2 => 16, 4 => 128, _ => 1024 }
+            let out: Vec<Literal> = []
+            for i in 0..x.len() {
+                let e = by[i].int_bits() ?? 0
+                if e > most { fail out_of_range("ldexp") }
+                out.push(finite_literal("ldexp", s, scaled(x[i].float_value() ?? fail invalid_math_arg(), e))?)
+            }
+            ev.vector_of(out)?
+        }
+        .Transpose | .Determinant => ev.matrix_math(fun, args[0])?
+        .ExtractBits | .InsertBits => ev.bit_field(fun, args)?
+        .Pack4x8snorm | .Pack4x8unorm | .Pack2x16snorm | .Pack2x16unorm | .Pack2x16float | .Pack4xI8 | .Pack4xU8
+            | .Pack4xI8Clamp | .Pack4xU8Clamp => {
+            let (parts, _) = ev.vector_literals(args[0], false)?
+            let bits = 32 / parts.len().to_i64()
+            let word: i64 = 0
+            for i in 0..parts.len() { word |= (packed_part(fun, parts[i])? & ((1 << bits) - 1)) << (bits * i.to_i64()) }
+            ev.register(.Literal { value: .U32 { v: word.to_u32() } })?
+        }
+        .Unpack4x8snorm | .Unpack4x8unorm | .Unpack2x16snorm | .Unpack2x16unorm | .Unpack2x16float | .Unpack4xI8
+            | .Unpack4xU8 => {
+            let word = ev.u32_literal(ev.expand(args[0])?)?
+            let count: u32 = if fun is .Unpack2x16snorm | .Unpack2x16unorm | .Unpack2x16float { 2 } else { 4 }
+            let bits = 32 / count
+            let out: Vec<Literal> = []
+            for i in 0..count { out.push(unpacked_part(fun, (word >> (bits * i)) & ((1 << bits) - 1))?) }
+            ev.vector_of(out)?
+        }
+        .HalvesFromBits | .BitsFromHalves => ev.reinterpret(args[0], if fun is .HalvesFromBits { SCALAR_F16 } else { SCALAR_U32 })?
+        _ => fail EvalError { kind: .Unfoldable, message: "Not implemented as constant expression: $fun built-in function" }
+    }
+}
+
+fn finite_literal(what: str, s: Scalar, v: f64) -> Literal fails { EvalError } {
+    let lit = Literal.from_f64(s, v)
+    if !(lit.float_value() ?? 0.0).is_finite() { fail overflowed(what) }
+    lit
+}
+
+/// `x` times a power of two, without overflow on the way.
+fn scaled(x: f64, by: i64) -> f64 {
+    let left = std.num.clamp(by, -2200, 2200)
+    let out = x
+    while left != 0 {
+        let step = std.num.clamp(left, -1000, 1000)
+        out *= 2.0f64.pow(step.to_f64())
+        left -= step
+    }
+    out
+}
+
+/// One literal is a scalar, more are a vector.
+fn Evaluator.vector_of(mut ev: Evaluator, lits: Vec<Literal>) -> Handle fails { EvalError } {
+    let parts: Vec<Handle> = []
+    for value in lits { parts.push(ev.register(.Literal { value })?) }
+    let .Some(size) = VectorSize.from_u32(parts.len().to_u32()) else { return parts[0] }
+    let ty = ev.insert_type(.Vector { size, scalar: lits[0].scalar() })
+    ev.register(.Compose { ty, components: move parts })?
+}
+
+fn Evaluator.float_vectors(mut ev: Evaluator, fun: MathFunction, args: Vec<Handle>) -> Handle fails { EvalError } {
+    let a: Vec<Vec<f64>> = []
+    let s = SCALAR_F32
+    for i in 0..args.len() {
+        let (lits, _) = ev.vector_literals(args[i], true)?
+        if i == 0 { s = lits[0].scalar() } else if lits[0].scalar() != s { fail invalid_math_arg() }
+        a.push(floats(lits)?)
+    }
+    let n = a[0].len()
+    for i in 1..a.len() {
+        while a[i].len() < n { a[i].push(a[i][0]) }
+    }
+    let out: Vec<Literal> = []
+    for i in 0..n {
+        let v = match fun {
+            .Mix => a[0][i] * (1.0 - a[2][i]) + a[1][i] * a[2][i]
+            .SmoothStep => {
+                if a[0][i] == a[1][i] { fail out_of_range("smoothstep") }
+                let t = ((a[2][i] - a[0][i]) / (a[1][i] - a[0][i])).clamp(0.0, 1.0)
+                t * t * (3.0 - 2.0 * t)
+            }
+            .QuantizeToF16 => {
+                let half = a[0][i].to_f16().to_f32().to_f64()
+                if !half.is_finite() { fail out_of_range("quantizeToF16") }
+                half
+            }
+            .FaceForward => if dot_floats(s, a[1], a[2]) < 0.0 { a[0][i] } else { -a[0][i] }
+            .Reflect => a[0][i] - 2.0 * dot_floats(s, a[1], a[0]) * a[1][i]
+            _ => {
+                let eta = a[2][0]
+                let d = dot_floats(s, a[1], a[0])
+                let k = 1.0 - eta * eta * (1.0 - d * d)
+                if k < 0.0 { 0.0 } else { eta * a[0][i] - (eta * d + k.sqrt()) * a[1][i] }
+            }
+        }
+        out.push(finite_literal("$fun", s, v)?)
+    }
+    ev.vector_of(out)?
+}
+
+/// The significand in [0.5, 1) and the exponent of a finite `x`.
+fn significand(x: f64) -> (f64, i64) {
+    if x == 0.0 { return (x, 0) }
+    let bits = x.to_bits()
+    let field = ((bits >> 52) & 0x7ff).to_i64()
+    if field == 0 {
+        let (m, e) = significand(x * 18014398509481984.0)
+        return (m, e - 54)
+    }
+    (std.f64.from_bits((bits & 0x800f_ffff_ffff_ffff) | (1022 << 52)), field - 1022)
+}
+
+/// `modf` and `frexp`, whose structure the module already has.
+fn Evaluator.split_float(mut ev: Evaluator, fun: MathFunction, arg: Handle) -> Handle fails { EvalError } {
+    let (x, _) = ev.vector_literals(arg, true)?
+    let s = x[0].scalar()
+    let size = VectorSize.from_u32(x.len().to_u32())
+    let first: Vec<Literal> = []
+    let second: Vec<Literal> = []
+    for lit in x {
+        let v = lit.float_value() ?? fail invalid_math_arg()
+        if fun is .Modf {
+            first.push(Literal.from_f64(s, v - v.trunc()))
+            second.push(Literal.from_f64(s, v.trunc()))
+        } else {
+            let (m, e) = significand(v)
+            first.push(Literal.from_f64(s, m))
+            second.push(if s.kind is .AbstractFloat { Literal.AbstractInt { v: e } } else { Literal.I32 { v: e.to_i32() } })
+        }
+    }
+    let ty = ev.module.generate_predeclared_type(
+        if fun is .Modf { PredeclaredType.ModfResult { size, scalar: s } } else { PredeclaredType.FrexpResult { size, scalar: s } },
+    )
+    let components: Vec<Handle> = [ev.vector_of(first)?, ev.vector_of(second)?]
+    ev.register(.Compose { ty, components: move components })?
+}
+
+fn Evaluator.matrix_math(mut ev: Evaluator, fun: MathFunction, arg: Handle) -> Handle fails { EvalError } {
+    let m = ev.expand(arg)?
+    let .Compose { ty, components } = ev.expr_owned(m) else { fail invalid_math_arg() }
+    let .Matrix { columns, rows, scalar } = ev.inner_owned(ty) else { fail invalid_math_arg() }
+    let cells: Vec<Vec<Literal>> = []
+    for c in components {
+        let (column, _) = ev.vector_literals(c, false)?
+        cells.push(move column)
+    }
+    if fun is .Determinant {
+        let a: Vec<Vec<f64>> = []
+        for c in cells { a.push(floats(c)?) }
+        return ev.register(.Literal { value: finite_literal("determinant", scalar, determinant(a))? })?
+    }
+    let out: Vec<Handle> = []
+    for r in 0..rows.count().to_u64() {
+        let row: Vec<Literal> = []
+        for c in cells { row.push(c[r]) }
+        out.push(ev.vector_of(row)?)
+    }
+    let ty = ev.insert_type(.Matrix { columns: rows, rows: columns, scalar })
+    ev.register(.Compose { ty, components: move out })?
+}
+
+fn determinant(a: Vec<Vec<f64>>) -> f64 {
+    if a.len() == 1 { return a[0][0] }
+    let sum = 0.0
+    let sign = 1.0
+    for skip in 0..a.len() {
+        let minor: Vec<Vec<f64>> = []
+        for c in 0..a.len() {
+            if c != skip { minor.push(a[c][1..a.len()].to_vec()) }
+        }
+        sum += sign * a[skip][0] * determinant(minor)
+        sign = -sign
+    }
+    sum
+}
+
+fn Evaluator.bit_field(mut ev: Evaluator, fun: MathFunction, args: Vec<Handle>) -> Handle fails { EvalError } {
+    let inserts = fun is .InsertBits
+    let (x, _) = ev.vector_literals(args[0], true)?
+    let more: Vec<Literal> = []
+    if inserts {
+        let (y, _) = ev.vector_literals(args[1], true)?
+        more = move y
+    }
+    let offset = ev.u32_literal(ev.expand(args[args.len() - 2])?)?.to_i64()
+    let count = ev.u32_literal(ev.expand(args[args.len() - 1])?)?.to_i64()
+    let s = x[0].scalar()
+    if s.width != 4 { fail invalid_math_arg() }
+    if offset + count > 32 { fail out_of_range("$fun") }
+    let field = (1i64 << count) - 1
+    let out: Vec<Literal> = []
+    for i in 0..x.len() {
+        let bits = (x[i].int_bits() ?? 0) & 0xffff_ffff
+        let v: i64 = 0
+        if inserts {
+            v = (bits & ~(field << offset)) | (((more[i].int_bits() ?? 0) & field) << offset)
+        } else {
+            v = (bits >> offset) & field
+            if s.kind is .Sint && count > 0 && ((v >> (count - 1)) & 1) == 1 { v -= 1i64 << count }
+        }
+        out.push(if s.kind is .Sint { Literal.I32 { v: v.to_u32().to_i32() } } else { Literal.U32 { v: v.to_u32() } })
+    }
+    ev.vector_of(out)?
+}
+
+fn packed_part(fun: MathFunction, part: Literal) -> i64 fails { EvalError } {
+    if part.float_value() is .Some(x) {
+        return match fun {
+            .Pack4x8snorm => (0.5 + 127.0 * x.clamp(-1.0, 1.0)).floor().to_i64()
+            .Pack4x8unorm => (0.5 + 255.0 * x.clamp(0.0, 1.0)).floor().to_i64()
+            .Pack2x16snorm => (0.5 + 32767.0 * x.clamp(-1.0, 1.0)).floor().to_i64()
+            .Pack2x16unorm => (0.5 + 65535.0 * x.clamp(0.0, 1.0)).floor().to_i64()
+            _ => {
+                let half = x.to_f16()
+                if !half.to_f32().is_finite() { fail out_of_range("pack2x16float") }
+                half.to_bits().to_i64()
+            }
+        }
+    }
+    let v = part.int_bits() ?? 0
+    match fun {
+        .Pack4xI8Clamp => std.num.clamp(v, -128, 127)
+        .Pack4xU8Clamp => std.num.clamp(v, 0, 255)
+        _ => v
+    }
+}
+
+fn unpacked_part(fun: MathFunction, bits: u32) -> Literal fails { EvalError } {
+    let byte = bits.to_i64() - if bits > 127 { 256 } else { 0 }
+    let short = bits.to_i64() - if bits > 32767 { 65536 } else { 0 }
+    match fun {
+        .Unpack4xI8 => .I32 { v: byte.to_i32() }
+        .Unpack4xU8 => .U32 { v: bits }
+        .Unpack4x8snorm => Literal.f32(std.num.max(byte.to_f32() / 127.0, -1.0))
+        .Unpack4x8unorm => Literal.f32(bits.to_f32() / 255.0)
+        .Unpack2x16snorm => Literal.f32(std.num.max(short.to_f32() / 32767.0, -1.0))
+        .Unpack2x16unorm => Literal.f32(bits.to_f32() / 65535.0)
+        _ => finite_literal("unpack2x16float", SCALAR_F32, std.f16.from_bits(bits.to_u16()).to_f32().to_f64())?
+    }
+}
+
+/// `bitcast`: the bits of a scalar or vector as scalars of type `to`.
+fn Evaluator.reinterpret(mut ev: Evaluator, h: Handle, to: Scalar) -> Handle fails { EvalError } {
+    let (parts, _) = ev.vector_literals(h, true)?
+    let halves: Vec<u64> = []
+    for lit in parts {
+        let bits: u64 = match lit {
+            .F16 { bits } => {
+                halves.push(bits.to_u64())
+                continue
+            }
+            .F32 { bits } => bits.to_u64()
+            .U32 { v } => v.to_u64()
+            .I32 { v } => v.to_u32().to_u64()
+            .F64 { bits } => bits
+            .U64 { v } => v
+            .I64 { v } => v.to_u64()
+            _ => fail invalid_math_arg()
+        }
+        for i in 0..lit.scalar().width.to_u64() / 2 { halves.push((bits >> (16 * i)) & 0xffff) }
+    }
+    let step = to.width.to_u64() / 2
+    let out: Vec<Literal> = []
+    let at: u64 = 0
+    while at + step <= halves.len() {
+        let bits: u64 = 0
+        for i in 0..step { bits |= halves[at + i] << (16 * i) }
+        at += step
+        let lit: Literal = match (to.kind, to.width) {
+            (.Float, 2) => .F16 { bits: bits.to_u16() }
+            (.Float, 4) => .F32 { bits: bits.to_u32() }
+            (.Float, _) => .F64 { bits }
+            (.Uint, 4) => .U32 { v: bits.to_u32() }
+            (.Uint, _) => .U64 { v: bits }
+            (.Sint, 4) => .I32 { v: bits.to_u32().to_i32() }
+            (.Sint, _) => .I64 { v: bits.to_i64() }
+            _ => fail invalid_math_arg()
+        }
+        if !(lit.float_value() ?? 0.0).is_finite() { fail eval_error("bitcast to a float that is infinite or not a number") }
+        out.push(lit)
+    }
+    ev.vector_of(out)?
+}
