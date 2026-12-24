@@ -6,7 +6,7 @@ static const WGPUTextureFormat formats[] = {WGPUTextureFormat_BGRA8UnormSrgb, WG
 static const WGPUPresentMode modes[] = {WGPUPresentMode_Fifo, WGPUPresentMode_Immediate};
 static const WGPUCompositeAlphaMode alphas[] = {WGPUCompositeAlphaMode_Opaque, WGPUCompositeAlphaMode_Unpremultiplied};
 #define REPORTED (WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc) /* what the official library lists */
-#define USAGES (REPORTED | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding)
+#define USAGES (REPORTED | WGPUTextureUsage_CopyDst | WGPUTextureUsage_StorageBinding) /* what it takes */
 
 WGPUSurface wgpuInstanceCreateSurface(WGPUInstance i, WGPUSurfaceDescriptor const *desc) {
     NEED(i, "instance");
