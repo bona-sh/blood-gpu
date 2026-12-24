@@ -563,6 +563,8 @@ struct WGPURenderPassEncoderImpl {    /* also the validation state of a bundle e
     BgnSlots s[2];
     BgnBindings b;
 };
+/* Why this device can't bind the storage texture, if it can't. */
+char *bgn_storage_problem(WGPUDevice d, const BgnBinding *e);
 void bgn_render_state_init(WGPURenderPassEncoder p);
 
 typedef struct BgnCmd BgnCmd;

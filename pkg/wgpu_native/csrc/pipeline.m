@@ -1,10 +1,18 @@
 /* Shader modules and pipelines: talks to the shader compiler through bgn_shader.h. */
 #include "bgn_internal.h"
+#include "bgn_shader_stack.h"
+
+static pthread_key_t leave_key;
+static void leave_compiler(void *p) { (void)p; blood_thread_leave(); }
+static void make_leave_key(void) { if (pthread_key_create(&leave_key, leave_compiler)) bgn_panic("out of thread keys"); }
 
 static void enter_compiler(void) {
     static _Thread_local bool entered;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (entered) return;
+    pthread_once(&once, make_leave_key);
     if (blood_thread_enter() < 0) bgn_panic("the shader compiler could not attach to this thread");
+    pthread_setspecific(leave_key, &leave_key); /* leaves when the thread ends */
     entered = true;
 }
 
@@ -76,14 +84,14 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     m->obj.error = true;
     if (!bgn_alive(d, fn, bgn_label(m))) return m;
     enter_compiler();
-    if (spirv) m->handle = bgn_module_create(BGN_SRC_SPIRV, 0, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
-    else if (wgsl) m->handle = bgn_module_create(BGN_SRC_WGSL, 0, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
+    if (spirv) m->handle = bgn_module_create_deep(BGN_SRC_SPIRV, 0, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
+    else if (wgsl) m->handle = bgn_module_create_deep(BGN_SRC_WGSL, 0, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
     else {
         uint32_t stage = glsl->stage == WGPUShaderStage_Vertex ? BGN_STAGE_VERTEX : glsl->stage == WGPUShaderStage_Fragment ? BGN_STAGE_FRAGMENT : BGN_STAGE_COMPUTE;
         if (glsl->stage != WGPUShaderStage_Vertex && glsl->stage != WGPUShaderStage_Fragment && glsl->stage != WGPUShaderStage_Compute) bgn_panic("%s: invalid shader stage: 0x%llx", fn, (unsigned long long)glsl->stage);
         size_t n = 0;
         char *src = glsl_with_defines(glsl, &n);
-        m->handle = bgn_module_create(BGN_SRC_GLSL, stage, (const uint8_t *)src, n);
+        m->handle = bgn_module_create_deep(BGN_SRC_GLSL, stage, (const uint8_t *)src, n);
         free(src);
     }
     if (!bgn_result_ok(m->handle)) {
@@ -182,6 +190,8 @@ static char *derive(WGPUDevice d, const Stage *s, Derived *groups, uint32_t *ngr
             b.view_dim = g->view_dimension;
             b.format = g->storage_format;
             b.access = g->storage_access;
+            char *why = bgn_storage_problem(d, &b);
+            if (why) return why;
         }
         Derived *x = &groups[g->group];
         *ngroups = MAX2(*ngroups, g->group + 1);
@@ -330,7 +340,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
     req[5] = bindings;
     req[6] = (uint32_t)s->nconst;
     enter_compiler();
-    uint64_t h = bgn_translate(m->handle, (const uint8_t *)m->strings + s->e->name_off, s->e->name_len, req, n, (const uint8_t *)strings, text);
+    uint64_t h = bgn_translate_deep(m->handle, (const uint8_t *)m->strings + s->e->name_off, s->e->name_len, req, n, (const uint8_t *)strings, text);
     free(req);
     free(strings);
     char *src = result_text(h);
@@ -438,7 +448,7 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             why = bgn_format_text("Shader entry point's workgroup size [%u, %u, %u] (%llu total invocations) must be less or equal to the per-dimension limit [%u, %u, %u] and the total invocation limit %u", w[0], w[1], w[2], total, l->maxComputeWorkgroupSizeX, l->maxComputeWorkgroupSizeY, l->maxComputeWorkgroupSizeZ, l->maxComputeInvocationsPerWorkgroup);
         uint64_t mem = 0;
         for (uint32_t i = 0; i < p->cs.ntg; i++) mem += p->cs.tg_sizes[i];
-        if (!why && mem > l->maxComputeWorkgroupStorageSize) why = bgn_format_text("The shader uses %llu bytes of workgroup storage, more than the limit %u", mem, l->maxComputeWorkgroupStorageSize);
+        if (!why && mem > d->mtl.maxThreadgroupMemoryLength) why = bgn_format_text("The shader uses %llu bytes of workgroup storage, more than the %lu Metal has", mem, (unsigned long)d->mtl.maxThreadgroupMemoryLength);
         if (!why) {
             MTLComputePipelineDescriptor *m = [MTLComputePipelineDescriptor new];
             m.computeFunction = f;
@@ -447,7 +457,7 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             NSError *e = nil;
             p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:&e];
             p->wg = MTLSizeMake(w[0], w[1], w[2]);
-            if (!p->pso) { type = WGPUErrorType_Internal; why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
+            if (!p->pso) { why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
             else if (total > p->pso.maxTotalThreadsPerThreadgroup) { type = WGPUErrorType_Internal; why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup); }
         }
     }
@@ -611,6 +621,7 @@ static char *color_targets(WGPUDevice d, const WGPUFragmentState *f, uint32_t sa
                 if (i) return bgn_format_text("Color state [%u] is invalid: Blend factors with a second source are only valid for render target 0", i);
                 *dual = true;
             }
+            p->needs_blend_constant |= s == WGPUBlendFactor_Constant || s == WGPUBlendFactor_OneMinusConstant || o == WGPUBlendFactor_Constant || o == WGPUBlendFactor_OneMinusConstant;
             if ((op == WGPUBlendOperation_Min || op == WGPUBlendOperation_Max) && ((s && s != WGPUBlendFactor_One) || o != WGPUBlendFactor_One))
                 return bgn_format_text("Color state [%u] is invalid: Blend factors for min and max operations must be `One`, but are %u and %u", i, s, o);
         }
@@ -683,11 +694,10 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
         writes |= a != 1 || b != 1 || e != 1;
     }
     if (!depth && (write || k.compare != WGPUCompareFunction_Always)) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a depth aspect, but depth test/write is enabled", f->name);
-    if (on && !stencil) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a stencil aspect, but stencil test/write is enabled", f->name);
     if (desc->multisample.count > 1 && !(bgn_format_flags(d, s->format) & FMT_MSAA)) return bgn_format_text("Depth/stencil state is invalid: format %s does not support multisampling", f->name);
     bool tri = desc->primitive.topology == WGPUPrimitiveTopology_TriangleList || desc->primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
     if ((s->depthBias || s->depthBiasSlopeScale != 0 || s->depthBiasClamp != 0) && !tri) return bgn_format_text("Depth/stencil state is invalid: Depth bias is not compatible with non-triangle topology %u", (unsigned)desc->primitive.topology);
-    k.on = on;
+    k.on = on = on && stencil; /* ignored without a stencil aspect, as the official library does */
     if (on) { k.rmask = s->stencilReadMask; k.wmask = s->stencilWriteMask; } else memset(k.f, 0, sizeof k.f);
     p->ds = depth_state(d, &k);
     p->depth = s->format;

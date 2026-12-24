@@ -75,6 +75,12 @@ static bool check_ops(Begin *b, const char *what, uint32_t load, uint32_t store)
     return false;
 }
 
+static bool no_ops(Begin *b, const char *what, uint32_t load, uint32_t store) {
+    if (!load && !store) return true;
+    bgn_rec_error(b->r, b->fn, NULL, "The read-only %s attachment can't have load and store operations (load %u, store %u)", what, load, store);
+    return false;
+}
+
 static bool begin_color(Begin *b, MTLRenderPassDescriptor *m, uint32_t i, const WGPURenderPassColorAttachment *a, uint32_t *bytes) {
     WGPUTextureView v = a->view;
     BgnRec *r = b->r;
@@ -123,6 +129,8 @@ static bool begin_depth(Begin *b, MTLRenderPassDescriptor *m, const WGPURenderPa
     p->targets.depth = v->tex->format;
     p->depth_ro = !depth || a->depthReadOnly;
     p->stencil_ro = !stencil || a->stencilReadOnly;
+    if (depth && p->depth_ro && !no_ops(b, "depth", a->depthLoadOp, a->depthStoreOp)) return false;
+    if (stencil && p->stencil_ro && !no_ops(b, "stencil", a->stencilLoadOp, a->stencilStoreOp)) return false;
     if (depth && !p->depth_ro) {
         if (!check_ops(b, "depth", a->depthLoadOp, a->depthStoreOp)) return false;
         if (a->depthLoadOp == WGPULoadOp_Clear && !(a->depthClearValue >= 0 && a->depthClearValue <= 1)) { bgn_rec_error(r, b->fn, NULL, "Depth clear value %g must be between 0.0 and 1.0", a->depthClearValue); return false; }
@@ -366,7 +374,9 @@ void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuffer b, 
 
 void wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, WGPUColor const *c) {
     if (!c) bgn_panic("wgpuRenderPassEncoderSetBlendConstant: invalid color");
-    if (begin(p, "wgpuRenderPassEncoderSetBlendConstant")) [p->enc setBlendColorRed:(float)c->r green:(float)c->g blue:(float)c->b alpha:(float)c->a];
+    if (!begin(p, "wgpuRenderPassEncoderSetBlendConstant")) return;
+    p->blend_set = true;
+    [p->enc setBlendColorRed:(float)c->r green:(float)c->g blue:(float)c->b alpha:(float)c->a];
 }
 
 void wgpuRenderPassEncoderSetStencilReference(WGPURenderPassEncoder p, uint32_t v) {
@@ -420,6 +430,7 @@ static bool vertex_limits(WGPURenderPassEncoder p, BgnRec *r, const char *fn, WG
 static __attribute__((noinline)) bool prepare(WGPURenderPassEncoder p, BgnRec *r, const char *fn) {
     WGPURenderPipeline q = p->pipe;
     if (unlikely(!q)) { bgn_rec_error(r, fn, NULL, "Render pipeline must be set"); return false; }
+    if (unlikely(q->needs_blend_constant && !p->blend_set)) { bgn_rec_error(r, fn, NULL, "Blend constant needs to be set"); return false; }
     BgnBindings *b = &p->b;
     WGPUPipelineLayout l = q->layout;
     uint32_t dirty = b->dirty;

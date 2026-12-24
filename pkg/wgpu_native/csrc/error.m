@@ -138,8 +138,8 @@ void bgn_device_lose(WGPUDevice d, WGPUDeviceLostReason reason, const char *mess
 }
 
 bool bgn_alive(WGPUDevice d, const char *fn, const char *label) {
+    bgn_log(WGPULogLevel_Trace, "%s '%s'", fn, label);
     if (likely(!atomic_load_explicit(&d->lost, memory_order_relaxed))) return true;
-    bgn_device_lose(d, WGPUDeviceLostReason_Destroyed, "Device lost");
     bgn_error_typed(d, WGPUErrorType_Validation, fn, label, "Parent device is lost");
     return false;
 }

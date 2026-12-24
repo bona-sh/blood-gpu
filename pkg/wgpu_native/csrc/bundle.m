@@ -40,6 +40,7 @@ WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURe
     e->depth_ro = p->depth_ro;
     e->stencil_ro = p->stencil_ro;
     p->rec = &e->rec;
+    p->blend_set = true; /* bundles use the constant of the pass */
     e->obj.error = false;
     return e;
 }
@@ -218,6 +219,8 @@ void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder p, size_t n, WGPU
         return;
     }
     reset(p);
+    bool blend_set = p->blend_set;
+    p->blend_set = true;
     for (size_t i = 0; i < n && !r->err; i++) {
         WGPURenderBundle b = list[i];
         if (!bgn_check(r, fn, b)) return;
@@ -229,4 +232,5 @@ void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder p, size_t n, WGPU
         replay(p, b);
         reset(p);
     }
+    p->blend_set = blend_set;
 }

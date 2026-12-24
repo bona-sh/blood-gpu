@@ -94,6 +94,14 @@ static char *count_problem(WGPUDevice d, const Counts *c) {
     return NULL;
 }
 
+char *bgn_storage_problem(WGPUDevice d, const BgnBinding *e) {
+    const BgnFormat *f = bgn_format(e->format);
+    if (e->view_dim == WGPUTextureViewDimension_Cube || e->view_dim == WGPUTextureViewDimension_CubeArray) return bgn_format_text("Binding %u entry is invalid: storage textures cannot be cube views", e->binding);
+    uint32_t fl = bgn_format_flags(d, e->format), need = e->access == WGPUStorageTextureAccess_ReadOnly ? FMT_ST_R : e->access == WGPUStorageTextureAccess_WriteOnly ? FMT_ST_W : FMT_ST_RW;
+    if (!f || (f->feature && !bgn_feature(d, f->feature)) || !(fl & need)) return bgn_format_text("Binding %u entry is invalid: format %s does not support storage access %s", e->binding, bgn_format_name(e->format), need == FMT_ST_R ? "read" : need == FMT_ST_W ? "write" : "read_write");
+    return NULL;
+}
+
 /* Translates one entry; returns the problem with it, if any. */
 static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, BgnBinding *e) {
     e->binding = in->binding;
@@ -137,13 +145,7 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
         if (e->view_dim != WGPUTextureViewDimension_2D) return bgn_format_text("Binding %u entry is invalid: multisampled textures must be 2D", e->binding);
         if (e->sample_type == WGPUTextureSampleType_Float) return bgn_format_text("Binding %u entry is invalid: a multisampled texture cannot have the filterable float sample type", e->binding);
     }
-    if (sto) {
-        const BgnFormat *f = bgn_format(e->format);
-        if (e->view_dim == WGPUTextureViewDimension_Cube || e->view_dim == WGPUTextureViewDimension_CubeArray) return bgn_format_text("Binding %u entry is invalid: storage textures cannot be cube views", e->binding);
-        uint32_t fl = bgn_format_flags(d, e->format), need = e->access == WGPUStorageTextureAccess_ReadOnly ? FMT_ST_R : e->access == WGPUStorageTextureAccess_WriteOnly ? FMT_ST_W : FMT_ST_RW;
-        if (!f || (f->feature && !bgn_feature(d, f->feature)) || !(fl & need)) return bgn_format_text("Binding %u entry is invalid: format %s does not support storage access %s", e->binding, bgn_format_name(e->format), need == FMT_ST_R ? "read" : need == FMT_ST_W ? "write" : "read_write");
-    }
-    return NULL;
+    return sto ? bgn_storage_problem(d, e) : NULL;
 }
 
 WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice d, WGPUBindGroupLayoutDescriptor const *desc) {
@@ -224,6 +226,14 @@ WGPUPipelineLayout bgn_pipeline_layout_make(WGPUDevice d, const char *fn, WGPUBi
 
 WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice d, WGPUPipelineLayoutDescriptor const *desc) {
     if (!desc) bgn_panic("wgpuDeviceCreatePipelineLayout: invalid descriptor");
+    for (size_t i = 0; i < desc->bindGroupLayoutCount; i++) {
+        WGPUBindGroupLayout g = desc->bindGroupLayouts[i];
+        if (!g || !g->exclusive) continue;
+        WGPUPipelineLayout l = bgn_new(sizeof *l, BGN_PIPELINE_LAYOUT, d, desc->label);
+        l->obj.error = true;
+        bgn_error(d, "wgpuDeviceCreatePipelineLayout", bgn_label(l), "Bind group layout with '%s' label at index %zu was created by a pipeline with an automatic layout and only works with that pipeline", bgn_label(g), i);
+        return l;
+    }
     return bgn_pipeline_layout_make(d, "wgpuDeviceCreatePipelineLayout", desc->bindGroupLayouts, (uint32_t)desc->bindGroupLayoutCount, desc->immediateSize, desc->label);
 }
 

@@ -256,6 +256,7 @@ WGPUSubmissionIndex wgpuQueueSubmitForIndex(WGPUQueue q, size_t n, WGPUCommandBu
     const char *fn = "wgpuQueueSubmit";
     WGPUDevice d = q->obj.device;
     uint64_t index;
+    bgn_log(WGPULogLevel_Trace, "%s: %zu command buffers", fn, n);
     pthread_mutex_lock(&d->qlock);
     char *why = atomic_load(&d->lost) ? bgn_format_text("Parent device is lost") : submit_problem(d, n, list);
     if (why) {

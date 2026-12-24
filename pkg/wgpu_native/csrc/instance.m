@@ -264,6 +264,12 @@ void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo i) {
 }
 
 /* ---- Device ----------------------------------------------------------------------------------------------- */
+/* The official library has no equivalent for the others and ignores them too. */
+static bool known_feature(uint32_t f) {
+    if (f == WGPUFeatureName_Subgroups || f == WGPUFeatureName_TextureFormatsTier1 || f == WGPUFeatureName_TextureFormatsTier2) return false;
+    return (f >= 1 && f <= WGPUFeatureName_PrimitiveIndex) || (f >= WGPUNativeFeature_Immediates && f <= WGPUNativeFeature_MemoryDecorationVolatile);
+}
+
 static WGPUDevice device_new(WGPUAdapter a, const WGPUDeviceDescriptor *desc, char **why) {
     BgnFeatures want = {0};
     WGPULimits limits = {0};
@@ -273,6 +279,7 @@ static WGPUDevice device_new(WGPUAdapter a, const WGPUDeviceDescriptor *desc, ch
         for (size_t k = 0; k < desc->requiredFeatureCount; k++) {
             uint32_t f = desc->requiredFeatures[k];
             if (f == WGPUFeatureName_CoreFeaturesAndLimits) continue;
+            if (!known_feature(f)) { bgn_log(WGPULogLevel_Warn, "wgpuAdapterRequestDevice: feature 0x%x is not known here and is ignored", f); continue; }
             if (!bgn_has(&a->features, f)) { *why = bgn_format_text("Unsupported features were requested: 0x%x", f); return NULL; }
             add(&want, f);
         }
