@@ -138,7 +138,13 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
         return m;
     }
     if (!read_reflection(m)) {
-        bgn_error_typed(d, WGPUErrorType_Internal, fn, bgn_label(m), "The shader compiler returned reflection data this library does not understand");
+        bgn_error(d, fn, bgn_label(m), "The shader compiler returned reflection data this library does not understand");
+        return m;
+    }
+    for (uint32_t i = 0; i < m->nglobals; i++) {
+        const BgnGlobal *g = &m->globals[i];
+        if (g->kind == BGN_KIND_IMMEDIATES || g->group < d->limits.maxBindGroups) continue;
+        bgn_error(d, fn, bgn_label(m), "Shader global at group %u, binding %u uses a group index that exceeds the max_bind_groups limit of %u", g->group, g->binding, d->limits.maxBindGroups);
         return m;
     }
     m->obj.error = false;
@@ -335,7 +341,7 @@ static uint32_t slot_of(WGPUPipelineLayout l, const BgnGlobal *g, uint32_t k, ui
     return n;
 }
 
-static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, BgnStageInfo *info, char **why, WGPUErrorType *type) {
+static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, BgnStageInfo *info, char **why) {
     WGPUShaderModule m = s->m;
     size_t text = 0;
     for (size_t i = 0; i < s->nconst; i++) text += bgn_sv_len(s->consts[i].key);
@@ -423,7 +429,6 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
             NSError *e = nil;
             lib = [d->mtl newLibraryWithSource:code options:o error:&e];
             if (!lib) {
-                *type = WGPUErrorType_Internal;
                 *why = bgn_format_text("Metal rejected the translated %s shader: %s", stage_names[s->stage], e.localizedDescription.UTF8String);
                 bgn_log(WGPULogLevel_Error, "Rejected Metal source:\n%s", src);
             } else {
@@ -434,7 +439,6 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
             }
         }
         if (lib && !(f = [lib newFunctionWithName:name])) {
-            *type = WGPUErrorType_Internal;
             *why = bgn_format_text("The translated %s shader has no function '%s'", stage_names[s->stage], name.UTF8String);
         }
     }
@@ -475,13 +479,12 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
     p->obj.error = true;
     if (!bgn_alive(d, fn, label)) return p;
     Stage s = {desc->compute.module, desc->compute.entryPoint, desc->compute.constantCount, desc->compute.constants, BGN_STAGE_COMPUTE, NULL};
-    WGPUErrorType type = WGPUErrorType_Validation;
     char *why = find_entry(d, &s);
     if (!why) p->layout = pick_layout(d, fn, desc->layout, &s, 1, &why);
     if (!why && p->layout->obj.error) return p; /* already reported */
     if (!why) why = match_layout(d, &s, p->layout, &p->late, &p->nlate);
     if (!why) @autoreleasepool {
-        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, &p->cs, &why, &type);
+        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, &p->cs, &why);
         const WGPULimits *l = &d->limits;
         uint32_t *w = p->cs.wg;
         uint64_t total = (uint64_t)w[0] * w[1] * w[2];
@@ -498,12 +501,12 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             NSError *e = nil;
             p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:&e];
             p->wg = MTLSizeMake(w[0], w[1], w[2]);
-            if (!p->pso) { why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
-            else if (total > p->pso.maxTotalThreadsPerThreadgroup) { type = WGPUErrorType_Internal; why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup); }
+            if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
+            else if (total > p->pso.maxTotalThreadsPerThreadgroup) why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup);
         }
     }
     if (why) {
-        bgn_error_typed(d, type, fn, label, "%s", why);
+        bgn_error(d, fn, label, "%s", why);
         free(why);
         return p;
     }
@@ -646,7 +649,7 @@ static char *color_targets(WGPUDevice d, const WGPUFragmentState *f, uint32_t sa
         if (!(x->aspects & ASPECT_COLOR)) return bgn_format_text("Color state [%u] is invalid: Format %s does not have a color aspect", i, x->name);
         if (!(fl & FMT_RENDER)) return bgn_format_text("Color state [%u] is invalid: Format %s is not renderable", i, x->name);
         if (t->blend && !(fl & FMT_BLEND)) return bgn_format_text("Color state [%u] is invalid: Format %s is not blendable", i, x->name);
-        if (samples > 1 && !(fl & FMT_MSAA)) return bgn_format_text("Color state [%u] is invalid: Sample count %u is not supported by format %s on this device", i, samples, x->name);
+        if (samples > 1 && (!(fl & FMT_MSAA) || !bgn_samples_ok(d, samples))) return bgn_format_text("Color state [%u] is invalid: Sample count %u is not supported by format %s on this device", i, samples, x->name);
         bytes = ALIGN_UP(bytes, x->align) + x->cost;
         p->color[i] = t->format;
         MTLRenderPipelineColorAttachmentDescriptor *c = m.colorAttachments[i];
@@ -735,7 +738,7 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
         writes |= a != 1 || b != 1 || e != 1;
     }
     if (!depth && (write || k.compare != WGPUCompareFunction_Always)) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a depth aspect, but depth test/write is enabled", f->name);
-    if (desc->multisample.count > 1 && !(bgn_format_flags(d, s->format) & FMT_MSAA)) return bgn_format_text("Depth/stencil state is invalid: format %s does not support multisampling", f->name);
+    if (desc->multisample.count > 1 && (!(bgn_format_flags(d, s->format) & FMT_MSAA) || !bgn_samples_ok(d, desc->multisample.count))) return bgn_format_text("Depth/stencil state is invalid: Sample count %u is not supported by format %s on this device", desc->multisample.count, f->name);
     bool tri = desc->primitive.topology == WGPUPrimitiveTopology_TriangleList || desc->primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
     if ((s->depthBias || s->depthBiasSlopeScale != 0 || s->depthBiasClamp != 0) && !tri) return bgn_format_text("Depth/stencil state is invalid: Depth bias is not compatible with non-triangle topology %u", (unsigned)desc->primitive.topology);
     k.on = on = on && stencil; /* ignored without a stencil aspect, as the official library does */
@@ -790,14 +793,13 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     uint32_t n = 1;
     if (f) s[n++] = (Stage){f->module, f->entryPoint, f->constantCount, f->constants, BGN_STAGE_FRAGMENT, NULL};
     p->has_fs = f != NULL;
-    WGPUErrorType type = WGPUErrorType_Validation;
     uint8_t scalars[BGN_MAX_ATTRS] = {0};
     bool any = false, dual = false;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *m = [MTLRenderPipelineDescriptor new];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
         uint32_t count = p->samples = desc->multisample.count;
-        char *why = count == 0 || count > 32 || count & (count - 1) || ![d->mtl supportsTextureSampleCount:count] ? bgn_format_text("Sample count %u is not supported", count) : NULL;
+        char *why = count == 0 || count > 32 || count & (count - 1) ? bgn_format_text("Sample count %u is not supported", count) : NULL;
         if (!why) why = vertex_state(d, v, p, vd, scalars);
         if (!why) why = primitive_state(d, &desc->primitive, p, m);
         if (!why && f) why = color_targets(d, f, count, p, m, &any, &dual);
@@ -813,8 +815,8 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             why = bgn_format_text("Error matching FRAGMENT shader requirements against the pipeline: Fragment shader writes depth, but pipeline does not have a depth attachment");
         uint32_t room = BGN_BUFFER_SLOTS - p->nvb;
         if (!why && p->layout->sizes_slot[0] > room) why = bgn_format_text("The vertex stage uses %u buffers and %u vertex buffers; Metal has room for %u in total", p->layout->sizes_slot[0], p->nvb, BGN_BUFFER_SLOTS);
-        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, &p->vs, &why, &type);
-        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, &p->fs, &why, &type);
+        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, &p->vs, &why);
+        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, &p->fs, &why);
         if (!why) {
             if (*label) m.label = [NSString stringWithUTF8String:label];
             m.vertexDescriptor = vd;
@@ -827,10 +829,10 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             mark_immutable(m.fragmentBuffers, p->layout, BGN_STAGE_FRAGMENT, &p->fs);
             NSError *e = nil;
             p->pso = [d->mtl newRenderPipelineStateWithDescriptor:m error:&e];
-            if (!p->pso) { type = WGPUErrorType_Internal; why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
+            if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
         }
         if (why) {
-            bgn_error_typed(d, type, fn, label, "%s", why);
+            bgn_error(d, fn, label, "%s", why);
             free(why);
             return p;
         }

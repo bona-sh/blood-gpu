@@ -7,11 +7,15 @@ WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *desc) {
     WGPUInstance i = bgn_calloc(1, sizeof *i);
     atomic_store(&i->refs, 1);
     i->lock = OS_UNFAIR_LOCK_INIT;
-    i->metal = true;
+    i->metal = i->check_indirect = true;
     if (desc) {
         if (desc->requiredLimits && desc->requiredLimits->timedWaitAnyMaxCount > 0) bgn_panic("Unsupported timed WaitAny features specified");
         const WGPUInstanceExtras *ex = (const void *)bgn_chain(desc->nextInChain, WGPUSType_InstanceExtras);
         if (ex && ex->backends != WGPUInstanceBackend_All) i->metal = (ex->backends & WGPUInstanceBackend_Metal) != 0;
+        if (ex) { /* the other flags change nothing on Metal */
+            const char *env = ex->flags & WGPUInstanceFlag_WithEnv ? getenv("WGPU_VALIDATION_INDIRECT_CALL") : NULL;
+            i->check_indirect = ex->flags & (WGPUInstanceFlag_ValidationIndirectCall | WGPUInstanceFlag_Default | WGPUInstanceFlag_Debugging | WGPUInstanceFlag_AdvancedDebugging) || (env && strcmp(env, "0"));
+        }
     }
     return i;
 }
@@ -382,6 +386,7 @@ void bgn_device_unref_inner(WGPUDevice d) {
         bgn_queue_free(d);
         d->samplers = d->depth_states = d->libraries = nil;
         d->no_depth = nil;
+        d->check = nil;
         d->zeros = d->scratch = nil;
         d->mq = nil;
         d->mtl = nil;

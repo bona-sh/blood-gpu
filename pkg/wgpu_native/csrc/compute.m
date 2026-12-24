@@ -177,7 +177,20 @@ void wgpuComputePassEncoderDispatchWorkgroupsIndirect(WGPUComputePassEncoder p, 
     if (!r || !bgn_use_buffer(r, fn, b, WGPUBufferUsage_Indirect, "INDIRECT") || !prepare(p, r, fn, b)) return;
     if (offset % 4) { bgn_rec_error(r, fn, NULL, "Indirect buffer offset %llu is not a multiple of 4", offset); return; }
     if (offset > b->size || b->size - offset < 12) { bgn_rec_error(r, fn, NULL, "Indirect buffer uses bytes %llu..%llu which overruns indirect buffer of size %llu", offset, offset + 12, b->size); return; }
-    [p->enc dispatchThreadgroupsWithIndirectBuffer:b->mtl indirectBufferOffset:offset threadsPerThreadgroup:p->pipe->wg];
+    id<MTLBuffer> args = b->mtl;
+    if (p->obj.device->instance->check_indirect) {
+        offset = bgn_args_dispatch(r, p->enc, b, offset);
+        args = r->args;
+        [p->enc setComputePipelineState:p->pipe->pso];
+        p->s.buf[29] = p->s.buf[30] = NULL;
+        if (p->pipe->layout->sizes_slot[BGN_STAGE_COMPUTE] >= 29) { /* the shader's own buffers were there */
+            memset(p->b.applied, 0, sizeof p->b.applied);
+            p->b.dirty |= DIRTY_GROUPS;
+            p->s.nsizes = 0;
+            if (!prepare(p, r, fn, b)) return;
+        }
+    }
+    [p->enc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:offset threadsPerThreadgroup:p->pipe->wg];
 }
 
 static NSString *text(WGPUStringView s) {
