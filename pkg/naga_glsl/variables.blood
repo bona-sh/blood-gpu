@@ -1,0 +1,388 @@
+/// Qualifiers, declarations of variables and the layout of blocks.
+namespace naga_glsl
+
+@derive(Eq)
+enum LayoutKey {
+    Name { name: str }
+    Layout
+    Format
+    Index
+}
+
+@derive(Copy)
+enum LayoutValue {
+    None
+    Uint { v: u32 }
+    Layout { std430: bool }
+    Format { format: naga_ir.StorageFormat }
+}
+
+struct LayoutQualifier {
+    key: LayoutKey
+    value: LayoutValue
+    span: naga_ir.Span
+}
+
+struct Qualifiers {
+    span: naga_ir.Span = naga_ir.SPAN_UNDEFINED
+    storage: Storage = .Space { space: .Function }
+    storage_span: naga_ir.Span = naga_ir.SPAN_UNDEFINED
+    invariant: Option<naga_ir.Span> = .None
+    interpolation: Option<(naga_ir.Interpolation, naga_ir.Span)> = .None
+    sampling: Option<(naga_ir.Sampling, naga_ir.Span)> = .None
+    precision: bool = false
+    access: Option<(u32, naga_ir.Span)> = .None
+    layout: Vec<LayoutQualifier> = []
+}
+
+fn Qualifiers.set(mut q: Qualifiers, move entry: LayoutQualifier) {
+    let _ = q.take(entry.key)
+    q.layout.push(move entry)
+}
+
+fn Qualifiers.take(mut q: Qualifiers, key: LayoutKey) -> Option<(LayoutValue, naga_ir.Span)> {
+    for i in 0..q.layout.len() {
+        if q.layout[i].key != key { continue }
+        let found = (q.layout[i].value, q.layout[i].span)
+        let _ = try q.layout.remove(i)
+        return .Some(found)
+    }
+    .None
+}
+
+fn Frontend.take_uint(mut f: Frontend, mut q: Qualifiers, name: str) -> Option<u32> {
+    let .Some((value, span)) = q.take(.Name { name: name.clone() }) else { return .None }
+    if value is .Uint { v } { return .Some(v) }
+    f.error(span, "Qualifier expects a uint value")
+    .Some(0)
+}
+
+fn Frontend.take_flag(mut f: Frontend, mut q: Qualifiers, name: str) -> bool {
+    let .Some((value, span)) = q.take(.Name { name: name.clone() }) else { return false }
+    if !(value is .None) { f.error(span, "Qualifier doesn't expect a value") }
+    true
+}
+
+/// Report the qualifiers that mean nothing for what was declared.
+fn Frontend.unused(mut f: Frontend, q: Qualifiers) {
+    if q.invariant is .Some(span) { f.error(span, "Invariant qualifier can only be used in in/out variables") }
+    if q.interpolation is .Some((_, span)) { f.error(span, "Interpolation qualifiers can only be used in in/out variables") }
+    if q.sampling is .Some((_, span)) { f.error(span, "Sampling qualifiers can only be used in in/out variables") }
+    if q.access is .Some((_, span)) { f.error(span, "Memory qualifiers can only be used in storage variables") }
+    for l in q.layout { f.error(l.span, "Unexpected qualifier") }
+}
+
+// Built-in variables ---------------------------------------------------------------------------------------------------
+
+struct BuiltinVariable {
+    inner: naga_ir.TypeInner
+    builtin: naga_ir.BuiltIn
+    mutable: bool
+}
+
+fn Frontend.builtin_variable(mut f: Frontend, name: str) -> Option<BuiltinVariable> {
+    let position: naga_ir.TypeInner = .Vector { size: .Quad, scalar: naga_ir.SCALAR_F32 }
+    let ids: naga_ir.TypeInner = .Vector { size: .Tri, scalar: naga_ir.SCALAR_U32 }
+    let float: naga_ir.TypeInner = .Scalar { scalar: naga_ir.SCALAR_F32 }
+    let index: naga_ir.TypeInner = .Scalar { scalar: naga_ir.SCALAR_U32 }
+    let (inner, builtin, mutable): (naga_ir.TypeInner, naga_ir.BuiltIn, bool) = match name {
+        "gl_Position" => (position, .Position { invariant: false }, true)
+        "gl_FragCoord" => (position, .Position { invariant: false }, false)
+        "gl_PointCoord" => (.Vector { size: .Bi, scalar: naga_ir.SCALAR_F32 }, .PointCoord, false)
+        "gl_GlobalInvocationID" => (ids, .GlobalInvocationId, false)
+        "gl_NumWorkGroups" => (ids, .NumWorkGroups, false)
+        "gl_WorkGroupSize" => (ids, .WorkGroupSize, false)
+        "gl_WorkGroupID" => (ids, .WorkGroupId, false)
+        "gl_LocalInvocationID" => (ids, .LocalInvocationId, false)
+        "gl_FrontFacing" => (.Scalar { scalar: naga_ir.SCALAR_BOOL }, .FrontFacing, false)
+        "gl_PointSize" => (float, .PointSize, true)
+        "gl_FragDepth" => (float, .FragDepth, true)
+        "gl_ClipDistance" | "gl_CullDistance" => {
+            let base = f.add_type(float)
+            let builtin: naga_ir.BuiltIn = if name == "gl_ClipDistance" { .ClipDistances } else { .CullDistance }
+            (.Array { base, size: .Dynamic, stride: 4 }, builtin, f.stage is .Vertex)
+        }
+        "gl_BaseVertex" => (index, .BaseVertex, false)
+        "gl_BaseInstance" => (index, .BaseInstance, false)
+        "gl_PrimitiveID" => (index, .PrimitiveIndex, false)
+        "gl_BaryCoordEXT" => (index, .Barycentric { perspective: true }, false)
+        "gl_BaryCoordNoPerspEXT" => (index, .Barycentric { perspective: false }, false)
+        "gl_InstanceIndex" => (index, .InstanceIndex, false)
+        "gl_VertexIndex" => (index, .VertexIndex, false)
+        "gl_SampleID" => (index, .SampleIndex, false)
+        "gl_LocalInvocationIndex" => (index, .LocalInvocationIndex, false)
+        "gl_DrawID" => (index, .DrawIndex, false)
+        _ => return .None
+    }
+    .Some(BuiltinVariable { inner: move inner, builtin, mutable })
+}
+
+/// A variable by name. Those of the language are declared when they are first used.
+fn Frontend.lookup_variable(mut f: Frontend, name: str, span: naga_ir.Span) -> Option<VariableRef> fails { GlslError } {
+    if f.lookup_name(name) is .Some(v) { return .Some(v) }
+    if f.block_members.lookup(name) is .Some(member) {
+        f.add_global(name, member)?
+        return f.lookup_name(name)
+    }
+    let .Some(BuiltinVariable { inner, builtin, mutable }) = f.builtin_variable(name) else { return .None }
+    let storage: Storage = if mutable || builtin is .ClipDistances | .CullDistance { .Output } else { .Input }
+    let ty = f.add_type(move inner)
+    let handle = f.ev.module.global_variables.append(naga_ir.GlobalVariable {
+        name: .Some(name.clone()),
+        space: .Private,
+        binding: .None,
+        ty,
+        init: .None,
+    }, span)
+    let entry_arg = f.entry_args.len()
+    f.entry_args.push(EntryArg { name: .Some(name.clone()), binding: .BuiltIn { builtin }, handle, storage })
+    f.globals.push((name.clone(), GlobalRef { kind: .Variable { handle }, entry_arg: .Some(entry_arg), mutable }))
+    let v = VariableRef { expr: f.append(.GlobalVariable { handle }, span)?, load: true, mutable, entry_arg: .Some(entry_arg) }
+    f.cx.scopes[0].insert(name.clone(), v)
+    .Some(v)
+}
+
+fn Frontend.make_invariant(mut f: Frontend, name: str, span: naga_ir.Span) fails { GlslError } {
+    if f.lookup_variable(name, span)? is .Some(v) && v.entry_arg is .Some(i) {
+        if f.entry_args[i].binding is .BuiltIn { builtin: .Position { .. } } {
+            f.entry_args[i].binding = .BuiltIn { builtin: .Position { invariant: true } }
+        }
+    }
+}
+
+// Declarations ---------------------------------------------------------------------------------------------------------
+
+fn default_interpolation(inner: naga_ir.TypeInner) -> Option<naga_ir.Interpolation> {
+    let .Some(kind) = inner.scalar_kind() else { return .None }
+    .Some(if kind is .Float { .Perspective } else { .Flat })
+}
+
+struct Declaration {
+    ty: naga_ir.Handle
+    name: Option<str>
+    init: Option<naga_ir.Handle>
+    span: naga_ir.Span
+}
+
+fn Frontend.declare_global(mut f: Frontend, mut q: Qualifiers, d: Declaration) -> GlobalKind fails { GlslError } {
+    let global = match q.storage {
+        .Input | .Output => f.declare_varying(mut q, d)
+        .Const => f.declare_constant(mut q, d)?
+        .Space { space } => f.declare_resource(mut q, d, space)
+    }
+    if d.name is .Some(name) {
+        f.add_global(name, global)?
+        f.globals.push((name.clone(), global))
+    }
+    f.unused(q)
+    global.kind
+}
+
+fn Frontend.declare_varying(mut f: Frontend, mut q: Qualifiers, d: Declaration) -> GlobalRef {
+    let input = q.storage is .Input
+    let location = f.take_uint(mut q, "location") ?? 0
+    let interpolation: Option<naga_ir.Interpolation> = match q.interpolation {
+        .Some((i, _)) => .Some(i)
+        .None => default_interpolation(f.inner(d.ty))
+    }
+    let sampling: Option<naga_ir.Sampling> = match q.sampling {
+        .Some((s, _)) => .Some(s)
+        .None => .None
+    }
+    q.interpolation = .None
+    q.sampling = .None
+    let handle = f.ev.module.global_variables.append(naga_ir.GlobalVariable {
+        name: d.name.clone(),
+        space: .Private,
+        binding: .None,
+        ty: d.ty,
+        init: d.init,
+    }, d.span)
+    let blend_src: Option<u32> = if q.take(.Index) is .Some((.Uint { v }, _)) { .Some(v) } else { .None }
+    f.entry_args.push(EntryArg {
+        name: d.name.clone(),
+        binding: .Location { location, interpolation, sampling, blend_src },
+        handle,
+        storage: q.storage,
+    })
+    GlobalRef { kind: .Variable { handle }, entry_arg: .Some(f.entry_args.len() - 1), mutable: !input }
+}
+
+fn Frontend.declare_constant(mut f: Frontend, mut q: Qualifiers, d: Declaration) -> GlobalRef fails { GlslError } {
+    if f.take_uint(mut q, "constant_id") is .Some(id) {
+        if id > 65535 { f.error(d.span, "constant_id value $id is too high (maximum is 65535)") }
+        let handle = f.ev.module.overrides.append(naga_ir.Override {
+            name: d.name.clone(),
+            id: if id > 65535 { .None } else { .Some(id.to_u16()) },
+            ty: d.ty,
+            init: d.init,
+        }, d.span)
+        return GlobalRef { kind: .Override { handle }, mutable: false }
+    }
+    let .Some(init) = d.init else { fail wrong(d.span, "const values must have an initializer") }
+    let handle = f.ev.module.constants.append(naga_ir.Constant { name: d.name.clone(), ty: d.ty, init }, d.span)
+    GlobalRef { kind: .Constant { handle, ty: d.ty }, mutable: false }
+}
+
+fn Frontend.declare_resource(mut f: Frontend, mut q: Qualifiers, d: Declaration, declared: naga_ir.AddressSpace) -> GlobalRef {
+    let ty = d.ty
+    let space = declared
+    match declared {
+        .Storage { access } => {
+            let allowed = access
+            if q.access is .Some((a, _)) { allowed = a }
+            q.access = .None
+            space = .Storage { access: allowed }
+        }
+        .Uniform => match f.inner(ty) {
+            .Image { dim, arrayed, class } => {
+                space = .Handle
+                if class is .Storage { access, .. } {
+                    let allowed = access
+                    if q.access is .Some((a, _)) { allowed = a }
+                    q.access = .None
+                    if q.take(.Format) is .Some((.Format { format }, _)) {
+                        ty = f.add_type(.Image { dim, arrayed, class: .Storage { format, access: allowed } })
+                    } else {
+                        f.error(d.span, "image types require a format layout qualifier")
+                    }
+                }
+            }
+            .Sampler { .. } => { space = .Handle }
+            _ => if f.take_flag(mut q, "push_constant") { space = .Immediate }
+        }
+        .Function => { space = .Private }
+        _ => {}
+    }
+    let binding: Option<naga_ir.ResourceBinding> = .None
+    if space is .Uniform | .Storage { .. } | .Handle {
+        let index = f.take_uint(mut q, "binding")
+        if index.is_none() { f.error(d.span, "uniform/buffer blocks require layout(binding=X)") }
+        let group = f.take_uint(mut q, "set") ?? 0
+        if index is .Some(binding_index) { binding = .Some(naga_ir.ResourceBinding { group, binding: binding_index }) }
+    }
+    let handle = f.ev.module.global_variables.append(naga_ir.GlobalVariable {
+        name: d.name.clone(),
+        space,
+        binding,
+        ty,
+        init: d.init,
+    }, d.span)
+    GlobalRef { kind: .Variable { handle }, mutable: true }
+}
+
+fn Frontend.declare_local(mut f: Frontend, q: Qualifiers, d: Declaration) -> naga_ir.Handle fails { GlslError } {
+    let mutable = match q.storage {
+        .Space { space: .Function } => true
+        .Const => false
+        _ => {
+            f.error(q.storage_span, "Locals cannot have a storage qualifier")
+            true
+        }
+    }
+    let expr = f.new_local(d.name, d.ty, d.init, d.span)?
+    if d.name is .Some(name) {
+        if f.add_name(name, VariableRef { expr, load: true, mutable }) { f.error(d.span, "Variable already declared: $name") }
+    }
+    f.unused(q)
+    expr
+}
+
+fn Frontend.add_parameter(mut f: Frontend, name: Option<(str, naga_ir.Span)>, ty: naga_ir.Handle, direction: Direction) fails { GlslError } {
+    let index = f.cx.arguments.len().to_u32()
+    f.cx.parameters.push(ty)
+    f.cx.parameters_info.push(ParameterInfo { direction, depth: false })
+    let by_pointer = direction is .Out | .InOut
+    let passed = if by_pointer { f.add_type(.Pointer { base: ty, space: .Function }) } else { ty }
+    let .Some((text, span)) = name else {
+        f.cx.arguments.push(naga_ir.FunctionArgument { name: .None, ty: passed })
+        return
+    }
+    f.cx.arguments.push(naga_ir.FunctionArgument { name: .Some(text.clone()), ty: passed })
+    let expr = f.append(.FunctionArgument { index }, span)?
+    let mutable = !(direction is .Const) && !(f.inner(ty) is .Image { .. } | .Sampler { .. })
+    if mutable && !by_pointer {
+        let local = f.new_local(.Some(text.clone()), ty, .None, span)?
+        f.push(.Store { pointer: local, value: expr }, span)
+        let _ = f.add_name(text, VariableRef { expr: local, load: true, mutable })
+        return
+    }
+    let _ = f.add_name(text, VariableRef { expr, load: by_pointer, mutable })
+}
+
+// Layout of blocks -----------------------------------------------------------------------------------------------------
+
+@derive(Copy)
+struct TypeLayout {
+    /// The type with the strides and offsets of the layout.
+    ty: naga_ir.Handle
+    align: u32
+    span: u32
+}
+
+fn round_up(n: u64, align: u32) -> u64 { (n + align.to_u64() - 1) / align.to_u64() * align.to_u64() }
+
+fn checked_size(size: u64, span: naga_ir.Span) -> u32 fails { GlslError } {
+    if size > naga_ir.MAX_TYPE_SIZE.to_u64() { fail wrong(span, "The type is too large") }
+    size.to_u32()
+}
+
+fn Frontend.layout_of(mut f: Frontend, ty: naga_ir.Handle, std430: bool, span: naga_ir.Span) -> TypeLayout fails { GlslError } {
+    if f.layouts.lookup((ty, std430)) is .Some(known) { return known }
+    f.enter()?
+    let layout = f.work_out_layout(ty, std430, span)?
+    f.leave()
+    f.layouts.insert((ty, std430), layout)
+    layout
+}
+
+fn Frontend.work_out_layout(mut f: Frontend, ty: naga_ir.Handle, std430: bool, span: naga_ir.Span) -> TypeLayout fails { GlslError } {
+    let name = f.ev.module.types.data[ty.index_u64()].name.clone()
+    let ty_span = f.ev.module.types.get_span(ty)
+    match f.ev.inner_owned(ty) {
+        .Scalar { scalar } => TypeLayout { ty, align: scalar.width.to_u32(), span: scalar.width.to_u32() }
+        .Vector { size, scalar } => {
+            let align: u32 = if size is .Bi { 2 } else { 4 }
+            TypeLayout { ty, align: align * scalar.width.to_u32(), span: size.count() * scalar.width.to_u32() }
+        }
+        .Array { base, size, .. } => {
+            let inner = f.layout_of(base, std430, span)?
+            let align = if std430 { inner.align } else { std.num.max(inner.align, 16) }
+            let stride = checked_size(round_up(inner.span.to_u64(), align), span)?
+            let count: u32 = if size is .Constant { count: n } { n } else { 1 }
+            let whole = checked_size(stride.to_u64() * count.to_u64(), span)?
+            let laid_out = f.ev.module.types.insert(naga_ir.Type { name: move name, inner: .Array { base: inner.ty, size, stride } }, ty_span)
+            TypeLayout { ty: laid_out, align, span: whole }
+        }
+        .Matrix { columns, rows, scalar } => {
+            let align: u32 = (if rows is .Bi { 2u32 } else { 4u32 }) * scalar.width.to_u32()
+            if !std430 {
+                align = std.num.max(align, 16)
+                let see = "in std140 block layout. See https://github.com/gfx-rs/wgpu/issues/4375"
+                if scalar == naga_ir.SCALAR_F16 {
+                    f.error(span, "unsupported matrix of the form f16matCxR (in this case f16mat${columns.count()}x${rows.count()}) $see")
+                }
+                if rows is .Bi { f.error(span, "unsupported matrix of the form matCx2 (in this case mat${columns.count()}x2) $see") }
+            }
+            TypeLayout { ty, align, span: align * columns.count() }
+        }
+        .Struct { members, .. } => {
+            let align: u32 = 1
+            let end: u64 = 0
+            for i in 0..members.len() {
+                let m = f.layout_of(members[i].ty, std430, span)?
+                align = std.num.max(align, m.align)
+                members[i].ty = m.ty
+                members[i].offset = checked_size(round_up(end, m.align), span)?
+                end = members[i].offset.to_u64() + m.span.to_u64()
+            }
+            let whole = checked_size(round_up(end, align), span)?
+            let laid_out = f.ev.module.types.insert(naga_ir.Type { name: move name, inner: .Struct { members: move members, span: whole } }, ty_span)
+            TypeLayout { ty: laid_out, align, span: whole }
+        }
+        _ => {
+            f.error(span, "Invalid struct member type")
+            TypeLayout { ty, align: 1, span: 0 }
+        }
+    }
+}
