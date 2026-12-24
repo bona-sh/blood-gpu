@@ -34,7 +34,7 @@ for name in "${tests[@]}"; do
     src="$here/regress/$name.c"
     [ -f "$src" ] || { echo "missing test source: $src" >&2; exit 2; }
     cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include" -I "$here/common" \
-        "$src" "$OUT/bin/bt.o" -L"$REF_LIB" -lwgpu_native -lm -pthread -o "$OUT/bin/$name" || exit 2
+        "$src" "$OUT/bin/bt.o" -L"$REF_LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc -o "$OUT/bin/$name" || exit 2
 done
 
 # Tests that catch Metal API misuse via the Metal validation layer.
