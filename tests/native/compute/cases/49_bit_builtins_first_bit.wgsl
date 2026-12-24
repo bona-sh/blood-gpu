@@ -1,4 +1,5 @@
 // firstLeadingBit and firstTrailingBit on u32, i32 (signed negative values!), and vectors
+// naga 29 gives -1 for firstLeadingBit(0xffffffffu), which is 31.
 @group(0) @binding(0) var<storage, read> inp: array<u32>;
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
 

@@ -1,93 +1,50 @@
 #!/bin/bash
-# Runs tests/native/neon_shaders/run.c on two builds of libwgpu_native.dylib and diffs their output.
-#   [GPU_RUN="wrapper args"] [OUT=dir] [REUSE_REF=1] tests/native/run_neon_shaders.sh REF_LIB TEST_LIB [case.wgsl...]
-# REF_LIB and TEST_LIB are directories containing libwgpu_native.dylib. Exits 0 iff all cases match.
+# Runs the shaders in compute/cases on two builds of libwgpu_native.dylib and compares what they compute. Where
+# NAME.expected exists the reference is wrong by the WGSL specification, and the library under test must give that instead.
+#   [GPU_RUN="wrapper args"] [OUT=dir] [REUSE_REF=1] tests/native/run_compute.sh REF_LIB TEST_LIB [case.wgsl...]
+# REF_LIB and TEST_LIB are the directories holding each libwgpu_native.dylib.
+# Exits 0 when every shader matches, 1 when any differs.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 2 ] || { sed -n '2,4s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 REF_LIB=$(cd "$1" && pwd) && TEST_LIB=$(cd "$2" && pwd) || exit 2
 shift 2
 for d in "$REF_LIB" "$TEST_LIB"; do
     [ -f "$d/libwgpu_native.dylib" ] || { echo "no libwgpu_native.dylib in $d" >&2; exit 2; }
 done
-
-OUT=${OUT:-$here/../../target/neon-shaders}
+OUT=${OUT:-$here/../../target/native-compute}
 mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
-cc -std=c11 -Wall -Wextra -Werror -O1 -g \
-    -I "$here/../../pkg/wgpu_native/include" \
-    "$here/neon_shaders/run.c" \
-    -L"$REF_LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc \
-    -o "$OUT/neon_shaders" || exit 2
+cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include" "$here/compute/run.c" \
+    -L"$REF_LIB" -lwgpu_native -o "$OUT/run" || exit 2
 
-args=()
-if [ $# -gt 0 ]; then
-    args=("$@")
-else
-    args=(--dir "$here/neon_shaders/cases")
-fi
-
+[ $# -gt 0 ] || set -- "$here"/compute/cases/*.wgsl
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  results in $OUT"
 
-need_ref=1
-if [ "${REUSE_REF:-}" = 1 ] && [ -s "$OUT/ref.txt" ]; then
-    need_ref=0
-fi
+for side in ref test; do
+    [ "$side" = ref ] && lib=$REF_LIB || lib=$TEST_LIB
+    [ "$side" = ref ] && [ "${REUSE_REF:-}" = 1 ] && [ -s "$OUT/ref.txt" ] && continue
+    ${run[@]+"${run[@]}"} /usr/bin/env DYLD_LIBRARY_PATH="$lib" "$OUT/run" "$@" > "$OUT/$side.txt" 2> "$OUT/$side.log" \
+        || { echo "the runner failed, see $OUT/$side.log" >&2; exit 2; }
+done
 
-# Run ref and test back-to-back inside a single GPU_RUN acquisition to minimize lock contention.
-${run[@]+"${run[@]}"} /bin/bash -c '
-    bin=$1; ref_lib=$2; test_lib=$3; out=$4; need_ref=$5; shift 5
-    rc=0
-    if [ "$need_ref" = 1 ]; then
-        /usr/bin/env DYLD_LIBRARY_PATH="$ref_lib" "$bin" "$@" > "$out/ref.txt" 2> "$out/ref.log" || rc=$?
+result() { grep "^$2 " "$OUT/$1.txt"; }
+same=0 expected=0 differ=0
+for case in "$@"; do
+    name=$(basename "$case" .wgsl)
+    ref=$(result ref "$name") test=$(result test "$name")
+    want=${case%.wgsl}.expected
+    if [ -f "$want" ] && [ "$test" = "$(cat "$want")" ]; then
+        expected=$((expected + 1))
+        [ "$ref" != "$test" ] || echo "NOTE $name: the reference gives the expected result too"
+    elif [ -f "$want" ] || [ -z "$test" ] || [ "$ref" != "$test" ]; then
+        differ=$((differ + 1))
+        printf 'DIFF %s\n  ref:  %s\n  test: %s\n' "$name" "${ref#* }" "${test#* }"
+        [ -f "$want" ] && printf '  want: %s\n' "$(cut -d' ' -f2- "$want")"
+    else
+        same=$((same + 1))
     fi
-    /usr/bin/env DYLD_LIBRARY_PATH="$test_lib" "$bin" "$@" > "$out/test.txt" 2> "$out/test.log" || rc=$?
-    exit $rc
-' _ "$OUT/neon_shaders" "$REF_LIB" "$TEST_LIB" "$OUT" "$need_ref" "${args[@]}"
-run_code=$?
-
-if [ $run_code -ne 0 ] || [ ! -s "$OUT/ref.txt" ] || [ ! -s "$OUT/test.txt" ]; then
-    echo "runner failed (exit $run_code), see $OUT/ref.log and $OUT/test.log" >&2
-    exit 2
-fi
-
-diff -u "$OUT/ref.txt" "$OUT/test.txt" > "$OUT/diff.txt"
-diff_code=$?
-
-total=$(wc -l < "$OUT/ref.txt" | tr -d ' ')
-same=$(awk 'NR==FNR { a[$0]=1; next } $0 in a { n++ } END { print n+0 }' "$OUT/ref.txt" "$OUT/test.txt")
-differ=$((total - same))
-
-if [ $diff_code -ne 0 ]; then
-    awk '
-    NR == FNR {
-        sp = index($0, " ")
-        name = substr($0, 1, sp - 1)
-        ref[name] = substr($0, sp + 1)
-        order[++n] = name
-        next
-    }
-    {
-        sp = index($0, " ")
-        name = substr($0, 1, sp - 1)
-        val = substr($0, sp + 1)
-        seen[name] = 1
-        if (!(name in ref)) {
-            printf "DIFF %s\n  ref:  (missing)\n  test: %s\n", name, val
-        } else if (ref[name] != val) {
-            printf "DIFF %s\n  ref:  %s\n  test: %s\n", name, ref[name], val
-        }
-    }
-    END {
-        for (i = 1; i <= n; i++) {
-            name = order[i]
-            if (!(name in seen)) {
-                printf "DIFF %s\n  ref:  %s\n  test: (missing)\n", name, ref[name]
-            }
-        }
-    }' "$OUT/ref.txt" "$OUT/test.txt"
-fi
-
-echo "summary: total=$total matched=$same differ=$differ"
-[ $diff_code -eq 0 ] && [ $differ -eq 0 ]
+done
+echo "$# shaders: $same the same, $expected as expected where the reference is wrong, $differ different"
+[ "$differ" -eq 0 ]

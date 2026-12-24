@@ -1,4 +1,5 @@
 // Bitcast between vec2<f16> and u32, and vec4<f16> and vec2<u32>
+// naga 29 gives bitcast the shape of its operand, so it refuses vec2<f16> to u32.
 enable f16;
 
 @group(0) @binding(0) var<storage, read> inp: array<u32>;

@@ -1,4 +1,5 @@
 // frexp on f16 scalar and vector
+// naga 29 gives the exponent of an f16 the type i16, which nothing accepts.
 enable f16;
 
 @group(0) @binding(0) var<storage, read> inp: array<u32>;

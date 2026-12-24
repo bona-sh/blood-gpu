@@ -1,4 +1,5 @@
 // Function-scope var zero-initialization inside loops and nested blocks
+// naga 29 zeroes a loop variable without initializer once, not in every iteration.
 @group(0) @binding(0) var<storage, read> inp: array<u32>;
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
 
