@@ -82,14 +82,12 @@ void wgpuBufferRelease(WGPUBuffer b) {
     if (!(b->usage & (WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite))) { bgn_unref(b); return; }
     WGPUDevice d = b->obj.device;
     atomic_fetch_add(&d->inner, 1);
+    pthread_mutex_lock(&d->qlock); /* so that `b` can't be freed, and its address reused, before abort_map looks for it */
     uint32_t refs = atomic_fetch_sub_explicit(&b->obj.refs, 1, memory_order_acq_rel);
+    if (refs == 2) abort_map(d, b, "The buffer was released before the mapping finished"); /* the last one may be a pending map's */
+    pthread_mutex_unlock(&d->qlock);
     if (refs == 1) bgn_retire(d, b);
-    else if (refs == 2) { /* the last one may belong to a pending map; `b` can be gone by now */
-        pthread_mutex_lock(&d->qlock);
-        abort_map(d, b, "The buffer was released before the mapping finished");
-        pthread_mutex_unlock(&d->qlock);
-        bgn_deliver(d);
-    }
+    else if (refs == 2) bgn_deliver(d);
     bgn_device_unref_inner(d);
 }
 
@@ -137,7 +135,6 @@ static void *mapped_range(WGPUBuffer b, const char *fn, size_t offset, size_t si
     WGPUDevice d = b->obj.device;
     pthread_mutex_lock(&d->qlock);
     uint64_t len = size != WGPU_WHOLE_MAP_SIZE ? size : offset <= b->size ? b->size - offset : 0;
-    if (size == WGPU_WHOLE_MAP_SIZE && b->map_state == MAP_ACTIVE && offset <= b->map_offset + b->map_size) len = b->map_offset + b->map_size - offset;
     void *p = NULL;
     if (b->obj.error) bgn_log(WGPULogLevel_Error, "%s: Buffer with '%s' label is invalid", fn, bgn_label(b));
     else if (b->map_state != MAP_ACTIVE) bgn_log(WGPULogLevel_Error, "%s: Buffer with '%s' label is not mapped", fn, bgn_label(b));

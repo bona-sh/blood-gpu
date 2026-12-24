@@ -1,6 +1,4 @@
-/* 3D texture attachment rendered with storeOp = Discard is forced to MTLStoreActionStore
- * and never tracked as discarded (render.m:64,96). Reading back slice 0 returns RED (255,0,0,255)
- * instead of zeroes (0,0,0,0) as on the official library. */
+/* StoreOp discard on one slice of a 3D texture: reading it later gives zeros, not what was drawn. */
 #include "../common/bt.h"
 
 int main(void) {

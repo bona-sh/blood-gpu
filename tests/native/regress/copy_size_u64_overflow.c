@@ -1,8 +1,5 @@
-/* 64-bit integer overflow in linear texture copy bounds check:
- * bytesPerRow=0x01000000, rowsPerImage=0x80000000, depthOrArrayLayers=513 =>
- * image = 2^55, (z - 1) * image = 512 * 2^55 = 2^64 == 0 (mod 2^64).
- * Ref rejects both CopyBufferToTexture and QueueWriteTexture with Validation Error.
- * Ours accepts CopyBufferToTexture and segfaults in QueueWriteTexture reading data + 2^55. */
+/* The bytes a copy needs must not wrap around: 512 images of 2^55 bytes are 2^64. Both functions must report a
+ * validation error. */
 #include "../common/bt.h"
 
 static void on_pop(WGPUPopErrorScopeStatus s, WGPUErrorType t, WGPUStringView m, void *u1, void *u2) {

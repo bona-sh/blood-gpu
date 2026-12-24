@@ -169,7 +169,8 @@ void bgn_layout_changed(BgnBindings *b, WGPUPipelineLayout l) {
     WGPUPipelineLayout o = b->layout;
     if (o == l) return;
     for (uint32_t i = 0; i < l->ngroups; i++) {
-        bool same = o && i < o->ngroups && !memcmp(o->buf[i], l->buf[i], 3) && !memcmp(o->tex[i], l->tex[i], 3) && !memcmp(o->smp[i], l->smp[i], 3);
+        /* The old layout must have had this very group there: otherwise its other groups may have used these slots. */
+        bool same = o && i < o->ngroups && o->groups[i] == l->groups[i] && !memcmp(o->buf[i], l->buf[i], 3) && !memcmp(o->tex[i], l->tex[i], 3) && !memcmp(o->smp[i], l->smp[i], 3);
         if (!same || !b->applied[i]) { b->applied[i] = NULL; b->dirty |= 1u << i; }
     }
     for (uint32_t i = l->ngroups; i < BGN_MAX_GROUPS; i++) b->applied[i] = NULL;
@@ -355,8 +356,10 @@ char *bgn_check_linear_copy(WGPUDevice d, const WGPUTexelCopyTextureInfo *t, con
         out->rows = l->rowsPerImage;
     }
     uint64_t image = (uint64_t)out->bytes_per_row * out->rows;
-    out->needed = !z ? 0 : (uint64_t)(z - 1) * image + (bh ? (uint64_t)(bh - 1) * out->bytes_per_row + row : 0);
-    if (l->offset > size || out->needed > size - l->offset) return bgn_format_text("Copy of %llu..%llu would end up overrunning the bounds of the %s of size %llu", l->offset, l->offset + out->needed, queue ? "source data" : "buffer", size);
+    uint64_t last = bh ? (uint64_t)(bh - 1) * out->bytes_per_row + row : 0;
+    bool huge = z && (__builtin_mul_overflow((uint64_t)(z - 1), image, &out->needed) || __builtin_add_overflow(out->needed, last, &out->needed));
+    if (!z) out->needed = 0;
+    if (huge || l->offset > size || out->needed > size - l->offset) return bgn_format_text("Copy of %llu bytes at offset %llu would end up overrunning the bounds of the %s of size %llu", huge ? UINT64_MAX : out->needed, l->offset, queue ? "source data" : "buffer", size);
     return NULL;
 }
 
@@ -437,7 +440,7 @@ void wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, WGPUTexelCopyT
             bgn_retire_id(e->obj.device, from);
         }
         id<MTLBlitCommandEncoder> blit = bgn_rec_blit(r);
-        MTLSize ms = MTLSizeMake(MIN2(a.physical.width, b.physical.width), MIN2(a.physical.height, b.physical.height), s3 && t3 ? n : 1);
+        MTLSize ms = MTLSizeMake(size->width, size->height, s3 && t3 ? n : 1); /* whole blocks, even in a mip smaller than one */
         for (uint32_t z = 0; z < (s3 && t3 ? 1 : n); z++)
             [blit copyFromTexture:from sourceSlice:s3 ? 0 : src->origin.z + z sourceLevel:src->mipLevel sourceOrigin:MTLOriginMake(src->origin.x, src->origin.y, s3 ? src->origin.z + z : 0) sourceSize:ms
                         toTexture:t->mtl destinationSlice:t3 ? 0 : dst->origin.z + z destinationLevel:dst->mipLevel destinationOrigin:MTLOriginMake(dst->origin.x, dst->origin.y, t3 ? dst->origin.z + z : 0)];

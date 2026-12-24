@@ -295,6 +295,7 @@ static inline void bgn_rec_use(BgnRec *r, void *obj) {
     if (atomic_load_explicit(&o->mark, memory_order_relaxed) != r->serial) bgn_rec_use_slow(r, o);
 }
 void bgn_rec_init(BgnRec *r, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, uint8_t op);
+void bgn_clear_plane(BgnRec *r, WGPUTexture t, uint32_t mip, uint32_t plane); /* of a 3D color texture */
 void bgn_flush_discards(BgnRec *r);           /* clears what a later reader could see */
 
 BgnRec *bgn_pending(WGPUDevice d);            /* qlock held */
@@ -521,7 +522,8 @@ typedef struct {                      /* bind groups and immediates as the API s
     uint32_t dirty;                   /* DIRTY_* */
     uint8_t imm[BGN_MAX_IMMEDIATES];
 } BgnBindings;
-typedef struct { WGPUBuffer b; uint64_t offset, size; } BgnVertexBinding;
+/* `mtl` stays usable while recording even if the buffer is destroyed meanwhile; submitting is what fails then. */
+typedef struct { WGPUBuffer b; __unsafe_unretained id<MTLBuffer> mtl; uint64_t offset, size; } BgnVertexBinding;
 #define DIRTY_GROUPS 0xffu
 enum { DIRTY_IMM = 1 << 8, DIRTY_PIPE = 1 << 9, DIRTY_VB = 1 << 10, DIRTY_IB = 1 << 11 };
 /* Lists a bind group's resources in the recording. */
@@ -564,7 +566,7 @@ struct WGPURenderPassEncoderImpl {    /* also the validation state of a bundle e
     uint32_t width, height;
     WGPURenderPipeline pipe;
     BgnVertexBinding vb[BGN_MAX_VBUFS];
-    WGPUBuffer ib; uint64_t ib_offset, ib_size; WGPUIndexFormat ib_format;
+    WGPUBuffer ib; __unsafe_unretained id<MTLBuffer> ib_mtl; uint64_t ib_offset, ib_size; WGPUIndexFormat ib_format;
     uint64_t vertex_limit, instance_limit, index_limit;
     uint32_t vertex_slot, instance_slot;
     bool blend_set;

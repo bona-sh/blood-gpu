@@ -1,6 +1,5 @@
-/* wgpuBufferGetConstMappedRange with WGPU_WHOLE_MAP_SIZE on a partially-mapped buffer [16..48)
- * of a 64-byte buffer. Ref computes size = buffer.size - offset (40) which exceeds the mapped
- * range end (48) and rejects; ours clamps WGPU_WHOLE_MAP_SIZE to map_end - offset (resource.m:129). */
+/* WGPU_WHOLE_MAP_SIZE means buffer.size - offset (webgpu.h), so on a partly mapped buffer the range can reach past
+ * the mapped part and must be refused. */
 #include "../common/bt.h"
 
 static void on_map(WGPUMapAsyncStatus s, WGPUStringView m, void *u1, void *u2) {

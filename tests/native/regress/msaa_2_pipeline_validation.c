@@ -1,6 +1,4 @@
-/* wgpuDeviceCreateRenderPipeline accepts sampleCount = 2 without
- * WGPUNativeFeature_TextureAdapterSpecificFormatFeatures enabled (pipeline.m:754 checks
- * Metal support directly, unlike resource.m:226 which restricts textures to 1 or 4). */
+/* Two samples per pixel need WGPUNativeFeature_TextureAdapterSpecificFormatFeatures, for pipelines as for textures. */
 #include "../common/bt.h"
 
 static void on_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {

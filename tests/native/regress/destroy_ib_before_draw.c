@@ -1,5 +1,4 @@
-/* Destroying an index buffer after SetIndexBuffer and before DrawIndexed (without submitting).
- * Ref records cleanly and exits 0; ours nulls b->mtl on destroy and segfaults inside DrawIndexed. */
+/* Destroying an index buffer between SetIndexBuffer and DrawIndexed must not crash the recording. */
 #include "../common/bt.h"
 
 static const char *WGSL =

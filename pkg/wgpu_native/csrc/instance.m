@@ -35,11 +35,12 @@ uint32_t wgpuGetVersion(void) { return BGN_VERSION; }
 
 void wgpuInstanceProcessEvents(WGPUInstance i) {
     NEED(i, "instance");
-    enum { MAX = 64 };
-    WGPUDevice list[MAX];
-    uint32_t n = 0;
+    WGPUDevice local[16], *list = local;
+    uint32_t n = 0, count = 0;
     os_unfair_lock_lock(&i->lock);
-    for (WGPUDevice d = i->devices; d && n < MAX; d = d->next_in_instance) {
+    for (WGPUDevice d = i->devices; d; d = d->next_in_instance) count++;
+    if (count > COUNT_OF(local)) list = bgn_calloc(count, sizeof *list);
+    for (WGPUDevice d = i->devices; d; d = d->next_in_instance) {
         uint32_t r = atomic_load(&d->inner);
         while (r && !atomic_compare_exchange_weak(&d->inner, &r, r + 1)) {}
         if (r) list[n++] = d;
@@ -49,6 +50,7 @@ void wgpuInstanceProcessEvents(WGPUInstance i) {
         bgn_deliver(list[k]);
         bgn_device_unref_inner(list[k]);
     }
+    if (list != local) free(list);
 }
 
 static void report(WGPURegistryReport *r, BgnKind k, size_t size) {

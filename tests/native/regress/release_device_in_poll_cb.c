@@ -1,6 +1,4 @@
-/* Use-after-free in wgpuDevicePoll / bgn_deliver when an onSubmittedWorkDone callback releases
- * the last WGPUDevice reference. wgpuDevicePoll does not pin device->inner while delivering
- * callbacks, so bgn_deliver loops back into freed memory (d->qlock, d->nmaps, d->maps). */
+/* A callback delivered by wgpuDevicePoll may release the last reference to the device. */
 #include "../common/bt.h"
 
 typedef struct {
