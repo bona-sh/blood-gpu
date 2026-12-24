@@ -490,7 +490,7 @@ pub fn map_storage_format(word: str, span: Span) -> u32 fails { WgslError } {
         "rg16snorm" => 38
         "rgba16unorm" => 39
         "rgba16snorm" => 40
-        "r64uint" => fail wgsl_error(.UnknownStorageFormat, span, "r64uint storage textures are not supported yet")
+        "r64uint" => 25
         _ => fail wgsl_error(.UnknownStorageFormat, span, "unknown storage texture format '$word'")
     }
 }
@@ -499,6 +499,7 @@ pub fn storage_format_scalar(fmt: u32) -> naga_ir_core.Scalar {
     match fmt {
         2 | 4 | 9 | 11 | 14 | 19 | 22 | 26 | 29 | 32 => SCALAR_U32
         3 | 5 | 10 | 12 | 15 | 20 | 27 | 30 | 33 => SCALAR_I32
+        25 => SCALAR_U64
         _ => SCALAR_F32
     }
 }
@@ -714,7 +715,11 @@ pub fn const_lane_to_literal(sc: naga_ir_core.Scalar, bits: u64) -> naga_ir_core
         .AbstractInt => .I32 { v: bits.to_i64().to_i32() }
         .Sint => if sc.width == 8 { .I64 { v: bits.to_i64() } } else { .I32 { v: bits.to_i64().to_i32() } }
         .Uint => if sc.width == 8 { .U64 { v: bits } } else { .U32 { v: bits.to_u32() } }
-        .AbstractFloat => .F32 { v: std.f64.from_bits(bits).to_f32().to_bits() }
+        // A stand-in until something converts the value, which is when its range matters.
+        .AbstractFloat => {
+            let v = std.f64.from_bits(bits).to_f32().to_bits()
+            .F32 { v: if (v & 0x7F800000) == 0x7F800000 { 0 } else { v } }
+        }
         .Float => if sc.width == 8 { .F64 { v: bits } }
             else if sc.width == 2 { .F16 { v: std.f64.from_bits(bits).to_f32().to_bits() } }
             else { .F32 { v: std.f64.from_bits(bits).to_f32().to_bits() } }
@@ -1072,6 +1077,8 @@ pub const FBO_SCALAR: u8 = 1
 pub const FBO_VEC: u8 = 2
 pub const FBO_MAT: u8 = 3
 pub const FBO_HANDLE: u8 = 4
+/// The struct `modf`, `frexp` or `atomicCompareExchangeWeak` returns.
+pub const FBO_RESULT_STRUCT: u8 = 5
 
 /// Compact 12-byte `@derive(Copy)` overload result (zero `TypeInner` copies!).
 @derive(Copy, Eq)
@@ -1336,6 +1343,8 @@ pub fn resolve_builtin_by_id(
             check_arity_fast(argc, 1, 1, span)?
             let d0 = descs[arg_tys[0].index.to_u64()]
             if d0.kind != TD_PTR { fail wgsl_error(.WrongArgumentType, span, "workgroupUniformLoad requires pointer argument") }
+            let pointee = descs[d0.base.to_u64()]
+            if pointee.kind == TD_ATOMIC { return .Some(fbo_scalar(pointee.scalar, false, 0)) }
             .Some(FastBuiltinOverload { ret_kind: FBO_HANDLE, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: d0.base, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
         }
         BI_ARRAY_LENGTH => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_scalar(4, false, 0)) }
@@ -1398,11 +1407,31 @@ pub fn resolve_builtin_by_id(
             let sl = scalar_slot(sc).to_u8()
             .Some(fbo_scalar(sl, true, sl))
         }
-        // Its result is a struct, which this front end can't build yet. A plain scalar here would
-        // let `atomicCompareExchangeWeak(..)` type-check as the wrong thing.
-        BI_ATOMIC_CAS => fail wgsl_error(.UnknownFunction, span, "atomicCompareExchangeWeak is not supported yet")
+        BI_ATOMIC_CAS => {
+            check_arity_fast(argc, 3, 3, span)?
+            let sl = scalar_slot(atomic_ptr_scalar(types, arg_tys[0], span)?).to_u8()
+            .Some(FastBuiltinOverload { ret_kind: FBO_RESULT_STRUCT, ret_scalar: sl, ret_cols: 1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: sl, barrier_flags: 0 })
+        }
+        BI_MODF | BI_FREXP => {
+            check_arity_fast(argc, 1, 1, span)?
+            let r = require_same_shape_td(descs, arg_tys, 1, true, false, span)?
+            .Some(FastBuiltinOverload { ret_kind: FBO_RESULT_STRUCT, ret_scalar: r.2, ret_cols: r.1, ret_rows: 1, ret_handle: 0, has_consensus: true, consensus_slot: r.2, barrier_flags: 0 })
+        }
+        BI_TEX_ATOMIC => {
+            if argc < 1 { fail wgsl_error(.WrongArgumentCount, span, "texture atomics take 3 or 4 arguments") }
+            match types[arg_tys[0].index.to_u64()].inner {
+                .Image { arrayed, class: .Storage { format, access }, .. } => {
+                    if (access & naga_ir_core.STORAGE_ACCESS_ATOMIC) == 0 { fail wgsl_error(.WrongArgumentType, span, "texture atomics need a storage texture with 'atomic' access") }
+                    if !(format == 11 || format == 12 || format == 25) { fail wgsl_error(.WrongArgumentType, span, "texture atomics need an r32uint, r32sint or r64uint texture") }
+                    let expected: u64 = if arrayed { 4 } else { 3 }
+                    check_arity_fast(argc, expected, expected, span)?
+                    .Some(fbo_void(0))
+                }
+                _ => fail wgsl_error(.WrongArgumentType, span, "texture atomics need a storage texture")
+            }
+        }
         BI_SUBGROUP_BOOL => { check_arity_fast(argc, 0, 1, span)?; .Some(fbo_scalar(0, false, 0)) }
-        BI_SUBGROUP_BALLOT => { check_arity_fast(argc, 1, 1, span)?; .Some(fbo_vec(4, 4, false, 0)) }
+        BI_SUBGROUP_BALLOT => { check_arity_fast(argc, 0, 1, span)?; .Some(fbo_vec(4, 4, false, 0)) }
         BI_SUBGROUP_UNARY => {
             check_arity_fast(argc, 1, 1, span)?
             .Some(FastBuiltinOverload { ret_kind: FBO_HANDLE, ret_scalar: 0, ret_cols: 0, ret_rows: 0, ret_handle: arg_tys[0].index, has_consensus: false, consensus_slot: 0, barrier_flags: 0 })
