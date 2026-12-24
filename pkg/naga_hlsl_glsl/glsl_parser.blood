@@ -3922,6 +3922,7 @@ priv fn GlslParser.parse_function_def(
             p.return_outputs(mut ctx, mut body)
         }
         ctx.func.body = body
+        promote_single_store_locals(mut ctx.func)
         p.module.entry_points.push(naga_ir_core.EntryPoint {
             name: p.entry_point_name.clone(),
             stage: p.stage,
@@ -3932,11 +3933,275 @@ priv fn GlslParser.parse_function_def(
         })
     } else {
         ctx.func.body = body
+        promote_single_store_locals(mut ctx.func)
         let fh = naga_ir_core.Handle { index: p.module.functions.len().to_u32() }
         p.module.functions.push(ctx.func)
         p.func_names.push(name.clone())
         p.func_handles.push(fh)
     }
+}
+
+priv fn scan_local_stmt_uses(
+    exprs: [naga_ir_core.Expression],
+    stmts: [naga_ir_core.Statement],
+    is_top: bool,
+    mut ok: Vec<bool>,
+    mut store_count: Vec<u32>,
+    mut store_val: Vec<u32>,
+    mut store_ptr: Vec<u32>,
+    mut store_stmt: Vec<u64>,
+) {
+    for si in 0..stmts.len() {
+        match stmts[si] {
+            .Store { pointer, value } => {
+                if exprs[pointer.index.to_u64()] is .LocalVariable { handle } {
+                    let li = handle.index.to_u64()
+                    if !is_top {
+                        ok[li] = false
+                    } else {
+                        store_count[li] += 1
+                        store_val[li] = value.index
+                        store_ptr[li] = pointer.index
+                        store_stmt[li] = si
+                    }
+                }
+                if exprs[value.index.to_u64()] is .LocalVariable { handle } {
+                    ok[handle.index.to_u64()] = false
+                }
+            }
+            .Call { arguments, .. } => {
+                for a in arguments {
+                    if exprs[a.index.to_u64()] is .LocalVariable { handle } {
+                        ok[handle.index.to_u64()] = false
+                    }
+                }
+            }
+            .Block { body } => scan_local_stmt_uses(exprs, body, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+            .If { accept, reject, .. } => {
+                scan_local_stmt_uses(exprs, accept, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+                scan_local_stmt_uses(exprs, reject, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+            }
+            .Loop { body, continuing, .. } => {
+                scan_local_stmt_uses(exprs, body, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+                scan_local_stmt_uses(exprs, continuing, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn remap_handle(h: naga_ir_core.Handle, remap: [u32]) -> naga_ir_core.Handle {
+    naga_ir_core.Handle { index: remap[h.index.to_u64()] }
+}
+
+priv fn rewrite_stmts_for_promoted(
+    stmts: Vec<naga_ir_core.Statement>,
+    is_top: bool,
+    drop_stmt: [bool],
+    remap: [u32],
+    removed_expr: [bool],
+) -> Vec<naga_ir_core.Statement> {
+    let out: Vec<naga_ir_core.Statement> = Vec.with_capacity(stmts.len())
+    for si in 0..stmts.len() {
+        if is_top && drop_stmt[si] { continue }
+        match stmts[si] {
+            .Emit { start, end } => {
+                let seg_start = start
+                let cur = start
+                while cur < end {
+                    if removed_expr[cur.to_u64()] {
+                        if seg_start < cur { out.push(.Emit { start: seg_start, end: cur }) }
+                        seg_start = cur + 1
+                    }
+                    cur += 1
+                }
+                if seg_start < end { out.push(.Emit { start: seg_start, end }) }
+            }
+            .Block { body } => out.push(.Block { body: rewrite_stmts_for_promoted(body.clone(), false, drop_stmt, remap, removed_expr) })
+            .If { condition, accept, reject } => out.push(.If {
+                condition: remap_handle(condition, remap),
+                accept: rewrite_stmts_for_promoted(accept.clone(), false, drop_stmt, remap, removed_expr),
+                reject: rewrite_stmts_for_promoted(reject.clone(), false, drop_stmt, remap, removed_expr),
+            })
+            .Loop { body, continuing, break_if } => out.push(.Loop {
+                body: rewrite_stmts_for_promoted(body.clone(), false, drop_stmt, remap, removed_expr),
+                continuing: rewrite_stmts_for_promoted(continuing.clone(), false, drop_stmt, remap, removed_expr),
+                break_if: match break_if { .Some(b) => .Some(remap_handle(b, remap)), .None => .None },
+            })
+            .Return { value } => out.push(.Return {
+                value: match value { .Some(v) => .Some(remap_handle(v, remap)), .None => .None },
+            })
+            .Store { pointer, value } => out.push(.Store {
+                pointer: remap_handle(pointer, remap),
+                value: remap_handle(value, remap),
+            })
+            .Call { function, arguments, result } => {
+                let new_args: Vec<naga_ir_core.Handle> = Vec.with_capacity(arguments.len())
+                for a in arguments { new_args.push(remap_handle(a, remap)) }
+                out.push(.Call { function, arguments: move new_args, result })
+            }
+            .Break => out.push(.Break)
+            .Continue => out.push(.Continue)
+            .Kill => out.push(.Kill)
+            .Barrier { flags } => out.push(.Barrier { flags })
+        }
+    }
+    out
+}
+
+/// Promote single-assignment top-level local variables directly to their initializer expression
+/// so read-only GLSL locals do not create unnecessary zero-initialized stack copies.
+priv fn promote_single_store_locals(mut func: naga_ir_core.Function) {
+    let nloc = func.local_variables.len()
+    let nexpr = func.expressions.len()
+    if nloc == 0 || nexpr == 0 { return }
+
+    let ok: Vec<bool> = Vec.with_capacity(nloc)
+    let store_count: Vec<u32> = Vec.with_capacity(nloc)
+    let store_val: Vec<u32> = Vec.with_capacity(nloc)
+    let store_ptr: Vec<u32> = Vec.with_capacity(nloc)
+    let store_stmt: Vec<u64> = Vec.with_capacity(nloc)
+    for i in 0..nloc {
+        ok.push(func.local_variables[i].init.is_none())
+        store_count.push(0)
+        store_val.push(0)
+        store_ptr.push(0)
+        store_stmt.push(0)
+    }
+
+    // Disqualify any local whose address is used for anything other than direct Load/Store.
+    for e in func.expressions {
+        match e {
+            .Access { base, index } => {
+                if func.expressions[base.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+                if func.expressions[index.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+            }
+            .AccessIndex { base, .. } => {
+                if func.expressions[base.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+            }
+            .Compose { components, .. } => {
+                for c in components {
+                    if func.expressions[c.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+                }
+            }
+            .Unary { expr, .. } | .As { expr, .. } => {
+                if func.expressions[expr.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+            }
+            .Binary { left, right, .. } => {
+                if func.expressions[left.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+                if func.expressions[right.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+            }
+            .Select { condition, accept, reject } => {
+                if func.expressions[condition.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+                if func.expressions[accept.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+                if func.expressions[reject.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
+            }
+            _ => {}
+        }
+    }
+
+    scan_local_stmt_uses(func.expressions, func.body, true, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
+
+    for i in 0..nloc {
+        if !ok[i] || store_count[i] != 1 || store_val[i] >= store_ptr[i] {
+            ok[i] = false
+        }
+    }
+    // Every load of a promoted local must occur after its single store.
+    for ei in 0..nexpr {
+        if func.expressions[ei] is .Load { pointer } {
+            if func.expressions[pointer.index.to_u64()] is .LocalVariable { handle } {
+                let li = handle.index.to_u64()
+                if ok[li] && ei.to_u32() <= store_ptr[li] {
+                    ok[li] = false
+                }
+            }
+        }
+    }
+
+    let any_promoted = false
+    for i in 0..nloc { if ok[i] { any_promoted = true } }
+    if !any_promoted { return }
+
+    let remap: Vec<u32> = Vec.with_capacity(nexpr)
+    let removed_expr: Vec<bool> = Vec.with_capacity(nexpr)
+    for ei in 0..nexpr {
+        remap.push(ei.to_u32())
+        removed_expr.push(false)
+    }
+    for ei in 0..nexpr {
+        match func.expressions[ei] {
+            .Load { pointer } => {
+                if func.expressions[pointer.index.to_u64()] is .LocalVariable { handle } {
+                    let li = handle.index.to_u64()
+                    if ok[li] {
+                        remap[ei] = store_val[li]
+                        removed_expr[ei] = true
+                    }
+                }
+            }
+            .LocalVariable { handle } => {
+                if ok[handle.index.to_u64()] {
+                    removed_expr[ei] = true
+                }
+            }
+            _ => {}
+        }
+    }
+    for ei in 0..nexpr {
+        let cur = remap[ei]
+        while remap[cur.to_u64()] != cur { cur = remap[cur.to_u64()] }
+        remap[ei] = cur
+    }
+
+    let drop_stmt: Vec<bool> = Vec.with_capacity(func.body.len())
+    for _ in 0..func.body.len() { drop_stmt.push(false) }
+    for li in 0..nloc {
+        if ok[li] { drop_stmt[store_stmt[li]] = true }
+    }
+
+    // Compact remaining local variables and remap their handles.
+    let loc_remap: Vec<u32> = Vec.with_capacity(nloc)
+    let new_locals: Vec<naga_ir_core.LocalVariable> = Vec.with_capacity(nloc)
+    for li in 0..nloc {
+        if ok[li] {
+            loc_remap.push(0)
+        } else {
+            loc_remap.push(new_locals.len().to_u32())
+            new_locals.push(func.local_variables[li].clone())
+        }
+    }
+    func.local_variables = move new_locals
+
+    for ei in 0..nexpr {
+        if removed_expr[ei] {
+            func.expressions[ei] = .Literal { value: .Bool { v: false } }
+            continue
+        }
+        func.expressions[ei] = match func.expressions[ei] {
+            .Compose { ty, components } => {
+                let nc: Vec<naga_ir_core.Handle> = Vec.with_capacity(components.len())
+                for c in components { nc.push(remap_handle(c, remap)) }
+                .Compose { ty, components: move nc }
+            }
+            .Access { base, index } => .Access { base: remap_handle(base, remap), index: remap_handle(index, remap) }
+            .AccessIndex { base, index } => .AccessIndex { base: remap_handle(base, remap), index }
+            .LocalVariable { handle } => .LocalVariable { handle: naga_ir_core.Handle { index: loc_remap[handle.index.to_u64()] } }
+            .Load { pointer } => .Load { pointer: remap_handle(pointer, remap) }
+            .Unary { op, expr } => .Unary { op, expr: remap_handle(expr, remap) }
+            .Binary { op, left, right } => .Binary { op, left: remap_handle(left, remap), right: remap_handle(right, remap) }
+            .Select { condition, accept, reject } => .Select {
+                condition: remap_handle(condition, remap),
+                accept: remap_handle(accept, remap),
+                reject: remap_handle(reject, remap),
+            }
+            .As { expr, kind, convert } => .As { expr: remap_handle(expr, remap), kind, convert }
+            other => other.clone()
+        }
+    }
+
+    let old_body = std.mem.replace(mut func.body, [])
+    func.body = rewrite_stmts_for_promoted(old_body, true, drop_stmt, remap, removed_expr)
 }
 
 /// Reusable GLSL 450 frontend preserving all preprocessor, lexer, and parser scratch buffers across parses.
