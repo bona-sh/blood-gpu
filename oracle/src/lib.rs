@@ -1,3 +1,4 @@
+pub mod backends;
 pub mod core_validation;
 pub mod differential;
 pub mod e2e_metal_diff;
