@@ -1,0 +1,304 @@
+/// Image instructions of a SPIR-V module.
+namespace naga_spv
+
+const OPERAND_BIAS: u32 = 0x1
+const OPERAND_LOD: u32 = 0x2
+const OPERAND_GRAD: u32 = 0x4
+const OPERAND_CONST_OFFSET: u32 = 0x8
+const OPERAND_OFFSET: u32 = 0x10
+const OPERAND_SAMPLE: u32 = 0x40
+/// MakeTexelAvailable, MakeTexelVisible, NonPrivateTexel, VolatileTexel, SignExtend, ZeroExtend.
+const OPERANDS_WITHOUT_EFFECT: u32 = 0x3f00
+
+@derive(Copy)
+struct ImageOperands {
+    bias: Option<naga_ir.Handle> = .None
+    lod: Option<naga_ir.Handle> = .None
+    gradient: Option<(naga_ir.Handle, naga_ir.Handle)> = .None
+    offset: Option<naga_ir.Handle> = .None
+    sample: Option<naga_ir.Handle> = .None
+}
+
+fn ModuleReader.image_operands(mut r: ModuleReader, allowed: u32) -> ImageOperands fails { ModuleError } {
+    let out = ImageOperands {}
+    if r.at >= r.end { return out }
+    let mask = r.next()?
+    if (mask & ~(allowed | OPERANDS_WITHOUT_EFFECT)) != 0 { fail wrong("unsupported image operands $mask") }
+    if (mask & OPERAND_BIAS) != 0 { out.bias = .Some(r.next_value()?) }
+    if (mask & OPERAND_LOD) != 0 { out.lod = .Some(r.next_value()?) }
+    if (mask & OPERAND_GRAD) != 0 { out.gradient = .Some((r.next_value()?, r.next_value()?)) }
+    if (mask & (OPERAND_CONST_OFFSET | OPERAND_OFFSET)) != 0 {
+        let id = r.next()?
+        // The IR wants a constant. naga leaves the other offsets out without a word.
+        if !r.constants.contains(id) { fail wrong("image offsets that are no constants are not supported") }
+        out.offset = .Some(r.value(id)?)
+    }
+    if (mask & OPERAND_SAMPLE) != 0 { out.sample = .Some(r.next_value()?) }
+    r.skip_rest()
+    out
+}
+
+fn ModuleReader.image_type_of(r: ModuleReader, image: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
+    match r.f.expressions.data[image.index.to_u64()] {
+        .GlobalVariable { handle } => r.m.global_variables.data[handle.index.to_u64()].ty
+        .FunctionArgument { index } => r.f.arguments[index.to_u64()].ty
+        .Access { base, .. } => {
+            let ty = r.image_type_of(base)?
+            if r.inner(ty) is .BindingArray { base: element, .. } { element } else { fail wrong("invalid image/sampler expression") }
+        }
+        _ => fail wrong("invalid image/sampler expression")
+    }
+}
+
+@derive(Copy)
+struct ImageShape {
+    dim: naga_ir.ImageDimension
+    arrayed: bool
+    class: naga_ir.ImageClass
+}
+
+fn ModuleReader.image_shape(r: ModuleReader, image: naga_ir.Handle) -> ImageShape fails { ModuleError } {
+    if r.inner(r.image_type_of(image)?) is .Image { dim, arrayed, class } { return ImageShape { dim, arrayed, class } }
+    fail wrong("invalid image")
+}
+
+@derive(Copy)
+struct Coordinates {
+    position: naga_ir.Handle
+    layer: Option<naga_ir.Handle>
+}
+
+/// Take a coordinate apart: SPIR-V has the array layer or the divisor of a projection in the same vector.
+fn ModuleReader.coordinates(mut r: ModuleReader, dim: naga_ir.ImageDimension, arrayed: bool, project: bool) -> Coordinates fails { ModuleError } {
+    let id = r.next()?
+    let e = r.lookup(id)?
+    let base = r.usable(id, e)?
+    let wanted = coordinate_size(dim)
+    let given: u32 = 1
+    let kind: naga_ir.ScalarKind = match r.inner(r.type_of(e)?) {
+        .Scalar { scalar } => scalar.kind
+        .Vector { size, scalar } => {
+            given = size.count()
+            scalar.kind
+        }
+        _ => fail wrong("invalid texture coordinate %$id")
+    }
+    let count: u32 = if wanted is .Some(s) { s.count() } else { 1 }
+    if given < count || ((arrayed || project) && given == count) { fail wrong("invalid texture coordinate %$id") }
+    if !arrayed && !project {
+        if given == count { return Coordinates { position: base, layer: .None } }
+        let position = match wanted {
+            .Some(size) => r.append(.Swizzle { size, vector: base, pattern: [.X, .Y, .Z, .W] })
+            .None => r.append(.AccessIndex { base, index: 0 })
+        }
+        return Coordinates { position, layer: .None }
+    }
+    let divisor: Option<naga_ir.Handle> = if project { .Some(r.append(.AccessIndex { base, index: count })) } else { .None }
+    let components: Vec<naga_ir.Handle> = []
+    for index in 0..count {
+        let c = r.append(.AccessIndex { base, index })
+        if divisor is .Some(right) { c = r.append(.Binary { op: .Divide, left: c, right }) }
+        components.push(c)
+    }
+    let position = match wanted {
+        .Some(size) => {
+            let ty = r.unnamed(.Vector { size, scalar: naga_ir.Scalar { kind, width: 4 } })
+            r.append(.Compose { ty, components: move components })
+        }
+        .None => components[0]
+    }
+    if project { return Coordinates { position, layer: .None } }
+    let layer = r.append(.AccessIndex { base, index: count })
+    Coordinates { position, layer: .Some(r.append(.As { kind: .Sint, expr: layer, convert: .Some(4) })) }
+}
+
+fn ModuleReader.image_instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    match inst.op {
+        // OpSampledImage
+        86 => {
+            inst.expect(5)?
+            let _ = r.next()?
+            let id = r.next()?
+            let image = r.lookup(r.next()?)?.handle
+            let sampler = r.lookup(r.next()?)?.handle
+            r.f.sampled_images.insert(id, SampledImage { image, sampler })
+        }
+        87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 96 | 97 => r.image_sample(inst)?
+        // OpImageFetch, OpImageRead
+        95 | 98 => r.image_load(inst)?
+        99 => r.image_store(inst)?
+        // OpImage
+        100 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let source = r.next()?
+            r.define(id, ty, r.sampled_image(source)?.image)
+        }
+        // OpImageQuerySizeLod, OpImageQuerySize, OpImageQueryLevels, OpImageQuerySamples
+        103 | 104 | 106 | 107 => {
+            inst.expect(if inst.op == 103 { 5 } else { 4 })?
+            let ty = r.next()?
+            let id = r.next()?
+            let image = r.lookup(r.next()?)?.handle
+            let query: naga_ir.ImageQuery = match inst.op {
+                103 => .Size { level: .Some(r.next_value()?) }
+                104 => .Size { level: .None }
+                106 => .NumLevels
+                _ => .NumSamples
+            }
+            r.define(id, ty, r.image_query(image, query, ty)?)
+        }
+        _ => fail unsupported(inst.op)
+    }
+}
+
+fn ModuleReader.image_query(mut r: ModuleReader, image: naga_ir.Handle, query: naga_ir.ImageQuery, ty: u32) -> naga_ir.Handle fails { ModuleError } {
+    let shape = r.image_shape(image)?
+    let value = r.append(.ImageQuery { image, query })
+    // SPIR-V counts the layers with the size.
+    if query is .Size { .. } {
+        if shape.arrayed {
+            let layers = r.append(.ImageQuery { image, query: .NumLayers })
+            let parts: Vec<naga_ir.Handle> = []
+            let count: u32 = match shape.dim {
+                .D1 => 1
+                .D2 | .Cube => 2
+                .D3 => 3
+            }
+            if count == 1 { parts.push(value) } else {
+                for index in 0..count { parts.push(r.append(.AccessIndex { base: value, index })) }
+            }
+            parts.push(layers)
+            let whole = r.unnamed(.Vector { size: vector_size(count + 1)?, scalar: naga_ir.SCALAR_U32 })
+            value = r.append(.Compose { ty: whole, components: move parts })
+        }
+    }
+    if r.scalar_kind_of(ty)? == .Sint { value = r.append(.As { expr: value, kind: .Sint, convert: .Some(4) }) }
+    value
+}
+
+fn ModuleReader.sampled_image(r: ModuleReader, id: u32) -> SampledImage fails { ModuleError } {
+    if r.f.sampled_images.lookup(id) is .Some(s) { return s }
+    if r.f.values.contains(id) { fail wrong("%$id is a combined image and sampler, which WebGPU doesn't have") }
+    fail bad_id(id)
+}
+
+fn ModuleReader.image_store(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let image = r.lookup(r.next()?)?.handle
+    let shape = r.image_shape(image)?
+    let c = r.coordinates(shape.dim, shape.arrayed, false)?
+    let value_id = r.next()?
+    let e = r.lookup(value_id)?
+    let value = r.usable(value_id, e)?
+    let _ = r.image_operands(0)?
+    match r.inner(r.type_of(e)?) {
+        .Scalar { .. } => value = r.append(.Splat { size: .Quad, value })
+        .Vector { size, .. } => match size {
+            .Bi => value = r.append(.Swizzle { size: .Quad, vector: value, pattern: [.X, .Y, .Y, .Y] })
+            .Tri => value = r.append(.Swizzle { size: .Quad, vector: value, pattern: [.X, .Y, .Z, .Z] })
+            .Quad => {}
+        }
+        _ => fail wrong("invalid vector type %${e.type_id}")
+    }
+    r.push(.ImageStore { image, coordinate: c.position, array_index: c.layer, value })
+}
+
+fn ModuleReader.image_load(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(5)?
+    let ty = r.next()?
+    let id = r.next()?
+    let image = r.lookup(r.next()?)?.handle
+    let shape = r.image_shape(image)?
+    let c = r.coordinates(shape.dim, shape.arrayed, false)?
+    let ops = r.image_operands(OPERAND_LOD | OPERAND_SAMPLE | OPERAND_CONST_OFFSET)?
+    let coordinate = c.position
+    if ops.offset is .Some(offset) { coordinate = r.append(.Binary { op: .Add, left: coordinate, right: offset }) }
+    let value = r.append(.ImageLoad { image, coordinate, array_index: c.layer, sample: ops.sample, level: ops.lod })
+    r.define(id, ty, r.spread_depth(value, shape, ty)?)
+}
+
+/// A depth texture gives one number, SPIR-V a vector.
+fn ModuleReader.spread_depth(mut r: ModuleReader, value: naga_ir.Handle, shape: ImageShape, ty: u32) -> naga_ir.Handle fails { ModuleError } {
+    if !(shape.class is .Depth { .. }) { return value }
+    match r.inner(r.type_ref(ty)?.handle) {
+        .Vector { size, .. } => r.append(.Splat { size, value })
+        _ => value
+    }
+}
+
+/// Note how the variable or parameter behind an image or sampler is sampled.
+fn ModuleReader.note_use(mut r: ModuleReader, resource: naga_ir.Handle, flags: u32) fails { ModuleError } {
+    let root = resource
+    if r.f.expressions.data[root.index.to_u64()] is .Access { base, .. } { root = base }
+    match r.f.expressions.data[root.index.to_u64()] {
+        .GlobalVariable { handle } => r.note_sampling(handle, flags)
+        .FunctionArgument { index } => r.f.sampling[index.to_u64()] |= flags
+        _ => fail wrong("invalid global var")
+    }
+}
+
+fn ModuleReader.image_sample(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    let gather = inst.op == OP_IMAGE_GATHER || inst.op == OP_IMAGE_DREF_GATHER
+    let compare = inst.op == 89 || inst.op == 90 || inst.op == 93 || inst.op == 94 || inst.op == OP_IMAGE_DREF_GATHER
+    let project = inst.op >= 91 && inst.op <= 94
+    inst.expect_at_least(if gather || compare { 6 } else { 5 })?
+    let ty = r.next()?
+    let id = r.next()?
+    let si = r.sampled_image(r.next()?)?
+    let shape = r.image_shape(si.image)?
+    if project && shape.arrayed { fail wrong("projected sampling of an array is not supported") }
+    let coordinate_id = r.words[r.at]
+    let c = r.coordinates(shape.dim, shape.arrayed, project)?
+    let depth_ref: Option<naga_ir.Handle> = .None
+    let component: Option<naga_ir.SwizzleComponent> = if gather { .Some(.X) } else { .None }
+    if compare {
+        let reference = r.next_value()?
+        if project {
+            let base = r.value(coordinate_id)?
+            let right = r.append(.AccessIndex { base, index: if coordinate_size(shape.dim) is .Some(s) { s.count() } else { 1 } })
+            reference = r.append(.Binary { op: .Divide, left: reference, right })
+        }
+        depth_ref = .Some(reference)
+    } else if gather {
+        let which = r.next_constant("gather component")?
+        component = .Some(match which {
+            0 => .X
+            1 => .Y
+            2 => .Z
+            3 => .W
+            _ => fail wrong("invalid gather component $which")
+        })
+    }
+    let sampling_operands = if gather { 0 } else { OPERAND_BIAS | OPERAND_LOD | OPERAND_GRAD }
+    let ops = r.image_operands(sampling_operands | OPERAND_CONST_OFFSET | OPERAND_OFFSET)?
+    let level: naga_ir.SampleLevel = if gather { .Zero } else { .Auto }
+    if ops.bias is .Some(expr) { level = .Bias { expr } }
+    if ops.lod is .Some(expr) {
+        // As naga does: a comparison has no other level, and one of a depth texture is an integer.
+        level = if compare {
+            .Zero
+        } else if shape.class is .Depth { .. } {
+            .Exact { expr: r.append(.As { expr, kind: .Sint, convert: .Some(4) }) }
+        } else {
+            .Exact { expr }
+        }
+    }
+    if ops.gradient is .Some((x, y)) { level = if compare { .Zero } else { .Gradient { x, y } } }
+    let flags = if compare { SAMPLED_COMPARISON } else { SAMPLED_REGULAR }
+    r.note_use(si.image, flags)?
+    r.note_use(si.sampler, flags)?
+    let value = r.append(.ImageSample {
+        image: si.image,
+        sampler: si.sampler,
+        gather: component,
+        coordinate: c.position,
+        array_index: c.layer,
+        offset: ops.offset,
+        level,
+        depth_ref,
+    })
+    if !compare && !gather { value = r.spread_depth(value, shape, ty)? }
+    r.define(id, ty, value)
+}

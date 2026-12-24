@@ -1,0 +1,559 @@
+/// Functions of a SPIR-V module: control flow, `OpPhi`, entry points and what is known only once all were read.
+namespace naga_spv
+
+/// Part of a body, which becomes statements when the function ends.
+@derive(Copy)
+enum Fragment {
+    /// The statements of a SPIR-V block, by index.
+    Statements { block: u64 }
+    If { condition: naga_ir.Handle, accept: u64, reject: u64 }
+    Loop { body: u64, continuing: u64, break_if: Option<naga_ir.Handle> }
+    /// By index into `FunctionReader.switches`.
+    Switch { index: u64 }
+    Break
+    Continue
+}
+
+struct SwitchParts {
+    selector: naga_ir.Handle
+    cases: Vec<(i32, u64)>
+    default: u64
+}
+
+@derive(Copy)
+enum BodyKind {
+    Plain
+    Loop { merge: u32, continuing: u32 }
+    Case { merge: u32 }
+}
+
+struct Body {
+    parent: u64
+    kind: BodyKind
+    depth: u32
+    fragments: Vec<Fragment>
+}
+
+/// What a branch to the label of a merge block means.
+@derive(Copy, Eq)
+enum MergeKind {
+    LoopMerge
+    LoopContinue
+    SelectionMerge
+    SwitchMerge
+}
+
+@derive(Copy)
+struct PhiSource {
+    value: u32
+    predecessor: u32
+}
+
+struct Phi {
+    local: naga_ir.Handle
+    sources: Vec<PhiSource>
+}
+
+/// What a pointer into a row-major matrix points to. The matrix is transposed in memory, whose element in column `c`
+/// and row `r` is `matrix[r][c]`.
+@derive(Copy)
+enum RowMajor {
+    /// The matrix, or an array of them.
+    Whole
+    /// A column of the matrix the pointer of the IR is at.
+    Column { index: naga_ir.Handle, known: Option<u32> }
+}
+
+@derive(Copy)
+struct SampledImage {
+    image: naga_ir.Handle
+    sampler: naga_ir.Handle
+}
+
+struct CallSite {
+    callee: u32
+    arguments: Vec<naga_ir.Handle>
+}
+
+/// A function read to its end. How its parameters are sampled is complete once that of its callees is.
+struct ReadFunction {
+    id: u32
+    fun: naga_ir.Function
+    calls: Vec<CallSite>
+    sampling: Vec<u32>
+}
+
+struct FunctionReader {
+    id: u32
+    arguments: Vec<naga_ir.FunctionArgument>
+    expressions: naga_ir.Arena<naga_ir.Expression>
+    locals: naga_ir.Arena<naga_ir.LocalVariable>
+    values: Map<u32, ExprRef>
+    row_major: Map<u32, RowMajor>
+    sampled_images: Map<u32, SampledImage>
+    phis: Vec<Phi>
+    blocks: Vec<naga_ir.Block>
+    block_of: Map<u32, u64>
+    bodies: Vec<Body>
+    body_of: Map<u32, u64>
+    mergers: Map<u32, MergeKind>
+    switches: Vec<SwitchParts>
+    calls: Vec<CallSite>
+    sampling: Vec<u32>
+    // The block being read.
+    label: u32
+    body: u64
+    block: naga_ir.Block
+    emitted: u32
+}
+
+/// What has been used with atomic instructions; SPIR-V has no atomic types.
+struct AtomicUpgrades {
+    globals: Set<naga_ir.Handle>
+    fields: Set<MemberKey>
+}
+
+fn FunctionReader.new(id: u32) -> FunctionReader {
+    FunctionReader {
+        id,
+        arguments: [],
+        expressions: naga_ir.Arena.new(),
+        locals: naga_ir.Arena.new(),
+        values: Map.new(),
+        row_major: Map.new(),
+        sampled_images: Map.new(),
+        phis: [],
+        blocks: [],
+        block_of: Map.new(),
+        bodies: [Body { parent: 0, kind: .Plain, depth: 0, fragments: [] }],
+        body_of: Map.new(),
+        mergers: Map.new(),
+        switches: [],
+        calls: [],
+        sampling: [],
+        label: 0,
+        body: 0,
+        block: naga_ir.Block.new(),
+        emitted: 0,
+    }
+}
+
+fn FunctionReader.add_body(mut f: FunctionReader, parent: u64, kind: BodyKind) -> u64 fails { ModuleError } {
+    let depth = f.bodies[parent].depth + 1
+    if depth > MAX_NESTING { fail wrong("control flow is nested too deeply") }
+    f.bodies.push(Body { parent, kind, depth, fragments: [] })
+    f.bodies.len() - 1
+}
+
+fn FunctionReader.is_inside(f: FunctionReader, body: u64, outer: u64) -> bool {
+    let at = body
+    loop {
+        if at == outer { return true }
+        if at == 0 { return false }
+        at = f.bodies[at].parent
+    }
+}
+
+fn FunctionReader.new_local(mut f: FunctionReader, name: Option<str>, ty: naga_ir.Handle) -> naga_ir.Handle {
+    f.locals.append(naga_ir.LocalVariable { name: name.clone(), ty, init: .None }, naga_ir.SPAN_UNDEFINED)
+}
+
+fn ModuleReader.function(mut r: ModuleReader) fails { ModuleError } {
+    let result_type = r.next()?
+    let id = r.next()?
+    let _ = r.next()?
+    let type_id = r.next()?
+    r.f = FunctionReader.new(id)
+    let .Some(ft) = r.function_types.lookup(type_id) else { fail bad_id(type_id) }
+    if ft.result != result_type { fail wrong("wrong function result type %$result_type") }
+    let result: Option<naga_ir.FunctionResult> = if r.void_type == .Some(result_type) {
+        .None
+    } else {
+        .Some(naga_ir.FunctionResult { ty: r.type_ref(result_type)?.handle })
+    }
+    let name = r.take_name(id)
+    r.visible_everywhere()
+    for i in 0..ft.parameters.len() {
+        let inst = r.next_inst()?
+        if inst.op != OP_FUNCTION_PARAMETER || inst.words != 3 { fail wrong("invalid parameter ${inst.op}") }
+        let ty_id = r.next()?
+        let param = r.next()?
+        let handle = r.f.expressions.append(.FunctionArgument { index: i.to_u32() }, r.span)
+        r.f.values.insert(param, ExprRef { handle, type_id: ty_id, block: 0 })
+        if ty_id != ft.parameters[i] { fail wrong("wrong function argument type %$ty_id") }
+        let ty = r.type_ref(ty_id)?.handle
+        r.f.arguments.push(naga_ir.FunctionArgument { name: r.take_name(param), ty })
+        r.f.sampling.push(0)
+    }
+    loop {
+        let inst = r.next_inst()?
+        match inst.op {
+            // OpLine
+            8 => r.skip_rest()
+            // OpLabel
+            248 => {
+                inst.expect(2)?
+                let label = r.next()?
+                r.basic_block(label)?
+            }
+            // OpFunctionEnd
+            56 => break
+            // OpExtInst
+            12 => r.debug_instruction(inst)?
+            _ => fail unsupported(inst.op)
+        }
+    }
+    r.assign_phis()?
+    let body = r.f.statements(0)
+    let f = std.mem.replace(mut r.f, FunctionReader.new(0))
+    let fun = naga_ir.Function {
+        name: move name,
+        arguments: move f.arguments,
+        result,
+        local_variables: move f.locals,
+        expressions: move f.expressions,
+        named_expressions: Map.new(),
+        body: move body,
+    }
+    r.functions.push(ReadFunction { id, fun: move fun, calls: move f.calls, sampling: move f.sampling })
+}
+
+/// Expressions for the variables and constants of the module.
+fn ModuleReader.visible_everywhere(mut r: ModuleReader) {
+    for id in r.variables.keys() {
+        if r.variables.lookup(id) is .Some(v) {
+            let handle = r.f.expressions.append(.GlobalVariable { handle: v.handle }, naga_ir.SPAN_UNDEFINED)
+            r.f.values.insert(id, ExprRef { handle, type_id: v.type_id, block: 0 })
+        }
+    }
+    for id in r.constants.keys() {
+        if r.constants.lookup(id) is .Some(c) {
+            let handle = r.f.expressions.append(c.expression(), naga_ir.SPAN_UNDEFINED)
+            r.f.values.insert(id, ExprRef { handle, type_id: c.type_id, block: 0 })
+        }
+    }
+}
+
+/// Store the sources of every phi in its variable, at the end of the block they come from.
+fn ModuleReader.assign_phis(mut r: ModuleReader) fails { ModuleError } {
+    let none = naga_ir.SPAN_UNDEFINED
+    for i in 0..r.f.phis.len() {
+        let target = r.f.expressions.append(.LocalVariable { handle: r.f.phis[i].local }, none)
+        for k in 0..r.f.phis[i].sources.len() {
+            let s = r.f.phis[i].sources[k]
+            let .Some(source) = r.f.values.lookup(s.value) else { fail bad_id(s.value) }
+            let .Some(block) = r.f.block_of.lookup(s.predecessor) else { fail bad_id(s.predecessor) }
+            let .Some(body) = r.f.body_of.lookup(s.predecessor) else { fail bad_id(s.predecessor) }
+            let value = source.handle
+            if !r.f.is_inside(body, r.f.body_of.lookup(source.block) ?? 0) {
+                let .Some(home) = r.f.block_of.lookup(source.block) else { fail bad_id(source.block) }
+                let ty = r.type_ref(source.type_id)?.handle
+                let local = r.f.new_local(.None, ty)
+                let pointer = r.f.expressions.append(.LocalVariable { handle: local }, none)
+                let start = r.f.expressions.len()
+                value = r.f.expressions.append(.Load { pointer }, none)
+                r.f.blocks[block].push(.Emit { range: r.f.expressions.range_from(start) }, none)
+                r.f.blocks[home].push(.Store { pointer, value: source.handle }, none)
+            }
+            r.f.blocks[block].push(.Store { pointer: target, value }, none)
+        }
+    }
+}
+
+fn is_terminator(s: naga_ir.Statement) -> bool {
+    s is .Break | .Continue | .Return { .. } | .Kill
+}
+
+/// The statements of a body. `add_body` limits how deep this goes.
+fn FunctionReader.statements(mut f: FunctionReader, body: u64) -> naga_ir.Block {
+    let none = naga_ir.SPAN_UNDEFINED
+    let out = naga_ir.Block.new()
+    for i in 0..f.bodies[body].fragments.len() {
+        match f.bodies[body].fragments[i] {
+            .Statements { block } => {
+                let b = std.mem.replace(mut f.blocks[block], naga_ir.Block.new())
+                out.stmts.append_move(move b.stmts)
+                out.spans.append_move(move b.spans)
+            }
+            .If { condition, accept, reject } => {
+                let a = f.statements(accept)
+                let b = f.statements(reject)
+                out.push(.If { condition, accept: move a, reject: move b }, none)
+            }
+            .Loop { body: inner, continuing, break_if } => {
+                let a = f.statements(inner)
+                let b = f.statements(continuing)
+                out.push(.Loop { body: move a, continuing: move b, break_if }, none)
+            }
+            .Switch { index } => {
+                let cases: Vec<naga_ir.SwitchCase> = []
+                for k in 0..f.switches[index].cases.len() {
+                    let (value, inner) = f.switches[index].cases[k]
+                    let b = f.statements(inner)
+                    let fall_through = b.is_empty() || !is_terminator(b.stmts[b.stmts.len() - 1])
+                    cases.push(naga_ir.SwitchCase { value: .I32 { v: value }, body: move b, fall_through })
+                }
+                let b = f.statements(f.switches[index].default)
+                cases.push(naga_ir.SwitchCase { value: .Default, body: move b })
+                out.push(.Switch { selector: f.switches[index].selector, cases: move cases }, none)
+            }
+            .Break => out.push(.Break, none)
+            .Continue => out.push(.Continue, none)
+        }
+    }
+    out
+}
+
+// The whole module -----------------------------------------------------------------------------------------------------
+
+fn ModuleReader.finish_functions(mut r: ModuleReader) fails { ModuleError } {
+    for i in 0..r.functions.len() {
+        for e in 0..r.entry_points.len() {
+            if r.entry_points[e].function == r.functions[i].id { r.wrap_entry_point(e)? }
+        }
+    }
+    // A function comes after the ones it calls, so theirs is complete.
+    let sampling: Vec<Vec<u32>> = []
+    let functions = std.mem.replace(mut r.functions, [])
+    let place: Vec<Option<ReadFunction>> = []
+    for _ in 0..r.function_order.len() { place.push(.None) }
+    for f in move functions {
+        let .Some(at) = r.function_order.lookup(f.id) else { fail bad_id(f.id) }
+        place[at.to_u64()] = .Some(move f)
+    }
+    for p in move place {
+        // Only a function whose id is used twice leaves a gap.
+        let .Some(f) = move p else { fail wrong("a function id is used twice") }
+        for c in f.calls {
+            let .Some(callee) = r.function_order.lookup(c.callee) else { fail bad_id(c.callee) }
+            for a in 0..c.arguments.len() {
+                if callee.to_u64() >= sampling.len() || a >= sampling[callee.to_u64()].len() { continue }
+                let flags = sampling[callee.to_u64()][a]
+                if flags == 0 { continue }
+                match f.fun.expressions.data[c.arguments[a].index.to_u64()] {
+                    .GlobalVariable { handle } => r.note_sampling(handle, flags)
+                    .FunctionArgument { index } => f.sampling[index.to_u64()] |= flags
+                    _ => fail wrong("invalid global var")
+                }
+            }
+        }
+        sampling.push(move f.sampling)
+        let _ = r.m.functions.append(move f.fun, naga_ir.SPAN_UNDEFINED)
+    }
+    for g in r.sampling.keys() {
+        if ((r.sampling.lookup(g) ?? 0) & SAMPLED_COMPARISON) != 0 { r.make_comparison(g)? }
+    }
+}
+
+fn ModuleReader.note_sampling(mut r: ModuleReader, global: naga_ir.Handle, flags: u32) {
+    if r.sampling.lookup(global) is .Some(old) { r.sampling.insert(global, old | flags) }
+}
+
+/// Give a variable that is sampled with a comparison the type for it.
+fn ModuleReader.make_comparison(mut r: ModuleReader, global: naga_ir.Handle) fails { ModuleError } {
+    if r.sampling.lookup(global) == .Some(SAMPLED_COMPARISON | SAMPLED_REGULAR) {
+        fail wrong("inconsistent comparison sampling of `${r.m.global_variables.data[global.index.to_u64()].name ?? ""}`")
+    }
+    let ty = r.m.global_variables.data[global.index.to_u64()].ty
+    let inner: naga_ir.TypeInner = match r.inner(ty) {
+        .Image { dim, arrayed, class: .Sampled { multi, .. } } => .Image { dim, arrayed, class: .Depth { multi } }
+        .Sampler { .. } => .Sampler { comparison: true }
+        _ => fail wrong("comparison sampling of a binding array is not supported")
+    }
+    let name = r.m.types.data[ty.index.to_u64()].name.clone()
+    let new = r.m.types.insert(naga_ir.Type { name: move name, inner: move inner }, r.m.types.get_span(ty))
+    r.m.global_variables.data[global.index.to_u64()].ty = new
+}
+
+/// The interpolation a varying has if it names none.
+fn with_default_interpolation(b: naga_ir.Binding, inner: naga_ir.TypeInner) -> naga_ir.Binding {
+    match b {
+        .Location { location, interpolation: .None, sampling: _, blend_src, per_primitive } => match inner.scalar_kind() {
+            .Some(.Float) => .Location { location, interpolation: .Some(.Perspective), sampling: .Some(.Center), blend_src, per_primitive }
+            .Some(.Sint) | .Some(.Uint) => .Location { location, interpolation: .Some(.Flat), sampling: .None, blend_src, per_primitive }
+            _ => b
+        }
+        _ => b
+    }
+}
+
+@derive(Copy)
+struct EntryVariable {
+    global: naga_ir.Handle
+    kind: VariableKind
+}
+
+/// The entry point itself: store the inputs, call the function, return the outputs.
+fn ModuleReader.wrap_entry_point(mut r: ModuleReader, index: u64) fails { ModuleError } {
+    let none = naga_ir.SPAN_UNDEFINED
+    let stage = r.entry_points[index].stage
+    let f = naga_ir.Function.new(.Some("${r.entry_points[index].name}_wrap"))
+    let variables: Vec<EntryVariable> = []
+    for id in r.entry_points[index].variables {
+        let .Some(v) = r.variables.lookup(id) else { fail bad_id(id) }
+        variables.push(EntryVariable { global: v.handle, kind: v.kind })
+    }
+    for v in variables {
+        let .Input { ty, binding } = v.kind else { continue }
+        let global = r.m.global_variables.data[v.global.index.to_u64()]
+        let value = f.expressions.append(.FunctionArgument { index: f.arguments.len().to_u32() }, none)
+        if ty != global.ty {
+            value = f.expressions.append(.As { expr: value, kind: .Sint, convert: .Some(4) }, none)
+            f.body.push(.Emit { range: f.expressions.range_from(value.index) }, none)
+        }
+        let pointer = f.expressions.append(.GlobalVariable { handle: v.global }, none)
+        f.body.push(.Store { pointer, value }, none)
+        let b = if stage == .Fragment { with_default_interpolation(binding, r.inner(ty)) } else { binding }
+        f.arguments.push(naga_ir.FunctionArgument { name: global.name.clone(), ty, binding: .Some(b) })
+    }
+    let .Some(callee) = r.function_order.lookup(r.entry_points[index].function) else { fail bad_id(r.entry_points[index].function) }
+    f.body.push(.Call { function: naga_ir.Handle { index: callee }, arguments: [], result: .None }, none)
+
+    let members: Vec<naga_ir.StructMember> = []
+    let components: Vec<naga_ir.Handle> = []
+    let end: u32 = 0
+    let alignment = naga_ir.ALIGN_ONE
+    for v in variables {
+        let .Output { ty, binding } = v.kind else { continue }
+        let base = f.expressions.append(.GlobalVariable { handle: v.global }, none)
+        r.drop_unused_builtins(ty)
+        let parts: Vec<(naga_ir.StructMember, Option<u32>)> = []
+        if r.inner(ty) is .Struct { members: inner_members, .. } {
+            for i in 0..inner_members.len() {
+                if inner_members[i].binding.is_some() { parts.push((inner_members[i].clone(), .Some(i.to_u32()))) }
+            }
+        } else {
+            parts.push((naga_ir.StructMember { name: .None, ty, binding }, .None))
+        }
+        for (part, at) in move parts {
+            let member = move part
+            if stage == .Vertex && member.binding is .Some(b) { member.binding = .Some(with_default_interpolation(b, r.inner(member.ty))) }
+            let layout = r.layout(member.ty)?
+            member.offset = layout.alignment.round_up(end)
+            if member.offset > naga_ir.MAX_TYPE_SIZE - layout.size { fail wrong("the outputs of an entry point are too large") }
+            end = member.offset + layout.size
+            alignment = alignment.max_align(layout.alignment)
+            members.push(move member)
+            components.push(match at {
+                .Some(i) => f.expressions.append(.AccessIndex { base, index: i }, none)
+                .None => base
+            })
+        }
+    }
+    let start = f.expressions.len()
+    for i in 0..components.len() { components[i] = f.expressions.append(.Load { pointer: components[i] }, none) }
+    if members.len() == 1 {
+        f.body.push(.Emit { range: f.expressions.range_from(start) }, none)
+        f.body.push(.Return { value: .Some(components[0]) }, none)
+        f.result = .Some(naga_ir.FunctionResult { ty: members[0].ty, binding: members[0].binding })
+    } else if members.len() > 1 {
+        let ty = r.unnamed(.Struct { members: move members, span: alignment.round_up(end) })
+        let value = f.expressions.append(.Compose { ty, components: move components }, none)
+        f.body.push(.Emit { range: f.expressions.range_from(start) }, none)
+        f.body.push(.Return { value: .Some(value) }, none)
+        f.result = .Some(naga_ir.FunctionResult { ty })
+    }
+    r.m.entry_points.push(naga_ir.EntryPoint {
+        name: r.entry_points[index].name.clone(),
+        stage,
+        early_depth_test: r.entry_points[index].early_depth_test,
+        workgroup_size: r.entry_points[index].workgroup_size,
+        function: move f,
+    })
+}
+
+/// `gl_PerVertex` declares built-ins most shaders never write; those are no outputs.
+fn ModuleReader.drop_unused_builtins(mut r: ModuleReader, ty: naga_ir.Handle) {
+    let .Struct { members, span } = r.inner(ty) else { return }
+    let kept = members.clone()
+    let changed = false
+    for i in 0..kept.len() {
+        if kept[i].binding is .Some(.BuiltIn { builtin }) {
+            if !r.used_builtins.contains(builtin) {
+                kept[i].binding = .None
+                changed = true
+            }
+        }
+    }
+    if changed {
+        let name = r.m.types.data[ty.index.to_u64()].name.clone()
+        r.m.types.replace(ty, naga_ir.Type { name: move name, inner: .Struct { members: move kept, span } }) catch { naga_ir.BadHandle { .. } => {} }
+    }
+}
+
+// Atomics --------------------------------------------------------------------------------------------------------------
+
+/// Note that an atomic instruction used this pointer. Returns the type of what it points to.
+fn ModuleReader.record_atomic(mut r: ModuleReader, pointer: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
+    // From the pointer to its variable.
+    let path: Vec<Option<u32>> = []
+    let at = pointer
+    let global = loop {
+        match r.f.expressions.data[at.index.to_u64()] {
+            .Access { base, .. } => {
+                path.push(.None)
+                at = base
+            }
+            .AccessIndex { base, index } => {
+                path.push(.Some(index))
+                at = base
+            }
+            .GlobalVariable { handle } => break handle
+            _ => fail wrong("atomic upgrade error: atomic operations on something that is no global variable")
+        }
+    }
+    let _ = r.atomics.globals.insert(global)
+    let ty = r.m.global_variables.data[global.index.to_u64()].ty
+    path.reverse()
+    for step in path {
+        ty = match r.inner(ty) {
+            .Struct { members, .. } => match step {
+                .Some(i) => {
+                    if i.to_u64() >= members.len() { fail wrong("invalid access index %$i") }
+                    let member = members[i.to_u64()].ty
+                    let _ = r.atomics.fields.insert(MemberKey { owner: ty.index, index: i })
+                    member
+                }
+                .None => fail wrong("invalid access into a struct")
+            }
+            .Array { base, .. } | .BindingArray { base, .. } => base
+            _ => fail wrong("atomic operations only work on scalars in structs and arrays")
+        }
+    }
+    ty
+}
+
+fn ModuleReader.upgrade_atomics(mut r: ModuleReader) fails { ModuleError } {
+    let upgraded: Map<naga_ir.Handle, naga_ir.Handle> = Map.new()
+    for i in 0..r.m.global_variables.data.len() {
+        if !r.atomics.globals.contains(naga_ir.Handle.from_u64(i)) { continue }
+        if r.m.global_variables.data[i].init.is_some() {
+            fail wrong("atomic upgrade error: atomic variables with an initializer are not supported")
+        }
+        let ty = r.atomic_type(r.m.global_variables.data[i].ty, mut upgraded)
+        r.m.global_variables.data[i].ty = ty
+    }
+}
+
+/// The type with atomics where atomic instructions reached it. `add_type` limits how deep this goes.
+fn ModuleReader.atomic_type(mut r: ModuleReader, ty: naga_ir.Handle, mut upgraded: Map<naga_ir.Handle, naga_ir.Handle>) -> naga_ir.Handle {
+    if upgraded.lookup(ty) is .Some(new) { return new }
+    let inner: naga_ir.TypeInner = match r.inner(ty).clone() {
+        .Scalar { scalar } => .Atomic { scalar }
+        .Pointer { base, space } => .Pointer { base: r.atomic_type(base, mut upgraded), space }
+        .Array { base, size, stride } => .Array { base: r.atomic_type(base, mut upgraded), size, stride }
+        .BindingArray { base, size } => .BindingArray { base: r.atomic_type(base, mut upgraded), size }
+        .Struct { members, span } => {
+            let new = members.clone()
+            for i in 0..new.len() {
+                if r.atomics.fields.contains(MemberKey { owner: ty.index, index: i.to_u32() }) { new[i].ty = r.atomic_type(new[i].ty, mut upgraded) }
+            }
+            .Struct { members: move new, span }
+        }
+        _ => return ty
+    }
+    let name = r.m.types.data[ty.index.to_u64()].name.clone()
+    let new = r.m.types.insert(naga_ir.Type { name: move name, inner: move inner }, r.m.types.get_span(ty))
+    upgraded.insert(ty, new)
+    new
+}
