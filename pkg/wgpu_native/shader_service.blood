@@ -67,6 +67,22 @@ priv fn share_result(raw: u64) -> Option<Shared<CompileResult>> needs { Threads 
     }
 }
 
+/// Drop the handle's reference. Threads still reading keep theirs.
+priv fn release_result(raw: u64) needs { Threads } {
+    loop {
+        match move std.hot.try_box_lease(raw, std.hot.box_key<ResultBox>()) {
+            .Claimed((lease, value)) => {
+                std.hot.box_retire(move lease)
+                let ResultBox { shared } = move value
+                Shared.release(move shared)
+                return
+            }
+            .Busy => { let _ = Threads.sched_yield() }
+            .Invalid => return
+        }
+    }
+}
+
 /// Run `f` on the result behind `raw`, or give `fallback` for a stale handle.
 priv fn with_result(raw: u64, fallback: u64, f: CompileResult -> u64 from { f }) -> u64 needs { Threads } {
     match move share_result(raw) {
@@ -98,6 +114,8 @@ priv fn validate(source: str, module: naga_ir_core.Module) fails { CompileError 
 priv fn lower_wgsl(source: str, mut plan: naga_wgsl.OverridePlan) -> naga_ir_core.Module fails { CompileError } {
     let fe = naga_wgsl.frontend_new()
     let module = naga_wgsl.frontend_parse_with_overrides(mut fe, source, mut plan) catch {
+        // About the caller's values, not the source; naga gives these no location either.
+        naga_wgsl.WgslError { kind: .MissingOverrideValue | .InvalidOverrideValue, span: _, message } => fail CompileError { text: move message }
         e => fail CompileError { text: "Shader parsing ${wgsl_error_text(source, e)}" }
     }
     naga_wgsl.normalize_module(mut module)
@@ -144,22 +162,30 @@ priv fn module_result(
     CompileResult { ok: true, text: "", words: move words, module: .Some(ShaderModule { source: move source, ir: move ir, overrides: move overrides }) }
 }
 
-@export("bgn_module_create")
-pub fn bgn_module_create(source_kind: u32, stage: u32, src: [u8]) -> u64 {
-    store_result(compile_module(source_kind, stage, src) catch { CompileError { text } => failed(move text) })
+priv fn compile(kind: u32, stage: u32, src: [u8]) -> CompileResult {
+    compile_module(kind, stage, src) catch { CompileError { text } => failed(move text) }
 }
 
-@export("bgn_translate")
-pub fn bgn_translate(module: u64, entry: [u8], req: [u32], strings: [u8]) -> u64 needs { Threads } {
+priv fn translate_result(module: u64, entry: [u8], req: [u32], strings: [u8]) -> CompileResult needs { Threads } {
     let .Some(shared) = move share_result(module) else {
-        return store_result(failed("The shader module handle is invalid or was released"))
+        return failed("The shader module handle is invalid or was released")
     }
     let out = Shared.with(shared, { r => match r.module {
         .Some(m) => translate(m, entry, req, strings) catch { CompileError { text } => failed(move text) }
         .None => failed("The shader module is invalid")
     } })
     Shared.release(move shared)
-    store_result(move out)
+    out
+}
+
+@export("bgn_module_create")
+pub fn bgn_module_create(source_kind: u32, stage: u32, src: [u8]) -> u64 {
+    store_result(compile(source_kind, stage, src))
+}
+
+@export("bgn_translate")
+pub fn bgn_translate(module: u64, entry: [u8], req: [u32], strings: [u8]) -> u64 needs { Threads } {
+    store_result(translate_result(module, entry, req, strings))
 }
 
 @export("bgn_result_ok")
@@ -198,18 +224,7 @@ pub fn bgn_result_words_copy(result: u64, mut out: [u32]) -> u64 needs { Threads
 
 @export("bgn_result_release")
 pub fn bgn_result_release(result: u64) needs { Threads } {
-    loop {
-        match move std.hot.try_box_lease(result, std.hot.box_key<ResultBox>()) {
-            .Claimed((lease, value)) => {
-                std.hot.box_retire(move lease)
-                let ResultBox { shared } = move value
-                Shared.release(move shared)
-                return
-            }
-            .Busy => { let _ = Threads.sched_yield() }
-            .Invalid => return
-        }
-    }
+    release_result(result)
 }
 
 /// The library has no program of its own; `blood build` needs an entry point.
