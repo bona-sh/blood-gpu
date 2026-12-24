@@ -1,5 +1,6 @@
 /* Occlusion, timestamp and pipeline statistics queries. */
 #include "cf.h"
+#include <unistd.h>
 
 static uint64_t *resolve(WGPUCommandEncoder e, WGPUQuerySet q, uint32_t first, uint32_t n) {
     WGPUBuffer b = cf_buf(256 + n * 8, NULL);
@@ -72,6 +73,7 @@ static void timestamps(uint32_t n) {
     cf_name("timestamp/%s", NAME[n]);
     uint32_t need = n == 2 ? WGPUNativeFeature_TimestampQueryInsideEncoders : n == 3 || n == 4 ? WGPUNativeFeature_TimestampQueryInsidePasses : 0;
     if (!cf_has(WGPUFeatureName_TimestampQuery) || !cf_has(need)) { cf_out(NULL, "not supported"); return; }
+    if (n == 2) alarm(4);                        /* never finishes on wgpu-native 29.0.1.1 */
     WGPUQuerySet q = query_set(WGPUQueryType_Timestamp, 4);
     WGPUComputePipeline p = busy();
     WGPUBuffer b = cf_buf(16384, NULL);
@@ -108,7 +110,10 @@ static void timestamps(uint32_t n) {
         }
     }
     t.enc = NULL;
-    uint64_t *r = resolve(e, q, 0, 4);
+    /* Resolved in a later submission: from the same command buffer Metal often gives wgpu-native zeros. */
+    bt_submit(&g, e);
+    bt_wait(&g);
+    uint64_t *r = resolve(wgpuDeviceCreateCommandEncoder(g.device, NULL), q, 0, 4);
     float period = wgpuQueueGetTimestampPeriod(g.queue);
     bool later = r[0] <= r[2] && r[2] < r[3];
     if (n == 5) cf_out(NULL, "%s, unused index %s", r[0] && r[0] < r[2] ? "in order" : "OUT OF ORDER", r[1] ? "written" : "zero");

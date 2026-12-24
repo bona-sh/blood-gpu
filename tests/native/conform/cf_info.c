@@ -46,9 +46,7 @@ static void limits_asked(uint32_t n) {
     WGPULimits l = WGPU_LIMITS_INIT, got = {0};
     if (n == 0) l.maxBindGroups = 5;
     if (n == 1) l.maxTextureDimension2D = 1000;
-    WGPUDevice d = NULL;
-    extern void cf_request(const WGPUDeviceDescriptor *, WGPUDevice *);
-    cf_request(&(WGPUDeviceDescriptor){.requiredLimits = &l}, &d);
+    WGPUDevice d = cf_request((WGPUDeviceDescriptor){.requiredLimits = &l});
     if (!d) return;
     wgpuDeviceGetLimits(d, &got);
     cf_out(NULL, "groups %u, 2d %u, buffer %llu", got.maxBindGroups, got.maxTextureDimension2D, (unsigned long long)got.maxBufferSize);

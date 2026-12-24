@@ -19,6 +19,8 @@ Bt g;
 static const char *g_group = "", *g_log;
 static char g_name[256];
 static volatile int g_nerr, g_err_type;
+static const char *g_place;      /* the call being made, see cf_at */
+static char g_trail[300];
 
 static const char *error_name(int t) {
     switch (t) {
@@ -53,6 +55,23 @@ void cf_name(const char *fmt, ...) {
     va_end(a);
     char b[300];
     emit(b, (size_t)snprintf(b, sizeof b, "@%s\n", g_name));
+    g_place = NULL;
+    g_trail[0] = 0;
+}
+static void end_place(void) {
+    if (g_place && g_nerr) { size_t n = strlen(g_trail); snprintf(g_trail + n, sizeof g_trail - n, "%s%s at %s", n ? ", " : "", cf_errors(), g_place); }
+}
+void cf_at(const char *place) {
+    end_place();
+    g_place = place;
+    char b[400];
+    emit(b, (size_t)snprintf(b, sizeof b, "~%s%s%%s at %s\n", g_trail, g_trail[0] ? ", " : "", place));
+}
+void cf_result(void) {
+    end_place();
+    g_place = NULL;
+    cf_out(NULL, "%s", g_trail[0] ? g_trail : "no error");
+    g_trail[0] = 0;
 }
 void cf_out(const char *sub, const char *fmt, ...) {
     char b[8192];
@@ -140,6 +159,16 @@ WGPUDevice cf_open_device(bool all) {
     if (!d) { cf_out(NULL, "no device"); _exit(3); }
     return d;
 }
+typedef struct { WGPUDevice device; int status; } Requested;
+static void got_requested(WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView m, void *u1, void *u2) { (void)m; (void)u2; *(Requested *)u1 = (Requested){d, (int)s}; }
+WGPUDevice cf_request(WGPUDeviceDescriptor d) {
+    Requested r = {0};
+    if (!d.uncapturedErrorCallbackInfo.callback) d.uncapturedErrorCallbackInfo.callback = on_error;
+    wgpuAdapterRequestDevice(g.adapter, &d, (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents, .callback = got_requested, .userdata1 = &r});
+    for (int i = 0; !r.status && i < 1000; i++) { wgpuInstanceProcessEvents(g.instance); usleep(1000); }
+    cf_out("request", "status %d, %s", r.status, r.device ? "a device" : "no device");
+    return r.device;
+}
 bool cf_has(uint32_t feature) { return !feature || wgpuDeviceHasFeature(g.device, (WGPUFeatureName)feature); }
 static void open_all(bool all) {
     if (!g.instance) {
@@ -214,14 +243,15 @@ static int run_group(const char *self, const CfGroup *grp) {
         close(fd[1]);
         if (e) { fprintf(stderr, "cannot start %s: %s\n", self, strerror(e)); return 1; }
         FILE *in = fdopen(fd[0], "r");
-        char line[9000], name[300] = "start";
+        char line[9000], name[300] = "start", trail[400] = "";
         bool started = false, done = false;
         int sig = 0;
         while (fgets(line, sizeof line, in)) {
             line[strcspn(line, "\n")] = 0;
             if (!strcmp(line, "#done")) done = true;
             else if (line[0] == '#') { skip = (uint32_t)atoi(line + 1); started = true; }
-            else if (line[0] == '@') snprintf(name, sizeof name, "%.290s", line + 1);
+            else if (line[0] == '@') { snprintf(name, sizeof name, "%.290s", line + 1); trail[0] = 0; }
+            else if (line[0] == '~') snprintf(trail, sizeof trail, "%.390s", line + 1);
             else if (line[0] == '!') sig = atoi(line + 8);
             else puts(line);
         }
@@ -232,7 +262,8 @@ static int run_group(const char *self, const CfGroup *grp) {
         if (WIFSIGNALED(st)) sig = WTERMSIG(st);
         /* Rust panics and failed assertions both end in abort(). */
         const char *what = sig == SIGABRT ? "abort" : sig == SIGALRM ? "timeout" : sig == SIGSEGV || sig == SIGBUS ? "bad memory access" : sig ? "killed" : "exit";
-        printf("%s/%s: %s\n", grp->name, name, what);
+        char *hole = strstr(trail, "%s");
+        if (hole) { *hole = 0; printf("%s/%s: %s%s%s\n", grp->name, name, trail, what, hole + 2); } else printf("%s/%s: %s\n", grp->name, name, what);
         fflush(stdout);
         deaths++;
         if (!started || !strcmp(name, "exit")) break;

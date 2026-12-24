@@ -14,6 +14,8 @@ typedef struct {
 extern Bt g;                                   /* the device under test */
 /* Opens a device. `all`: every feature and limit the adapter has. */
 WGPUDevice cf_open_device(bool all);
+/* Any other device. Prints the status under "request"; NULL when refused. */
+WGPUDevice cf_request(WGPUDeviceDescriptor d);
 bool cf_has(uint32_t feature);
 
 /* ---- Output ---- */
@@ -26,6 +28,10 @@ void cf_expect(const char *sub, const void *got, const void *want, size_t bytes)
 void cf_near(const char *sub, const float *got, const float *want, size_t n, float tolerance);
 /* Errors raised since the last call or line: "none", "validation", "out-of-memory"... */
 const char *cf_errors(void);
+/* For checks that expect trouble: cf_at() before each call, then cf_result() prints one line saying
+ * which calls raised errors ("validation at finish"). A crash is reported with the place too. */
+void cf_at(const char *place);
+void cf_result(void);
 bool cf_pending_errors(void);                  /* errors waiting to be reported */
 bool cf_failed(void);                          /* any error since the last call; clears them */
 
