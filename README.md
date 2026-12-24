@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
   <img alt="Drop-in for wgpu-native 29.0.1.1" src="https://img.shields.io/badge/drop--in%20for-wgpu--native%2029.0.1.1-8a2be2">
-  <img alt="Blood 0.0.19" src="https://img.shields.io/badge/Blood-0.0.19-c1121f">
+  <img alt="Blood 0.0.22" src="https://img.shields.io/badge/Blood-0.0.22-c1121f">
   <img alt="Metal: live" src="https://img.shields.io/badge/Metal-live%20on%20hardware-2ea44f">
   <a href="https://github.com/julionav/blood-gpu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/julionav/blood-gpu/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 </p>
@@ -281,7 +281,7 @@ MSL output guards loops against running forever with a counter, as Rust `naga` d
 
 ## Quickstart
 
-You need an Apple Silicon Mac, [Blood 0.0.19](https://github.com/anomalyco/blood), Xcode with its Metal toolchain, and Rust for the oracle.
+You need an Apple Silicon Mac, [Blood 0.0.22](https://github.com/anomalyco/blood), Xcode with its Metal toolchain, and Rust for the oracle.
 
 ```sh
 git clone https://github.com/julionav/blood-gpu
