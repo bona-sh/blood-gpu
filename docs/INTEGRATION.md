@@ -172,7 +172,7 @@ exe.addRPath(.{ .cwd_relative = "../blood-gpu/dist/lib" });
 
 ---
 
-## 3. Porting from `libwgpu_native.dylib` (e.g., Zomi's `zomi_gpu_hal`)
+## 3. Porting from `libwgpu_native.dylib`
 
 Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can try `blood-gpu` with the steps below. **Your app won't render:** `wgpuQueueSubmit` doesn't run GPU work yet. Handles are `uint64_t` and many signatures differ, so calls need changes as well.
 
@@ -183,7 +183,7 @@ Engines that link `wgpu-native` (`libwgpu_native.dylib` + `webgpu.h`) can try `b
 2. **Swap library & header search paths:**
    - Replace `-I<wgpu_native>/include` with `-I<blood_gpu>/dist/include`.
    - Replace `-lwgpu_native` with `-lblood_gpu` and bundle both `libblood_gpu.dylib` and `libblood_gpu_core.dylib` side-by-side in your app bundle's `Frameworks/` or `lib/` directory (matching `@rpath` + `@loader_path`).
-   - For Rust crates such as `zomi_gpu_hal`, point `build.rs` at `BLOOD_GPU_DIST/lib` (`cargo:rustc-link-lib=dylib=blood_gpu`) and generate or bind FFI signatures from `dist/include/webgpu.h`.
+   - For Rust crates, point `build.rs` at `BLOOD_GPU_DIST/lib` (`cargo:rustc-link-lib=dylib=blood_gpu`) and generate or bind FFI signatures from `dist/include/webgpu.h`.
 3. **Wire thread lifecycle hooks:**
    - Call `blood_thread_enter()` once on your render thread (and any worker thread recording command encoders) during HAL initialization, and `blood_thread_leave()` on shutdown.
 4. **Use the high-throughput draw paths where beneficial:**
