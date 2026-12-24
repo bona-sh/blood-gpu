@@ -23,7 +23,7 @@ fn glsl_stage(ext: &str) -> Option<naga::ShaderStage> {
 fn parse(path: &str, data: &[u8], caps: valid::Capabilities) -> Result<naga::Module, String> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
     if ext == "spv" {
-        let options = front::spv::Options { adjust_coordinate_space: true, strict_capabilities: true, block_ctx_dump_prefix: None };
+        let options = front::spv::Options { adjust_coordinate_space: false, strict_capabilities: true, block_ctx_dump_prefix: None };
         // wgpu-native hands over whole words.
         return front::spv::parse_u8_slice(&data[..data.len() / 4 * 4], &options).map_err(|e| e.to_string());
     }
