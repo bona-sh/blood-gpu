@@ -133,7 +133,9 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     }
     if (!bgn_result_ok(m->handle)) {
         char *t = result_text(m->handle);
-        bgn_error(d, fn, bgn_label(m), "\nShader '%s' parsing error: %s", bgn_label(m), t);
+        static const char parsing[] = "Shader parsing error: ";
+        if (!strncmp(t, parsing, sizeof parsing - 1)) bgn_error(d, fn, bgn_label(m), "\nShader '%s' parsing error: %s", bgn_label(m), t + sizeof parsing - 1);
+        else bgn_error(d, fn, bgn_label(m), "\n%s", t);
         free(t);
         return m;
     }
