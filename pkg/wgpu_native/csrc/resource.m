@@ -264,7 +264,9 @@ static char *texture_problem(WGPUDevice d, const WGPUTextureDescriptor *t) {
     return NULL;
 }
 
-static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool d2) {
+static MTLTextureUsage metal_usage(WGPUDevice d, const WGPUTextureDescriptor *t, const BgnFormat *f) {
+    WGPUTextureUsage u = t->usage;
+    bool d2 = t->dimension == WGPUTextureDimension_2D;
     MTLTextureUsage m = 0;
     if (u & WGPUTextureUsage_RenderAttachment) m |= MTLTextureUsageRenderTarget;
     if (u & WGPUTextureUsage_TextureBinding) m |= MTLTextureUsageShaderRead;
@@ -272,6 +274,10 @@ static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool 
     if (!(f->aspects & ASPECT_COLOR)) {
         if (d2) m |= MTLTextureUsageRenderTarget; /* cleared with a render pass */
         if (f->aspects == (ASPECT_DEPTH | ASPECT_STENCIL)) m |= MTLTextureUsagePixelFormatView;
+    } else if (d2 && !(u & WGPUTextureUsage_CopyDst) && bgn_format_flags(d, t->format) & FMT_RENDER) {
+        /* wgpu asks for this to be able to clear the texture. It isn't only that: the GPU works up to twice as
+         * fast on a storage texture that is a render target too. */
+        m |= MTLTextureUsageRenderTarget;
     }
     return m;
 }
@@ -315,7 +321,7 @@ WGPUTexture wgpuDeviceCreateTexture(WGPUDevice d, WGPUTextureDescriptor const *d
         m.height = t.size.height;
         m.mipmapLevelCount = t.mipLevelCount;
         m.pixelFormat = x->fmt->mtl;
-        m.usage = metal_usage(t.usage, x->fmt, d2);
+        m.usage = metal_usage(d, &t, x->fmt);
         m.storageMode = t.usage & WGPUTextureUsage_TransientAttachment ? MTLStorageModeMemoryless : MTLStorageModePrivate;
         x->mtl = [d->mtl newTextureWithDescriptor:m];
         if (!x->mtl) {
