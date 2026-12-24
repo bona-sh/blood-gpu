@@ -27,6 +27,8 @@ case $mode in
     leaks) vars=(MallocStackLogging=lite); before=(/usr/bin/leaks -q --atExit --); bad+='|leaks for [0-9]' ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
+# Metal opens the shader cache that all command line programs share, which takes a checker minutes once it is large.
+vars+=(DIRHELPER_USER_DIR_SUFFIX=blood-gpu-robust)
 OUT=${OUT:-$here/../../target/native-robust}/$mode
 mkdir -p "$OUT/lib" && OUT=$(cd "$OUT" && pwd) || exit 2
 # A copy, so that the library can be built again while this runs.
