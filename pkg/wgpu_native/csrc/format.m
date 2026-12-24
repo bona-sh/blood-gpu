@@ -59,7 +59,7 @@ static const BgnFormat formats[] = {
     F(RGB10A2Uint, RGB10A2Uint, 4, UI, 8, 4, 4, RM, SRW, 0),
     F(RGB10A2Unorm, RGB10A2Unorm, 4, FL, 8, 4, 4, RB, SRW, 0),
     F(RG11B10Ufloat, RG11B10Float, 4, FL, 8, 4, 3, FMT_MSAA | BF, RB | SRW, 0),
-    F(RGB9E5Ufloat, RGB9E5Float, 4, FL, 0, 0, 3, BF, RB | SRW, 0),
+    F(RGB9E5Ufloat, RGB9E5Float, 4, FL, 4, 4, 3, BF, RB | SRW, 0),
     F(RG32Float, RG32Float, 8, UF, 8, 4, 2, FMT_RENDER | SRW, RB, 0),
     F(RG32Uint, RG32Uint, 8, UI, 8, 4, 2, FMT_RENDER | SRW, FMT_MSAA, 0),
     F(RG32Sint, RG32Sint, 8, SI, 8, 4, 2, FMT_RENDER | SRW, FMT_MSAA, 0),

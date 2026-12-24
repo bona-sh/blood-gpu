@@ -1,5 +1,6 @@
 #include "bt.h"
 #include <libgen.h>
+#include <stdatomic.h>
 #include <time.h>
 
 double bt_now_ms(void) {
@@ -146,11 +147,11 @@ void bt_wait(Bt *bt) { wgpuDevicePoll(bt->device, true, NULL); }
 static void on_map(WGPUMapAsyncStatus s, WGPUStringView m, void *u1, void *u2) {
     (void)u2;
     if (s != WGPUMapAsyncStatus_Success) die("map failed", m);
-    *(bool *)u1 = true;
+    *(atomic_bool *)u1 = true;
 }
 
 static void *map_and_copy(Bt *bt, WGPUBuffer b, uint64_t size) {
-    bool done = false;
+    atomic_bool done = false; /* the callback can come in another thread's poll */
     wgpuBufferMapAsync(b, WGPUMapMode_Read, 0, (size_t)size, (WGPUBufferMapCallbackInfo){
         .mode = WGPUCallbackMode_AllowProcessEvents, .callback = on_map, .userdata1 = &done});
     while (!done) wgpuDevicePoll(bt->device, true, NULL);

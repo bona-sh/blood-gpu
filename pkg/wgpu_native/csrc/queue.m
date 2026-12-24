@@ -50,7 +50,8 @@ static void command_buffer_done(WGPUDevice d, BgnSubmission *s, id<MTLCommandBuf
         char *text = bgn_format_text("GPU command buffer '%s' failed: %s", cb.label ? cb.label.UTF8String : "", cb.error.description.UTF8String);
         fprintf(stderr, "blood-gpu: %s\n", text);
         char *none = NULL;
-        if (!atomic_compare_exchange_strong(&d->gpu_error, &none, text)) free(text);
+        if (atomic_load(&d->gpu_failed) || !atomic_compare_exchange_strong(&d->gpu_error, &none, text)) free(text);
+        atomic_store(&d->gpu_failed, true);
     }
     submission_done(d, s);
 }
@@ -322,23 +323,29 @@ WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue q, WGPUQueueWorkDoneCallbackIn
 }
 
 void bgn_deliver(WGPUDevice d) {
-    char *gpu = atomic_exchange(&d->gpu_error, NULL);
-    if (gpu) {
-        bgn_device_lose(d, WGPUDeviceLostReason_Unknown, gpu);
-        bgn_error_typed(d, WGPUErrorType_Internal, "wgpuQueueSubmit", NULL, "%s", gpu);
-        free(gpu);
-    }
     for (;;) { /* callbacks may start new maps; one at a time keeps the lists consistent */
         BgnMap m = {0};
         BgnDone w = {0};
         pthread_mutex_lock(&d->qlock);
         uint64_t done = atomic_load(&d->completed);
+        char *gpu = atomic_exchange(&d->gpu_error, NULL);
+        if (gpu) {
+            pthread_mutex_unlock(&d->qlock);
+            bgn_device_lose(d, WGPUDeviceLostReason_Unknown, gpu);
+            if (!d->lost_cb.callback) bgn_error_typed(d, WGPUErrorType_Internal, "wgpuQueueSubmit", NULL, "%s", gpu);
+            free(gpu);
+            continue;
+        }
         for (uint32_t i = 0; i < d->nmaps && !m.buffer; i++)
             if (d->maps[i].status || d->maps[i].submit <= done) {
                 m = d->maps[i];
                 memmove(&d->maps[i], &d->maps[i + 1], (--d->nmaps - i) * sizeof *d->maps);
             }
-        if (m.buffer && !m.status) {
+        if (m.buffer && !m.status && atomic_load(&d->gpu_failed)) {
+            m.buffer->map_state = MAP_NONE;
+            m.status = WGPUMapAsyncStatus_Aborted;
+            m.message = "The device was lost before the mapping finished";
+        } else if (m.buffer && !m.status) {
             WGPUBuffer b = m.buffer;
             b->map_state = MAP_ACTIVE;
             b->map_ptr = b->mtl.contents;
