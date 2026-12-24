@@ -108,6 +108,7 @@ static const struct { const char *name; uint32_t feature; const char *src; } PRO
     {"int64", WGPUNativeFeature_ShaderInt64, O MAIN "{ var a = 0xfedcba9876543210lu; o[0] = u32(a >> 32u); a = a * 3lu + u64(o[0]); o[1] = u32(a); o[2] = u32(a >> 32u); let s = -5000000000li / 7li; o[3] = u32(s); o[4] = u32(a % 1000003lu); }\n"},
     {"int16", WGPUNativeFeature_ShaderI16, "enable wgpu_int16;\n" O MAIN "{ let a = i16(o[7]) - 5; let b = u16(70000u); o[0] = u32(a); o[1] = u32(b); }\n"},
     {"int64-atomic-min-max", WGPUNativeFeature_ShaderInt64AtomicMinMax, "struct S { a: atomic<u64>, b: array<u32, 6> }\n@group(0) @binding(0) var<storage, read_write> o: S;\n@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) { atomicMax(&o.a, (u64(i) << 33u) + 5lu); }\n"},
+    {"coherent", WGPUNativeFeature_MemoryDecorationCoherent, "@group(0) @binding(0) @coherent var<storage, read_write> o: array<atomic<u32>, 8>;\n@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) { atomicAdd(&o[i % 8u], i); }\n"},
     {"float32-atomic", WGPUNativeFeature_ShaderFloat32Atomic, "@group(0) @binding(0) var<storage, read_write> o: array<atomic<f32>, 8>;\n@compute @workgroup_size(32) fn main() { atomicAdd(&o[0], 0.5); }\n"},
     {"subgroups", WGPUFeatureName_Subgroups, "enable subgroups;\n" "@group(0) @binding(0) var<storage, read_write> o: array<atomic<u32>, 8>;\n@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(subgroup_size) n: u32, @builtin(subgroup_invocation_id) s: u32) {\n"
         "  let sum = subgroupAdd(1u); if (sum == n) { atomicAdd(&o[0], 1u); } if (subgroupBroadcastFirst(s) == 0u) { atomicAdd(&o[1], 1u); } if (subgroupExclusiveAdd(1u) == s) { atomicAdd(&o[2], 1u); }\n"
@@ -238,6 +239,17 @@ static void handles(uint32_t i0) {
     cf_out("timestamp-period", "%g", (double)wgpuQueueGetTimestampPeriod(g.queue));
     wgpuTextureRelease(t);
 }
+/* Without MTL_CAPTURE_ENABLED=1 the system refuses to capture. */
+static void capture(uint32_t i0) {
+    (void)i0;
+    cf_out("start", "%d", (int)wgpuDeviceStartGraphicsDebuggerCapture(g.device));
+    WGPUBuffer b = cf_buf(16, "0123456789abcdef");
+    void *p = bt_read_buffer(&g, b, 0, 16);
+    wgpuDeviceStopGraphicsDebuggerCapture(g.device);
+    cf_expect("work", p, "0123456789abcdef", 16);
+    free(p);
+    wgpuBufferRelease(b);
+}
 static void debug_groups(uint32_t i0) {
     (void)i0;
     WGPUStringView s = bt_sv("group");
@@ -265,7 +277,8 @@ static void unimplemented(uint32_t n) {
     static const char *const NAME[] = {"GetProcAddress", "BindGroupSetLabel", "BindGroupLayoutSetLabel", "BufferSetLabel", "CommandBufferSetLabel", "CommandEncoderSetLabel", "ComputePassEncoderSetLabel", "ComputePipelineSetLabel",
         "DeviceSetLabel", "PipelineLayoutSetLabel", "QuerySetSetLabel", "QueueSetLabel", "RenderBundleEncoderSetLabel", "RenderBundleSetLabel", "RenderPassEncoderSetLabel", "RenderPipelineSetLabel", "SamplerSetLabel", "ShaderModuleSetLabel",
         "TextureSetLabel", "TextureViewSetLabel", "DeviceCreateComputePipelineAsync", "DeviceCreateRenderPipelineAsync", "DeviceGetAdapterInfo", "DeviceGetLostFuture", "InstanceGetWGSLLanguageFeatures", "InstanceHasWGSLLanguageFeature",
-        "ShaderModuleGetCompilationInfo", "InstanceWaitAny", "GetInstanceFeatures", "HasInstanceFeature", "TextureGetTextureBindingViewDimension"};
+        "ShaderModuleGetCompilationInfo", "InstanceWaitAny", "GetInstanceFeatures", "HasInstanceFeature", "TextureGetTextureBindingViewDimension",
+        "SurfaceSetLabel", "ExternalTextureSetLabel", "ExternalTextureAddRef", "ExternalTextureRelease", "SupportedInstanceFeaturesFreeMembers", "SupportedWGSLLanguageFeaturesFreeMembers"};
     cf_name("unimplemented/%s", NAME[n]);
     WGPUStringView l = bt_sv("label");
     WGPUShaderModule m = bt_shader(&g, "u", "@compute @workgroup_size(1) fn main() {}\n@vertex fn vs() -> @builtin(position) vec4f { return vec4f(); }\n");
@@ -311,10 +324,17 @@ static void unimplemented(uint32_t n) {
     case 28: { WGPUSupportedInstanceFeatures w = {0}; wgpuGetInstanceFeatures(&w); cf_out(NULL, "%zu features", w.featureCount); return; }
     case 29: cf_out(NULL, "%d", (int)wgpuHasInstanceFeature(WGPUInstanceFeatureName_TimedWaitAny)); return;
     case 30: cf_out(NULL, "%d", (int)wgpuTextureGetTextureBindingViewDimension(t)); return;
+    /* Nothing hands out these objects; both libraries must abort before looking at them. */
+    case 31: wgpuSurfaceSetLabel((WGPUSurface)(void *)&st, l); break;
+    case 32: wgpuExternalTextureSetLabel((WGPUExternalTexture)(void *)&st, l); break;
+    case 33: wgpuExternalTextureAddRef((WGPUExternalTexture)(void *)&st); break;
+    case 34: wgpuExternalTextureRelease((WGPUExternalTexture)(void *)&st); break;
+    case 35: wgpuSupportedInstanceFeaturesFreeMembers((WGPUSupportedInstanceFeatures){0}); break;
+    case 36: wgpuSupportedWGSLLanguageFeaturesFreeMembers((WGPUSupportedWGSLLanguageFeatures){0}); break;
     }
     for (int i = 0; !st && (n == 20 || n == 21 || n == 26) && i < 1000; i++) { wgpuInstanceProcessEvents(g.instance); usleep(1000); }
     cf_out(NULL, "returned, status %d", st);
 }
 static const CfCheck CHECKS[] = {{"shader-language", languages, 7}, {"entry-point", entry_points, 4}, {"trusted", trusted, 0}, {"program", programs, sizeof PROGRAMS / sizeof PROGRAMS[0]}, {"stage", stages, 10}, {"multiview", multiview, 0}, {"submissions", submissions, 0},
-                                 {"report", report, 0}, {"handles", handles, 0}, {"debug-groups", debug_groups, 0}, {"unimplemented", unimplemented, 31}, {"logging", logging, 0}};
+                                 {"report", report, 0}, {"handles", handles, 0}, {"debug-groups", debug_groups, 0}, {"unimplemented", unimplemented, 37}, {"capture", capture, 0}, {"logging", logging, 0}};
 CF_GROUP(cf_native, CHECKS, false);

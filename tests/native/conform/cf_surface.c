@@ -92,7 +92,6 @@ static void resize(uint32_t i0) {
     c.width = 40; c.height = 20;
     wgpuSurfaceConfigure(s, &c);
     frame(s, "second", 0.4, true, true);
-    c.usage |= WGPUTextureUsage_TextureBinding;
     WGPUTextureFormat vf = WGPUTextureFormat_BGRA8UnormSrgb;
     c.viewFormatCount = 1; c.viewFormats = &vf;
     wgpuSurfaceConfigure(s, &c);
@@ -102,7 +101,7 @@ static void resize(uint32_t i0) {
 }
 /* What goes wrong when it is used out of turn. */
 static void misuse(uint32_t n) {
-    static const char *const NAME[] = {"acquire-unconfigured", "present-unconfigured", "present-without-acquire", "acquire-twice", "drop-without-present", "zero-width", "bad-format", "bad-usage", "bad-present-mode", "too-large", "configure-while-acquired", "release-configured", "bad-alpha-mode", "bad-view-format", "no-source"};
+    static const char *const NAME[] = {"acquire-unconfigured", "present-unconfigured", "present-without-acquire", "acquire-twice", "drop-without-present", "zero-width", "bad-format", "bad-usage", "bad-present-mode", "too-large", "configure-while-acquired", "release-configured", "bad-alpha-mode", "bad-view-format", "no-source", "texture-binding-usage"};
     cf_name("misuse/%s", NAME[n]);
     id l = layer_new();
     if (n == 14) { WGPUSurface z = wgpuInstanceCreateSurface(g.instance, &(WGPUSurfaceDescriptor){0}); cf_out(NULL, "%s, %s", z ? "a surface" : "null", cf_errors()); return; }
@@ -113,12 +112,13 @@ static void misuse(uint32_t n) {
     if (n == 5) c.width = 0;
     if (n == 6) c.format = WGPUTextureFormat_R8Unorm;
     if (n == 7) c.usage = WGPUTextureUsage_StorageBinding | (WGPUTextureUsage)0x1000;
+    if (n == 15) c.usage |= WGPUTextureUsage_TextureBinding;   /* works on Metal, but no capability says so */
     if (n == 8) c.presentMode = WGPUPresentMode_Mailbox;
     if (n == 9) c.width = 100000;
     if (n == 12) c.alphaMode = WGPUCompositeAlphaMode_Inherit;
     if (n == 13) { c.viewFormatCount = 1; c.viewFormats = &vf; }
     if (n > 1) { wgpuSurfaceConfigure(s, &c); cf_out("configure", "%s", cf_errors()); }
-    if (n >= 5 && n <= 9) return;
+    if ((n >= 5 && n <= 9) || n == 15) return;
     if (n == 0) { wgpuSurfaceGetCurrentTexture(s, &t); cf_out(NULL, "status %d, %s, %s", (int)t.status, t.texture ? "a texture" : "null", cf_errors()); }
     if (n == 1 || n == 2) { WGPUStatus st = wgpuSurfacePresent(s); cf_out(NULL, "%d, %s", (int)st, cf_errors()); }
     if (n == 3) { wgpuSurfaceGetCurrentTexture(s, &t); wgpuSurfaceGetCurrentTexture(s, &t2); cf_out(NULL, "status %d then %d, %s", (int)t.status, (int)t2.status, cf_errors()); }
@@ -140,5 +140,5 @@ static void compatible(uint32_t i0) {
     wgpuSurfaceRelease(s);
     layer_release(l);
 }
-static const CfCheck CHECKS[] = {{"capabilities", capabilities, 0}, {"present", present, 7}, {"resize", resize, 0}, {"misuse", misuse, 15}, {"compatible", compatible, 0}};
+static const CfCheck CHECKS[] = {{"capabilities", capabilities, 0}, {"present", present, 7}, {"resize", resize, 0}, {"misuse", misuse, 16}, {"compatible", compatible, 0}};
 CF_GROUP(cf_surface, CHECKS, false);

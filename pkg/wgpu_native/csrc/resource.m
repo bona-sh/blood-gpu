@@ -268,7 +268,7 @@ static MTLTextureUsage metal_usage(WGPUTextureUsage u, const BgnFormat *f, bool 
     MTLTextureUsage m = 0;
     if (u & WGPUTextureUsage_RenderAttachment) m |= MTLTextureUsageRenderTarget;
     if (u & WGPUTextureUsage_TextureBinding) m |= MTLTextureUsageShaderRead;
-    if (u & WGPUTextureUsage_StorageBinding) m |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    if (u & WGPUTextureUsage_StorageBinding) m |= MTLTextureUsageShaderRead | ((f->flags | f->extra) & FMT_ST_W ? MTLTextureUsageShaderWrite : 0);
     if (!(f->aspects & ASPECT_COLOR)) {
         if (d2) m |= MTLTextureUsageRenderTarget; /* cleared with a render pass */
         if (f->aspects == (ASPECT_DEPTH | ASPECT_STENCIL)) m |= MTLTextureUsagePixelFormatView;
