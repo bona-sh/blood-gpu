@@ -6,9 +6,10 @@ static const WGPUTextureFormat formats[] = {WGPUTextureFormat_BGRA8UnormSrgb, WG
 static const WGPUPresentMode modes[] = {WGPUPresentMode_Fifo, WGPUPresentMode_Immediate};
 static const WGPUCompositeAlphaMode alphas[] = {WGPUCompositeAlphaMode_Opaque, WGPUCompositeAlphaMode_Unpremultiplied};
 #define REPORTED (WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc) /* what the official library lists */
-#define USAGES (REPORTED | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding)
+#define USAGES (REPORTED | WGPUTextureUsage_CopyDst | WGPUTextureUsage_StorageBinding) /* what it takes */
 
 WGPUSurface wgpuInstanceCreateSurface(WGPUInstance i, WGPUSurfaceDescriptor const *desc) {
+    NEED(i, "instance");
     (void)i;
     if (!desc) bgn_panic("wgpuInstanceCreateSurface: invalid descriptor");
     const WGPUSurfaceSourceMetalLayer *m = (const void *)bgn_chain(desc->nextInChain, WGPUSType_SurfaceSourceMetalLayer);
@@ -46,6 +47,7 @@ void bgn_surface_free(WGPUSurface s) {
 }
 
 void wgpuSurfaceUnconfigure(WGPUSurface s) {
+    NEED(s, "surface");
     pthread_mutex_lock(&s->lock);
     unconfigure(s);
     pthread_mutex_unlock(&s->lock);

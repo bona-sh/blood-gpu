@@ -10,7 +10,7 @@
 #include "../../../pkg/wgpu_native/csrc/bgn_shader.h"
 
 typedef struct {
-    uint64_t (*module_create)(uint32_t, uint32_t, const uint8_t *, size_t);
+    uint64_t (*module_create)(uint32_t, uint32_t, uint64_t, const uint8_t *, size_t);
     uint32_t (*ok)(uint64_t);
     uint64_t (*text_len)(uint64_t);
     uint64_t (*text_copy)(uint64_t, uint8_t *, size_t);
@@ -76,9 +76,12 @@ typedef struct {
     const char *strings;
 } BgnModule;
 
+/* What the modules made below may use. */
+static uint64_t bgn_capabilities = ~0ull;
+
 static BgnModule bgn_module_from(uint32_t kind, uint32_t stage, const void *src, size_t len) {
     BgnModule m = {0};
-    m.handle = bgn.module_create(kind, stage, src, len);
+    m.handle = bgn.module_create(kind, stage, bgn_capabilities, src, len);
     m.ok = bgn.ok(m.handle);
     if (!m.ok) { m.error = m.handle ? bgn_text(m.handle) : strdup(bgn.last_trap_msg()); return m; }
     m.words = bgn_words(m.handle, NULL);

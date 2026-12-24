@@ -25,6 +25,13 @@ static void submission_done(WGPUDevice d, BgnSubmission *s) {
     }
     os_unfair_lock_unlock(&d->life);
     if (!upto) return;
+    /* First the release of what they used, so that waiting for the GPU also waits for that. */
+    for (BgnSubmission *x = finished; x; x = x->next)
+        while (x->recs) {
+            BgnRec *r = x->recs;
+            x->recs = r->next;
+            bgn_rec_recycle(d, r);
+        }
     pthread_mutex_lock(&d->done_lock);
     /* Two handlers can get here in either order. */
     if (upto > atomic_load(&d->completed)) atomic_store(&d->completed, upto);
@@ -33,11 +40,6 @@ static void submission_done(WGPUDevice d, BgnSubmission *s) {
     while (finished) {
         BgnSubmission *x = finished;
         finished = x->next;
-        while (x->recs) {
-            BgnRec *r = x->recs;
-            x->recs = r->next;
-            bgn_rec_recycle(d, r);
-        }
         free(x);
         bgn_device_unref_inner(d);
     }
@@ -68,7 +70,7 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     s->recs = recs;
     uint32_t n = 0;
     for (BgnRec *r = recs; r; r = r->next) {
-        n++;
+        n += 1 + (uint32_t)r->before.count;
         for (uint32_t i = 0; i < r->nused; i++) {
             if (r->used[i]->kind != BGN_BUFFER) continue;
             WGPUBuffer b = (WGPUBuffer)r->used[i];
@@ -87,11 +89,16 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     atomic_store(&d->submitted, index);
     @autoreleasepool {
         /* The recordings may be recycled as soon as the last commit happens. */
-        for (BgnRec *r = recs, *next; n--; r = next) {
-            next = r->next;
-            id<MTLCommandBuffer> cb = r->cb;
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
-            [cb commit];
+        for (BgnRec *r = recs; n;) {
+            BgnRec *next = r->next;
+            NSArray *before = r->before.count ? [r->before copy] : nil;
+            id<MTLCommandBuffer> last = r->cb;
+            for (NSUInteger i = 0; i <= before.count; i++, n--) {
+                id<MTLCommandBuffer> cb = i < before.count ? before[i] : last;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
+                [cb commit];
+            }
+            r = next;
         }
     }
     return index;
@@ -158,6 +165,8 @@ static uint8_t *staging(WGPUDevice d, uint64_t size, __strong id<MTLBuffer> *buf
 }
 
 void wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t offset, void const *data, size_t size) {
+    NEED(q, "queue");
+    NEED(b, "buffer");
     const char *fn = "wgpuQueueWriteBuffer";
     WGPUDevice d = q->obj.device;
     char *why = NULL;
@@ -191,6 +200,8 @@ void wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer b, uint64_t offset, void const
 }
 
 void wgpuQueueWriteTexture(WGPUQueue q, WGPUTexelCopyTextureInfo const *dst, void const *data, size_t dataSize, WGPUTexelCopyBufferLayout const *layout, WGPUExtent3D const *e) {
+    NEED(q, "queue");
+    NEED(dst, "destination"); NEED(layout, "data layout"); NEED(e, "write size");
     const char *fn = "wgpuQueueWriteTexture";
     WGPUDevice d = q->obj.device;
     WGPUTexture t = dst->texture;
@@ -253,6 +264,8 @@ static char *submit_problem(WGPUDevice d, size_t n, WGPUCommandBuffer const *lis
 }
 
 WGPUSubmissionIndex wgpuQueueSubmitForIndex(WGPUQueue q, size_t n, WGPUCommandBuffer const *list) {
+    NEED(q, "queue");
+    for (size_t i = 0; i < n; i++) NEED(list[i], "command buffer");
     const char *fn = "wgpuQueueSubmit";
     WGPUDevice d = q->obj.device;
     uint64_t index;
@@ -297,6 +310,7 @@ void wgpuQueueSubmit(WGPUQueue q, size_t n, WGPUCommandBuffer const *list) { wgp
 
 /* ---- Callbacks ---------------------------------------------------------------------------------------------- */
 WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue q, WGPUQueueWorkDoneCallbackInfo cb) {
+    NEED(q, "queue");
     if (!cb.callback) bgn_panic("wgpuQueueOnSubmittedWorkDone: invalid callback");
     WGPUDevice d = q->obj.device;
     pthread_mutex_lock(&d->qlock);
@@ -346,6 +360,7 @@ void bgn_deliver(WGPUDevice d) {
 }
 
 WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *index) {
+    NEED(d, "device");
     if (wait) {
         uint64_t last = atomic_load(&d->submitted);
         if (index && *index > last) {
@@ -366,6 +381,9 @@ void bgn_queue_free(WGPUDevice d) {
         free(r->used);
         free(r->inits);
         free(r->discards);
+        r->before = nil;
+        r->groups = nil;
+        r->args = nil;
         free(r);
     }
     free(d->maps);

@@ -1,0 +1,1175 @@
+/// SPIR-V to a `naga_ir.Module`, the way naga 29 reads it (`front::spv`): the same instructions, capabilities and
+/// limits, and the same expressions and statements in the same order.
+///
+/// Every input and output becomes a private variable; the function of an entry point is wrapped in another one that
+/// loads the inputs and returns the outputs. The IR only knows column-major matrices, so a row-major one has
+/// its transpose in memory (`RowMajor`).
+namespace naga_spv
+
+pub struct ModuleError {
+    pub message: str
+}
+
+/// Nesting of types and of blocks. Everything after the reader recurses into both.
+const MAX_NESTING: u32 = 256
+/// Members an `OpCompositeInsert` copies one by one.
+const MAX_COPIED_MEMBERS: u32 = 65_536
+
+/// The sections of a module, in the order they have to come in.
+const AT_CAPABILITY: u32 = 1
+const AT_EXTENSION: u32 = 2
+const AT_MEMORY_MODEL: u32 = 4
+const AT_ENTRY_POINT: u32 = 5
+const AT_EXECUTION_MODE: u32 = 6
+const AT_SOURCE: u32 = 7
+const AT_NAME: u32 = 8
+const AT_ANNOTATION: u32 = 10
+const AT_TYPE: u32 = 11
+const AT_FUNCTION: u32 = 12
+
+const SUPPORTED_CAPABILITIES: [u32; 35] = [
+    0, 1, 2, 9, 10, 11, 12, 22, 27, 28, 30, 32, 33, 34, 35, 39, 43, 44, 45, 49, 50, 51, 61, 62, 63, 64, 65, 66,
+    4433, 4434, 4439, 5284, 5302, 5345, 6033,
+]
+const SUPPORTED_EXTENSIONS: [str; 8] = [
+    "SPV_KHR_storage_buffer_storage_class",
+    "SPV_KHR_vulkan_memory_model",
+    "SPV_KHR_multiview",
+    "SPV_EXT_descriptor_indexing",
+    "SPV_EXT_shader_atomic_float_add",
+    "SPV_KHR_16bit_storage",
+    "SPV_KHR_non_semantic_info",
+    "SPV_KHR_fragment_shader_barycentric",
+]
+
+const FLAG_NON_READABLE: u32 = 1
+const FLAG_NON_WRITABLE: u32 = 2
+const FLAG_COHERENT: u32 = 4
+const FLAG_VOLATILE: u32 = 8
+
+const SAMPLED_REGULAR: u32 = 1
+const SAMPLED_COMPARISON: u32 = 2
+
+@derive(Copy)
+struct Inst {
+    op: u32
+    words: u32
+}
+
+@derive(Copy)
+struct TypeRef {
+    handle: naga_ir.Handle
+    /// The id of the type it is made of.
+    base: Option<u32>
+    depth: u32
+}
+
+@derive(Copy)
+struct ExprRef {
+    handle: naga_ir.Handle
+    type_id: u32
+    /// Label of the block it was made in; 0 for what is visible everywhere.
+    block: u32
+}
+
+@derive(Copy)
+struct ConstantRef {
+    handle: naga_ir.Handle
+    is_override: bool
+    type_id: u32
+}
+
+@derive(Copy, Eq, Hash)
+struct MemberKey {
+    /// Id of the struct or its type handle.
+    owner: u32
+    index: u32
+}
+
+@derive(Copy)
+struct MemberRef {
+    type_id: u32
+    row_major: bool
+}
+
+@derive(Copy)
+enum VariableKind {
+    Global
+    /// `ty` is the type of the argument, which is unsigned where the variable may be signed.
+    Input { ty: naga_ir.Handle, binding: naga_ir.Binding }
+    Output { ty: naga_ir.Handle, binding: Option<naga_ir.Binding> }
+}
+
+@derive(Copy)
+struct VariableRef {
+    kind: VariableKind
+    handle: naga_ir.Handle
+    type_id: u32
+}
+
+struct FunctionType {
+    parameters: Vec<u32>
+    result: u32
+}
+
+struct PendingEntryPoint {
+    function: u32
+    name: str
+    stage: naga_ir.ShaderStage
+    early_depth_test: Option<naga_ir.EarlyDepthTest>
+    workgroup_size: [u32; 3]
+    variables: Vec<u32>
+}
+
+struct Decoration {
+    name: Option<str> = .None
+    built_in: Option<u32> = .None
+    location: Option<u32> = .None
+    index: Option<u32> = .None
+    set: Option<u32> = .None
+    binding: Option<u32> = .None
+    spec_id: Option<u32> = .None
+    storage_buffer: bool = false
+    offset: Option<u32> = .None
+    array_stride: Option<u32> = .None
+    matrix_stride: Option<u32> = .None
+    row_major: bool = false
+    invariant: bool = false
+    interpolation: Option<naga_ir.Interpolation> = .None
+    sampling: Option<naga_ir.Sampling> = .None
+    flags: u32 = 0
+}
+
+@derive(Copy)
+enum StorageClass {
+    Global { space: naga_ir.AddressSpace }
+    Input
+    Output
+}
+
+struct ModuleReader {
+    words: Vec<u32>
+    at: u64
+    /// End of the instruction being read, and where it came from.
+    end: u64
+    span: naga_ir.Span
+    section: u32
+    m: naga_ir.Module
+    layouter: naga_ir.Layouter
+    glsl_set: Option<u32>
+    debug_set: Option<u32>
+    void_type: Option<u32>
+    decorations: Map<u32, Decoration>
+    member_decorations: Map<MemberKey, Decoration>
+    types: Map<u32, TypeRef>
+    members: Map<MemberKey, MemberRef>
+    /// Access of the structs that make a variable a storage buffer.
+    buffers: Map<naga_ir.Handle, u32>
+    constants: Map<u32, ConstantRef>
+    variables: Map<u32, VariableRef>
+    function_types: Map<u32, FunctionType>
+    entry_points: Vec<PendingEntryPoint>
+    /// How each texture and sampler variable is sampled, `SAMPLED_*`.
+    sampling: Map<naga_ir.Handle, u32>
+    atomics: AtomicUpgrades
+    /// Built-ins of `gl_PerVertex` that something names.
+    used_builtins: Set<naga_ir.BuiltIn>
+    /// Where each function goes: after the ones it calls.
+    function_order: Map<u32, u32>
+    functions: Vec<ReadFunction>
+    f: FunctionReader
+}
+
+pub fn parse_module(bytes: [u8]) -> naga_ir.Module fails { ModuleError } {
+    if bytes.len() % 4 != 0 { fail wrong("incomplete data") }
+    let words: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        words.push(bytes[i * 4].to_u32() | (bytes[i * 4 + 1].to_u32() << 8) | (bytes[i * 4 + 2].to_u32() << 16) | (bytes[i * 4 + 3].to_u32() << 24))
+    }
+    let r = ModuleReader {
+        words: move words,
+        at: 0,
+        end: 0,
+        span: naga_ir.SPAN_UNDEFINED,
+        section: 0,
+        m: naga_ir.Module.new(),
+        layouter: naga_ir.Layouter.new(),
+        glsl_set: .None,
+        debug_set: .None,
+        void_type: .None,
+        decorations: Map.new(),
+        member_decorations: Map.new(),
+        types: Map.new(),
+        members: Map.new(),
+        buffers: Map.new(),
+        constants: Map.new(),
+        variables: Map.new(),
+        function_types: Map.new(),
+        entry_points: [],
+        sampling: Map.new(),
+        atomics: AtomicUpgrades { globals: Set.new(), fields: Set.new() },
+        used_builtins: Set.new(),
+        function_order: Map.new(),
+        functions: [],
+        f: FunctionReader.new(0),
+    }
+    r.read()?
+    move r.m
+}
+
+fn wrong(move message: str) -> ModuleError {
+    ModuleError { message: move message }
+}
+
+fn bad_id(id: u32) -> ModuleError {
+    wrong("invalid id %$id")
+}
+
+// Words ----------------------------------------------------------------------------------------------------------------
+
+fn ModuleReader.next(mut r: ModuleReader) -> u32 fails { ModuleError } {
+    if r.at >= r.end { fail wrong("incomplete instruction") }
+    let w = r.words[r.at]
+    r.at += 1
+    w
+}
+
+fn ModuleReader.next_inst(mut r: ModuleReader) -> Inst fails { ModuleError } {
+    if r.at != r.end { fail wrong("invalid operand count at word ${r.at}") }
+    if r.at >= r.words.len() { fail wrong("incomplete data") }
+    let w = r.words[r.at]
+    let words = w >> 16
+    if words == 0 { fail wrong("invalid word count") }
+    if words.to_u64() > r.words.len() - r.at { fail wrong("incomplete data") }
+    let start = r.at.to_u32()
+    r.span = naga_ir.Span { start: start * 4, end: (start + words) * 4 }
+    r.end = r.at + words.to_u64()
+    r.at += 1
+    Inst { op: w & 0xffff, words }
+}
+
+fn ModuleReader.skip_rest(mut r: ModuleReader) {
+    r.at = r.end
+}
+
+fn ModuleReader.next_string(mut r: ModuleReader) -> str fails { ModuleError } {
+    let text: Vec<u8> = []
+    loop {
+        if r.at >= r.end { fail wrong("bad string") }
+        let w = r.next()?
+        for k in 0u32..4 {
+            let c = ((w >> (8 * k)) & 0xff).to_u8()
+            if c == 0 { return std.text.from_utf8(text) catch { std.Malformed { .. } => fail wrong("bad string") } }
+            text.push(c)
+        }
+    }
+}
+
+/// A string that has to be the rest of the instruction.
+fn ModuleReader.last_string(mut r: ModuleReader) -> str fails { ModuleError } {
+    let s = r.next_string()?
+    if r.at != r.end { fail wrong("invalid operand") }
+    s
+}
+
+fn Inst.expect(inst: Inst, words: u32) fails { ModuleError } {
+    if inst.words != words { fail wrong("invalid operand count ${inst.words} for instruction ${inst.op}") }
+}
+
+fn Inst.expect_at_least(inst: Inst, words: u32) fails { ModuleError } {
+    if inst.words < words { fail wrong("invalid operand count ${inst.words} for instruction ${inst.op}") }
+}
+
+fn ModuleReader.enter(mut r: ModuleReader, section: u32, op: u32) fails { ModuleError } {
+    if section < r.section { fail wrong("unsupported instruction $op: it comes too late in the module") }
+    r.section = section
+}
+
+// Lookups --------------------------------------------------------------------------------------------------------------
+
+fn ModuleReader.type_ref(r: ModuleReader, id: u32) -> TypeRef fails { ModuleError } {
+    r.types.lookup(id) ?? { fail bad_id(id) }
+}
+
+fn ModuleReader.base_id(r: ModuleReader, id: u32) -> u32 fails { ModuleError } {
+    r.type_ref(id)?.base ?? { fail wrong("invalid access type %$id") }
+}
+
+fn ModuleReader.constant_ref(r: ModuleReader, id: u32) -> ConstantRef fails { ModuleError } {
+    r.constants.lookup(id) ?? { fail bad_id(id) }
+}
+
+fn ModuleReader.inner(r: ModuleReader, ty: naga_ir.Handle) -> view naga_ir.TypeInner {
+    r.m.types.data[ty.index.to_u64()].inner
+}
+
+fn ConstantRef.expression(c: ConstantRef) -> naga_ir.Expression {
+    if c.is_override { .Override { handle: c.handle } } else { .Constant { handle: c.handle } }
+}
+
+/// The value of a 32-bit integer constant.
+fn ModuleReader.constant_u32(r: ModuleReader, id: u32) -> Option<u32> fails { ModuleError } {
+    let c = r.constant_ref(id)?
+    if c.is_override { return .None }
+    match r.m.global_expressions.data[r.m.constants.data[c.handle.index.to_u64()].init.index.to_u64()] {
+        .Literal { value } => match value {
+            .U32 { v } => .Some(v)
+            .I32 { v } => .Some(v.to_u32())
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+fn ModuleReader.take_decoration(mut r: ModuleReader, id: u32) -> Decoration {
+    r.decorations.remove(id) ?? Decoration {}
+}
+
+fn ModuleReader.take_name(mut r: ModuleReader, id: u32) -> Option<str> {
+    let d = r.take_decoration(id)
+    move d.name
+}
+
+// Module ---------------------------------------------------------------------------------------------------------------
+
+fn ModuleReader.read(mut r: ModuleReader) fails { ModuleError } {
+    if r.words.len() < 5 || r.words[0] != MAGIC_NUMBER { fail wrong("invalid header") }
+    r.at = 5
+    r.end = 5
+    r.order_functions()?
+    while r.at < r.words.len() || r.at != r.end {
+        let inst = r.next_inst()?
+        r.module_instruction(inst)?
+    }
+    r.upgrade_atomics()?
+    r.finish_functions()?
+}
+
+/// Find where each function goes. naga patches the calls afterwards; here they get their place at once.
+fn ModuleReader.order_functions(mut r: ModuleReader) fails { ModuleError } {
+    let ids: Vec<u32> = []
+    let calls: Vec<Vec<u32>> = []
+    let index: Map<u32, u64> = Map.new()
+    let at: u64 = 5
+    while at < r.words.len() {
+        let words = (r.words[at] >> 16).to_u64()
+        // What is wrong here is reported when it is read.
+        if words == 0 || words > r.words.len() - at { break }
+        let op = r.words[at] & 0xffff
+        if op == OP_FUNCTION && words == 5 {
+            index.insert(r.words[at + 2], ids.len())
+            ids.push(r.words[at + 2])
+            calls.push([])
+        } else if op == OP_FUNCTION_CALL && words >= 4 && ids.len() > 0 {
+            calls[ids.len() - 1].push(r.words[at + 3])
+        }
+        at += words
+    }
+    // 0 not seen, 1 being visited, 2 placed.
+    let state: Vec<u8> = []
+    for _ in ids { state.push(0) }
+    for root in 0..ids.len() {
+        if state[root] != 0 { continue }
+        let path: Vec<u64> = [root]
+        let next: Vec<u64> = [0]
+        state[root] = 1
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let f = path[top]
+            if next[top] < calls[f].len() {
+                let callee = calls[f][next[top]]
+                next[top] += 1
+                let .Some(c) = index.lookup(callee) else { fail bad_id(callee) }
+                if state[c] == 1 { fail wrong("recursive function call %$callee") }
+                if state[c] == 0 {
+                    state[c] = 1
+                    path.push(c)
+                    next.push(0)
+                }
+            } else {
+                state[f] = 2
+                r.function_order.insert(ids[f], r.function_order.len().to_u32())
+                path.truncate(top)
+                next.truncate(top)
+            }
+        }
+    }
+}
+
+fn ModuleReader.module_instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    match inst.op {
+        // OpCapability
+        17 => {
+            r.enter(AT_CAPABILITY, inst.op)?
+            inst.expect(2)?
+            let cap = r.next()?
+            let known = for c in SUPPORTED_CAPABILITIES { if c == cap { break true } } else { false }
+            if !known { fail wrong("unsupported capability $cap") }
+        }
+        // OpExtension
+        10 => {
+            r.enter(AT_EXTENSION, inst.op)?
+            inst.expect_at_least(2)?
+            let name = r.last_string()?
+            let known = for e in SUPPORTED_EXTENSIONS { if e == name { break true } } else { false }
+            if !known { fail wrong("unsupported extension $name") }
+        }
+        // OpExtInstImport
+        11 => {
+            r.enter(AT_EXTENSION, inst.op)?
+            inst.expect_at_least(3)?
+            let id = r.next()?
+            let name = r.last_string()?
+            if name == GLSL_STD_450_NAME {
+                r.glsl_set = .Some(id)
+            } else if name == "NonSemantic.Shader.DebugInfo.100" {
+                r.debug_set = .Some(id)
+            } else {
+                fail wrong("unsupported extension set $name")
+            }
+        }
+        // OpMemoryModel
+        14 => {
+            r.enter(AT_MEMORY_MODEL, inst.op)?
+            inst.expect(3)?
+            r.skip_rest()
+        }
+        15 => r.entry_point(inst)?
+        16 => r.execution_mode(inst)?
+        // OpSource, OpSourceExtension, OpString
+        3 | 4 | 7 => {
+            r.enter(AT_SOURCE, inst.op)?
+            r.skip_rest()
+        }
+        // OpName
+        5 => {
+            r.enter(AT_NAME, inst.op)?
+            inst.expect_at_least(3)?
+            let id = r.next()?
+            let name = r.last_string()?
+            let d = r.take_decoration(id)
+            d.name = .Some(move name)
+            r.decorations.insert(id, move d)
+        }
+        // OpMemberName
+        6 => {
+            r.enter(AT_NAME, inst.op)?
+            inst.expect_at_least(4)?
+            let key = MemberKey { owner: r.next()?, index: r.next()? }
+            let name = r.last_string()?
+            let d = r.member_decorations.remove(key) ?? Decoration {}
+            d.name = .Some(move name)
+            r.member_decorations.insert(key, move d)
+        }
+        // OpModuleProcessed
+        330 => {
+            r.enter(AT_NAME, inst.op)?
+            r.skip_rest()
+        }
+        // OpDecorate
+        71 => {
+            r.enter(AT_ANNOTATION, inst.op)?
+            inst.expect_at_least(3)?
+            let id = r.next()?
+            let d = r.take_decoration(id)
+            r.decoration(mut d)?
+            r.decorations.insert(id, move d)
+        }
+        // OpMemberDecorate
+        72 => {
+            r.enter(AT_ANNOTATION, inst.op)?
+            inst.expect_at_least(4)?
+            let key = MemberKey { owner: r.next()?, index: r.next()? }
+            let d = r.member_decorations.remove(key) ?? Decoration {}
+            r.decoration(mut d)?
+            r.member_decorations.insert(key, move d)
+        }
+        19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 => {
+            r.enter(AT_TYPE, inst.op)?
+            r.type_instruction(inst)?
+        }
+        // OpUndef, the constants, OpVariable
+        1 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 => {
+            r.enter(AT_TYPE, inst.op)?
+            r.constant(inst)?
+        }
+        59 => {
+            r.enter(AT_TYPE, inst.op)?
+            r.global_variable(inst)?
+        }
+        // OpFunction
+        54 => {
+            r.enter(AT_FUNCTION, inst.op)?
+            inst.expect(5)?
+            r.function()?
+        }
+        // OpExtInst
+        12 => r.debug_instruction(inst)?
+        _ => fail unsupported(inst.op)
+    }
+}
+
+fn unsupported(op: u32) -> ModuleError {
+    wrong("unsupported instruction $op")
+}
+
+/// Skip an instruction of the debug info set, the only one allowed outside of blocks.
+fn ModuleReader.debug_instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let _ = r.next()?
+    let _ = r.next()?
+    let set = r.next()?
+    if r.debug_set != .Some(set) { fail unsupported(inst.op) }
+    r.skip_rest()
+}
+
+fn ModuleReader.entry_point(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    r.enter(AT_ENTRY_POINT, inst.op)?
+    inst.expect_at_least(4)?
+    let model = r.next()?
+    let stage: naga_ir.ShaderStage = match model {
+        0 => .Vertex
+        4 => .Fragment
+        5 => .Compute
+        5364 => .Task
+        5365 => .Mesh
+        _ => fail wrong("unsupported execution model %$model")
+    }
+    let function = r.next()?
+    let name = r.next_string()?
+    let variables: Vec<u32> = []
+    while r.at < r.end { variables.push(r.next()?) }
+    let ep = PendingEntryPoint {
+        function,
+        name: move name,
+        stage,
+        early_depth_test: .None,
+        workgroup_size: [0, 0, 0],
+        variables: move variables,
+    }
+    // naga keeps one entry point per function; WebGPU programs name one, so both have to stay.
+    r.entry_points.push(move ep)
+}
+
+fn ModuleReader.execution_mode(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    r.enter(AT_EXECUTION_MODE, inst.op)?
+    inst.expect_at_least(3)?
+    let id = r.next()?
+    let mode = r.next()?
+    let known = false
+    for i in 0..r.entry_points.len() { known = known || r.entry_points[i].function == id }
+    if !known { fail bad_id(id) }
+    let depth: Option<naga_ir.ConservativeDepth> = match mode {
+        14 => .Some(.GreaterEqual)
+        15 => .Some(.LessEqual)
+        16 => .Some(.Unchanged)
+        _ => .None
+    }
+    let size: [u32; 3] = [0, 0, 0]
+    match mode {
+        // OriginUpperLeft, EarlyFragmentTests, DepthReplacing, DepthGreater, DepthLess, DepthUnchanged
+        7 | 9 | 12 | 14 | 15 | 16 => {}
+        // LocalSize
+        17 => size = [r.next()?, r.next()?, r.next()?]
+        _ => fail wrong("unsupported execution mode %$mode")
+    }
+    for i in 0..r.entry_points.len() {
+        if r.entry_points[i].function != id { continue }
+        if mode == 9 { r.entry_points[i].early_depth_test = .Some(.Force) }
+        if mode == 17 { r.entry_points[i].workgroup_size = size }
+        if depth is .Some(conservative) {
+            if r.entry_points[i].early_depth_test != .Some(.Force) {
+                r.entry_points[i].early_depth_test = .Some(.Allow { conservative })
+            }
+        }
+    }
+}
+
+fn ModuleReader.decoration(mut r: ModuleReader, mut d: Decoration) fails { ModuleError } {
+    let kind = r.next()?
+    match kind {
+        // SpecId
+        1 => d.spec_id = .Some(r.next()?)
+        // BufferBlock
+        3 => d.storage_buffer = true
+        // RowMajor, ColMajor
+        4 => d.row_major = true
+        5 => d.row_major = false
+        // ArrayStride, MatrixStride
+        6 => d.array_stride = nonzero(r.next()?)
+        7 => d.matrix_stride = nonzero(r.next()?)
+        // BuiltIn
+        11 => d.built_in = .Some(r.next()?)
+        // NoPerspective, Flat, PerVertexKHR
+        13 => d.interpolation = .Some(.Linear)
+        14 => d.interpolation = .Some(.Flat)
+        5285 => d.interpolation = .Some(.PerVertex)
+        // Centroid, Sample
+        16 => d.sampling = .Some(.Centroid)
+        17 => d.sampling = .Some(.Sample)
+        // Invariant
+        18 => d.invariant = true
+        // Volatile, Coherent, NonWritable, NonReadable
+        21 => d.flags |= FLAG_VOLATILE
+        23 => d.flags |= FLAG_COHERENT
+        24 => d.flags |= FLAG_NON_WRITABLE
+        25 => d.flags |= FLAG_NON_READABLE
+        // Location, Index, Binding, DescriptorSet, Offset
+        30 => d.location = .Some(r.next()?)
+        32 => d.index = .Some(r.next()?)
+        33 => d.binding = .Some(r.next()?)
+        34 => d.set = .Some(r.next()?)
+        35 => d.offset = .Some(r.next()?)
+        _ => r.skip_rest()
+    }
+}
+
+fn nonzero(w: u32) -> Option<u32> {
+    if w == 0 { .None } else { .Some(w) }
+}
+
+fn Decoration.access(d: Decoration) -> u32 {
+    let access = naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE
+    if (d.flags & FLAG_NON_READABLE) != 0 { access = access & naga_ir.STORAGE_ACCESS_STORE }
+    if (d.flags & FLAG_NON_WRITABLE) != 0 { access = access & naga_ir.STORAGE_ACCESS_LOAD }
+    access
+}
+
+fn Decoration.memory(d: Decoration) -> u8 {
+    let out: u8 = 0
+    if (d.flags & FLAG_COHERENT) != 0 { out |= naga_ir.MEMORY_DECORATION_COHERENT }
+    if (d.flags & FLAG_VOLATILE) != 0 { out |= naga_ir.MEMORY_DECORATION_VOLATILE }
+    out
+}
+
+fn Decoration.io_binding(d: Decoration) -> naga_ir.Binding fails { ModuleError } {
+    if d.built_in is .Some(b) {
+        if d.location.is_none() { return .BuiltIn { builtin: built_in(b, d.invariant)? } }
+    } else if d.location is .Some(location) {
+        if d.index is .Some(index) { return .Location { location, blend_src: .Some(index) } }
+        return .Location { location, interpolation: d.interpolation, sampling: d.sampling }
+    }
+    fail wrong("missing decoration Location")
+}
+
+fn Decoration.optional_binding(d: Decoration) -> Option<naga_ir.Binding> {
+    let b: Option<naga_ir.Binding> = try d.io_binding()
+    b
+}
+
+fn built_in(word: u32, invariant: bool) -> naga_ir.BuiltIn fails { ModuleError } {
+    match word {
+        0 | 15 => .Position { invariant }
+        1 => .PointSize
+        3 => .ClipDistances
+        4 => .CullDistance
+        7 => .PrimitiveIndex
+        16 => .PointCoord
+        17 => .FrontFacing
+        18 => .SampleIndex
+        20 => .SampleMask
+        22 => .FragDepth
+        24 => .NumWorkGroups
+        25 => .WorkGroupSize
+        26 => .WorkGroupId
+        27 => .LocalInvocationId
+        28 => .GlobalInvocationId
+        29 => .LocalInvocationIndex
+        36 => .SubgroupSize
+        38 => .NumSubgroups
+        40 => .SubgroupId
+        41 => .SubgroupInvocationId
+        42 => .VertexIndex
+        43 => .InstanceIndex
+        4424 => .BaseVertex
+        4425 => .BaseInstance
+        4426 => .DrawIndex
+        4440 => .ViewIndex
+        5286 => .Barycentric { perspective: true }
+        5287 => .Barycentric { perspective: false }
+        _ => fail wrong("unsupported builtin %$word")
+    }
+}
+
+// Types ----------------------------------------------------------------------------------------------------------------
+
+fn ModuleReader.add_type(mut r: ModuleReader, id: u32, name: Option<str>, move inner: naga_ir.TypeInner, base: Option<u32>) fails { ModuleError } {
+    let depth: u32 = 1
+    if base is .Some(b) { depth += r.type_ref(b)?.depth }
+    if depth > MAX_NESTING { fail wrong("the type %$id is nested too deeply") }
+    let handle = r.m.types.insert(naga_ir.Type { name: name.clone(), inner: move inner }, r.span)
+    r.types.insert(id, TypeRef { handle, base, depth })
+}
+
+fn ModuleReader.unnamed(mut r: ModuleReader, move inner: naga_ir.TypeInner) -> naga_ir.Handle {
+    r.m.types.insert(naga_ir.Type { name: .None, inner: move inner }, naga_ir.SPAN_UNDEFINED)
+}
+
+fn ModuleReader.layout(mut r: ModuleReader, ty: naga_ir.Handle) -> naga_ir.TypeLayout fails { ModuleError } {
+    r.layouter.update(r.m) catch { _ => fail wrong("a type has no memory layout") }
+    r.layouter.try_get(ty) ?? { fail wrong("a type has no memory layout") }
+}
+
+fn width_of(bits: u32) -> u8 fails { ModuleError } {
+    if bits >> 3 > 255 { fail wrong("invalid type width %$bits") }
+    (bits >> 3).to_u8()
+}
+
+fn vector_size(n: u32) -> naga_ir.VectorSize fails { ModuleError } {
+    naga_ir.VectorSize.from_u32(n) ?? { fail wrong("invalid vector size %$n") }
+}
+
+fn ModuleReader.type_instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(2)?
+    let id = r.next()?
+    match inst.op {
+        // OpTypeVoid
+        19 => r.void_type = .Some(id)
+        // OpTypeBool
+        20 => r.add_type(id, r.take_name(id), .Scalar { scalar: naga_ir.SCALAR_BOOL }, .None)?
+        // OpTypeInt
+        21 => {
+            inst.expect(4)?
+            let width = width_of(r.next()?)?
+            let sign = r.next()?
+            if sign > 1 { fail wrong("invalid sign %$sign") }
+            let kind: naga_ir.ScalarKind = if sign == 0 { .Uint } else { .Sint }
+            r.add_type(id, r.take_name(id), .Scalar { scalar: naga_ir.Scalar { kind, width } }, .None)?
+        }
+        // OpTypeFloat
+        22 => {
+            inst.expect(3)?
+            let width = width_of(r.next()?)?
+            r.add_type(id, r.take_name(id), .Scalar { scalar: naga_ir.Scalar.float(width) }, .None)?
+        }
+        // OpTypeVector
+        23 => {
+            inst.expect(4)?
+            let base = r.next()?
+            let .Scalar { scalar } = r.inner(r.type_ref(base)?.handle) else { fail wrong("invalid inner type %$base") }
+            let size = vector_size(r.next()?)?
+            r.add_type(id, r.take_name(id), .Vector { size, scalar }, .Some(base))?
+        }
+        // OpTypeMatrix
+        24 => {
+            inst.expect(4)?
+            let base = r.next()?
+            let .Vector { size: rows, scalar } = r.inner(r.type_ref(base)?.handle) else { fail wrong("invalid inner type %$base") }
+            let columns = vector_size(r.next()?)?
+            r.add_type(id, r.take_name(id), .Matrix { columns, rows, scalar }, .Some(base))?
+        }
+        25 => r.image_type(inst, id)?
+        // OpTypeSampler
+        26 => r.add_type(id, r.take_name(id), .Sampler { comparison: false }, .None)?
+        // OpTypeSampledImage
+        27 => {
+            inst.expect(3)?
+            let image = r.next()?
+            let t = r.type_ref(image)?
+            r.types.insert(id, TypeRef { handle: t.handle, base: .Some(image), depth: t.depth })
+        }
+        // OpTypeArray, OpTypeRuntimeArray
+        28 | 29 => {
+            inst.expect(if inst.op == 28 { 4 } else { 3 })?
+            let base_id = r.next()?
+            let size: naga_ir.ArraySize = .Dynamic
+            if inst.op == 28 {
+                let length = r.next()?
+                let count = r.constant_u32(length)? ?? 0
+                if count == 0 { fail wrong("invalid array size %$length") }
+                size = .Constant { count }
+            }
+            let d = r.take_decoration(id)
+            let base = r.type_ref(base_id)?.handle
+            let stride = r.layout(base)?.to_stride()
+            let inner: naga_ir.TypeInner = if r.inner(base) is .Image { .. } | .Sampler { .. } {
+                .BindingArray { base, size }
+            } else {
+                .Array { base, size, stride: d.array_stride ?? stride }
+            }
+            r.add_type(id, d.name, move inner, .Some(base_id))?
+        }
+        30 => r.struct_type(inst, id)?
+        32 => r.pointer_type(inst, id)?
+        // OpTypeFunction
+        33 => {
+            inst.expect_at_least(3)?
+            let result = r.next()?
+            let parameters: Vec<u32> = []
+            while r.at < r.end { parameters.push(r.next()?) }
+            r.function_types.insert(id, FunctionType { parameters: move parameters, result })
+        }
+        _ => fail unsupported(inst.op)
+    }
+}
+
+fn storage_class(word: u32) -> StorageClass fails { ModuleError } {
+    match word {
+        0 => .Global { space: .Handle }
+        1 => .Input
+        2 => .Global { space: .Uniform }
+        3 => .Output
+        4 => .Global { space: .WorkGroup }
+        6 => .Global { space: .Private }
+        7 => .Global { space: .Function }
+        9 => .Global { space: .Immediate }
+        12 => .Global { space: .Storage { access: naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE } }
+        _ => fail wrong("unsupported storage class %$word")
+    }
+}
+
+fn ModuleReader.pointer_type(mut r: ModuleReader, inst: Inst, id: u32) fails { ModuleError } {
+    inst.expect(4)?
+    let class = r.next()?
+    let base_id = r.next()?
+    let name = r.take_name(id)
+    let base = r.type_ref(base_id)?
+    let space: naga_ir.AddressSpace = if r.inner(base.handle).pointer_space() is .Some(space) {
+        space
+    } else if r.buffers.contains(base.handle) {
+        .Storage { access: 0 }
+    } else {
+        match storage_class(class)? {
+            .Global { space } => space
+            .Input | .Output => .Private
+        }
+    }
+    if r.inner(base.handle) is .Array { size: .Dynamic, .. } {
+        if !(space is .Storage { .. }) { fail wrong("Naga supports OpTypeRuntimeArray in the StorageBuffer storage class only") }
+    }
+    if space == .Handle {
+        r.types.insert(id, base)
+    } else {
+        r.add_type(id, name, .Pointer { base: base.handle, space }, .Some(base_id))?
+    }
+}
+
+fn ModuleReader.struct_type(mut r: ModuleReader, inst: Inst, id: u32) fails { ModuleError } {
+    let parent = r.take_decoration(id)
+    let members: Vec<naga_ir.StructMember> = []
+    let refs: Vec<MemberRef> = []
+    let access: u32 = 0
+    let depth: u32 = 0
+    let end: u64 = 0
+    let alignment = naga_ir.ALIGN_ONE
+    for i in 0..inst.words - 2 {
+        let type_id = r.next()?
+        let t = r.type_ref(type_id)?
+        let ty = t.handle
+        let d = r.member_decorations.remove(MemberKey { owner: id, index: i }) ?? Decoration {}
+        access |= d.access()
+        let row_major = d.row_major && r.holds_matrix(ty)
+        if row_major { ty = r.transposed(ty) }
+        refs.push(MemberRef { type_id, row_major })
+        let layout = r.layout(ty)?
+        let a = layout.alignment.value.to_u64()
+        end = (end + a - 1) / a * a
+        alignment = alignment.max_align(layout.alignment)
+        if d.offset is .Some(offset) { end = offset.to_u64() }
+        let offset = end
+        end += layout.size.to_u64()
+        if end >= naga_ir.MAX_TYPE_SIZE.to_u64() { fail wrong("the struct %$id is too large") }
+        if d.matrix_stride is .Some(stride) {
+            if r.inner(ty) is .Matrix { columns, rows, scalar } {
+                if stride != naga_ir.Alignment.from_vector_size(rows).value * scalar.width.to_u32() {
+                    fail wrong("unsupported matrix stride $stride for a ${columns.count()}x${rows.count()} matrix with scalar width=${scalar.width}")
+                }
+            }
+        }
+        if t.depth > depth { depth = t.depth }
+        members.push(naga_ir.StructMember { name: d.name.clone(), ty, binding: d.optional_binding(), offset: offset.to_u32() })
+    }
+    if depth >= MAX_NESTING { fail wrong("the type %$id is nested too deeply") }
+    let handle = r.m.types.insert(
+        naga_ir.Type { name: parent.name.clone(), inner: .Struct { members: move members, span: alignment.round_up(end.to_u32()) } },
+        r.span,
+    )
+    if parent.storage_buffer { r.buffers.insert(handle, access) }
+    for i in 0..refs.len() { r.members.insert(MemberKey { owner: handle.index, index: i.to_u32() }, refs[i]) }
+    r.types.insert(id, TypeRef { handle, base: .None, depth: depth + 1 })
+}
+
+fn ModuleReader.holds_matrix(r: ModuleReader, ty: naga_ir.Handle) -> bool {
+    match r.inner(ty) {
+        .Matrix { .. } => true
+        .Array { base, .. } => r.holds_matrix(base)
+        _ => false
+    }
+}
+
+/// The type of a row-major matrix, or array of them, in memory.
+fn ModuleReader.transposed(mut r: ModuleReader, ty: naga_ir.Handle) -> naga_ir.Handle {
+    match r.inner(ty).clone() {
+        .Matrix { columns, rows, scalar } => {
+            if columns == rows { ty } else { r.unnamed(.Matrix { columns: rows, rows: columns, scalar }) }
+        }
+        .Array { base, size, stride } => {
+            let new = r.transposed(base)
+            if new == base { ty } else { r.unnamed(.Array { base: new, size, stride }) }
+        }
+        _ => ty
+    }
+}
+
+/// Components a texture coordinate has without the array layer; none for a scalar.
+fn coordinate_size(dim: naga_ir.ImageDimension) -> Option<naga_ir.VectorSize> {
+    match dim {
+        .D1 => .None
+        .D2 => .Some(.Bi)
+        .D3 | .Cube => .Some(.Tri)
+    }
+}
+
+fn ModuleReader.image_type(mut r: ModuleReader, inst: Inst, id: u32) fails { ModuleError } {
+    inst.expect(9)?
+    let sample_type = r.next()?
+    let dim_word = r.next()?
+    let depth = r.next()?
+    let arrayed = r.next()? != 0
+    let multi = r.next()? != 0
+    let sampled = r.next()?
+    let format = r.next()?
+    let dim: naga_ir.ImageDimension = match dim_word {
+        0 => .D1
+        1 => .D2
+        2 => .D3
+        3 => .Cube
+        _ => fail wrong("unsupported image dimension %$dim_word")
+    }
+    let name = r.take_name(id)
+    let kind = r.inner(r.type_ref(sample_type)?.handle).scalar_kind() ?? { fail wrong("invalid image base type %$sample_type") }
+    let class: naga_ir.ImageClass = if depth == 1 {
+        if sampled == 2 { fail wrong("cannot create a OpTypeImage as both a depth and storage image") }
+        .Depth { multi }
+    } else if sampled == 2 && format == 0 {
+        fail wrong("image read/write without format is not currently supported. See https://github.com/gfx-rs/wgpu/issues/6797")
+    } else if format != 0 && (sampled == 0 || sampled == 2) {
+        .Storage { format: image_format(format)?, access: 0 }
+    } else {
+        .Sampled { kind, multi }
+    }
+    r.add_type(id, name, .Image { dim, arrayed, class }, .Some(sample_type))?
+}
+
+fn image_format(word: u32) -> naga_ir.StorageFormat fails { ModuleError } {
+    match word {
+        1 => .Rgba32Float
+        2 => .Rgba16Float
+        3 => .R32Float
+        4 => .Rgba8Unorm
+        5 => .Rgba8Snorm
+        6 => .Rg32Float
+        7 => .Rg16Float
+        8 => .Rg11b10Ufloat
+        9 => .R16Float
+        10 => .Rgba16Unorm
+        11 => .Rgb10a2Unorm
+        12 => .Rg16Unorm
+        13 => .Rg8Unorm
+        14 => .R16Unorm
+        15 => .R8Unorm
+        16 => .Rgba16Snorm
+        17 => .Rg16Snorm
+        18 => .Rg8Snorm
+        19 => .R16Snorm
+        20 => .R8Snorm
+        21 => .Rgba32Sint
+        22 => .Rgba16Sint
+        23 => .Rgba8Sint
+        24 => .R32Sint
+        25 => .Rg32Sint
+        26 => .Rg16Sint
+        27 => .Rg8Sint
+        28 => .R16Sint
+        29 => .R8Sint
+        30 => .Rgba32Uint
+        31 => .Rgba16Uint
+        32 => .Rgba8Uint
+        33 => .R32Uint
+        34 => .Rgb10a2Uint
+        35 => .Rg32Uint
+        36 => .Rg16Uint
+        37 => .Rg8Uint
+        38 => .R16Uint
+        39 => .R8Uint
+        40 => .R64Uint
+        _ => fail wrong("unsupported image format %$word")
+    }
+}
+
+// Constants and variables ----------------------------------------------------------------------------------------------
+
+fn ModuleReader.add_global_expression(mut r: ModuleReader, move e: naga_ir.Expression) -> naga_ir.Handle {
+    r.m.global_expressions.append(move e, r.span)
+}
+
+fn ModuleReader.constant(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(3)?
+    let type_id = r.next()?
+    let id = r.next()?
+    let ty = r.type_ref(type_id)?.handle
+    let value: naga_ir.Expression = match inst.op {
+        // OpConstantTrue, OpSpecConstantTrue, OpConstantFalse, OpSpecConstantFalse
+        41 | 48 => .Literal { value: .Bool { v: true } }
+        42 | 49 => .Literal { value: .Bool { v: false } }
+        // OpConstant, OpSpecConstant
+        43 | 50 => .Literal { value: r.literal(inst, ty)? }
+        // OpConstantComposite, OpSpecConstantComposite
+        44 | 51 => {
+            let components: Vec<naga_ir.Handle> = []
+            while r.at < r.end {
+                let c = r.constant_ref(r.next()?)?
+                components.push(r.add_global_expression(c.expression()))
+            }
+            .Compose { ty, components: move components }
+        }
+        // OpConstantNull, OpUndef
+        46 | 1 => .ZeroValue { ty }
+        _ => fail unsupported(inst.op)
+    }
+    let init = r.add_global_expression(move value)
+    let d = r.take_decoration(id)
+    if d.spec_id is .Some(n) {
+        if n > 65_535 { fail wrong("naga only supports specialization constant IDs up to 65535 but was given $n") }
+        let handle = r.m.overrides.append(naga_ir.Override { name: d.name.clone(), id: .Some(n.to_u16()), ty, init: .Some(init) }, r.span)
+        r.constants.insert(id, ConstantRef { handle, is_override: true, type_id })
+    } else {
+        let handle = r.m.constants.append(naga_ir.Constant { name: d.name.clone(), ty, init }, r.span)
+        r.constants.insert(id, ConstantRef { handle, is_override: false, type_id })
+    }
+}
+
+fn ModuleReader.literal(mut r: ModuleReader, inst: Inst, ty: naga_ir.Handle) -> naga_ir.Literal fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let .Scalar { scalar } = r.inner(ty) else { fail wrong("unsupported type for a constant") }
+    let low = r.next()?
+    if scalar.width == 8 {
+        inst.expect(5)?
+        let bits = (r.next()?.to_u64() << 32) | low.to_u64()
+        return match scalar.kind {
+            .Uint => .U64 { v: bits }
+            .Sint => .I64 { v: bits.to_i64() }
+            .Float => .F64 { bits }
+            _ => fail wrong("unsupported type for a constant")
+        }
+    }
+    match (scalar.kind, scalar.width) {
+        (.Uint, 4) => .U32 { v: low }
+        (.Sint, 4) => .I32 { v: low.to_i32() }
+        (.Float, 4) => .F32 { bits: low }
+        (.Float, 2) => .F16 { bits: (low & 0xffff).to_u16() }
+        _ => fail wrong("invalid type width %${scalar.width}")
+    }
+}
+
+fn ModuleReader.global_variable(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
+    inst.expect_at_least(4)?
+    let type_id = r.next()?
+    let id = r.next()?
+    let class_word = r.next()?
+    let init: Option<naga_ir.Handle> = .None
+    if inst.words > 4 {
+        inst.expect(5)?
+        let c = r.constant_ref(r.next()?)?
+        init = .Some(r.add_global_expression(c.expression()))
+    }
+    let d = r.take_decoration(id)
+    let original = r.type_ref(type_id)?.handle
+    let ty = if r.inner(original) is .Pointer { base, .. } { base } else { original }
+    if r.inner(original) is .BindingArray { .. } && (d.set.is_none() || d.binding.is_none()) {
+        fail wrong("arrays of images / samplers are supported only through bindings for now (i.e. you can't create an array of images or samplers that doesn't come from a binding)")
+    }
+    if r.inner(ty) is .Image { dim, arrayed, class: .Storage { format, .. } } {
+        ty = r.unnamed(.Image { dim, arrayed, class: .Storage { format, access: d.access() } })
+    }
+    let class: StorageClass = if r.buffers.lookup(ty) is .Some(access) {
+        .Global { space: .Storage { access } }
+    } else {
+        storage_class(class_word)?
+    }
+    let kind: VariableKind = .Global
+    let v = naga_ir.GlobalVariable { name: d.name.clone(), space: .Private, binding: .None, ty, init: .None }
+    match class {
+        .Global { space } => {
+            v.space = if space is .Storage { access } { .Storage { access: access & d.access() } } else { space }
+            if d.set is .Some(group) {
+                if d.binding is .Some(binding) { v.binding = .Some(naga_ir.ResourceBinding { group, binding }) }
+            }
+            v.init = init
+            v.memory_decorations = d.memory()
+        }
+        .Input => {
+            let binding = d.io_binding()?
+            let argument = ty
+            if binding is .BuiltIn { builtin } {
+                if r.inner(ty).scalar_kind() == .Some(.Sint) {
+                    if unsigned_builtin_type(builtin) is .Some(inner) { argument = r.unnamed(inner) }
+                }
+            }
+            kind = .Input { ty: argument, binding }
+        }
+        .Output => {
+            let binding = d.optional_binding()
+            v.init = r.default_output(ty, binding)
+            kind = .Output { ty, binding }
+        }
+    }
+    let handle = r.m.global_variables.append(move v, r.span)
+    if r.can_comparison_sample(ty) { r.sampling.insert(handle, 0) }
+    r.variables.insert(id, VariableRef { kind, handle, type_id })
+}
+
+/// The type of a built-in input that SPIR-V allows to be signed.
+fn unsigned_builtin_type(b: naga_ir.BuiltIn) -> Option<naga_ir.TypeInner> {
+    match b {
+        .BaseInstance | .BaseVertex | .InstanceIndex | .SampleIndex | .VertexIndex | .PrimitiveIndex | .LocalInvocationIndex => {
+            .Some(.Scalar { scalar: naga_ir.SCALAR_U32 })
+        }
+        .GlobalInvocationId | .LocalInvocationId | .WorkGroupId | .WorkGroupSize => {
+            .Some(.Vector { size: .Tri, scalar: naga_ir.SCALAR_U32 })
+        }
+        .Barycentric { perspective: false } => .Some(.Vector { size: .Tri, scalar: naga_ir.SCALAR_F32 })
+        _ => .None
+    }
+}
+
+/// What an output holds if the shader never writes it.
+fn ModuleReader.default_output(mut r: ModuleReader, ty: naga_ir.Handle, binding: Option<naga_ir.Binding>) -> Option<naga_ir.Handle> {
+    match binding {
+        .Some(.BuiltIn { builtin }) => .Some(r.default_builtin(.Some(builtin), ty))
+        .Some(_) => .None
+        .None => {
+            let parts: Vec<(naga_ir.Handle, Option<naga_ir.BuiltIn>)> = []
+            let .Struct { members, .. } = r.inner(ty) else { return .None }
+            for m in members {
+                parts.push((m.ty, if m.binding is .Some(.BuiltIn { builtin }) { .Some(builtin) } else { .None }))
+            }
+            let components: Vec<naga_ir.Handle> = []
+            for (member, builtin) in parts { components.push(r.default_builtin(builtin, member)) }
+            .Some(r.add_global_expression(.Compose { ty, components: move components }))
+        }
+    }
+}
+
+fn ModuleReader.default_builtin(mut r: ModuleReader, builtin: Option<naga_ir.BuiltIn>, ty: naga_ir.Handle) -> naga_ir.Handle {
+    let e: naga_ir.Expression = match builtin {
+        .Some(.Position { .. }) => {
+            let zero = r.add_global_expression(.Literal { value: naga_ir.Literal.f32(0.0) })
+            let one = r.add_global_expression(.Literal { value: naga_ir.Literal.f32(1.0) })
+            .Compose { ty, components: [zero, zero, zero, one] }
+        }
+        .Some(.PointSize) => .Literal { value: naga_ir.Literal.f32(1.0) }
+        .Some(.FragDepth) => .Literal { value: naga_ir.Literal.f32(0.0) }
+        .Some(.SampleMask) => .Literal { value: .U32 { v: std.u32.MAX } }
+        _ => .ZeroValue { ty }
+    }
+    r.add_global_expression(move e)
+}
+
+fn ModuleReader.can_comparison_sample(r: ModuleReader, ty: naga_ir.Handle) -> bool {
+    match r.inner(ty) {
+        .Image { class: .Sampled { kind: .Float, multi: false }, .. } | .Sampler { .. } => true
+        .BindingArray { base, .. } => r.can_comparison_sample(base)
+        _ => false
+    }
+}

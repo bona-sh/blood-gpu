@@ -73,6 +73,42 @@ static char *glsl_with_defines(const WGPUShaderSourceGLSL *g, size_t *len) {
     return out;
 }
 
+/* The capabilities wgpu 29 gives naga for a device, see features_to_naga_capabilities in wgpu-naga-bridge. The last
+ * three don't depend on a feature: every Metal device here has them. */
+static uint64_t capabilities(WGPUDevice d) {
+    static const struct { uint32_t feature; uint64_t bits; } map[] = {
+        {WGPUNativeFeature_Immediates, BGN_CAP_IMMEDIATES},
+        {WGPUFeatureName_PrimitiveIndex, BGN_CAP_PRIMITIVE_INDEX},
+        {WGPUNativeFeature_TextureBindingArray, BGN_CAP_TEXTURE_BINDING_ARRAY},
+        {WGPUNativeFeature_BufferBindingArray, BGN_CAP_BUFFER_BINDING_ARRAY},
+        {WGPUFeatureName_ClipDistances, BGN_CAP_CLIP_DISTANCE},
+        {WGPUNativeFeature_TextureFormat16bitNorm, BGN_CAP_STORAGE_16BIT_NORM},
+        {WGPUNativeFeature_Multiview, BGN_CAP_MULTIVIEW},
+        {WGPUFeatureName_DualSourceBlending, BGN_CAP_DUAL_SOURCE_BLENDING},
+        {WGPUNativeFeature_ShaderInt64, BGN_CAP_INT64},
+        {WGPUNativeFeature_Subgroup, BGN_CAP_SUBGROUP},
+        {WGPUNativeFeature_SubgroupVertex, BGN_CAP_SUBGROUP | BGN_CAP_SUBGROUP_VERTEX},
+        {WGPUNativeFeature_SubgroupBarrier, BGN_CAP_SUBGROUP_BARRIER},
+        {WGPUNativeFeature_ShaderInt64AtomicMinMax, BGN_CAP_INT64_ATOMIC_MIN_MAX},
+        {WGPUNativeFeature_ShaderFloat32Atomic, BGN_CAP_FLOAT32_ATOMIC},
+        {WGPUNativeFeature_TextureAtomic, BGN_CAP_TEXTURE_ATOMIC},
+        {WGPUNativeFeature_TextureInt64Atomic, BGN_CAP_TEXTURE_INT64_ATOMIC},
+        {WGPUFeatureName_ShaderF16, BGN_CAP_FLOAT16},
+        {WGPUNativeFeature_ShaderBarycentrics, BGN_CAP_BARYCENTRICS},
+        {WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing, BGN_CAP_NON_UNIFORM_TEXTURE_ARRAY | BGN_CAP_NON_UNIFORM_STORAGE_BUFFER_ARRAY},
+        {WGPUNativeFeature_StorageTextureArrayNonUniformIndexing, BGN_CAP_NON_UNIFORM_STORAGE_TEXTURE_ARRAY},
+        {WGPUNativeFeature_MemoryDecorationCoherent, BGN_CAP_MEMORY_COHERENT},
+        {WGPUNativeFeature_MemoryDecorationVolatile, BGN_CAP_MEMORY_VOLATILE},
+    };
+    uint64_t caps = BGN_CAP_MULTISAMPLED_SHADING | BGN_CAP_CUBE_ARRAY | BGN_CAP_FLOAT16_IN_FLOAT32;
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (bgn_feature(d, map[i].feature)) caps |= map[i].bits;
+    if (bgn_feature(d, WGPUNativeFeature_StorageResourceBindingArray)) {
+        if (caps & BGN_CAP_TEXTURE_BINDING_ARRAY) caps |= BGN_CAP_STORAGE_TEXTURE_BINDING_ARRAY;
+        if (caps & BGN_CAP_BUFFER_BINDING_ARRAY) caps |= BGN_CAP_STORAGE_BUFFER_BINDING_ARRAY;
+    }
+    return caps;
+}
+
 static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShaderModuleDescriptor *desc, uint32_t checks) {
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     const WGPUShaderSourceWGSL *wgsl = (const void *)bgn_chain(desc->nextInChain, WGPUSType_ShaderSourceWGSL);
@@ -84,14 +120,15 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     m->obj.error = true;
     if (!bgn_alive(d, fn, bgn_label(m))) return m;
     enter_compiler();
-    if (spirv) m->handle = bgn_module_create_deep(BGN_SRC_SPIRV, 0, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
-    else if (wgsl) m->handle = bgn_module_create_deep(BGN_SRC_WGSL, 0, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
+    uint64_t caps = capabilities(d);
+    if (spirv) m->handle = bgn_module_create_deep(BGN_SRC_SPIRV, 0, caps, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
+    else if (wgsl) m->handle = bgn_module_create_deep(BGN_SRC_WGSL, 0, caps, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
     else {
         uint32_t stage = glsl->stage == WGPUShaderStage_Vertex ? BGN_STAGE_VERTEX : glsl->stage == WGPUShaderStage_Fragment ? BGN_STAGE_FRAGMENT : BGN_STAGE_COMPUTE;
         if (glsl->stage != WGPUShaderStage_Vertex && glsl->stage != WGPUShaderStage_Fragment && glsl->stage != WGPUShaderStage_Compute) bgn_panic("%s: invalid shader stage: 0x%llx", fn, (unsigned long long)glsl->stage);
         size_t n = 0;
         char *src = glsl_with_defines(glsl, &n);
-        m->handle = bgn_module_create_deep(BGN_SRC_GLSL, stage, (const uint8_t *)src, n);
+        m->handle = bgn_module_create_deep(BGN_SRC_GLSL, stage, caps, (const uint8_t *)src, n);
         free(src);
     }
     if (!bgn_result_ok(m->handle)) {
@@ -101,7 +138,13 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
         return m;
     }
     if (!read_reflection(m)) {
-        bgn_error_typed(d, WGPUErrorType_Internal, fn, bgn_label(m), "The shader compiler returned reflection data this library does not understand");
+        bgn_error(d, fn, bgn_label(m), "The shader compiler returned reflection data this library does not understand");
+        return m;
+    }
+    for (uint32_t i = 0; i < m->nglobals; i++) {
+        const BgnGlobal *g = &m->globals[i];
+        if (g->kind == BGN_KIND_IMMEDIATES || g->group < d->limits.maxBindGroups) continue;
+        bgn_error(d, fn, bgn_label(m), "Shader global at group %u, binding %u uses a group index that exceeds the max_bind_groups limit of %u", g->group, g->binding, d->limits.maxBindGroups);
         return m;
     }
     m->obj.error = false;
@@ -109,16 +152,19 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice d, WGPUShaderModuleDescriptor const *desc) {
+    NEED(d, "device");
     return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS);
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice d, WGPUShaderModuleDescriptor const *desc, WGPUShaderRuntimeChecks checks) {
+    NEED(d, "device");
     uint32_t c = (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
     return module_new(d, "wgpuDeviceCreateShaderModuleTrusted", desc, c);
 }
 
 /* Unchecked SPIR-V passthrough only exists on Vulkan; the official library refuses it here too. */
 WGPUShaderModule wgpuDeviceCreateShaderModuleSpirV(WGPUDevice d, WGPUShaderModuleDescriptorSpirV const *desc) {
+    NEED(d, "device");
     if (!desc) bgn_panic("wgpuDeviceCreateShaderModuleSpirV: invalid descriptor");
     WGPUShaderModule m = bgn_new(sizeof *m, BGN_SHADER_MODULE, d, desc->label);
     m->obj.error = true;
@@ -295,11 +341,31 @@ static uint32_t slot_of(WGPUPipelineLayout l, const BgnGlobal *g, uint32_t k, ui
     return n;
 }
 
-static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, BgnStageInfo *info, char **why, WGPUErrorType *type) {
+/* Adds the vertex buffers to a translation request. The shader reads them itself, as with the official library: a
+ * vertex index outside the buffer gives zeros, and values are converted by the same arithmetic. */
+static uint32_t put_vertex_buffers(uint32_t *req, const WGPUVertexState *v, const WGPURenderPipeline p) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p->nvb; i++) {
+        const WGPUVertexBufferLayout *b = &v->buffers[i];
+        if (!b->attributeCount) continue;
+        req[n++] = 30 - i;
+        req[n++] = (uint32_t)(b->arrayStride ? b->arrayStride : p->vb[i].last_end);
+        req[n++] = !b->arrayStride ? 0 : p->vb[i].instance ? 2 : 1;
+        req[n++] = (uint32_t)b->attributeCount;
+        for (size_t k = 0; k < b->attributeCount; k++) {
+            req[n++] = b->attributes[k].shaderLocation;
+            req[n++] = (uint32_t)b->attributes[k].offset;
+            req[n++] = b->attributes[k].format;
+        }
+    }
+    return n;
+}
+
+static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, uint32_t flags, uint32_t free_from, const WGPUVertexState *v, const WGPURenderPipeline p, BgnStageInfo *info, char **why) {
     WGPUShaderModule m = s->m;
     size_t text = 0;
     for (size_t i = 0; i < s->nconst; i++) text += bgn_sv_len(s->consts[i].key);
-    uint32_t *req = bgn_calloc(7 + (size_t)s->e->use_count * 7 + s->nconst * 4, 4);
+    uint32_t *req = bgn_calloc(7 + (size_t)s->e->use_count * 7 + s->nconst * 4 + BGN_MAX_VBUFS * 4 + BGN_MAX_ATTRS * 3, 4);
     char *strings = bgn_calloc(text + 1, 1);
     uint32_t n = 7, bindings = 0;
     for (uint32_t u = 0; u < s->e->use_count; u++) {
@@ -330,6 +396,10 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         req[n + 2] = (uint32_t)bits;
         req[n + 3] = (uint32_t)(bits >> 32);
         at += len;
+    }
+    if (p && p->vb_used) {
+        flags |= BGN_TRANSLATE_VERTEX_PULLING;
+        n += put_vertex_buffers(req + n, v, p);
     }
     uint32_t sizes = l->sizes_slot[s->stage];
     req[0] = s->stage;
@@ -366,6 +436,7 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
             if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_NO_GROUP, 0}; continue; }
+            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
             info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};
@@ -384,7 +455,6 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
             NSError *e = nil;
             lib = [d->mtl newLibraryWithSource:code options:o error:&e];
             if (!lib) {
-                *type = WGPUErrorType_Internal;
                 *why = bgn_format_text("Metal rejected the translated %s shader: %s", stage_names[s->stage], e.localizedDescription.UTF8String);
                 bgn_log(WGPULogLevel_Error, "Rejected Metal source:\n%s", src);
             } else {
@@ -395,7 +465,6 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
             }
         }
         if (lib && !(f = [lib newFunctionWithName:name])) {
-            *type = WGPUErrorType_Internal;
             *why = bgn_format_text("The translated %s shader has no function '%s'", stage_names[s->stage], name.UTF8String);
         }
     }
@@ -428,6 +497,7 @@ static WGPUPipelineLayout pick_layout(WGPUDevice d, const char *fn, WGPUPipeline
 }
 
 WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePipelineDescriptor const *desc) {
+    NEED(d, "device");
     const char *fn = "wgpuDeviceCreateComputePipeline";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     WGPUComputePipeline p = bgn_new(sizeof *p, BGN_COMPUTE_PIPELINE, d, desc->label);
@@ -435,13 +505,12 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
     p->obj.error = true;
     if (!bgn_alive(d, fn, label)) return p;
     Stage s = {desc->compute.module, desc->compute.entryPoint, desc->compute.constantCount, desc->compute.constants, BGN_STAGE_COMPUTE, NULL};
-    WGPUErrorType type = WGPUErrorType_Validation;
     char *why = find_entry(d, &s);
     if (!why) p->layout = pick_layout(d, fn, desc->layout, &s, 1, &why);
     if (!why && p->layout->obj.error) return p; /* already reported */
     if (!why) why = match_layout(d, &s, p->layout, &p->late, &p->nlate);
     if (!why) @autoreleasepool {
-        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, &p->cs, &why, &type);
+        id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &why);
         const WGPULimits *l = &d->limits;
         uint32_t *w = p->cs.wg;
         uint64_t total = (uint64_t)w[0] * w[1] * w[2];
@@ -458,12 +527,12 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             NSError *e = nil;
             p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:&e];
             p->wg = MTLSizeMake(w[0], w[1], w[2]);
-            if (!p->pso) { why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
-            else if (total > p->pso.maxTotalThreadsPerThreadgroup) { type = WGPUErrorType_Internal; why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup); }
+            if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
+            else if (total > p->pso.maxTotalThreadsPerThreadgroup) why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup);
         }
     }
     if (why) {
-        bgn_error_typed(d, type, fn, label, "%s", why);
+        bgn_error(d, fn, label, "%s", why);
         free(why);
         return p;
     }
@@ -606,7 +675,7 @@ static char *color_targets(WGPUDevice d, const WGPUFragmentState *f, uint32_t sa
         if (!(x->aspects & ASPECT_COLOR)) return bgn_format_text("Color state [%u] is invalid: Format %s does not have a color aspect", i, x->name);
         if (!(fl & FMT_RENDER)) return bgn_format_text("Color state [%u] is invalid: Format %s is not renderable", i, x->name);
         if (t->blend && !(fl & FMT_BLEND)) return bgn_format_text("Color state [%u] is invalid: Format %s is not blendable", i, x->name);
-        if (samples > 1 && !(fl & FMT_MSAA)) return bgn_format_text("Color state [%u] is invalid: Sample count %u is not supported by format %s on this device", i, samples, x->name);
+        if (samples > 1 && (!(fl & FMT_MSAA) || !bgn_samples_ok(d, samples))) return bgn_format_text("Color state [%u] is invalid: Sample count %u is not supported by format %s on this device", i, samples, x->name);
         bytes = ALIGN_UP(bytes, x->align) + x->cost;
         p->color[i] = t->format;
         MTLRenderPipelineColorAttachmentDescriptor *c = m.colorAttachments[i];
@@ -695,7 +764,7 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
         writes |= a != 1 || b != 1 || e != 1;
     }
     if (!depth && (write || k.compare != WGPUCompareFunction_Always)) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a depth aspect, but depth test/write is enabled", f->name);
-    if (desc->multisample.count > 1 && !(bgn_format_flags(d, s->format) & FMT_MSAA)) return bgn_format_text("Depth/stencil state is invalid: format %s does not support multisampling", f->name);
+    if (desc->multisample.count > 1 && (!(bgn_format_flags(d, s->format) & FMT_MSAA) || !bgn_samples_ok(d, desc->multisample.count))) return bgn_format_text("Depth/stencil state is invalid: Sample count %u is not supported by format %s on this device", desc->multisample.count, f->name);
     bool tri = desc->primitive.topology == WGPUPrimitiveTopology_TriangleList || desc->primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
     if ((s->depthBias || s->depthBiasSlopeScale != 0 || s->depthBiasClamp != 0) && !tri) return bgn_format_text("Depth/stencil state is invalid: Depth bias is not compatible with non-triangle topology %u", (unsigned)desc->primitive.topology);
     k.on = on = on && stencil; /* ignored without a stencil aspect, as the official library does */
@@ -712,12 +781,10 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
     return NULL;
 }
 
-static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURenderPipeline p, MTLRenderPipelineDescriptor *m) {
+static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURenderPipeline p) {
     static const MTLPrimitiveType prims[] = {MTLPrimitiveTypeTriangle, MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip};
-    static const MTLPrimitiveTopologyClass classes[] = {MTLPrimitiveTopologyClassTriangle, MTLPrimitiveTopologyClassPoint, MTLPrimitiveTopologyClassLine, MTLPrimitiveTopologyClassLine, MTLPrimitiveTopologyClassTriangle, MTLPrimitiveTopologyClassTriangle};
     if (s->topology > WGPUPrimitiveTopology_TriangleStrip) bgn_panic("invalid primitive topology: %u", (unsigned)s->topology);
     p->prim = prims[s->topology];
-    m.inputPrimitiveTopology = classes[s->topology];
     p->strip = s->topology == WGPUPrimitiveTopology_LineStrip || s->topology == WGPUPrimitiveTopology_TriangleStrip;
     p->strip_format = s->stripIndexFormat;
     if (s->stripIndexFormat && !p->strip) return bgn_format_text("Strip index format was not set to None but to %u while using the non-strip topology %u", (unsigned)s->stripIndexFormat, (unsigned)s->topology);
@@ -737,6 +804,7 @@ static char *primitive_state(WGPUDevice d, const WGPUPrimitiveState *s, WGPURend
 }
 
 WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipelineDescriptor const *desc) {
+    NEED(d, "device");
     const char *fn = "wgpuDeviceCreateRenderPipeline";
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     WGPURenderPipeline p = bgn_new(sizeof *p, BGN_RENDER_PIPELINE, d, desc->label);
@@ -749,16 +817,15 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     uint32_t n = 1;
     if (f) s[n++] = (Stage){f->module, f->entryPoint, f->constantCount, f->constants, BGN_STAGE_FRAGMENT, NULL};
     p->has_fs = f != NULL;
-    WGPUErrorType type = WGPUErrorType_Validation;
     uint8_t scalars[BGN_MAX_ATTRS] = {0};
     bool any = false, dual = false;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *m = [MTLRenderPipelineDescriptor new];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
         uint32_t count = p->samples = desc->multisample.count;
-        char *why = count == 0 || count > 32 || count & (count - 1) || ![d->mtl supportsTextureSampleCount:count] ? bgn_format_text("Sample count %u is not supported", count) : NULL;
+        char *why = count == 0 || count > 32 || count & (count - 1) ? bgn_format_text("Sample count %u is not supported", count) : NULL;
         if (!why) why = vertex_state(d, v, p, vd, scalars);
-        if (!why) why = primitive_state(d, &desc->primitive, p, m);
+        if (!why) why = primitive_state(d, &desc->primitive, p);
         if (!why && f) why = color_targets(d, f, count, p, m, &any, &dual);
         p->ds = d->no_depth;
         if (!why && desc->depthStencil) { any = true; why = depth_stencil(d, desc, p, m); }
@@ -772,24 +839,25 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             why = bgn_format_text("Error matching FRAGMENT shader requirements against the pipeline: Fragment shader writes depth, but pipeline does not have a depth attachment");
         uint32_t room = BGN_BUFFER_SLOTS - p->nvb;
         if (!why && p->layout->sizes_slot[0] > room) why = bgn_format_text("The vertex stage uses %u buffers and %u vertex buffers; Metal has room for %u in total", p->layout->sizes_slot[0], p->nvb, BGN_BUFFER_SLOTS);
-        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, &p->vs, &why, &type);
-        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, &p->fs, &why, &type);
+        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, v, p, &p->vs, &why);
+        if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->fs, &why);
         if (!why) {
             if (*label) m.label = [NSString stringWithUTF8String:label];
-            m.vertexDescriptor = vd;
+            /* The functions fetch their vertices themselves, yet this is not without effect: Metal compiles them
+             * differently when it is there, down to the last bit of a position. The official library sets it. */
+            if (p->nvb) m.vertexDescriptor = vd;
             m.rasterSampleCount = count;
             m.alphaToCoverageEnabled = desc->multisample.alphaToCoverageEnabled != 0;
             uint32_t full = count >= 32 ? ~0u : (1u << count) - 1;
             if ((desc->multisample.mask & full) != full) bgn_log(WGPULogLevel_Warn, "%s: multisample.mask 0x%x has no effect on Metal", fn, desc->multisample.mask);
             mark_immutable(m.vertexBuffers, p->layout, BGN_STAGE_VERTEX, &p->vs);
-            for (uint32_t i = 0; i < p->nvb; i++) m.vertexBuffers[30 - i].mutability = MTLMutabilityImmutable;
             mark_immutable(m.fragmentBuffers, p->layout, BGN_STAGE_FRAGMENT, &p->fs);
             NSError *e = nil;
             p->pso = [d->mtl newRenderPipelineStateWithDescriptor:m error:&e];
-            if (!p->pso) { type = WGPUErrorType_Internal; why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String); }
+            if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
         }
         if (why) {
-            bgn_error_typed(d, type, fn, label, "%s", why);
+            bgn_error(d, fn, label, "%s", why);
             free(why);
             return p;
         }
@@ -819,5 +887,5 @@ static WGPUBindGroupLayout group_layout(WGPUDevice d, const char *fn, const BgnO
     else bgn_error(d, fn, bgn_label(p), "Bind group layout index %u is greater than the device's configured `max_bind_groups` limit %u", i, d->limits.maxBindGroups);
     return g;
 }
-WGPUBindGroupLayout wgpuRenderPipelineGetBindGroupLayout(WGPURenderPipeline p, uint32_t i) { return group_layout(p->obj.device, "wgpuRenderPipelineGetBindGroupLayout", &p->obj, p->layout, i); }
-WGPUBindGroupLayout wgpuComputePipelineGetBindGroupLayout(WGPUComputePipeline p, uint32_t i) { return group_layout(p->obj.device, "wgpuComputePipelineGetBindGroupLayout", &p->obj, p->layout, i); }
+WGPUBindGroupLayout wgpuRenderPipelineGetBindGroupLayout(WGPURenderPipeline p, uint32_t i) { NEED(p, "render pipeline"); return group_layout(p->obj.device, "wgpuRenderPipelineGetBindGroupLayout", &p->obj, p->layout, i); }
+WGPUBindGroupLayout wgpuComputePipelineGetBindGroupLayout(WGPUComputePipeline p, uint32_t i) { NEED(p, "compute pipeline"); return group_layout(p->obj.device, "wgpuComputePipelineGetBindGroupLayout", &p->obj, p->layout, i); }

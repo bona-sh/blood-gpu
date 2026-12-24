@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
         run(e, p_project, g_project[i]);
         for (int k = 0; k < 2; k++) { run(e, p_advect, g_step[i][k][0]); run(e, p_back, g_step[i][k][1]); run(e, p_correct, g_step[i][k][2]); }
         cpu += bt_now_ms() - c0;
-        b_submit(&bt, e);
+        cpu += b_submit(&bt, e);
 
         c0 = bt_now_ms();
         e = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
         wgpuRenderPassEncoderRelease(r);
         b_post_run(&post, e);
         cpu += bt_now_ms() - c0;
-        b_submit(&bt, e);
+        cpu += b_submit(&bt, e);
     }
     bt_wait(&bt);
     double wall = bt_now_ms() - t0;

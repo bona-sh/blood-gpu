@@ -26,8 +26,9 @@ WGPUBindGroupLayout b_dynamic_uniform_layout(Bt *bt, WGPUShaderStage stages, uin
 WGPUPipelineLayout b_pipeline_layout(Bt *bt, const WGPUBindGroupLayout *l, size_t n);
 
 /* Submits and lets at most three submissions wait on the GPU. With BT_TIMING=1 in the environment
- * every submission is waited for, and the slowest one is reported on stderr at exit. */
-void b_submit(Bt *bt, WGPUCommandEncoder enc);
+ * every submission is waited for, and the slowest one is reported on stderr at exit.
+ * Returns the milliseconds spent finishing and submitting, without the waiting: wgpu records at finish. */
+double b_submit(Bt *bt, WGPUCommandEncoder enc);
 
 WGPUTexture b_texture3d(Bt *bt, const char *label, uint32_t w, uint32_t h, uint32_t d, WGPUTextureFormat f, WGPUTextureUsage usage);
 /* mips or layers == 0: all that remain. */

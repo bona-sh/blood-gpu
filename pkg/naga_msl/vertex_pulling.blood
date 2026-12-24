@@ -1,0 +1,195 @@
+/// Fetching vertex attributes in the vertex function instead of through `[[stage_in]]`, as wgpu does on Metal.
+/// An index outside the vertex buffer then reads zeros. The conversions are naga 29's `write_unpacking_function`,
+/// so attributes get the same bits; the data is read as aligned words, which costs less than naga's single bytes.
+namespace naga_msl
+
+@derive(Copy)
+priv enum Encoding {
+    Uint8
+    Sint8
+    Unorm8
+    Snorm8
+    Uint16
+    Sint16
+    Unorm16
+    Snorm16
+    Float16
+    Float32
+    Uint32
+    Sint32
+    Unorm10_10_10_2
+    Unorm8Bgra
+}
+
+@derive(Copy)
+priv struct PulledFormat {
+    encoding: Encoding
+    components: u32
+}
+
+/// `format` is a WGPUVertexFormat value: three sizes of each of the small encodings, then four of the 32-bit ones.
+priv fn pulled_format(format: u32) -> Option<PulledFormat> {
+    if format == 0 || format > 41 { return .None }
+    let group = if format < 28 { (format - 1) / 3 } else { 9 + (format - 28) / 4 }
+    let size = if format < 28 { (format - 1) % 3 } else { (format - 28) % 4 }
+    let encoding: Encoding = match group {
+        0 => .Uint8
+        1 => .Sint8
+        2 => .Unorm8
+        3 => .Snorm8
+        4 => .Uint16
+        5 => .Sint16
+        6 => .Unorm16
+        7 => .Snorm16
+        8 => .Float16
+        9 => .Float32
+        10 => .Uint32
+        11 => .Sint32
+        _ => if format == 40 { .Unorm10_10_10_2 } else { .Unorm8Bgra }
+    }
+    let components = if format > 39 { 4 } else if format < 28 && size == 2 { 4 } else { size + 1 }
+    .Some(PulledFormat { encoding, components })
+}
+
+/// `base` or its vector of `n`.
+priv fn sized(base: str, n: u32) -> str {
+    if n == 1 { base.clone() } else { "metal::$base$n" }
+}
+
+/// `uintN(elem[w], elem[w + 1], ..)`.
+priv fn words(elem: str, first: u32, n: u32) -> str {
+    let s = "${sized("uint", n)}("
+    for i in 0..n {
+        if i > 0 { s.push(", ") }
+        s.push("$elem[${first + i}]")
+    }
+    s.push(")")
+    s
+}
+
+/// The attribute at byte `offset` of `elem`, which points to words.
+priv fn unpack_expression(f: PulledFormat, elem: str, offset: u32) -> str {
+    let n = f.components
+    let at = offset / 4
+    let w = "$elem[$at]"
+    let floats = sized("float", n)
+    let ints = sized("int", n)
+    let uints = sized("uint", n)
+    let byte = (offset % 4).to_u64()
+    // The components a one or two byte wide attribute takes from its word.
+    let bytes = if n == 4 { "" } else { ".${"xyzw"[byte..byte + n.to_u64()]}" }
+    let half = byte / 2
+    let halves = if n == 1 { ".${"xy"[half..half + 1]}" } else { "" }
+    let pair = if n == 4 { words(elem, at, 2) } else { w.clone() }
+    let shorts = if n == 4 { "4" } else { "2" }
+    match f.encoding {
+        .Uint8 => "$uints(as_type<metal::uchar4>($w)$bytes)"
+        .Sint8 => "$ints(as_type<metal::char4>($w)$bytes)"
+        .Unorm8 => "$floats(as_type<metal::uchar4>($w)$bytes) / 255.0f"
+        .Snorm8 => "metal::max($floats(-1.0f), $floats(as_type<metal::char4>($w)$bytes) / 127.0f)"
+        .Uint16 => "$uints(as_type<metal::ushort$shorts>($pair)$halves)"
+        .Sint16 => "$ints(as_type<metal::short$shorts>($pair)$halves)"
+        .Unorm16 => "$floats(as_type<metal::ushort$shorts>($pair)$halves) / 65535.0f"
+        .Snorm16 => if n == 4 {
+            "metal::float4(metal::unpack_snorm2x16_to_float($w), metal::unpack_snorm2x16_to_float($elem[${at + 1}]))"
+        } else {
+            "metal::unpack_snorm2x16_to_float($w)$halves"
+        }
+        .Float16 => "$floats(as_type<metal::half$shorts>($pair)$halves)"
+        .Float32 => "as_type<$floats>(${words(elem, at, n)})"
+        .Uint32 => words(elem, at, n)
+        .Sint32 => "as_type<$ints>(${words(elem, at, n)})"
+        .Unorm10_10_10_2 => "metal::unpack_unorm10a2_to_float($w)"
+        .Unorm8Bgra => "metal::float4(as_type<metal::uchar4>($w).zyxw) / 255.0f"
+    }
+}
+
+/// A vertex input: `type_name` has `components` of `width` bytes.
+struct PulledInput {
+    location: u32
+    name: str
+    type_name: str
+    components: u32
+    width: u32
+}
+
+fn no_vector_input() -> MslError {
+    .GenericValidation { detail: "a vertex attribute must be a scalar or a vector" }
+}
+
+/// `value` as a shader input: missing components come from (0, 0, 0, 1), extra ones go.
+priv fn fit_attribute(move value: str, f: PulledFormat, input: PulledInput) -> str {
+    let have = f.components
+    let want = input.components
+    let half = input.width == 2
+    let base = match f.encoding {
+        .Uint8 | .Uint16 | .Uint32 => "uint"
+        .Sint8 | .Sint16 | .Sint32 => "int"
+        _ => if half { "half" } else { "float" }
+    }
+    let value = if half { "${sized(base, have)}($value)" } else { value }
+    if want > have {
+        let s = "${sized(base, want)}($value"
+        for i in have..want { s.push(if i == 3 { ", 1" } else { ", 0" }) }
+        s.push(")")
+        return s
+    }
+    let s = "($value)"
+    if want < have { s.push(".${"xyzw"[0..want.to_u64()]}") }
+    s
+}
+
+/// Whether the vertex stage of this pipeline fetches its own vertices.
+fn pulls_vertices(o: PipelineOptions) -> bool {
+    o.vertex_pulling_transform && o.vertex_buffer_mappings.len() > 0
+}
+
+fn steps_by(mappings: [VertexBufferMapping], step: VertexBufferStepMode) -> bool {
+    for b in mappings { if b.step_mode == step { return true } }
+    false
+}
+
+/// Declares every vertex input and fills it from its buffer, if the index is inside. `buffers` are the parameters.
+fn vertex_pulling(
+    mut namer: Namer,
+    mappings: [VertexBufferMapping],
+    inputs: [PulledInput],
+    vertex_id: str,
+    instance_id: str,
+    buffers: [str],
+) -> str fails { MslError } {
+    let out = ""
+    for input in inputs {
+        let mapped = for b in mappings {
+            let here = for a in b.attributes {
+                if a.shader_location == input.location { break true }
+            } else { false }
+            if here { break true }
+        } else { false }
+        if !mapped { fail .GenericValidation { detail: "no vertex attribute has location ${input.location}" } }
+        out.push("    ${input.type_name} ${input.name} = {};\n")
+    }
+    for i in 0..mappings.len() {
+        let b = mappings[i]
+        let body = ""
+        let elem = namer_call(mut namer, "vb_${b.id}_elem")
+        for a in b.attributes {
+            for input in inputs {
+                if a.shader_location != input.location { continue }
+                let .Some(f) = pulled_format(a.format) else { fail .GenericValidation { detail: "unknown vertex format ${a.format}" } }
+                body.push("        ${input.name} = ${fit_attribute(unpack_expression(f, elem, a.offset), f, input)};\n")
+            }
+        }
+        if body.len() == 0 { continue }
+        let index = match b.step_mode {
+            .Constant => "0"
+            .ByVertex => vertex_id
+            .ByInstance => instance_id
+        }
+        out.push("    if ($index < (_buffer_sizes.buffer_size${b.id} / ${b.stride})) {\n")
+        out.push("        const device uint* $elem = ${buffers[i]} + $index * ${b.stride / 4};\n")
+        out.push(body)
+        out.push("    }\n")
+    }
+    out
+}

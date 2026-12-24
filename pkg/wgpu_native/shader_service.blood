@@ -16,6 +16,7 @@ priv struct ShaderModule {
     /// What Metal code is written from; only WGSL has it.
     full: Option<naga_ir.Module>
     overrides: Vec<naga_wgsl.OverrideInfo>
+    capabilities: u64
 }
 
 priv struct CompileResult {
@@ -98,14 +99,15 @@ priv fn with_result(raw: u64, fallback: u64, f: CompileResult -> u64 from { f })
 }
 
 /// Everything except `VAL_CONTROL_FLOW_UNIFORMITY`, which naga doesn't enforce either.
-priv fn validate(source: str, module: naga_ir_core.Module) fails { CompileError } {
+priv fn validate(source: str, module: naga_ir_core.Module, capabilities: u64) fails { CompileError } {
     let validator = naga_valid.Validator.new(
         naga_valid.ValidationFlags.from_bits(
             naga_valid.VAL_EXPRESSIONS | naga_valid.VAL_BLOCKS | naga_valid.VAL_STRUCT_LAYOUTS
             | naga_valid.VAL_CONSTANTS | naga_valid.VAL_BINDINGS,
         ),
-        naga_valid.Capabilities.all(),
+        naga_valid.Capabilities.from_bits(capabilities),
     )
+    validator.compute_varyings = true
     match validator.validate_check(module) {
         .Ok(_) => {}
         .Err(e) => fail CompileError { text: "Shader validation ${validation_error_text(source, module, e)}" }
@@ -113,63 +115,69 @@ priv fn validate(source: str, module: naga_ir_core.Module) fails { CompileError 
 }
 
 /// Lower WGSL with `plan`, then normalize and validate it.
-priv fn lower_wgsl(source: str, mut plan: naga_wgsl.OverridePlan) -> naga_ir_core.Module fails { CompileError } {
-    let fe = naga_wgsl.frontend_new()
+priv fn lower_wgsl(source: str, capabilities: u64, mut plan: naga_wgsl.OverridePlan) -> naga_ir_core.Module fails { CompileError } {
+    let fe = naga_wgsl.frontend_new_with_options(naga_wgsl.Options { naga29: true, capabilities })
     let module = naga_wgsl.frontend_parse_with_overrides(mut fe, source, mut plan) catch {
         // About the caller's values, not the source; naga gives these no location either.
         naga_wgsl.WgslError { kind: .MissingOverrideValue | .InvalidOverrideValue, span: _, message } => fail CompileError { text: move message }
         e => fail CompileError { text: "Shader parsing ${wgsl_error_text(source, e)}" }
     }
     naga_wgsl.normalize_module(mut module)
-    validate(source, module)?
+    validate(source, module, capabilities)?
     module
 }
 
-priv fn compile_module(kind: u32, stage: u32, src: [u8]) -> CompileResult fails { CompileError } {
+priv fn compile_module(kind: u32, stage: u32, capabilities: u64, src: [u8]) -> CompileResult fails { CompileError } {
     if src.len() >= std.u32.MAX.to_u64() { fail CompileError { text: "The shader source is too long" } }
     if kind == SOURCE_SPIRV {
         let module = naga_spv.read_module_bytes(src) catch {
             e => fail CompileError { text: "Shader parsing error: ${spirv_error_text(e)}" }
         }
-        validate("", module)?
-        return module_result("", move module, .None, [], [])
+        validate("", module, capabilities)?
+        return module_result("", capabilities, move module, .None, [], [])
     }
     let source = std.text.from_utf8_slice(src) catch {
         std.Malformed { .. } => fail CompileError { text: "The shader source is not valid UTF-8" }
     }
     if kind == SOURCE_WGSL {
         let plan = naga_wgsl.override_plan(.Unknown)
-        let module = lower_wgsl(source, mut plan)?
+        let module = lower_wgsl(source, capabilities, mut plan)?
         let full = naga_wgsl.parse_module(source) catch {
             e => fail CompileError { text: "Shader parsing ${wgsl_error_text(source, e)}" }
         }
         let keep = if plan.found.len() > 0 { move source } else { "" }
-        return module_result(move keep, move module, .Some(move full), std.mem.take(mut plan.found), plan.open_workgroup_axes)
+        return module_result(move keep, capabilities, move module, .Some(move full), std.mem.take(mut plan.found), plan.open_workgroup_axes)
     }
     if kind == SOURCE_GLSL {
         let .Some(s) = stage_from_word(stage) else { fail CompileError { text: "Unknown shader stage $stage" } }
         let module = naga_hlsl_glsl.parse_glsl(source, s) catch {
             e => fail CompileError { text: "Shader parsing ${glsl_error_text(source, e)}" }
         }
-        validate("", module)?
-        return module_result("", move module, .None, [], [])
+        validate("", module, capabilities)?
+        return module_result("", capabilities, move module, .None, [], [])
     }
     fail CompileError { text: "Unknown shader source kind $kind" }
 }
 
 priv fn module_result(
     move source: str,
+    capabilities: u64,
     move ir: naga_ir_core.Module,
     move full: Option<naga_ir.Module>,
     move overrides: Vec<naga_wgsl.OverrideInfo>,
     open_axes: Vec<u8>,
 ) -> CompileResult {
     let words = reflect_module(ir, overrides, open_axes)
-    CompileResult { ok: true, text: "", words: move words, module: .Some(ShaderModule { source: move source, ir: move ir, full: move full, overrides: move overrides }) }
+    CompileResult {
+        ok: true,
+        text: "",
+        words: move words,
+        module: .Some(ShaderModule { source: move source, ir: move ir, full: move full, overrides: move overrides, capabilities }),
+    }
 }
 
-priv fn compile(kind: u32, stage: u32, src: [u8]) -> CompileResult {
-    compile_module(kind, stage, src) catch { CompileError { text } => failed(move text) }
+priv fn compile(kind: u32, stage: u32, capabilities: u64, src: [u8]) -> CompileResult {
+    compile_module(kind, stage, capabilities, src) catch { CompileError { text } => failed(move text) }
 }
 
 priv fn translate_result(module: u64, entry: [u8], req: [u32], strings: [u8]) -> CompileResult needs { Threads } {
@@ -185,8 +193,8 @@ priv fn translate_result(module: u64, entry: [u8], req: [u32], strings: [u8]) ->
 }
 
 @export("bgn_module_create")
-pub fn bgn_module_create(source_kind: u32, stage: u32, src: [u8]) -> u64 {
-    store_result(compile(source_kind, stage, src))
+pub fn bgn_module_create(source_kind: u32, stage: u32, capabilities: u64, src: [u8]) -> u64 {
+    store_result(compile(source_kind, stage, capabilities, src))
 }
 
 @export("bgn_translate")

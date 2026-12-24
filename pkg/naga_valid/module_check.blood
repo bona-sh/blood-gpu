@@ -1,0 +1,342 @@
+/// Checks a `naga_ir.Module` with the rules of naga 29's validator (`valid/*.rs`), with the validation flags
+/// wgpu uses: everything but uniformity of control flow, which naga does not enforce either.
+///
+/// The handles in a module are taken to be good and to point backwards, which all readers here make sure of. Mesh and
+/// ray tracing stages, ray queries and cooperative matrices are refused: no Metal device here offers them.
+namespace naga_valid
+
+pub struct InvalidModule {
+    pub message: str
+    pub span: naga_ir.Span
+}
+
+/// An image and the sampler it is used with: global variables, or arguments of the function.
+@derive(Copy, Eq, Hash)
+pub struct SamplingPlace {
+    pub argument: bool
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SamplingPair {
+    pub image: SamplingPlace
+    pub sampler: SamplingPlace
+}
+
+/// How a function uses what is outside of it, including the functions it calls.
+pub struct FunctionUse {
+    /// `GU_*` bits per global variable.
+    pub globals: Vec<u8>
+    pub samplings: Vec<SamplingPair>
+    stages: u16
+    nonuniform: bool
+}
+
+pub struct ModuleUse {
+    pub functions: Vec<FunctionUse>
+    pub entry_points: Vec<FunctionUse>
+}
+
+const CAP_SHADER_FLOAT16_IN_FLOAT32: u64 = 1 << 28
+
+struct LayoutCheck {
+    alignment: naga_ir.Alignment
+    /// Why the type can't be in this kind of buffer.
+    problem: Option<str>
+}
+
+struct TypeCheck {
+    flags: u8
+    uniform: LayoutCheck
+    storage: LayoutCheck
+    /// Why the type can't be in immediates.
+    immediate: Option<str>
+}
+
+struct ModuleChecker {
+    capabilities: u64
+    /// Whether every override has its final value.
+    resolved: bool
+    layouts: naga_ir.Layouter
+    types: Vec<TypeCheck>
+    global_types: Vec<naga_ir.ResolvedType>
+    global_kinds: naga_ir.ExpressionKindTracker
+    functions: Vec<FunctionUse>
+}
+
+fn wrong(move message: str) -> InvalidModule {
+    InvalidModule { message: move message, span: naga_ir.Span.undefined() }
+}
+
+/// `e` as the cause of `what`, which is at `span` unless `e` has a place of its own.
+fn InvalidModule.within(move e: InvalidModule, what: str, span: naga_ir.Span) -> InvalidModule {
+    InvalidModule { message: "$what: ${e.message}", span: if e.span.is_defined() { e.span } else { span } }
+}
+
+fn missing_capability(name: str) -> InvalidModule {
+    wrong("Capability $name is required")
+}
+
+fn ModuleChecker.can(c: ModuleChecker, capability: u64) -> bool {
+    (c.capabilities & capability) == capability
+}
+
+fn ModuleChecker.need(c: ModuleChecker, capability: u64, name: str) fails { InvalidModule } {
+    if !c.can(capability) { fail missing_capability(name) }
+}
+
+fn quoted(name: Option<str>) -> str {
+    "'${name ?? ""}'"
+}
+
+fn inner_of(m: naga_ir.Module, h: naga_ir.Handle) -> view naga_ir.TypeInner {
+    m.types.data[h.index.to_u64()].inner
+}
+
+/// With `resolved`, the overrides of the module have to have their values already.
+pub fn check_module(m: naga_ir.Module, capabilities: u64, resolved: bool) -> ModuleUse fails { InvalidModule } {
+    let c = ModuleChecker {
+        capabilities,
+        resolved,
+        layouts: naga_ir.Layouter.new(),
+        types: [],
+        global_types: [],
+        global_kinds: naga_ir.ExpressionKindTracker.from_arena(m.global_expressions),
+        functions: [],
+    }
+    c.layouts.update(m) catch {
+        e => fail wrong("Type [${e.ty.index}] is invalid: ${layout_problem(e.inner)}").within("Layout", m.types.get_span(e.ty))
+    }
+    for i in 0..m.types.data.len() {
+        let h = naga_ir.Handle.from_u64(i)
+        let t = c.check_type(m, h) catch {
+            e => fail (move e).within("Type [$i] ${quoted(m.types.data[i].name)} is invalid", m.types.get_span(h))
+        }
+        c.types.push(move t)
+    }
+    c.check_constants(m)?
+    for g in 0..m.global_variables.data.len() {
+        c.check_global(m, m.global_variables.data[g]) catch {
+            e => fail (move e).within(
+                "Global variable [$g] ${quoted(m.global_variables.data[g].name)} is invalid",
+                m.global_variables.get_span(naga_ir.Handle.from_u64(g)),
+            )
+        }
+    }
+    for i in 0..m.functions.data.len() {
+        let use = c.check_function(m, m.functions.data[i], false) catch {
+            e => fail (move e).within(
+                "Function [$i] ${quoted(m.functions.data[i].name)} is invalid",
+                m.functions.get_span(naga_ir.Handle.from_u64(i)),
+            )
+        }
+        c.functions.push(move use)
+    }
+    let entry_points: Vec<FunctionUse> = []
+    for i in 0..m.entry_points.len() {
+        let ep: view naga_ir.EntryPoint = m.entry_points[i]
+        let use = c.check_entry_point(m, i) catch {
+            e => fail (move e).within("Entry point ${ep.name} at ${stage_name(ep.stage)} is invalid", naga_ir.Span.undefined())
+        }
+        entry_points.push(move use)
+    }
+    ModuleUse { functions: std.mem.take(mut c.functions), entry_points: move entry_points }
+}
+
+fn layout_problem(e: naga_ir.LayoutErrorInner) -> str {
+    match e {
+        .InvalidArrayElementType { base } => "Array element type [${base.index}] doesn't exist"
+        .InvalidStructMemberType { member_index, ty } => "Struct member[$member_index] type [${ty.index}] doesn't exist"
+        .NonPowerOfTwoWidth => "Type width must be a power of two"
+        .TooLarge => "Type is too large"
+    }
+}
+
+fn stage_name(stage: naga_ir.ShaderStage) -> str {
+    match stage {
+        .Vertex => "Vertex"
+        .Fragment => "Fragment"
+        .Compute => "Compute"
+        .Task => "Task"
+        .Mesh => "Mesh"
+        .RayGeneration | .AnyHit | .ClosestHit | .Miss => "a ray tracing stage"
+    }
+}
+
+fn resolve_problem(e: naga_ir.ResolveError) -> str {
+    match e {
+        .OutOfBoundsIndex { expr, index } => "Index $index is out of bounds for expression [${expr.index}]"
+        .InvalidAccess { expr, .. } => "Invalid access into expression [${expr.index}]"
+        .InvalidSubAccess { ty, .. } => "Invalid sub-access into type [${ty.index}]"
+        .InvalidScalar { expr } => "Invalid scalar [${expr.index}]"
+        .InvalidVector { expr } => "Invalid vector [${expr.index}]"
+        .InvalidPointer { expr } => "Invalid pointer [${expr.index}]"
+        .InvalidImage { expr } => "Invalid image [${expr.index}]"
+        .FunctionNotDefined { name } => "Function $name not defined"
+        .FunctionReturnsVoid => "Function without return type"
+        .IncompatibleOperands { detail } => "Incompatible operands: $detail"
+        .FunctionArgumentNotFound { index } => "Function argument $index doesn't exist"
+        .MissingSpecialType => "Special type is not registered within the module"
+        .BuiltinArgumentsInvalid { detail } => "Call to $detail"
+        .InvalidHandle { handle } => "Expression [${handle.index}] doesn't exist"
+    }
+}
+
+fn resolved_inner_is(m: naga_ir.Module, a: naga_ir.ResolvedType, b: naga_ir.ResolvedType) -> bool {
+    let x = a.expand(m.types)
+    let y = b.expand(m.types)
+    if x == y { return true }
+    if x is .Handle { handle: p } {
+        if y is .Handle { handle: q } { return inner_of(m, p) == inner_of(m, q) }
+    }
+    false
+}
+
+// Constants, overrides and global expressions -------------------------------------------------------------------------
+
+fn ModuleChecker.check_constants(mut c: ModuleChecker, m: naga_ir.Module) fails { InvalidModule } {
+    let typifier = naga_ir.Typifier.new()
+    typifier.resolve_all_global(m) catch { e => fail wrong(resolve_problem(e)).within("Constant expression is invalid", naga_ir.Span.undefined()) }
+    c.global_types = move typifier.fast
+    for i in 0..m.global_expressions.data.len() {
+        c.check_global_expression(m, i) catch {
+            e => fail (move e).within("Constant expression [$i] is invalid", m.global_expressions.get_span(naga_ir.Handle.from_u64(i)))
+        }
+    }
+    for i in 0..m.constants.data.len() {
+        let k: view naga_ir.Constant = m.constants.data[i]
+        let problem: Option<str> = if !c.has_flags(k.ty, TF_CONSTRUCTIBLE) {
+            .Some("The type is not constructible")
+        } else if !c.global_kinds.is_const(k.init) {
+            .Some("Initializer must be a const-expression")
+        } else if !c.global_has_type(m, k.init, k.ty) {
+            .Some("The type doesn't match the constant")
+        } else { .None }
+        if problem is .Some(p) {
+            fail wrong(p.clone()).within("Constant [$i] ${quoted(k.name)} is invalid", m.constants.get_span(naga_ir.Handle.from_u64(i)))
+        }
+    }
+    let ids: Map<u16, bool> = Map.new()
+    for i in 0..m.overrides.data.len() {
+        let o: view naga_ir.Override = m.overrides.data[i]
+        c.check_override(m, o, mut ids) catch {
+            e => fail (move e).within("Override [$i] ${quoted(o.name)} is invalid", m.overrides.get_span(naga_ir.Handle.from_u64(i)))
+        }
+    }
+}
+
+fn ModuleChecker.has_flags(c: ModuleChecker, ty: naga_ir.Handle, flags: u8) -> bool {
+    (c.types[ty.index.to_u64()].flags & flags) == flags
+}
+
+fn ModuleChecker.global_has_type(c: ModuleChecker, m: naga_ir.Module, expr: naga_ir.Handle, ty: naga_ir.Handle) -> bool {
+    naga_ir.compare_resolved_types(.Handle { handle: ty }, c.global_types[expr.index.to_u64()], m.types)
+}
+
+fn ModuleChecker.check_global_expression(c: ModuleChecker, m: naga_ir.Module, i: u64) fails { InvalidModule } {
+    let h = naga_ir.Handle.from_u64(i)
+    if !c.global_kinds.is_const_or_override(h) { fail wrong("The expression is not a constant or override expression") }
+    match m.global_expressions.data[i] {
+        .Literal { value } => c.check_literal(value)?
+        .Constant { .. } | .ZeroValue { .. } => {}
+        .Compose { ty, components } => c.check_compose(m, ty, components, c.global_types)?
+        .Splat { value, .. } => {
+            if !(c.global_types[value.index.to_u64()].expand(m.types) is .Scalar { .. }) {
+                fail wrong("Splatting of [${value.index}] can't be done")
+            }
+        }
+        _ => if c.resolved || c.global_kinds.is_const(h) { fail wrong("The expression is not a fully evaluated constant expression") }
+    }
+}
+
+fn ModuleChecker.check_override(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    o: naga_ir.Override,
+    mut ids: Map<u16, bool>,
+) fails { InvalidModule } {
+    if o.id is .Some(id) {
+        if ids.contains(id) { fail wrong("Override ID must be unique") }
+        ids.insert(id, true)
+    }
+    if !c.has_flags(o.ty, TF_CONSTRUCTIBLE) { fail wrong("The type is not constructible") }
+    let fine = match inner_of(m, o.ty) {
+        .Scalar { scalar } => scalar.kind is .Bool | .Float || scalar.width == 4
+        _ => false
+    }
+    if !fine { fail wrong("The type is not a scalar") }
+    match o.init {
+        .Some(init) => if !c.global_has_type(m, init, o.ty) { fail wrong("The type doesn't match the override") }
+        .None => if c.resolved { fail wrong("Override is uninitialized") }
+    }
+}
+
+fn ModuleChecker.check_literal(c: ModuleChecker, v: naga_ir.Literal) fails { InvalidModule } {
+    c.check_width(v.scalar())?
+    let (nan, infinite) = match v {
+        .F64 { bits } => ((bits << 1) > (0x7ff0_0000_0000_0000u64 << 1), (bits << 1) == (0x7ff0_0000_0000_0000u64 << 1))
+        .F32 { bits } => ((bits << 1) > (0x7f80_0000u32 << 1), (bits << 1) == (0x7f80_0000u32 << 1))
+        _ => (false, false)
+    }
+    if nan { fail wrong("Float literal is NaN") }
+    if infinite { fail wrong("Float literal is infinite") }
+}
+
+fn wrong_count(given: u64, expected: u32) -> InvalidModule {
+    wrong("Composing expects $expected components but $given were given")
+}
+
+fn wrong_component(i: u64) -> InvalidModule {
+    wrong("Composing $i's component type is not expected")
+}
+
+/// `types` are those of the expressions in the arena of `components`.
+fn ModuleChecker.check_compose(
+    c: ModuleChecker,
+    m: naga_ir.Module,
+    ty: naga_ir.Handle,
+    components: [naga_ir.Handle],
+    types: [naga_ir.ResolvedType],
+) fails { InvalidModule } {
+    match inner_of(m, ty) {
+        .Vector { size, scalar } => {
+            let total: u64 = 0
+            for i in 0..components.len() {
+                total += match types[components[i].index.to_u64()].expand(m.types) {
+                    .Scalar { scalar: s } => if s == scalar { 1u64 } else { fail wrong_component(i) }
+                    .Vector { size: n, scalar: s } => if s == scalar { n.count().to_u64() } else { fail wrong_component(i) }
+                    _ => fail wrong_component(i)
+                }
+            }
+            if total != size.count().to_u64() { fail wrong_count(total, size.count()) }
+        }
+        .Matrix { columns, rows, scalar } => {
+            if components.len() != columns.count().to_u64() { fail wrong_count(components.len(), columns.count()) }
+            for i in 0..components.len() {
+                let is_column = match types[components[i].index.to_u64()].expand(m.types) {
+                    .Vector { size: n, scalar: s } => n == rows && s == scalar
+                    _ => false
+                }
+                if !is_column { fail wrong_component(i) }
+            }
+        }
+        .Array { base, size, .. } => {
+            let count = if size is .Constant { count } { count } else { fail wrong("Composing of type [${ty.index}] can't be done") }
+            if components.len() != count.to_u64() { fail wrong_count(components.len(), count) }
+            for i in 0..components.len() {
+                if !naga_ir.compare_resolved_types(.Handle { handle: base }, types[components[i].index.to_u64()], m.types) {
+                    fail wrong_component(i)
+                }
+            }
+        }
+        .Struct { members, .. } => {
+            if components.len() != members.len() { fail wrong_count(components.len(), members.len().to_u32()) }
+            for i in 0..components.len() {
+                if !naga_ir.compare_resolved_types(.Handle { handle: members[i].ty }, types[components[i].index.to_u64()], m.types) {
+                    fail wrong_component(i)
+                }
+            }
+        }
+        _ => fail wrong("Composing of type [${ty.index}] can't be done")
+    }
+}
