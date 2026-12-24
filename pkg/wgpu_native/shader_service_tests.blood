@@ -309,6 +309,16 @@ test "firstLeadingBit of an unsigned number has no special case for all ones" {
     }
 }
 
+test "signed dot products wrap and integer clamps take low above high" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { let v = vec3<i32>(i32(out[1])); out[0] = u32(dot(v, v)); out[2] = clamp(out[3], out[4], out[5]); }")
+        assert text.contains("metal::uint3 c = as_type<metal::uint3>(a) * as_type<metal::uint3>(b);")
+        assert text.contains("return static_cast<int>(c.x + c.y + c.z);")
+        assert text.contains("metal::min(metal::max(")
+        assert !text.contains("metal::clamp(")
+    }
+}
+
 test "bitcast changes the number of components" {
     provide { Threads } {
         let text = metal_of("@compute @workgroup_size(1) fn main() { out[0] = bitcast<u32>(vec2<f16>(f16(out[1]), 1.0h)); let h = bitcast<vec4<f16>>(vec2(out[1], out[2])); out[3] = u32(h.w); }")
@@ -394,5 +404,56 @@ test "a function with a result needs no return where its end is never reached" {
         let r = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "var<private> y: i32;\nfn f(x: i32) -> i32 { $body }")
         assert !r.ok
         assert r.text.contains("does not match the declared return type")
+    }
+}
+
+/// Whether the Metal text of a function with these statements counts the rounds of its loop.
+priv fn counts_rounds(statements: str) -> bool needs { Threads } {
+    let source = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\nfn clear(p: ptr<function, u32>) { *p = 0u; }\n@compute @workgroup_size(1) fn main() { let n = o[1]; let k = i32(n); $statements }\n"
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source)
+    assert m.text == ""
+    let h = store_result(move m)
+    let text = translate_main(h, 7, "", 0.0).text
+    release_result(h)
+    let counts = text.contains("loop_bound -= uint2(loop_bound.y == 0u, 1u);")
+    assert counts || text.contains("if (loop_limit == 0u) { break; }")
+    assert text.contains("const uint loop_limit = ~metal::simd_or(0u);")
+    counts
+}
+
+test "loops that surely end are not counted" {
+    provide { Threads } {
+        for loop_text in [
+            "for (var i = 0u; i < 8u; i++) { o[i] = i; }",
+            "for (var i = 0u; i < n; i++) { o[i] = i; }",
+            "for (var i = 0u; i < o[2]; i++) { o[i] = i; }",
+            "for (var i = 0; k > i; i += 1) { o[i] = n; }",
+            "for (var i = 0u; i <= 7u; i += 3u) { o[i] = i; }",
+            "for (var i = n; i > 0u; i--) { o[i] = i; }",
+            "for (var i = k; i >= 0; i -= 2) { o[i] = n; }",
+            "for (var i = n; i != 0u; i >>= 1u) { o[i] = i; }",
+            "for (var i = n; i != 5u; i++) { o[i] = i; }",
+        ] { assert !counts_rounds(loop_text) }
+        for loop_text in [
+            "loop { o[0] += 1u; if o[0] == 9u { break; } }",
+            // Never false, or never seen to be.
+            "for (var i = 0u; i <= n; i++) { o[i] = i; }",
+            "for (var i = 0u; i <= 4294967295u; i++) { o[i] = i; }",
+            "for (var i = 0u; i < 4294967295u; i += 2u) { o[i] = i; }",
+            "for (var i = 0u; i < n; i += 2u) { o[i] = i; }",
+            "for (var i = 0u; i < n; i += o[0]) { o[i] = i; }",
+            "for (var i = n; i >= 0u; i--) { o[i] = i; }",
+            "for (var i = 0; i > -5; i++) { o[i] = n; }",
+            "for (var i = k; i != 0; i >>= 1u) { o[i] = n; }",
+            "for (var i = 0u; i != n; i++) { o[i] = i; }",
+            "for (var i = n; i < 64u; i <<= 1u) { o[i] = i; }",
+            // The body moves the counter, or the step starts from an old value.
+            "for (var i = 0u; i < 8u; i++) { if n == i { i = 0u; } }",
+            "for (var i = 0u; i < 8u; i++) { clear(&i); }",
+            "for (var i = 0u; i < 8u; i++) { for (var j = 0u; j < 2u; j++) { i -= 1u; } }",
+            "var i = 0u; let old = i; loop { if i < 8u {} else { break; } continuing { i = old + 1u; } }",
+            "var i = 0u; let old = i; loop { if old < 8u {} else { break; } continuing { i += 1u; } }",
+            "var i = 0u; loop { if i < 8u { continue; } else { break; } continuing { if n == 3u { i += 1u; } } }",
+        ] { assert counts_rounds(loop_text) }
     }
 }

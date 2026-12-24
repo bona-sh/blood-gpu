@@ -519,8 +519,7 @@ void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder e, WGPUQuerySet q, uin
         return;
     }
     [blit resolveCounters:q->samples inRange:NSMakeRange(first, count) destinationBuffer:dst->mtl destinationOffset:offset];
-    for (uint32_t i = 0; i < count; i++) /* never written: Metal gives an error marker, WebGPU wants 0 */
-        if (!atomic_load(&q->written[first + i])) [blit fillBuffer:dst->mtl range:NSMakeRange(offset + (uint64_t)i * 8, 8) value:0];
+    bgn_zero_unwritten(r, dst->mtl, offset, count);
 }
 
 void wgpuCommandEncoderWriteTimestamp(WGPUCommandEncoder e, WGPUQuerySet q, uint32_t index) {
@@ -533,7 +532,6 @@ void wgpuCommandEncoderWriteTimestamp(WGPUCommandEncoder e, WGPUQuerySet q, uint
     if (q->type != WGPUQueryType_Timestamp) { bgn_rec_error(r, fn, NULL, "The query set is not a timestamp query set"); return; }
     if (index >= q->count) { bgn_rec_error(r, fn, NULL, "Query %u is out of range for a query set of size %u", index, q->count); return; }
     bgn_rec_use(r, q);
-    atomic_store(&q->written[index], 1);
     @autoreleasepool {
         bgn_rec_close(r);
         MTLBlitPassDescriptor *p = [MTLBlitPassDescriptor new];

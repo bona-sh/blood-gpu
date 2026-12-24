@@ -1,4 +1,4 @@
-/* Checks indirect arguments on the GPU, as wgpu does by default: a call whose arguments are out of range does nothing.
+/* The library's own compute work. It checks indirect arguments on the GPU, as wgpu does by default: a call whose arguments are out of range does nothing.
  * A dispatch is checked right before it runs. The arguments of draws must be checked before their render pass starts,
  * so that work goes into the command buffer in front of the one with the pass; bgn_rec_split makes sure that all
  * earlier writes to indirect buffers are in there or before it. */
@@ -21,19 +21,37 @@ static NSString *const source =
      "        ok = ulong(x.out[2]) + x.out[0] <= x.first && ulong(base) + x.out[1] <= x.instances && (base == 0 || (x.kind & 8));\n"
      "    }\n"
      "    for (uint k = 0; k < n; k++) args[i].out[k] = ok ? x.out[k] : 0;\n"
-     "}\n";
+     "}\n"
+     "kernel void unwritten(device ulong *v [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (v[i] == ~0ul) v[i] = 0; }\n";
 
-static void check(WGPUDevice d, id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, id<MTLBuffer> args, uint32_t first, uint32_t n) {
+static id<MTLComputePipelineState> kernel(WGPUDevice d, __strong id<MTLComputePipelineState> *p, NSString *name) {
     os_unfair_lock_lock(&d->cache_lock);
-    if (!d->check) @autoreleasepool {
+    if (!*p) @autoreleasepool {
         NSError *why = nil;
         id<MTLLibrary> lib = [d->mtl newLibraryWithSource:source options:nil error:&why];
-        if (lib) d->check = [d->mtl newComputePipelineStateWithFunction:[lib newFunctionWithName:@"check"] error:&why];
-        if (!d->check) bgn_panic("Metal could not create the pipeline that checks indirect arguments: %s", why.localizedDescription.UTF8String);
+        if (lib) *p = [d->mtl newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&why];
+        if (!*p) bgn_panic("Metal could not create the library's own pipeline '%s': %s", name.UTF8String, why.localizedDescription.UTF8String);
     }
-    id<MTLComputePipelineState> p = d->check;
+    id<MTLComputePipelineState> made = *p;
     os_unfair_lock_unlock(&d->cache_lock);
-    [e setComputePipelineState:p];
+    return made;
+}
+
+/* Metal resolves a timestamp that no pass has written to an error value, and WebGPU to 0. Which ones those are is only
+ * known when the commands run: passes may be submitted in another order than they were recorded in. */
+void bgn_zero_unwritten(BgnRec *r, id<MTLBuffer> b, uint64_t offset, uint32_t n) {
+    bgn_rec_close(r);
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> e = [r->cb computeCommandEncoder];
+        [e setComputePipelineState:kernel(r->device, &r->device->unwritten, @"unwritten")];
+        [e setBuffer:b offset:offset atIndex:0];
+        [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN2(n, 64), 1, 1)];
+        [e endEncoding];
+    }
+}
+
+static void check(WGPUDevice d, id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, id<MTLBuffer> args, uint32_t first, uint32_t n) {
+    [e setComputePipelineState:kernel(d, &d->check, @"check")];
     [e setBuffer:src offset:0 atIndex:29];
     [e setBuffer:args offset:first * sizeof(Args) atIndex:30];
     [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN2(n, 64), 1, 1)];

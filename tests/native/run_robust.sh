@@ -22,11 +22,13 @@ case $mode in
         symbolizer=$(PATH="$PATH:/opt/homebrew/opt/llvm/bin" command -v llvm-symbolizer)
         vars=(TSAN_OPTIONS=exitcode=66:second_deadlock_stack=1${symbolizer:+:external_symbolizer_path=$symbolizer}) ;;
     # Shader validation slows a frame down ten to thirty times.
-    metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_DEBUG_LAYER_WARNING_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150
+    metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150
         bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Shader Validation Error| Validation$' ;;
     leaks) vars=(MallocStackLogging=lite); before=(/usr/bin/leaks -q --atExit --); bad+='|leaks for [0-9]' ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
+# Metal opens the shader cache that all command line programs share, which takes a checker minutes once it is large.
+vars+=(DIRHELPER_USER_DIR_SUFFIX=blood-gpu-robust)
 OUT=${OUT:-$here/../../target/native-robust}/$mode
 mkdir -p "$OUT/lib" && OUT=$(cd "$OUT" && pwd) || exit 2
 # A copy, so that the library can be built again while this runs.
@@ -44,37 +46,10 @@ cc "${flags[@]}" "$here/soak.c" "$here/common/bt.c" "${link[@]}" -o "$OUT/soak" 
 programs=("$@")
 if [ ${#programs[@]} -eq 0 ]; then
     programs=(runtime faults soak soak-threads)
-    while read -r x; do programs+=("conform-$x"); done < <(/usr/bin/perl -e 'alarm 30; exec @ARGV' /usr/bin/env DYLD_LIBRARY_PATH="$LIB" "$OUT/conform" --list)
+    while read -r x; do programs+=("conform-$x"); done < <("$here/common/timeout.pl" 30 /usr/bin/env DYLD_LIBRARY_PATH="$LIB" "$OUT/conform" --list)
     for f in "$here"/regress/*.c; do programs+=("regress-$(basename "$f" .c)"); done
     for f in "$here"/scenes/*.c; do programs+=("scene-$(basename "$f" .c)"); done
 fi
-cat > "$OUT/timeout" <<'EOF'
-#!/usr/bin/perl
-use strict; use warnings;
-use Errno qw(EINTR);
-my $secs = shift @ARGV;
-my $pid = fork();
-die "fork: $!" unless defined $pid;
-if ($pid == 0) {
-    setpgrp(0, 0);
-    exec @ARGV or exit 127;
-}
-my $timed_out = 0;
-$SIG{ALRM} = sub {
-    $timed_out = 1;
-    kill 'TERM', -$pid;
-    select(undef, undef, undef, 2);
-    kill 'KILL', -$pid;
-};
-$SIG{TERM} = $SIG{INT} = sub { kill 'TERM', -$pid; exit 130; };
-alarm($secs);
-my $r;
-do { $r = waitpid($pid, 0); } while $r < 0 && $! == EINTR;
-alarm(0);
-exit 124 if $timed_out;
-exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-EOF
-chmod +x "$OUT/timeout"
 gpu_name=$(cc -x objective-c -framework Metal -framework Foundation -o "$OUT/gpu_name" - <<'EOF' 2>/dev/null && "$OUT/gpu_name"
 #import <Metal/Metal.h>
 #include <stdio.h>
@@ -100,7 +75,7 @@ for p in "${programs[@]}"; do
     rm -f "$OUT/$p.log" "$OUT/$p.code"
     # The variables go through env because the system strips DYLD_* from wrapper scripts.
     # Each has its own process-group time limit so forked children can't outlive a timed-out program.
-    printf '%q ' "$OUT/timeout" 150 ${before[@]+"${before[@]}"} /usr/bin/env CF_SECONDS=60 "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" >> "$script.new"
+    printf '%q ' "$here/common/timeout.pl" 150 ${before[@]+"${before[@]}"} /usr/bin/env CF_SECONDS=60 "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" >> "$script.new"
     printf '> %q 2>&1; echo $? > %q\n' "$OUT/$p.log" "$OUT/$p.code" >> "$script.new"
 done
 mv "$script.new" "$script"
@@ -134,5 +109,7 @@ for p in "${programs[@]}"; do
     failed=$((failed + 1))
     echo "$p: exit $code, $n reports, see $OUT/$p.log"
 done
-echo "$failed of ${#programs[@]} programs with reports${not_run:+ ($not_run check(s) not run on this GPU)}"
+note=""
+[ "$not_run" -gt 0 ] && note=" ($not_run check(s) not run on this GPU)"
+echo "$failed of ${#programs[@]} programs with reports$note"
 [ $failed -eq 0 ]

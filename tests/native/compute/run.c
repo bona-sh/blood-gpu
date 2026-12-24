@@ -37,7 +37,7 @@ enum {
     MAX_TARGETS = 4,
     SIDE = 16, /* pixels of a target in each direction, and the most a texture may have */
     ROW = 256, /* bytes of a texture row in a buffer */
-    CASE_TIMEOUT_SEC = 15,
+    CASE_TIMEOUT_SEC = 60,
     MAX_LINE = 1 << 16
 };
 

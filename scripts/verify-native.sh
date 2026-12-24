@@ -5,14 +5,14 @@
 #
 #   build     the library, a copy with address checking, and the headers against the release's
 #   compiler  the shader compiler on its own: reflection, errors, threads, and that Apple's compiler takes its output
-#   scenes    eleven demanding scenes, picture against picture
+#   scenes    twelve scenes, most of them demanding, picture against picture
 #   samples   thirteen official WebGPU samples, picture against picture
 #   compute   compute shaders, result against result
 #   regress   one program for each bug found so far
 #   conform   what every call of the API returns and reports, right or wrong
 #   examples  wgpu-native's own C examples, unmodified
-#   asan      the programs above with memory and undefined-behaviour checks
-#   metal     the programs above under Apple's API and shader validation
+#   asan      unit, soak, conform, regress and small scene programs with memory and undefined-behaviour checks
+#   metal     the same programs under Apple's API and shader validation
 #
 # Prints one line per part and exits non-zero if any fails. Every other part needs "build" to have run once.
 #
@@ -30,41 +30,15 @@ export OUT="${OUT:-$ROOT/target/verify-native}"
 export BLOOD_BIN="${BLOOD_BIN:-blood}" GPU_RUN="${GPU_RUN:-}"
 mkdir -p "$OUT/logs" && OUT="$(cd "$OUT" && pwd)" || exit 2
 BASE="$OUT"
-cat > "$BASE/timeout" <<'EOF'
-#!/usr/bin/perl
-use strict; use warnings;
-use Errno qw(EINTR);
-my $secs = shift @ARGV;
-my $pid = fork();
-die "fork: $!" unless defined $pid;
-if ($pid == 0) {
-    setpgrp(0, 0);
-    exec @ARGV or exit 127;
-}
-my $timed_out = 0;
-$SIG{ALRM} = sub {
-    $timed_out = 1;
-    kill 'TERM', -$pid;
-    select(undef, undef, undef, 2);
-    kill 'KILL', -$pid;
-};
-$SIG{TERM} = $SIG{INT} = sub { kill 'TERM', -$pid; exit 130; };
-alarm($secs);
-my $r;
-do { $r = waitpid($pid, 0); } while $r < 0 && $! == EINTR;
-alarm(0);
-exit 124 if $timed_out;
-exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-EOF
-chmod +x "$BASE/timeout"
-if [[ -z "$GPU_RUN" ]]; then
-    printf '#!/bin/sh\nexec %q 300 "$@"\n' "$BASE/timeout" > "$BASE/limit"
-    chmod +x "$BASE/limit"
-    GPU_RUN="$BASE/limit"
-fi
 LIB="$ROOT/dist/wgpu-native/lib"
 CHECKED="$ROOT/dist/wgpu-native-sanitize/lib"
 TESTS="$ROOT/tests/native"
+TIMEOUT="$TESTS/common/timeout.pl"
+if [[ -z "$GPU_RUN" ]]; then
+    printf '#!/bin/sh\nexec %q 300 "$@"\n' "$TIMEOUT" > "$BASE/limit"
+    chmod +x "$BASE/limit"
+    GPU_RUN="$BASE/limit"
+fi
 
 release=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-release.zip
 sha256=a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
@@ -79,8 +53,8 @@ REF_LIB="$(cd "$REF_LIB" && pwd)" || exit 2
 export REF_LIB TEST_LIB="$LIB"
 
 build() {
-    "$BASE/timeout" 900 "$ROOT/scripts/build-native.sh" || return 1
-    SANITIZE=address,undefined SHADER_LIB="$ROOT/dist/wgpu-native/obj/libbgn_shader.a" "$BASE/timeout" 900 "$ROOT/scripts/build-native.sh" || return 1
+    "$TIMEOUT" 900 "$ROOT/scripts/build-native.sh" || return 1
+    SANITIZE=address,undefined SHADER_LIB="$ROOT/dist/wgpu-native/obj/libbgn_shader.a" "$TIMEOUT" 900 "$ROOT/scripts/build-native.sh" || return 1
     local h dir="$REF_LIB/../include/webgpu"
     [[ -d "$dir" ]] || dir="$REF_LIB/include/webgpu"
     for h in webgpu.h wgpu.h; do cmp "$dir/$h" "$ROOT/dist/wgpu-native/include/webgpu/$h" || return 1; done
@@ -90,7 +64,7 @@ compiler() {
     cc -dynamiclib -Wl,-force_load,"$ROOT/dist/wgpu-native/obj/libbgn_shader.a" -o "$OUT/libbgn_shader.dylib" || return 1
     cc -O2 "$TESTS/shader_service_test.c" -o "$OUT/service" || return 1
     clang -fobjc-arc -framework Metal -framework Foundation "$TESTS/shader_service_gpu.m" -o "$OUT/service_gpu" || return 1
-    "$BASE/timeout" 300 "$OUT/service" "$OUT/libbgn_shader.dylib" "$OUT" "$TESTS"/shaders/*.wgsl || return 1
+    "$TIMEOUT" 300 "$OUT/service" "$OUT/libbgn_shader.dylib" "$OUT" "$TESTS"/shaders/*.wgsl || return 1
     $GPU_RUN "$OUT/service_gpu" "$OUT/libbgn_shader.dylib"
 }
 scenes() { "$TESTS/run_scenes.sh"; }

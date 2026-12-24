@@ -21,7 +21,7 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include
 groups=("$@")
 # The variable goes through env because the system strips DYLD_* from wrapper scripts. No rpath is linked in, so a
 # missing library is an error and never a silent fallback to another copy.
-[ ${#groups[@]} -gt 0 ] || while read -r x; do groups+=("$x"); done < <(/usr/bin/perl -e 'alarm 30; exec @ARGV' /usr/bin/env DYLD_LIBRARY_PATH="$REF_LIB" "$OUT/conform" --list)
+[ ${#groups[@]} -gt 0 ] || while read -r x; do groups+=("$x"); done < <("$here/common/timeout.pl" 30 /usr/bin/env DYLD_LIBRARY_PATH="$REF_LIB" "$OUT/conform" --list)
 [ ${#groups[@]} -gt 0 ] || { echo "no groups" >&2; exit 2; }
 
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  results in $OUT"

@@ -258,7 +258,7 @@ struct WGPUDeviceImpl {
     WGPUBindGroupLayout layouts; /* weak, linked through next */
     __strong NSMutableDictionary *samplers, *depth_states, *libraries;
     __strong id<MTLDepthStencilState> no_depth;
-    __strong id<MTLComputePipelineState> check; /* indirect.m */
+    __strong id<MTLComputePipelineState> check, unwritten; /* indirect.m */
 };
 void bgn_device_unref_inner(WGPUDevice d);
 static inline bool bgn_feature(WGPUDevice d, uint32_t f) { return bgn_has(&d->features, f); }
@@ -290,6 +290,7 @@ void bgn_rec_use_slow(BgnRec *r, BgnObj *o);
 uint64_t bgn_args_dispatch(BgnRec *r, id<MTLComputeCommandEncoder> e, WGPUBuffer b, uint64_t offset); /* replaces the pipeline and buffers 29 and 30 */
 uint64_t bgn_args_draw(BgnRec *r, WGPUBuffer b, uint64_t offset, bool indexed, uint64_t first, uint64_t instances);
 void bgn_args_flush(BgnRec *r);
+void bgn_zero_unwritten(BgnRec *r, id<MTLBuffer> b, uint64_t offset, uint32_t n); /* resolved timestamps */
 void bgn_args_end(BgnRec *r);
 void bgn_rec_split(BgnRec *r);                /* continues in a new Metal command buffer */
 static inline void bgn_rec_use(BgnRec *r, void *obj) {
@@ -374,7 +375,6 @@ struct WGPUQuerySetImpl {
     uint32_t count;
     __strong id<MTLBuffer> buf;                 /* occlusion: one u64 each */
     __strong id<MTLCounterSampleBuffer> samples; /* timestamps */
-    _Atomic uint8_t *written;                   /* timestamps recorded at least once */
 };
 
 /* ---- Bindings and pipelines (binding.m, pipeline.m) ------------------------------------------- */
@@ -441,10 +441,11 @@ struct WGPUShaderModuleImpl {
     const BgnOverride *overrides; uint32_t noverrides;
     const BgnIo *ios;
     const uint32_t *uses;
+    const BgnPair *pairs; uint32_t npairs;
     const char *strings;
 };
 
-typedef struct { uint8_t group, entry; } BgnSizeRef;
+typedef struct { uint16_t group, entry; } BgnSizeRef;
 enum { BGN_NO_GROUP = 0xff, BGN_VERTEX_BUFFER = 0xfe }; /* a size the shader declares but doesn't use; `entry` is a vertex buffer's index */
 typedef struct {
     BgnSizeRef sizes[BGN_BUFFER_SLOTS]; uint32_t nsizes;
@@ -453,7 +454,7 @@ typedef struct {
     bool uses_immediates;
     uint8_t sizes_slot;
 } BgnStageInfo;
-typedef struct { uint8_t group, entry; uint64_t size; } BgnLateSize; /* checked when drawing */
+typedef struct { uint16_t group, entry; uint64_t size; } BgnLateSize; /* checked when drawing */
 
 struct WGPUComputePipelineImpl {
     BgnObj obj;
@@ -479,7 +480,7 @@ struct WGPURenderPipelineImpl {
     float bias, bias_slope, bias_clamp;
     bool strip;
     WGPUIndexFormat strip_format;
-    BgnVertexLayout vb[BGN_MAX_VBUFS]; uint32_t nvb; uint32_t vb_used;
+    BgnVertexLayout vb[BGN_MAX_VBUFS]; uint32_t nvb; uint32_t vb_used; /* with attributes */ uint32_t vb_needed; /* must be set, and big enough */
     BgnLateSize *late; uint32_t nlate;
     bool writes_depth, writes_stencil;
     WGPUTextureFormat color[BGN_MAX_COLOR]; uint32_t ncolor;

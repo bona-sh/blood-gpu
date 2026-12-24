@@ -37,6 +37,8 @@ static bool read_reflection(WGPUShaderModule m) {
     TAKE(overrides, BgnOverride, w[3]);
     TAKE(ios, BgnIo, w[4]);
     TAKE(uses, uint32_t, w[5]);
+    TAKE(pairs, BgnPair, w[7]);
+    m->npairs = w[7];
 #undef TAKE
     m->strings = (const char *)(w + at);
     m->nentries = w[1];
@@ -291,7 +293,6 @@ static WGPUPipelineLayout derive_layout(WGPUDevice d, const char *fn, Stage *sta
 /* Checks an entry point's globals against the layout and collects sizes to check at draw time. */
 static char *match_layout(const Stage *s, WGPUPipelineLayout l, bool given, BgnLateSize **late, uint32_t *nlate) {
     WGPUShaderModule m = s->m;
-    bool filtering_sampler = false, relaxed_sampler = false;
 #define BAD(...) do { char *t_ = bgn_format_text(__VA_ARGS__); char *o_ = bgn_format_text("Error matching %s shader requirements against the pipeline: Shader global at group %u, binding %u is not available in the pipeline layout: %s", stage_names[s->stage], g->group, g->binding, t_); free(t_); return o_; } while (0)
     for (uint32_t u = 0; u < s->e->use_count; u++) {
         const BgnGlobal *g = &m->globals[m->uses[s->e->first_use + u]];
@@ -314,13 +315,12 @@ static char *match_layout(const Stage *s, WGPUPipelineLayout l, bool given, BgnL
                 while (i < *nlate && !((*late)[i].group == g->group && (*late)[i].entry == k)) i++;
                 if (i == *nlate) {
                     *late = bgn_realloc(*late, (*nlate + 1) * sizeof **late);
-                    (*late)[(*nlate)++] = (BgnLateSize){(uint8_t)g->group, (uint8_t)k, 0};
+                    (*late)[(*nlate)++] = (BgnLateSize){(uint16_t)g->group, (uint16_t)k, 0};
                 }
                 (*late)[i].size = MAX2((*late)[i].size, g->min_size);
             }
         } else if (is_sampler(g->kind)) {
             if (g->kind != e->kind) BAD("Comparison flag doesn't match the shader");
-            if (g->kind == BGN_KIND_SAMPLER) { if (e->sample_type) relaxed_sampler = true; else filtering_sampler = true; }
         } else if (g->kind == BGN_KIND_TEXTURE) {
             if (g->view_dimension != e->view_dim) BAD("View dimension %u doesn't match the binding's %u", g->view_dimension, e->view_dim);
             bool a = g->sample_type == WGPUTextureSampleType_Float || g->sample_type == WGPUTextureSampleType_UnfilterableFloat, b = e->sample_type == WGPUTextureSampleType_Float || e->sample_type == WGPUTextureSampleType_UnfilterableFloat;
@@ -330,11 +330,12 @@ static char *match_layout(const Stage *s, WGPUPipelineLayout l, bool given, BgnL
             if (g->storage_format != e->format || (g->storage_access != e->access && !(g->storage_access == WGPUStorageTextureAccess_WriteOnly && e->access == WGPUStorageTextureAccess_ReadWrite))) BAD("Texture class of the binding (format %s, access %u) doesn't match the shader (%s, %u)", bgn_format_name(e->format), e->access, bgn_format_name(g->storage_format), g->storage_access);
         }
     }
-    if (given && filtering_sampler && !relaxed_sampler) /* which sampler is used with which texture only matters when they differ */
-        for (uint32_t u = 0; u < s->e->use_count; u++) {
-            const BgnGlobal *g = &m->globals[m->uses[s->e->first_use + u]];
-            if (g->kind != BGN_KIND_TEXTURE || !(g->flags & BGN_GLOBAL_SAMPLED_WITH_FILTERING)) continue;
-            const BgnBinding *e = &l->groups[g->group]->e[bgn_layout_find(l->groups[g->group], g->binding)];
+    if (given)
+        for (uint32_t i = 0; i < m->npairs; i++) {
+            if (m->pairs[i].entry != (uint32_t)(s->e - m->entries)) continue;
+            const BgnGlobal *g = &m->globals[m->pairs[i].texture], *o = &m->globals[m->pairs[i].sampler];
+            const BgnBinding *e = &l->groups[g->group]->e[bgn_layout_find(l->groups[g->group], g->binding)], *x = &l->groups[o->group]->e[bgn_layout_find(l->groups[o->group], o->binding)];
+            if (x->kind != BGN_KIND_SAMPLER || x->sample_type) continue; /* doesn't filter */
             if (e->sample_type == WGPUTextureSampleType_UnfilterableFloat) BAD("Non-filterable float textures can't be sampled with a filtering sampler");
             if (e->sample_type == WGPUTextureSampleType_Sint || e->sample_type == WGPUTextureSampleType_Uint) BAD("Integer textures can't be sampled with a filtering sampler");
         }
@@ -451,10 +452,10 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
             if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_NO_GROUP, 0}; continue; }
-            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
+            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint16_t)(30 - binding)}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
-            info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};
+            info->sizes[i] = (BgnSizeRef){(uint16_t)group, (uint16_t)k};
         }
         info->ntg = t;
         memcpy(info->tg_sizes, w + 8 + z * 2, t * 4);
@@ -592,6 +593,8 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
         if (!b->attributeCount && b->stepMode == WGPUVertexStepMode_Undefined) continue; /* a hole */
         if (b->arrayStride > l->maxVertexBufferArrayStride) return bgn_format_text("Vertex buffer %u stride %llu exceeds the limit %u", i, b->arrayStride, l->maxVertexBufferArrayStride);
         if (b->arrayStride % 4) return bgn_format_text("Vertex buffer %u stride %llu does not respect `VERTEX_ALIGNMENT` (4)", i, b->arrayStride);
+        p->vb_needed |= 1u << i;
+        p->vb[i] = (BgnVertexLayout){b->arrayStride, 0, b->stepMode == WGPUVertexStepMode_Instance};
         if (!b->attributeCount) continue;
         p->vb_used |= 1u << i;
         uint64_t max = b->arrayStride ? b->arrayStride : l->maxVertexBufferArrayStride, end = 0;
@@ -611,12 +614,11 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
             end = MAX2(end, a->offset + f->size);
         }
         attrs += (uint32_t)b->attributeCount;
-        bool instance = b->stepMode == WGPUVertexStepMode_Instance;
         MTLVertexBufferLayoutDescriptor *y = m.layouts[30 - i];
         y.stride = b->arrayStride ? b->arrayStride : ALIGN_UP(end, 4);
-        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : p->vb[i].instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
         y.stepRate = b->arrayStride ? 1 : 0;
-        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, instance};
+        p->vb[i].last_end = end;
     }
     if (attrs > l->maxVertexAttributes) return bgn_format_text("The total number of vertex attributes %u exceeds the limit %u", attrs, l->maxVertexAttributes);
     return NULL;

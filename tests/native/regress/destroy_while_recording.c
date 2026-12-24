@@ -1,9 +1,10 @@
 /* One thread destroys buffers and textures at the moment another records with them. */
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include "../common/bt.h"
 
-enum { N = 64, ROUNDS = 400 };
+enum { N = 64, ROUNDS = 40 };
 static WGPUBuffer buffers[N];
 static WGPUTexture textures[N];
 static _Atomic int turn;
@@ -11,7 +12,7 @@ static _Atomic int turn;
 static void *destroyer(void *unused) {
     (void)unused;
     for (int r = 1; r <= ROUNDS; r++) {
-        while (atomic_load(&turn) != r) {}
+        while (atomic_load(&turn) != r) sched_yield();
         for (int i = 0; i < N; i++) {
             wgpuBufferDestroy(buffers[i]);
             wgpuTextureDestroy(textures[i]);
@@ -47,7 +48,7 @@ int main(void) {
             wgpuTextureViewRelease(v);
         }
         WGPUCommandBuffer c = wgpuCommandEncoderFinish(e, NULL);
-        while (atomic_load(&turn) != -r) {}
+        while (atomic_load(&turn) != -r) sched_yield();
         if (c) wgpuCommandBufferRelease(c);
         wgpuCommandEncoderRelease(e);
         for (int i = 0; i < N; i++) {

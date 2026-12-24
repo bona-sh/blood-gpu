@@ -431,7 +431,7 @@ static void use_arrays(id<MTLRenderCommandEncoder> enc, WGPUBindGroup g) {
 static bool vertex_limits(WGPURenderPassEncoder p, BgnRec *r, const char *fn, WGPURenderPipeline q) {
     p->vertex_limit = p->instance_limit = UINT64_MAX;
     for (uint32_t i = 0; i < q->nvb; i++) {
-        if (!(q->vb_used >> i & 1)) continue;
+        if (!(q->vb_needed >> i & 1)) continue;
         if (unlikely(!p->vb[i].b)) { bgn_rec_error(r, fn, NULL, "The current render pipeline requires vertex buffer %u to be set", i); return false; }
         const BgnVertexLayout *v = &q->vb[i];
         uint64_t size = p->vb[i].size, n = size < v->last_end ? 0 : v->stride ? (size - v->last_end) / v->stride + 1 : UINT64_MAX;

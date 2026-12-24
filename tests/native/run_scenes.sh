@@ -20,6 +20,7 @@ read -r -a run <<< "${GPU_RUN:-}"
 # match exactly. Every entry needs its reason.
 # scene | T | P | D | reason
 tolerances='
+pbr_shadows | 1 | 0 | 110 | one pixel on an M4: Metal adds up the shadow filter in another order with our loop guard; the same with the loop unrolled
 '
 tolerance() { printf '%s\n' "$tolerances" | awk -F'|' -v s="$1" '{ gsub(/[ \t]/, "", $1) } $1 == s { print "--over", $2+0, "--percent", $3+0, "--psnr", $4+0 }'; }
 

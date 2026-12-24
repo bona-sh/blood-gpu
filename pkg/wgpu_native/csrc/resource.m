@@ -37,6 +37,7 @@ WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *desc
     @autoreleasepool {
         /* Room behind the end: a zero-sized binding at offset == size must still be valid. */
         uint64_t length = MAX2(ALIGN_UP(desc->size, 4), 4) + (desc->usage & (WGPUBufferUsage_Vertex | WGPUBufferUsage_Index) ? 4 : 0);
+        length = MIN2(length, d->mtl.maxBufferLength);
         MTLResourceOptions opt = map ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         if (map == WGPUBufferUsage_MapWrite) opt |= MTLResourceCPUCacheModeWriteCombined;
         b->mtl = [d->mtl newBufferWithLength:length options:opt];
@@ -584,7 +585,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
             if (*label) m.label = ns_label(label);
             NSError *e = nil;
             q->samples = [d->mtl newCounterSampleBufferWithDescriptor:m error:&e];
-            q->written = bgn_calloc(q->count, sizeof *q->written);
         }
         if (!q->buf && !q->samples) { bgn_error_typed(d, WGPUErrorType_OutOfMemory, fn, label, "Metal could not create the query set"); return q; }
     }
@@ -595,7 +595,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
 void bgn_query_set_free(WGPUQuerySet q) {
     q->buf = nil;
     q->samples = nil;
-    free(q->written);
     free(q);
 }
 
