@@ -1,6 +1,6 @@
 /// Writes a `naga_ir.Module` as MSL, with the text of naga 29's `back::msl` (see `module_expr.blood` for why it has to
-/// be the same). Two differences are deliberate: how loops are kept from being assumed finite (`put_loop`), and the array
-/// layer of texture atomics, which naga leaves out.
+/// be the same). Three differences are deliberate: how loops are kept from being assumed finite (`put_loop`), buffers that are
+/// hidden from Metal's optimizer (`is_hidden`), and the array layer of texture atomics, which naga leaves out.
 namespace naga_msl
 
 struct ModuleWriter {
@@ -20,6 +20,8 @@ struct ModuleWriter {
     nesting: u32
     /// The function's variable for the guards of its loops, once one has needed it.
     loop_limit: str
+    /// Per global, the parameter of the entry point that `is_hidden` gives it.
+    hidden: Vec<str>
 }
 
 /// How a `@location` is spelled depends on what it belongs to.
@@ -57,7 +59,9 @@ pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptio
         result_struct: "",
         nesting: 0,
         loop_limit: "",
+        hidden: [],
     }
+    for _ in m.global_variables.data { w.hidden.push("") }
     let v = options.lang_version
     w.emit("// language: metal${v.major}.${v.minor}\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\n")
     w.put_buffer_sizes(m, pipeline)
@@ -382,6 +386,17 @@ fn ModuleWriter.put_cast_helper(
 
 /// Declaration of a global variable: by reference as a parameter, or as a variable of the entry point.
 fn ModuleWriter.put_global(mut w: ModuleWriter, m: naga_ir.Module, g: u64, usage: u8, by_reference: bool) fails { MslError } {
+    w.put_global_as(m, g, usage, by_reference, w.names.globals[g].clone())?
+}
+
+fn ModuleWriter.put_global_as(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    g: u64,
+    usage: u8,
+    by_reference: bool,
+    name: str,
+) fails { MslError } {
     let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
     let of: naga_ir.Handle = match m.types.data[v.ty.index.to_u64()].inner {
         .BindingArray { base, .. } => base
@@ -404,7 +419,7 @@ fn ModuleWriter.put_global(mut w: ModuleWriter, m: naga_ir.Module, g: u64, usage
     } else {
         w.emit("$ty ")
     }
-    w.out.push_str(w.names.globals[g])
+    w.out.push_str(name)
 }
 
 fn ModuleWriter.put_locals(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Function) fails { MslError } {
@@ -755,7 +770,7 @@ fn ModuleWriter.put_entry_point(
     if pulls { w.put_pulled(cx, pulling, vertex_id ?? pulling.vertex_id, instance_id ?? pulling.instance_id, arguments)? }
     if clears_workgroup { w.put_workgroup_clear(m, fi.globals, local_id ?? "__local_invocation_id")? }
     for g in 0..fi.globals.len() {
-        if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g)? }
+        if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g, fi.globals[g])? }
     }
     let at: u64 = 0
     for i in 0..f.arguments.len() {
@@ -899,7 +914,12 @@ fn ModuleWriter.put_resource(
         return true
     }
     w.emit("$separator ")
-    w.put_global(m, g, usage, true)?
+    if is_hidden(options, v, usage) {
+        w.hidden[g] = namer_call(mut w.namer, "${w.names.globals[g]}_place")
+        w.put_global_as(m, g, usage, true, w.hidden[g].clone())?
+    } else {
+        w.put_global(m, g, usage, true)?
+    }
     if !(v.space is .WorkGroup) { w.emit(target_attribute(target)?) }
     if v.init is .Some(init) {
         w.emit(" = ")
@@ -940,10 +960,30 @@ fn check_resource_version(
     if lang_version_lt(version, needed.0, 0) { fail .UnsupportedArrayOf { detail: needed.1 } }
 }
 
+/// Whether Metal must not see that every thread uses the same buffer. Words that all threads read alike are read once
+/// before the threads start, and Apple's compiler (metalfe-32023.928.1, macOS 26.6) also does so for words that a loop
+/// reads again after writing them. It never does for a coherent buffer.
+fn is_hidden(options: Options, v: naga_ir.GlobalVariable, usage: u8) -> bool {
+    options.force_loop_bounding && v.space is .Storage { .. } && usage & USE_READ != 0 && usage & USE_WRITE != 0
+        && v.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT == 0
+}
+
 /// Globals that live in the entry point itself.
-fn ModuleWriter.put_entry_global(mut w: ModuleWriter, cx: ExprContext, ep: str, g: u64) fails { MslError } {
+fn ModuleWriter.put_entry_global(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    ep: str,
+    g: u64,
+    usage: u8,
+) fails { MslError } {
     let m: view naga_ir.Module = cx.module
     let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+    if is_hidden(cx.options, v, usage) {
+        w.emit("    ")
+        w.put_global(m, g, usage, true)?
+        w.emit(" = (&${w.hidden[g]})[metal::simd_or(0u)];\n")
+        return
+    }
     if v.space is .Private {
         w.emit("    ")
         w.put_global(m, g, 0, false)?

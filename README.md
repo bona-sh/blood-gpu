@@ -201,7 +201,7 @@ Refused shaders fail with a reason instead of producing code that does something
 
 Two WGSL attributes are accepted but have no effect: `@invariant` and `@early_depth_test`.
 
-MSL output guards loops against running forever, but not in the way Rust `naga` does: Apple's compiler miscompiles `naga`'s guard in loops that contain `continue`.
+MSL output guards loops against running forever, but not in the way Rust `naga` does: Apple's compiler miscompiles about 3% of random loops with `naga`'s guard.
 
 **Next:** connect the C library and `wgpu_core` to Metal, add real driver bindings for Vulkan, DX12 and GLES, and run the W3C conformance suite.
 

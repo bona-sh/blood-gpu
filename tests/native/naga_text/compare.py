@@ -3,8 +3,8 @@
 
 compare.py REFERENCE OURS [LIST] [--show N]
 
-Two texts count as the same if they differ in nothing but the language version line and how loops are kept from being
-assumed finite, which is different on purpose (see ModuleWriter.put_loop).
+Two texts count as the same if they differ in nothing but the language version line and what is different on purpose:
+how loops are kept from being assumed finite (ModuleWriter.put_loop) and hidden buffers (is_hidden).
 """
 import collections
 import os
@@ -18,6 +18,13 @@ GUARD = re.compile(
     r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
     re.M,
 )
+HIDDEN = re.compile(r"^    device .*& (\w+) = \(&(\w+)\)\[metal::simd_or\(0u\)\];\n", re.M)
+
+
+def shown(text):
+    for name, place in HIDDEN.findall(text):
+        text = text.replace("& %s [[" % place, "& %s [[" % name)
+    return HIDDEN.sub("", text)
 
 
 def entries(path):
@@ -30,7 +37,7 @@ def entries(path):
         head, body = part.split("\n", 1)
         if not body.startswith("//ERR"):
             body = re.sub(r"^// language: metal.*\n", "", body, count=1, flags=re.M)
-            body = GUARD.sub("", body)
+            body = shown(GUARD.sub("", body))
         out[tuple(head.split(" ", 1))] = body
     return out
 
