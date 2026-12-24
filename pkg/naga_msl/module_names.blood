@@ -1,0 +1,117 @@
+/// Names of everything in a module, given out in the order of naga 29's `Namer::reset`.
+namespace naga_msl
+
+struct FunctionNames {
+    name: str
+    arguments: Vec<str>
+    locals: Vec<str>
+}
+
+struct ModuleNames {
+    types: Vec<str>
+    /// Per type, its members' names; empty unless it is a struct.
+    members: Vec<Vec<str>>
+    functions: Vec<FunctionNames>
+    entry_points: Vec<FunctionNames>
+    globals: Vec<str>
+    /// Per global variable, the names of the planes and parameters of an external texture; empty for others.
+    planes: Vec<Vec<str>>
+    constants: Vec<str>
+}
+
+const EXTERNAL_TEXTURE_SUFFIXES: [str; 4] = ["__plane0", "__plane1", "__plane2", "__params"]
+
+fn is_external_texture(m: naga_ir.Module, ty: naga_ir.Handle) -> bool {
+    m.types.data[ty.index.to_u64()].inner is .Image { class: .External, .. }
+}
+
+fn new_module_namer() -> Namer {
+    let namer = new_namer()
+    namer.use_msl_keywords = true
+    namer.reserved_prefixes.push(CLAMPED_LOD_LOAD_PREFIX.clone())
+    namer
+}
+
+/// Fallback name of the unnamed struct an entry point returns.
+fn result_struct_name(m: naga_ir.Module, ty: naga_ir.Handle) -> str {
+    let name = "type"
+    for ep in m.entry_points {
+        if ep.function.result is .Some(r) && r.ty == ty {
+            name = match ep.stage {
+                .Vertex => "VertexOutput"
+                .Fragment => "FragmentOutput"
+                .Compute => "ComputeOutput"
+                _ => "type"
+            }
+        }
+    }
+    name
+}
+
+fn name_external_texture(mut namer: Namer, base: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for suffix in EXTERNAL_TEXTURE_SUFFIXES { names.push(namer_call(mut namer, "$base$suffix")) }
+    names
+}
+
+fn name_function(mut namer: Namer, m: naga_ir.Module, move name: str, f: naga_ir.Function, planes: bool) -> FunctionNames {
+    let names = FunctionNames { name: move name, arguments: [], locals: [] }
+    for a in f.arguments {
+        names.arguments.push(namer_call_or(mut namer, a.name, "param"))
+        if planes && is_external_texture(m, a.ty) {
+            // Passed as one struct here, but their names are taken.
+            let _ = name_external_texture(mut namer, a.name ?? "param")
+        }
+    }
+    for v in f.local_variables.data { names.locals.push(namer_call_or(mut namer, v.name, "local")) }
+    names
+}
+
+fn name_module(mut namer: Namer, m: naga_ir.Module) -> ModuleNames {
+    let names = ModuleNames {
+        types: [],
+        members: [],
+        functions: [],
+        entry_points: [],
+        globals: [],
+        planes: [],
+        constants: [],
+    }
+    for i in 0..m.types.len() {
+        let ty: view naga_ir.Type = m.types.data[i.to_u64()]
+        let members: Vec<str> = []
+        if ty.inner is .Struct { members: fields, .. } {
+            let fallback = result_struct_name(m, naga_ir.Handle.new(i))
+            names.types.push(namer_call_or(mut namer, ty.name, fallback))
+            let member_namer = new_module_namer()
+            for f in fields { members.push(namer_call_or(mut member_namer, f.name, "member")) }
+        } else {
+            names.types.push(namer_call_or(mut namer, ty.name, "type"))
+        }
+        names.members.push(move members)
+    }
+    for ep in m.entry_points {
+        let name = namer_call(mut namer, ep.name)
+        names.entry_points.push(name_function(mut namer, m, move name, ep.function, false))
+    }
+    for f in m.functions.data {
+        let name = namer_call_or(mut namer, f.name, "function")
+        names.functions.push(name_function(mut namer, m, move name, f, true))
+    }
+    for g in m.global_variables.data {
+        names.globals.push(namer_call_or(mut namer, g.name, "global"))
+        names.planes.push(if is_external_texture(m, g.ty) {
+            name_external_texture(mut namer, g.name ?? "global")
+        } else {
+            []
+        })
+    }
+    for c in m.constants.data {
+        let name = match c.name {
+            .Some(name) => namer_call(mut namer, name)
+            .None => namer_call(mut namer, "const_${names.types[c.ty.index.to_u64()]}")
+        }
+        names.constants.push(move name)
+    }
+    names
+}
