@@ -1,0 +1,832 @@
+/// The function being built, and the lowering of its expressions.
+namespace naga_glsl
+
+const MAX_ERRORS: u64 = 64
+/// Nesting of statements, parentheses, operators without end, array types and so on.
+const MAX_NESTING: u32 = 128
+
+@derive(Copy)
+struct ConstantRef {
+    handle: naga_ir.Handle
+    ty: naga_ir.Handle
+}
+
+@derive(Copy)
+struct VariableRef {
+    expr: naga_ir.Handle
+    /// Whether `expr` is a pointer, to be loaded for the value.
+    load: bool
+    mutable: bool
+    constant: Option<ConstantRef> = .None
+    entry_arg: Option<u64> = .None
+}
+
+@derive(Copy)
+enum GlobalKind {
+    Variable { handle: naga_ir.Handle }
+    Constant { handle: naga_ir.Handle, ty: naga_ir.Handle }
+    Override { handle: naga_ir.Handle }
+    /// A member of a block without a name of its own.
+    Member { block: naga_ir.Handle, index: u32 }
+}
+
+@derive(Copy)
+struct GlobalRef {
+    kind: GlobalKind
+    entry_arg: Option<u64> = .None
+    mutable: bool
+}
+
+@derive(Copy, Eq)
+enum Storage {
+    Input
+    Output
+    Const
+    Space { space: naga_ir.AddressSpace }
+}
+
+struct EntryArg {
+    name: Option<str>
+    binding: naga_ir.Binding
+    handle: naga_ir.Handle
+    storage: Storage
+}
+
+@derive(Copy, Eq)
+enum Direction {
+    In
+    Out
+    InOut
+    Const
+}
+
+@derive(Copy)
+struct ParameterInfo {
+    direction: Direction
+    /// The function samples it with comparison.
+    depth: bool
+}
+
+/// Expressions as they were read, by index into `Context.nodes`.
+enum NodeKind {
+    Sequence { exprs: Vec<u64> }
+    Access { base: u64, index: u64 }
+    Select { base: u64, field: str }
+    Literal { value: naga_ir.Literal }
+    Binary { op: naga_ir.BinaryOperator, left: u64, right: u64 }
+    Unary { op: naga_ir.UnaryOperator, expr: u64 }
+    Variable { variable: VariableRef }
+    Construct { ty: naga_ir.Handle, args: Vec<u64> }
+    Call { name: str, args: Vec<u64> }
+    Conditional { condition: u64, accept: u64, reject: u64 }
+    Assign { target: u64, value: u64 }
+    PrePostfix { op: naga_ir.BinaryOperator, postfix: bool, expr: u64 }
+    Method { expr: u64, name: str, args: Vec<u64> }
+}
+
+struct Node {
+    kind: NodeKind
+    span: naga_ir.Span
+}
+
+struct Context {
+    locals: naga_ir.Arena<naga_ir.LocalVariable>
+    arguments: Vec<naga_ir.FunctionArgument>
+    parameters: Vec<naga_ir.Handle>
+    parameters_info: Vec<ParameterInfo>
+    scopes: Vec<Map<str, VariableRef>>
+    samplers: Map<naga_ir.Handle, naga_ir.Handle>
+    types: naga_ir.Typifier
+    is_const: bool
+    nodes: Vec<Node>
+}
+
+/// The parts of a context that are in the evaluator while it is the current one.
+struct SavedContext {
+    context: Context
+    exprs: naga_ir.Arena<naga_ir.Expression>
+    kinds: naga_ir.ExpressionKindTracker
+    emit_start: Option<u32>
+    block: naga_ir.Block
+}
+
+/// How an expression is used.
+@derive(Copy, Eq)
+enum Position {
+    Left
+    Right
+    AccessBase { constant_index: bool }
+}
+
+struct Frontend {
+    pp: Preprocessor
+    /// Tokens read ahead, the next one last.
+    ahead: Vec<Token>
+    last: naga_ir.Span
+    errors: Vec<GlslError>
+    depth: u32
+    stage: Stage
+    version: u32
+    workgroup_size: [u32; 3]
+    early_fragment_tests: bool
+    function_names: Map<str, u64>
+    functions: Vec<FunctionDeclaration>
+    named_types: Map<str, naga_ir.Handle>
+    globals: Vec<(str, GlobalRef)>
+    entry_args: Vec<EntryArg>
+    const_types: naga_ir.Typifier
+    /// Layouts of the types in blocks that have been worked out.
+    layouts: Map<(naga_ir.Handle, bool), TypeLayout>
+    ev: naga_ir.Evaluator
+    cx: Context
+}
+
+fn Context.new() -> Context {
+    Context {
+        locals: naga_ir.Arena.new(),
+        arguments: [],
+        parameters: [],
+        parameters_info: [],
+        scopes: [Map.new()],
+        samplers: Map.new(),
+        types: naga_ir.Typifier.new(),
+        is_const: false,
+        nodes: [],
+    }
+}
+
+fn Frontend.new(source: str, stage: Stage) -> Frontend {
+    let size: u32 = if stage is .Compute { 1 } else { 0 }
+    let f = Frontend {
+        pp: Preprocessor.new(source),
+        ahead: [],
+        last: naga_ir.SPAN_UNDEFINED,
+        errors: [],
+        depth: 0,
+        stage,
+        version: 0,
+        workgroup_size: [size, size, size],
+        early_fragment_tests: false,
+        function_names: Map.new(),
+        functions: [],
+        named_types: Map.new(),
+        globals: [],
+        entry_args: [],
+        const_types: naga_ir.Typifier.new(),
+        layouts: Map.new(),
+        ev: naga_ir.Evaluator.new(naga_ir.Module.new()),
+        cx: Context.new(),
+    }
+    f.ev.mode = .Runtime
+    f.ev.emit_begin()
+    f
+}
+
+/// Start another function, or a constant expression, with every global that is known.
+fn Frontend.push_context(mut f: Frontend, is_const: bool) -> SavedContext fails { GlslError } {
+    let saved = SavedContext {
+        context: std.mem.replace(mut f.cx, Context.new()),
+        exprs: std.mem.replace(mut f.ev.exprs, naga_ir.Arena.new()),
+        kinds: std.mem.replace(mut f.ev.kinds, naga_ir.ExpressionKindTracker.new()),
+        emit_start: f.ev.emit_start,
+        block: std.mem.replace(mut f.ev.block, naga_ir.Block.new()),
+    }
+    f.set_const(false)
+    f.ev.emit_begin()
+    for i in 0..f.globals.len() {
+        let name = f.globals[i].0.clone()
+        f.add_global(name, f.globals[i].1)?
+    }
+    f.set_const(is_const)
+    saved
+}
+
+fn Frontend.pop_context(mut f: Frontend, move saved: SavedContext) {
+    let SavedContext { context, exprs, kinds, emit_start, block } = move saved
+    f.cx = move context
+    f.ev.exprs = move exprs
+    f.ev.kinds = move kinds
+    f.ev.emit_start = emit_start
+    f.ev.block = move block
+    f.set_const(f.cx.is_const)
+}
+
+fn Frontend.set_const(mut f: Frontend, is_const: bool) {
+    f.cx.is_const = is_const
+    f.ev.mode = if is_const { .GlobalConst } else { .Runtime }
+}
+
+// Names ----------------------------------------------------------------------------------------------------------------
+
+fn Frontend.lookup_name(f: Frontend, name: str) -> Option<VariableRef> {
+    let i = f.cx.scopes.len()
+    while i > 0 {
+        i -= 1
+        if f.cx.scopes[i].lookup(name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Whether the innermost scope had the name already.
+fn Frontend.add_name(mut f: Frontend, name: str, variable: VariableRef) -> bool {
+    let last = f.cx.scopes.len() - 1
+    let known = f.cx.scopes[last].contains(name)
+    f.cx.scopes[last].insert(name.clone(), variable)
+    known
+}
+
+fn Frontend.push_scope(mut f: Frontend) { f.cx.scopes.push(Map.new()) }
+
+fn Frontend.pop_scope(mut f: Frontend) { f.cx.scopes.truncate(f.cx.scopes.len() - 1) }
+
+fn Frontend.add_global(mut f: Frontend, name: str, global: GlobalRef) fails { GlslError } {
+    let load = false
+    let constant: Option<ConstantRef> = .None
+    let expr = match global.kind {
+        .Variable { handle } => {
+            load = !(f.ev.module.global_variables.data[handle.index_u64()].space is .Handle)
+            f.append(.GlobalVariable { handle }, naga_ir.SPAN_UNDEFINED)?
+        }
+        .Member { block, index } => {
+            let base = f.append(.GlobalVariable { handle: block }, naga_ir.SPAN_UNDEFINED)?
+            load = true
+            if f.inner(f.ev.module.global_variables.data[block.index_u64()].ty) is .Struct { members, .. } {
+                load = !(f.inner(members[index.to_u64()].ty) is .Array { size: .Dynamic, .. })
+            }
+            f.append(.AccessIndex { base, index }, naga_ir.SPAN_UNDEFINED)?
+        }
+        .Constant { handle, ty } => {
+            constant = .Some(ConstantRef { handle, ty })
+            f.append(.Constant { handle }, naga_ir.SPAN_UNDEFINED)?
+        }
+        .Override { handle } => f.append(.Override { handle }, naga_ir.SPAN_UNDEFINED)?
+    }
+    let _ = f.add_name(name, VariableRef { expr, load, mutable: global.mutable, constant, entry_arg: global.entry_arg })
+}
+
+// Expressions ----------------------------------------------------------------------------------------------------------
+
+fn Frontend.append(mut f: Frontend, move e: naga_ir.Expression, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    f.ev.span = span
+    f.ev.append(move e) catch { e => fail wrong(span, e.message) }
+}
+
+fn Frontend.inner(f: Frontend, ty: naga_ir.Handle) -> view naga_ir.TypeInner { f.ev.module.types.data[ty.index_u64()].inner }
+
+fn Frontend.add_type(mut f: Frontend, move inner: naga_ir.TypeInner) -> naga_ir.Handle {
+    f.ev.module.types.insert(naga_ir.Type { name: .None, inner: move inner }, naga_ir.SPAN_UNDEFINED)
+}
+
+fn Frontend.type_of(mut f: Frontend, h: naga_ir.Handle, span: naga_ir.Span) -> naga_ir.ResolvedType fails { GlslError } {
+    if f.cx.is_const {
+        f.const_types.grow(h, f.ev.module.global_expressions, f.ev.module, [], naga_ir.Arena.new()) catch { e => fail unresolved(e, span) }
+        return f.const_types.get_fast(h)
+    }
+    f.cx.types.grow(h, f.ev.exprs, f.ev.module, f.cx.arguments, f.cx.locals) catch { e => fail unresolved(e, span) }
+    f.cx.types.get_fast(h)
+}
+
+/// Forget the type of an expression whose variable changed its type.
+fn Frontend.retype(mut f: Frontend, h: naga_ir.Handle, span: naga_ir.Span) fails { GlslError } {
+    if f.cx.is_const || h.index_u64() >= f.cx.types.fast.len() { return }
+    let ty = match f.ev.exprs.data[h.index_u64()] {
+        .GlobalVariable { handle } => f.ev.module.global_variables.data[handle.index_u64()].ty
+        .FunctionArgument { index } => f.cx.arguments[index.to_u64()].ty
+        _ => return
+    }
+    f.cx.types.fast[h.index_u64()] = .Handle { handle: ty }
+}
+
+fn unresolved(e: naga_ir.ResolveError, span: naga_ir.Span) -> GlslError {
+    let what = match e {
+        .OutOfBoundsIndex { index, .. } => "index $index is out of bounds"
+        .InvalidAccess { .. } | .InvalidSubAccess { .. } => "invalid access into expression"
+        .InvalidScalar { .. } => "invalid scalar"
+        .InvalidVector { .. } => "invalid vector"
+        .InvalidPointer { .. } => "invalid pointer"
+        .InvalidImage { .. } => "invalid image"
+        .FunctionReturnsVoid => "function without return type"
+        .IncompatibleOperands { detail } => "incompatible operands: $detail"
+        .BuiltinArgumentsInvalid { detail } => "incorrect arguments to builtin: $detail"
+        _ => "unknown"
+    }
+    wrong(span, "Can't resolve type: $what")
+}
+
+/// Type of an expression, looked up in the arena.
+fn Frontend.shape(mut f: Frontend, h: naga_ir.Handle, span: naga_ir.Span) -> naga_ir.ResolvedType fails { GlslError } {
+    f.type_of(h, span)?.expand(f.ev.module.types)
+}
+
+/// Scalar of what an implicit conversion can change.
+fn Frontend.scalar_of(mut f: Frontend, h: naga_ir.Handle, span: naga_ir.Span) -> Option<naga_ir.Scalar> fails { GlslError } {
+    match f.shape(h, span)? {
+        .Scalar { scalar } | .Vector { scalar, .. } | .ValuePointer { scalar, .. } | .Matrix { scalar, .. } => .Some(scalar)
+        _ => .None
+    }
+}
+
+fn Frontend.convert(mut f: Frontend, mut h: naga_ir.Handle, span: naga_ir.Span, scalar: naga_ir.Scalar) fails { GlslError } {
+    h = f.append(.As { expr: h, kind: scalar.kind, convert: .Some(scalar.width) }, span)?
+}
+
+fn Frontend.convert_up(mut f: Frontend, mut h: naga_ir.Handle, span: naga_ir.Span, scalar: naga_ir.Scalar) fails { GlslError } {
+    if f.scalar_of(h, span)? is .Some(from) && power(from) is .Some(low) && power(scalar) is .Some(high) && high > low {
+        f.convert(mut h, span, scalar)?
+    }
+}
+
+/// `convert_up` to the scalar of a type, if it has one.
+fn Frontend.convert_up_to(mut f: Frontend, mut h: naga_ir.Handle, span: naga_ir.Span, ty: naga_ir.Handle) fails { GlslError } {
+    if component_scalar(f.inner(ty)) is .Some(scalar) { f.convert_up(mut h, span, scalar)? }
+}
+
+fn Frontend.convert_any(mut f: Frontend, mut h: naga_ir.Handle, span: naga_ir.Span, scalar: naga_ir.Scalar) fails { GlslError } {
+    if f.scalar_of(h, span)? is .Some(from) && from != scalar { f.convert(mut h, span, scalar)? }
+}
+
+fn Frontend.unify(mut f: Frontend, mut left: naga_ir.Handle, left_span: naga_ir.Span, mut right: naga_ir.Handle, right_span: naga_ir.Span) fails { GlslError } {
+    let l = f.scalar_of(left, left_span)?
+    let r = f.scalar_of(right, right_span)?
+    if l is .Some(ls) && r is .Some(rs) && power(ls) is .Some(lp) && power(rs) is .Some(rp) {
+        if lp < rp { f.convert(mut left, left_span, rs)? } else if lp > rp { f.convert(mut right, right_span, ls)? }
+    }
+}
+
+/// Make a vector of a scalar if `size` is one's.
+fn Frontend.splat(mut f: Frontend, mut h: naga_ir.Handle, span: naga_ir.Span, size: Option<naga_ir.VectorSize>) fails { GlslError } {
+    if size is .Some(s) && f.shape(h, span)? is .Scalar { .. } { h = f.append(.Splat { size: s, value: h }, span)? }
+}
+
+fn Frontend.resize(mut f: Frontend, size: naga_ir.VectorSize, vector: naga_ir.Handle, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    f.append(.Swizzle { size, vector, pattern: [.X, .Y, .Z, .W] }, span)?
+}
+
+/// A copy of a constant expression of the function in the module.
+fn Frontend.lift(mut f: Frontend, h: naga_ir.Handle) -> Option<naga_ir.Handle> {
+    let span = f.ev.exprs.get_span(h)
+    let e: naga_ir.Expression = match f.ev.exprs.data[h.index_u64()].clone() {
+        .Literal { value } => .Literal { value }
+        .Constant { handle } => .Constant { handle }
+        .ZeroValue { ty } => .ZeroValue { ty }
+        .Compose { ty, components } => {
+            let lifted: Vec<naga_ir.Handle> = []
+            for c in components {
+                let .Some(l) = f.lift(c) else { return .None }
+                lifted.push(l)
+            }
+            .Compose { ty, components: move lifted }
+        }
+        .Splat { size, value } => {
+            let .Some(value) = f.lift(value) else { return .None }
+            .Splat { size, value }
+        }
+        _ => return .None
+    }
+    f.ev.global_kinds.kinds.push(.Const)
+    .Some(f.ev.module.global_expressions.append(move e, span))
+}
+
+// Statements -----------------------------------------------------------------------------------------------------------
+
+/// Add a statement; everything before it is evaluated first.
+fn Frontend.push(mut f: Frontend, move s: naga_ir.Statement, span: naga_ir.Span) {
+    f.restart()
+    f.ev.block.push(move s, span)
+}
+
+fn Frontend.restart(mut f: Frontend) {
+    f.ev.emit_finish()
+    f.ev.emit_begin()
+}
+
+/// Continue in `body`; gives the statements around it.
+fn Frontend.open(mut f: Frontend, move body: naga_ir.Block) -> naga_ir.Block {
+    f.restart()
+    std.mem.replace(mut f.ev.block, move body)
+}
+
+/// Go back to the statements around; gives the ones that were inside.
+fn Frontend.close(mut f: Frontend, move outer: naga_ir.Block) -> naga_ir.Block {
+    f.restart()
+    std.mem.replace(mut f.ev.block, move outer)
+}
+
+fn Frontend.new_local(mut f: Frontend, name: Option<str>, ty: naga_ir.Handle, init: Option<naga_ir.Handle>, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let handle = f.cx.locals.append(naga_ir.LocalVariable { name: name.clone(), ty, init }, span)
+    f.append(.LocalVariable { handle }, span)?
+}
+
+// Lowering -------------------------------------------------------------------------------------------------------------
+
+fn Position.base(p: Position, constant_index: bool) -> Position {
+    match p {
+        .Left | .AccessBase { constant_index: false } => p
+        _ => .AccessBase { constant_index }
+    }
+}
+
+fn Frontend.node(mut f: Frontend, move kind: NodeKind, span: naga_ir.Span) -> u64 {
+    f.cx.nodes.push(Node { kind: move kind, span })
+    f.cx.nodes.len() - 1
+}
+
+/// Lower a whole expression, after which its nodes are gone.
+fn Frontend.lower(mut f: Frontend, root: u64) -> Option<naga_ir.Handle> fails { GlslError } {
+    let h = f.lower_any(root, .Right)?
+    f.cx.nodes.clear()
+    h
+}
+
+fn Frontend.lower_value(mut f: Frontend, root: u64) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    let span = f.cx.nodes[root].span
+    let h = f.lower_node(root, .Right)?
+    f.cx.nodes.clear()
+    (h, span)
+}
+
+fn Frontend.lower_node(mut f: Frontend, n: u64, at: Position) -> naga_ir.Handle fails { GlslError } {
+    f.lower_any(n, at)? ?? { fail wrong(f.cx.nodes[n].span, "Expression returns void") }
+}
+
+fn Frontend.store(mut f: Frontend, pointer: naga_ir.Handle, value: naga_ir.Handle, span: naga_ir.Span) fails { GlslError } {
+    let .Swizzle { size, vector, pattern } = f.ev.exprs.data[pointer.index_u64()] else {
+        f.push(.Store { pointer, value }, span)
+        return
+    }
+    let base = vector
+    if f.ev.exprs.data[vector.index_u64()] is .Load { pointer: p } { base = p }
+    for i in 0..size.count() {
+        let target = f.append(.AccessIndex { base, index: pattern[i.to_u64()].index() }, span)?
+        let part = f.append(.AccessIndex { base: value, index: i }, span)?
+        f.push(.Store { pointer: target, value: part }, span)
+    }
+}
+
+/// A binary operation on the columns of matrices, or on a matrix and a vector for every column.
+fn Frontend.by_column(
+    mut f: Frontend,
+    op: naga_ir.BinaryOperator,
+    left: naga_ir.Handle,
+    right: naga_ir.Handle,
+    matrices: (bool, bool),
+    shape: (naga_ir.VectorSize, naga_ir.VectorSize, naga_ir.Scalar),
+    span: naga_ir.Span,
+) -> naga_ir.Handle fails { GlslError } {
+    let components: Vec<naga_ir.Handle> = []
+    for index in 0..shape.0.count() {
+        let l = if matrices.0 { f.append(.AccessIndex { base: left, index }, span)? } else { left }
+        let r = if matrices.1 { f.append(.AccessIndex { base: right, index }, span)? } else { right }
+        components.push(f.append(.Binary { op, left: l, right: r }, span)?)
+    }
+    let ty = f.add_type(.Matrix { columns: shape.0, rows: shape.1, scalar: shape.2 })
+    f.append(.Compose { ty, components: move components }, span)?
+}
+
+fn Frontend.matrices_equal(
+    mut f: Frontend,
+    op: naga_ir.BinaryOperator,
+    left: naga_ir.Handle,
+    right: naga_ir.Handle,
+    columns: naga_ir.VectorSize,
+    span: naga_ir.Span,
+) -> naga_ir.Handle fails { GlslError } {
+    let equal = op is .Equal
+    let root: Option<naga_ir.Handle> = .None
+    for index in 0..columns.count() {
+        let l = f.append(.AccessIndex { base: left, index }, span)?
+        let r = f.append(.AccessIndex { base: right, index }, span)?
+        let argument = f.append(.Binary { op, left: l, right: r }, span)?
+        let column = f.append(.Relational { fun: if equal { .All } else { .Any }, argument }, span)?
+        root = .Some(match root {
+            .Some(before) => f.append(.Binary { op: if equal { .LogicalAnd } else { .LogicalOr }, left: column, right: before }, span)?
+            .None => column
+        })
+    }
+    root ?? left
+}
+
+fn Frontend.mismatch(mut f: Frontend, op: naga_ir.BinaryOperator, span: naga_ir.Span) {
+    f.error(span, "Cannot apply operation ${naga_ir.binary_op_name(op)} to matrices of these types")
+}
+
+fn Frontend.binary(
+    mut f: Frontend,
+    op: naga_ir.BinaryOperator,
+    move left: naga_ir.Handle,
+    left_span: naga_ir.Span,
+    move right: naga_ir.Handle,
+    right_span: naga_ir.Span,
+    span: naga_ir.Span,
+) -> naga_ir.Handle fails { GlslError } {
+    if op is .ShiftLeft | .ShiftRight {
+        f.convert_up(mut right, right_span, naga_ir.SCALAR_U32)?
+    } else {
+        f.unify(mut left, left_span, mut right, right_span)?
+    }
+    let l = f.shape(left, left_span)?
+    let r = f.shape(right, right_span)?
+    match (l, r) {
+        (.Matrix { columns: lc, rows: lr, scalar: ls }, .Matrix { columns: rc, rows: rr, scalar: rs }) => {
+            let fits = if op is .Multiply { lc == rr } else { lc == rc && lr == rr }
+            if !fits || ls != rs { f.mismatch(op, span) }
+            if fits {
+                if op is .Divide { return f.by_column(op, left, right, (true, true), (lc, lr, ls), span)? }
+                if op is .Equal | .NotEqual { return f.matrices_equal(op, left, right, lc, span)? }
+            }
+        }
+        (.Vector { .. }, .Vector { .. }) => if op is .Equal | .NotEqual {
+            let argument = f.append(.Binary { op, left, right }, span)?
+            return f.append(.Relational { fun: if op is .Equal { .All } else { .Any }, argument }, span)?
+        }
+        (.Vector { size, .. }, .Scalar { .. }) => {
+            if op is .Add | .Subtract | .Divide | .And | .ExclusiveOr | .InclusiveOr | .ShiftLeft | .ShiftRight {
+                right = f.append(.Splat { size, value: right }, span)?
+            }
+        }
+        (.Scalar { .. }, .Vector { size, .. }) => {
+            if op is .Add | .Subtract | .Divide | .And | .ExclusiveOr | .InclusiveOr {
+                left = f.append(.Splat { size, value: left }, span)?
+            }
+        }
+        (.Scalar { scalar: ls }, .Matrix { columns, rows, scalar: rs }) => {
+            if ls != rs { f.mismatch(op, span) }
+            if op is .Divide | .Add | .Subtract {
+                let vector = f.append(.Splat { size: rows, value: left }, span)?
+                return f.by_column(op, vector, right, (false, true), (columns, rows, ls), span)?
+            }
+        }
+        (.Matrix { columns, rows, scalar: ls }, .Scalar { scalar: rs }) => {
+            if ls != rs { f.mismatch(op, span) }
+            if op is .Divide | .Add | .Subtract {
+                let vector = f.append(.Splat { size: rows, value: right }, span)?
+                return f.by_column(op, left, vector, (true, false), (columns, rows, ls), span)?
+            }
+        }
+        _ => {}
+    }
+    f.append(.Binary { op, left, right }, span)?
+}
+
+fn Frontend.lower_binary(mut f: Frontend, root: u64) -> naga_ir.Handle fails { GlslError } {
+    // Sums can be long: go down their left side without recursion.
+    let chain: Vec<u64> = []
+    let n = root
+    while f.cx.nodes[n].kind is .Binary { left, .. } {
+        chain.push(n)
+        n = left
+    }
+    let left = f.lower_node(n, .Right)?
+    while !chain.is_empty() {
+        let at = chain[chain.len() - 1]
+        chain.truncate(chain.len() - 1)
+        let .Binary { op, right, .. } = f.cx.nodes[at].kind else { break }
+        let value = f.lower_node(right, .Right)?
+        let (left_span, right_span, span) = (f.cx.nodes[n].span, f.cx.nodes[right].span, f.cx.nodes[at].span)
+        left = f.binary(op, left, left_span, value, right_span, span)?
+        n = at
+    }
+    left
+}
+
+fn Frontend.lower_access(mut f: Frontend, base: u64, index: u64, at: Position, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let index = f.lower_node(index, .Right)?
+    let known: Option<u32> = if at is .Left { .None } else { match f.ev.const_u32(index) {
+        .Value(v) => .Some(v)
+        _ => .None
+    } }
+    let base = f.lower_node(base, at.base(known.is_some()))?
+    let h = f.append(match known {
+        .Some(index) => .AccessIndex { base, index }
+        .None => .Access { base, index }
+    }, span)?
+    if at is .Right && f.type_of(h, span)?.pointer_space(f.ev.module.types).is_some() { return f.append(.Load { pointer: h }, span)? }
+    h
+}
+
+fn Frontend.lower_variable(mut f: Frontend, v: VariableRef, at: Position, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    match at {
+        .Left => {
+            if !v.mutable { f.error(span, "Variable cannot be used in LHS position") }
+            return v.expr
+        }
+        .AccessBase { constant_index } => {
+            if !constant_index && v.constant is .Some(c) {
+                // Only memory can be indexed with a value that isn't constant.
+                let init = f.append(.Constant { handle: c.handle }, naga_ir.SPAN_UNDEFINED)?
+                return f.new_local(.None, c.ty, .Some(init), naga_ir.SPAN_UNDEFINED)?
+            }
+            return v.expr
+        }
+        .Right => {}
+    }
+    if v.load { return f.append(.Load { pointer: v.expr }, span)? }
+    if f.cx.is_const {
+        if v.constant is .Some(c) { return f.append(.Constant { handle: c.handle }, span)? }
+        if f.ev.exprs.data[v.expr.index_u64()] is .Override { handle } { return f.append(.Override { handle }, span)? }
+        // Of the function around, not of the module.
+        fail wrong(span, "Expression is not constant")
+    }
+    v.expr
+}
+
+fn Frontend.lower_conditional(mut f: Frontend, condition: u64, accept: u64, reject: u64, at: Position, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let condition = f.lower_node(condition, .Right)?
+    let (accept_span, reject_span) = (f.cx.nodes[accept].span, f.cx.nodes[reject].span)
+    let outer = f.open(naga_ir.Block.new())
+    let yes = f.lower_node(accept, at)?
+    let yes_body = f.close(move outer)
+    let outer = f.open(naga_ir.Block.new())
+    let no = f.lower_node(reject, at)?
+    let no_body = f.close(move outer)
+    let ys = f.scalar_of(yes, accept_span)?
+    let ns = f.scalar_of(no, reject_span)?
+    if ys is .Some(y) && ns is .Some(n) && power(y) is .Some(yp) && power(n) is .Some(np) && yp != np {
+        if yp < np {
+            let outer = f.open(move yes_body)
+            f.convert(mut yes, accept_span, n)?
+            yes_body = f.close(move outer)
+        } else {
+            let outer = f.open(move no_body)
+            f.convert(mut no, reject_span, y)?
+            no_body = f.close(move outer)
+        }
+    }
+    let ty = f.type_of(yes, accept_span)?.register(mut f.ev.module.types)
+    let pointer = f.new_local(.None, ty, .None, span)?
+    yes_body.push(.Store { pointer, value: yes }, accept_span)
+    no_body.push(.Store { pointer, value: no }, reject_span)
+    f.ev.block.push(.If { condition, accept: move yes_body, reject: move no_body }, span)
+    f.append(.Load { pointer }, span)?
+}
+
+fn Frontend.lower_prepostfix(mut f: Frontend, op: naga_ir.BinaryOperator, postfix: bool, expr: u64, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let pointer = f.lower_node(expr, .Left)?
+    let left = if f.ev.exprs.data[pointer.index_u64()] is .Swizzle { .. } { pointer } else { f.append(.Load { pointer }, span)? }
+    let shape = f.shape(left, span)?
+    let one: Option<naga_ir.Literal> = match shape {
+        .Scalar { scalar } | .Vector { scalar, .. } | .Matrix { scalar, .. } => naga_ir.Literal.one(scalar)
+        _ => .None
+    }
+    let .Some(value) = one else {
+        f.error(span, "Increment/decrement only works on scalar/vector/matrix")
+        return left
+    }
+    let right = f.append(.Literal { value }, span)?
+    if shape is .Vector { size, .. } { right = f.append(.Splat { size, value: right }, span)? }
+    if shape is .Matrix { columns, rows, scalar } {
+        right = f.append(.Splat { size: rows, value: right }, span)?
+        let ty = f.add_type(.Matrix { columns, rows, scalar })
+        let components: Vec<naga_ir.Handle> = [right for _ in 0..columns.count()]
+        right = f.append(.Compose { ty, components: move components }, span)?
+    }
+    let value = f.append(.Binary { op, left, right }, span)?
+    f.store(pointer, value, span)?
+    if postfix { left } else { value }
+}
+
+fn Frontend.lower_method(mut f: Frontend, object: u64, name: str, args: [u64], at: Position, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    for a in args { let _ = f.lower_node(a, .Right)? }
+    if name != "length" { fail wrong(span, "unknown method '$name'") }
+    if !args.is_empty() { f.error(span, ".length() doesn't take any arguments") }
+    let array = f.lower_node(object, at)?
+    if f.shape(array, span)? is .Array { size: .Constant { count }, .. } {
+        let length = f.append(.Literal { value: .U32 { v: count } }, span)?
+        f.convert(mut length, span, naga_ir.SCALAR_I32)?
+        return length
+    }
+    let length = f.append(.ArrayLength { array }, span)?
+    f.convert(mut length, span, naga_ir.SCALAR_I32)?
+    length
+}
+
+/// `.None` for the call of a function without a result.
+fn Frontend.lower_any(mut f: Frontend, n: u64, at: Position) -> Option<naga_ir.Handle> fails { GlslError } {
+    let span = f.cx.nodes[n].span
+    let kind = f.cx.nodes[n].kind.clone()
+    if at is .Left && !(kind is .Access { .. } | .Select { .. } | .Variable { .. }) {
+        fail wrong(span, "This expression cannot be in the left hand side")
+    }
+    .Some(match kind {
+        .Access { base, index } => f.lower_access(base, index, at, span)?
+        .Select { base, field } => {
+            let base = f.lower_node(base, at)?
+            f.select_field(at, base, field, span)?
+        }
+        .Literal { value } => f.append(.Literal { value }, span)?
+        .Binary { .. } => f.lower_binary(n)?
+        .Unary { op, expr } => {
+            let expr = f.lower_node(expr, .Right)?
+            if f.shape(expr, span)? is .Matrix { scalar, .. } {
+                let minus_one: naga_ir.Literal = match scalar.width {
+                    2 => naga_ir.Literal.f16((-1.0f32).to_f16())
+                    4 => naga_ir.Literal.f32(-1.0)
+                    _ => naga_ir.Literal.f64(-1.0)
+                }
+                let left = f.append(.Literal { value: minus_one }, span)?
+                f.append(.Binary { op: .Multiply, left, right: expr }, span)?
+            } else {
+                f.append(.Unary { op, expr }, span)?
+            }
+        }
+        .Variable { variable } => f.lower_variable(variable, at, span)?
+        .Construct { ty, args } => {
+            let values = f.lower_all(args)?
+            f.construct(ty, values, span)?
+        }
+        .Call { name, args } => {
+            let values = f.lower_all(args)?
+            return f.call(name, values, args, span)?
+        }
+        .Conditional { condition, accept, reject } => f.lower_conditional(condition, accept, reject, at, span)?
+        .Assign { target, value } => {
+            let target_span = f.cx.nodes[target].span
+            let value_span = f.cx.nodes[value].span
+            let pointer = f.lower_node(target, .Left)?
+            let v = f.lower_node(value, .Right)?
+            let ty = f.type_of(pointer, target_span)?
+            let base = ty.pointer_base(f.ev.module.types) ?? ty
+            let scalar: Option<naga_ir.Scalar> = match base.expand(f.ev.module.types) {
+                .Scalar { scalar } | .Vector { scalar, .. } | .ValuePointer { scalar, .. } | .Matrix { scalar, .. } => .Some(scalar)
+                _ => .None
+            }
+            if scalar is .Some(s) { f.convert_up(mut v, value_span, s)? }
+            f.store(pointer, v, span)?
+            v
+        }
+        .PrePostfix { op, postfix, expr } => f.lower_prepostfix(op, postfix, expr, span)?
+        .Method { expr, name, args } => f.lower_method(expr, name, args, at, span)?
+        .Sequence { exprs } => {
+            let last: Option<naga_ir.Handle> = .None
+            for e in exprs { last = f.lower_any(e, .Right)? }
+            return last
+        }
+    })
+}
+
+fn Frontend.lower_all(mut f: Frontend, nodes: [u64]) -> Vec<(naga_ir.Handle, naga_ir.Span)> fails { GlslError } {
+    let out: Vec<(naga_ir.Handle, naga_ir.Span)> = []
+    for n in nodes { out.push((f.lower_node(n, .Right)?, f.cx.nodes[n].span)) }
+    out
+}
+
+fn swizzle(name: str, letters: str, count: u64) -> Option<Vec<naga_ir.SwizzleComponent>> {
+    let out: Vec<naga_ir.SwizzleComponent> = []
+    for i in 0..name.len() {
+        let found: Option<naga_ir.SwizzleComponent> = .None
+        for (k, c) in [(0u64, naga_ir.SwizzleComponent.X), (1u64, naga_ir.SwizzleComponent.Y), (2u64, naga_ir.SwizzleComponent.Z), (3u64, naga_ir.SwizzleComponent.W)] {
+            if k < count && letters.byte(k) == name.byte(i) { found = .Some(c) }
+        }
+        let .Some(c) = found else { return .None }
+        out.push(c)
+    }
+    .Some(move out)
+}
+
+/// `.name` on a struct or a vector, or a pointer to one.
+fn Frontend.select_field(mut f: Frontend, at: Position, move base: naga_ir.Handle, name: str, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let ty = f.type_of(base, span)?
+    let pointed = ty.pointer_base(f.ev.module.types)
+    let is_pointer = pointed.is_some()
+    let shape = (pointed ?? ty).expand(f.ev.module.types)
+    if shape is .Handle { handle } && f.inner(handle) is .Struct { members, .. } {
+        for i in 0..members.len() {
+            if members[i].name != .Some(name.clone()) { continue }
+            let h = f.append(.AccessIndex { base, index: i.to_u32() }, span)?
+            if at is .Right && is_pointer { return f.append(.Load { pointer: h }, span)? }
+            return h
+        }
+        fail wrong(span, "Unknown field: $name")
+    }
+    let .Vector { size, .. } = shape else { fail wrong(span, "Can't lookup field on this type \"$name\"") }
+    let count = size.count().to_u64()
+    let found = swizzle(name, "xyzw", count)
+    if found.is_none() { found = swizzle(name, "rgba", count) }
+    if found.is_none() { found = swizzle(name, "stpq", count) }
+    let .Some(components) = found else { fail wrong(span, "Invalid swizzle for vector \"$name\"") }
+    if at is .Left {
+        let repeated = false
+        for i in 0..components.len() { for k in 0..i { if components[i] == components[k] { repeated = true } } }
+        if repeated { f.error(span, "swizzle cannot have duplicate components in left-hand-side expression for \"$name\"") }
+    }
+    let pattern: [naga_ir.SwizzleComponent; 4] = [.X, .X, .X, .X]
+    for i in 0..std.num.min(components.len(), 4) { pattern[i] = components[i] }
+    if f.ev.expr(base) is .Swizzle { vector, pattern: inner, .. } {
+        base = vector
+        for i in 0u64..4 { pattern[i] = inner[pattern[i].index().to_u64()] }
+        // The vector may be a loaded one, or the pointer to it.
+        is_pointer = f.type_of(base, span)?.pointer_space(f.ev.module.types).is_some()
+    }
+    if components.len() == 1 {
+        if at is .Right && is_pointer { base = f.append(.Load { pointer: base }, span)? }
+        return f.append(.AccessIndex { base, index: pattern[0].index() }, span)?
+    }
+    let size: naga_ir.VectorSize = match components.len() {
+        2 => .Bi
+        3 => .Tri
+        4 => .Quad
+        _ => fail wrong(span, "Bad swizzle size for \"$name\"")
+    }
+    if is_pointer { base = f.append(.Load { pointer: base }, span)? }
+    f.append(.Swizzle { size, vector: base, pattern }, span)?
+}

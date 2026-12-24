@@ -1,0 +1,748 @@
+/// The functions of the language, as overloads that are made when a name is first used.
+namespace naga_glsl
+
+const VARIATION_STANDARD: u32 = 1
+const VARIATION_DOUBLE: u32 = 2
+const VARIATION_CUBE_ARRAY: u32 = 4
+const VARIATION_MULTISAMPLED_ARRAY: u32 = 8
+
+const SIZES: [Option<naga_ir.VectorSize>; 4] = [.None, .Some(.Bi), .Some(.Tri), .Some(.Quad)]
+const VECTORS_OR_SCALAR: [Option<naga_ir.VectorSize>; 4] = [.Some(.Bi), .Some(.Tri), .Some(.Quad), .None]
+const VECTORS: [naga_ir.VectorSize; 3] = [.Bi, .Tri, .Quad]
+/// Sizes of the first and second argument of functions that take a vector and a scalar too.
+const PAIRS: [(Option<naga_ir.VectorSize>, Option<naga_ir.VectorSize>); 7] = [
+    (.None, .None),
+    (.Some(.Bi), .None),
+    (.Some(.Tri), .None),
+    (.Some(.Quad), .None),
+    (.Some(.Bi), .Some(.Bi)),
+    (.Some(.Tri), .Some(.Tri)),
+    (.Some(.Quad), .Some(.Quad)),
+]
+
+@derive(Copy, Eq)
+enum Level {
+    Auto
+    Lod
+    Grad
+}
+
+/// What a built-in function stands for.
+@derive(Copy)
+enum Macro {
+    Sampler
+    SamplerShadow
+    Texture { proj: bool, offset: bool, shadow: bool, level: Level }
+    TextureSize { arrayed: bool }
+    TextureQueryLevels
+    ImageLoad { multi: bool }
+    ImageStore
+    Math { fun: naga_ir.MathFunction }
+    /// A search for a bit, whose result is signed.
+    FindBit { fun: naga_ir.MathFunction }
+    BitfieldExtract
+    BitfieldInsert
+    Relational { fun: naga_ir.RelationalFunction }
+    Unary { op: naga_ir.UnaryOperator }
+    Binary { op: naga_ir.BinaryOperator }
+    Mod { size: Option<naga_ir.VectorSize> }
+    /// The argument `index` can be a scalar for the vectors of the others.
+    Splatted { fun: naga_ir.MathFunction, size: Option<naga_ir.VectorSize>, index: u64 }
+    MixBoolean
+    Clamp { size: Option<naga_ir.VectorSize> }
+    BitCast { kind: naga_ir.ScalarKind }
+    Derivative { axis: naga_ir.DerivativeAxis, ctrl: naga_ir.DerivativeControl }
+    Barrier
+    SmoothStep { size: Option<naga_ir.VectorSize> }
+}
+
+fn sized(size: Option<naga_ir.VectorSize>, scalar: naga_ir.Scalar) -> naga_ir.TypeInner {
+    if size is .Some(n) { .Vector { size: n, scalar } } else { .Scalar { scalar } }
+}
+
+fn plain(scalar: naga_ir.Scalar) -> naga_ir.TypeInner { .Scalar { scalar } }
+
+fn coords(components: u32, kind: naga_ir.ScalarKind) -> naga_ir.TypeInner {
+    sized(naga_ir.VectorSize.from_u32(components), naga_ir.Scalar { kind, width: 4 })
+}
+
+fn Frontend.add_overload(mut f: Frontend, d: u64, params: [naga_ir.TypeInner], macro: Macro) {
+    let parameters: Vec<naga_ir.Handle> = []
+    let info: Vec<ParameterInfo> = []
+    for p in params {
+        parameters.push(f.add_type(p.clone()))
+        info.push(ParameterInfo { direction: .In, depth: false })
+    }
+    f.functions[d].overloads.push(Overload {
+        parameters: move parameters,
+        info: move info,
+        kind: .Macro { macro },
+        defined: false,
+        internal: true,
+        void: macro is .ImageStore,
+    })
+}
+
+fn Frontend.add_builtins(mut f: Frontend, d: u64, name: str, wanted: u32) {
+    let variations = wanted & ~f.functions[d].variations
+    if variations == 0 { return }
+    f.functions[d].variations = f.functions[d].variations | variations
+    if variations & VARIATION_STANDARD != 0 { f.add_standard(d, name) }
+    if variations & VARIATION_DOUBLE != 0 { f.add_double(d, name) }
+    match name {
+        "texture" | "textureGrad" | "textureGradOffset" | "textureLod" | "textureLodOffset" | "textureOffset" | "textureProj"
+            | "textureProjGrad" | "textureProjGradOffset" | "textureProjLod" | "textureProjLodOffset" | "textureProjOffset" => {
+            for t in texture_kinds(variations, false, true) { f.add_texture(d, name, t) }
+        }
+        "textureSize" => for t in texture_kinds(variations, true, true) {
+            let params: Vec<naga_ir.TypeInner> = [t.image()]
+            if !t.multi { params.push(plain(naga_ir.SCALAR_I32)) }
+            f.add_overload(d, params, .TextureSize { arrayed: t.arrayed })
+        }
+        "textureQueryLevels" => for t in texture_kinds(variations, false, true) { f.add_overload(d, [t.image()], .TextureQueryLevels) }
+        "texelFetch" | "texelFetchOffset" => for t in texture_kinds(variations, true, false) {
+            if t.dim is .Cube { continue }
+            let n = coordinates_of(t.dim)
+            let params: Vec<naga_ir.TypeInner> = [t.image(), coords(n + t.layers(), .Sint), plain(naga_ir.SCALAR_I32)]
+            if name == "texelFetchOffset" { params.push(coords(n, .Sint)) }
+            f.add_overload(d, params, .ImageLoad { multi: t.multi })
+        }
+        "imageSize" | "imageLoad" | "imageStore" => for t in texture_kinds(variations, false, false) {
+            if t.dim is .Cube { continue }
+            let at = coords(coordinates_of(t.dim) + t.layers(), .Sint)
+            match name {
+                "imageSize" => f.add_overload(d, [t.storage_image(0)], .TextureSize { arrayed: t.arrayed })
+                "imageLoad" => f.add_overload(d, [t.storage_image(naga_ir.STORAGE_ACCESS_LOAD), at], .ImageLoad { multi: false })
+                _ => {
+                    let value = coords(4, t.kind)
+                    f.add_overload(d, [t.storage_image(naga_ir.STORAGE_ACCESS_STORE), at, value], .ImageStore)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Textures -------------------------------------------------------------------------------------------------------------
+
+@derive(Copy)
+struct TextureKind {
+    kind: naga_ir.ScalarKind
+    dim: naga_ir.ImageDimension
+    arrayed: bool
+    multi: bool
+    shadow: bool
+}
+
+fn TextureKind.layers(t: TextureKind) -> u32 { if t.arrayed { 1 } else { 0 } }
+
+fn TextureKind.image(t: TextureKind) -> naga_ir.TypeInner {
+    let class: naga_ir.ImageClass = if t.shadow { .Depth { multi: t.multi } } else { .Sampled { kind: t.kind, multi: t.multi } }
+    .Image { dim: t.dim, arrayed: t.arrayed, class }
+}
+
+/// The format only says the kind.
+fn TextureKind.storage_image(t: TextureKind, access: u32) -> naga_ir.TypeInner {
+    let format: naga_ir.StorageFormat = match t.kind {
+        .Sint => .R16Sint
+        .Uint => .R16Uint
+        _ => .R16Float
+    }
+    .Image { dim: t.dim, arrayed: t.arrayed, class: .Storage { format, access } }
+}
+
+fn coordinates_of(dim: naga_ir.ImageDimension) -> u32 {
+    match dim {
+        .D1 => 1
+        .D2 => 2
+        _ => 3
+    }
+}
+
+fn texture_kinds(variations: u32, multi: bool, shadow: bool) -> Vec<TextureKind> {
+    let out: Vec<TextureKind> = []
+    for kind in [naga_ir.ScalarKind.Float, naga_ir.ScalarKind.Uint, naga_ir.ScalarKind.Sint] {
+        for dim in [naga_ir.ImageDimension.D1, naga_ir.ImageDimension.D2, naga_ir.ImageDimension.D3, naga_ir.ImageDimension.Cube] {
+            for arrayed in [false, true] {
+                if dim is .D3 && arrayed { continue }
+                if dim is .Cube && arrayed {
+                    if variations & VARIATION_CUBE_ARRAY == 0 { continue }
+                } else if dim is .D2 && multi && arrayed && variations & VARIATION_MULTISAMPLED_ARRAY != 0 {
+                    out.push(TextureKind { kind, dim, arrayed, multi: true, shadow: false })
+                } else if variations & VARIATION_STANDARD == 0 {
+                    continue
+                }
+                out.push(TextureKind { kind, dim, arrayed, multi: false, shadow: false })
+                if dim is .D3 { continue }
+                if dim is .D2 && multi && !arrayed { out.push(TextureKind { kind, dim, arrayed, multi: true, shadow: false }) }
+                if kind is .Float && shadow { out.push(TextureKind { kind, dim, arrayed, multi: false, shadow: true }) }
+            }
+        }
+    }
+    out
+}
+
+fn Frontend.add_texture(mut f: Frontend, d: u64, name: str, t: TextureKind) {
+    let proj = name.starts_with("textureProj")
+    let offset = name.ends_with("Offset")
+    let level: Level = if name.contains("Lod") { .Lod } else if name.contains("Grad") { .Grad } else { .Auto }
+    if proj && (t.arrayed || t.dim is .Cube) { return }
+    if t.dim is .Cube && offset { return }
+    for bias in [false, true] {
+        for variant in [false, true] {
+            // Projection with the last of four coordinates, some of them not used.
+            if variant && (!proj || t.shadow) { continue }
+            if bias && (!(level is .Auto) || t.shadow) { continue }
+            if level is .Lod && t.arrayed && t.shadow && t.dim is .D2 { continue }
+            let n = coordinates_of(t.dim)
+            let count = n
+            if t.shadow && proj || variant {
+                count = 4
+            } else if t.dim is .D1 && t.shadow {
+                count = 3
+            } else {
+                if t.shadow || proj { count += 1 }
+                count += t.layers()
+            }
+            if count == 5 && (!(level is .Auto) || offset || proj || bias) { continue }
+            let params: Vec<naga_ir.TypeInner> = [t.image(), coords(std.num.min(count, 4), .Float)]
+            if count == 5 { params.push(plain(naga_ir.SCALAR_F32)) }
+            match level {
+                .Auto => {}
+                .Lod => params.push(plain(naga_ir.SCALAR_F32))
+                .Grad => {
+                    params.push(coords(n, .Float))
+                    params.push(coords(n, .Float))
+                }
+            }
+            if offset { params.push(coords(n, .Sint)) }
+            if bias { params.push(plain(naga_ir.SCALAR_F32)) }
+            f.add_overload(d, params, .Texture { proj, offset, shadow: t.shadow, level })
+        }
+    }
+}
+
+/// `sampler2D(texture, sampler)` and the like.
+fn Frontend.add_sampler(mut f: Frontend, d: u64, name: str) -> bool {
+    let .Some((prefix, shape)) = split_word(name, "sampler") else { return false }
+    let .Some(kind) = kind_of_prefix(prefix) else { return false }
+    if image_dimension(shape) is .Some((dim, arrayed, multi)) {
+        f.add_overload(d, [.Image { dim, arrayed, class: .Sampled { kind, multi } }, .Sampler { comparison: false }], .Sampler)
+        return true
+    }
+    let .Some((plain_shape, "")) = split_word(shape, "Shadow") else { return false }
+    let .Some((dim, arrayed, multi)) = image_dimension(plain_shape) else { return false }
+    if prefix != "" || multi || dim is .D3 { return false }
+    f.add_overload(d, [.Image { dim, arrayed, class: .Sampled { kind: .Float, multi: false } }, .Sampler { comparison: true }], .SamplerShadow)
+    f.add_overload(d, [.Image { dim, arrayed, class: .Depth { multi: false } }, .Sampler { comparison: true }], .SamplerShadow)
+    true
+}
+
+// Numbers --------------------------------------------------------------------------------------------------------------
+
+/// Functions of one number, or of every component of a vector.
+fn component_function(name: str) -> Option<Macro> {
+    let fun: naga_ir.MathFunction = match name {
+        "sin" => .Sin
+        "exp" => .Exp
+        "exp2" => .Exp2
+        "sinh" => .Sinh
+        "cos" => .Cos
+        "cosh" => .Cosh
+        "tan" => .Tan
+        "tanh" => .Tanh
+        "acos" => .Acos
+        "asin" => .Asin
+        "log" => .Log
+        "log2" => .Log2
+        "asinh" => .Asinh
+        "acosh" => .Acosh
+        "atanh" => .Atanh
+        "radians" => .Radians
+        "degrees" => .Degrees
+        "floatBitsToInt" => return .Some(.BitCast { kind: .Sint })
+        "floatBitsToUint" => return .Some(.BitCast { kind: .Uint })
+        "dFdxCoarse" => return .Some(.Derivative { axis: .X, ctrl: .Coarse })
+        "dFdyCoarse" => return .Some(.Derivative { axis: .Y, ctrl: .Coarse })
+        "fwidthCoarse" => return .Some(.Derivative { axis: .Width, ctrl: .Coarse })
+        "dFdxFine" => return .Some(.Derivative { axis: .X, ctrl: .Fine })
+        "dFdyFine" => return .Some(.Derivative { axis: .Y, ctrl: .Fine })
+        "fwidthFine" => return .Some(.Derivative { axis: .Width, ctrl: .Fine })
+        "dFdx" => return .Some(.Derivative { axis: .X, ctrl: .None })
+        "dFdy" => return .Some(.Derivative { axis: .Y, ctrl: .None })
+        "fwidth" => return .Some(.Derivative { axis: .Width, ctrl: .None })
+        _ => return .None
+    }
+    .Some(.Math { fun })
+}
+
+fn bit_function(name: str) -> Option<Macro> {
+    match name {
+        "bitCount" => .Some(.Math { fun: .CountOneBits })
+        "bitfieldReverse" => .Some(.Math { fun: .ReverseBits })
+        "bitfieldExtract" => .Some(.BitfieldExtract)
+        "bitfieldInsert" => .Some(.BitfieldInsert)
+        "findLSB" => .Some(.Math { fun: .FirstTrailingBit })
+        "findMSB" => .Some(.Math { fun: .FirstLeadingBit })
+        _ => .None
+    }
+}
+
+/// Packing functions with the number of components they pack.
+fn pack_function(name: str) -> Option<(naga_ir.MathFunction, naga_ir.VectorSize)> {
+    match name {
+        "packSnorm4x8" => .Some((.Pack4x8snorm, .Quad))
+        "packUnorm4x8" => .Some((.Pack4x8unorm, .Quad))
+        // naga 29 has these two exchanged.
+        "packSnorm2x16" => .Some((.Pack2x16snorm, .Bi))
+        "packUnorm2x16" => .Some((.Pack2x16unorm, .Bi))
+        "packHalf2x16" => .Some((.Pack2x16float, .Bi))
+        _ => .None
+    }
+}
+
+fn unpack_function(name: str) -> Option<naga_ir.MathFunction> {
+    match name {
+        "unpackSnorm4x8" => .Some(.Unpack4x8snorm)
+        "unpackUnorm4x8" => .Some(.Unpack4x8unorm)
+        "unpackSnorm2x16" => .Some(.Unpack2x16snorm)
+        "unpackUnorm2x16" => .Some(.Unpack2x16unorm)
+        "unpackHalf2x16" => .Some(.Unpack2x16float)
+        _ => .None
+    }
+}
+
+fn comparison(name: str) -> Option<naga_ir.BinaryOperator> {
+    match name {
+        "lessThan" => .Some(.Less)
+        "greaterThan" => .Some(.Greater)
+        "lessThanEqual" => .Some(.LessEqual)
+        "greaterThanEqual" => .Some(.GreaterEqual)
+        "equal" => .Some(.Equal)
+        "notEqual" => .Some(.NotEqual)
+        _ => .None
+    }
+}
+
+fn Frontend.add_standard(mut f: Frontend, d: u64, name: str) {
+    let (float, int, uint) = (naga_ir.SCALAR_F32, naga_ir.SCALAR_I32, naga_ir.SCALAR_U32)
+    if f.add_sampler(d, name) { return }
+    if component_function(name) is .Some(macro) {
+        for size in SIZES { f.add_overload(d, [sized(size, float)], macro) }
+        return
+    }
+    if bit_function(name) is .Some(macro) {
+        for size in SIZES { for scalar in [int, uint] {
+            let params: Vec<naga_ir.TypeInner> = [sized(size, scalar)]
+            let chosen = macro
+            match macro {
+                .BitfieldInsert => { for p in [sized(size, scalar), plain(int), plain(int)] { params.push(p.clone()) } }
+                .BitfieldExtract => { for p in [plain(int), plain(int)] { params.push(p.clone()) } }
+                .Math { fun } if scalar == uint && fun is .FirstTrailingBit | .FirstLeadingBit => { chosen = .FindBit { fun } }
+                _ => {}
+            }
+            f.add_overload(d, params, chosen)
+        } }
+        return
+    }
+    if pack_function(name) is .Some((fun, size)) {
+        f.add_overload(d, [.Vector { size, scalar: float }], .Math { fun })
+        return
+    }
+    if unpack_function(name) is .Some(fun) {
+        f.add_overload(d, [plain(uint)], .Math { fun })
+        return
+    }
+    if comparison(name) is .Some(op) {
+        for scalar in [float, int, uint] { f.add_comparison(d, op, scalar) }
+        if op is .Equal | .NotEqual { f.add_comparison(d, op, naga_ir.SCALAR_BOOL) }
+        return
+    }
+    match name {
+        "intBitsToFloat" => for size in SIZES { f.add_overload(d, [sized(size, int)], .BitCast { kind: .Float }) }
+        "uintBitsToFloat" => for size in SIZES { f.add_overload(d, [sized(size, uint)], .BitCast { kind: .Float }) }
+        "pow" => for size in SIZES { f.add_overload(d, [sized(size, float), sized(size, float)], .Math { fun: .Pow }) }
+        "abs" | "sign" => for scalar in [float, int] { f.add_abs_or_sign(d, name, scalar) }
+        "atan" => for size in SIZES {
+            f.add_overload(d, [sized(size, float)], .Math { fun: .Atan })
+            f.add_overload(d, [sized(size, float), sized(size, float)], .Math { fun: .Atan2 })
+        }
+        "all" | "any" | "not" => for size in VECTORS {
+            let macro: Macro = match name {
+                "all" => .Relational { fun: .All }
+                "any" => .Relational { fun: .Any }
+                _ => .Unary { op: .LogicalNot }
+            }
+            f.add_overload(d, [.Vector { size, scalar: naga_ir.SCALAR_BOOL }], macro)
+        }
+        "min" | "max" => for (size, second) in PAIRS { for scalar in [float, int, uint] { f.add_min_or_max(d, name, size, second, scalar) } }
+        "mix" => {
+            for scalar in [int, uint, float] {
+                for size in VECTORS_OR_SCALAR {
+                    let ty = sized(size, scalar)
+                    f.add_overload(d, [ty.clone(), ty, sized(size, naga_ir.SCALAR_BOOL)], .MixBoolean)
+                }
+            }
+            for size in VECTORS_OR_SCALAR { f.add_mix(d, size, .None, float) }
+            for size in VECTORS { f.add_mix(d, .Some(size), .Some(size), float) }
+        }
+        "clamp" => {
+            for size in VECTORS_OR_SCALAR {
+                for scalar in [float, int, uint] { f.add_clamp(d, size, size, scalar) }
+            }
+            for size in VECTORS { for scalar in [float, int, uint] { f.add_clamp(d, .Some(size), .None, scalar) } }
+        }
+        "barrier" => f.add_overload(d, [], .Barrier)
+        _ => f.add_common(d, name, float)
+    }
+}
+
+fn Frontend.add_comparison(mut f: Frontend, d: u64, op: naga_ir.BinaryOperator, scalar: naga_ir.Scalar) {
+    for size in VECTORS { f.add_overload(d, [.Vector { size, scalar }, .Vector { size, scalar }], .Binary { op }) }
+}
+
+fn Frontend.add_abs_or_sign(mut f: Frontend, d: u64, name: str, scalar: naga_ir.Scalar) {
+    for size in SIZES { f.add_overload(d, [sized(size, scalar)], .Math { fun: if name == "abs" { .Abs } else { .Sign } }) }
+}
+
+fn Frontend.add_min_or_max(mut f: Frontend, d: u64, name: str, size: Option<naga_ir.VectorSize>, second: Option<naga_ir.VectorSize>, scalar: naga_ir.Scalar) {
+    let fun: naga_ir.MathFunction = if name == "max" { .Max } else { .Min }
+    f.add_overload(d, [sized(size, scalar), sized(second, scalar)], .Splatted { fun, size, index: 1 })
+}
+
+fn Frontend.add_mix(mut f: Frontend, d: u64, size: Option<naga_ir.VectorSize>, third: Option<naga_ir.VectorSize>, scalar: naga_ir.Scalar) {
+    let ty = sized(size, scalar)
+    f.add_overload(d, [ty.clone(), ty, sized(third, scalar)], .Splatted { fun: .Mix, size, index: 2 })
+}
+
+fn Frontend.add_clamp(mut f: Frontend, d: u64, size: Option<naga_ir.VectorSize>, limits: Option<naga_ir.VectorSize>, scalar: naga_ir.Scalar) {
+    let limit = sized(limits, scalar)
+    f.add_overload(d, [sized(size, scalar), limit.clone(), limit], .Clamp { size })
+}
+
+fn Frontend.add_double(mut f: Frontend, d: u64, name: str) {
+    let double = naga_ir.SCALAR_F64
+    if comparison(name) is .Some(op) {
+        f.add_comparison(d, op, double)
+        return
+    }
+    match name {
+        "abs" | "sign" => f.add_abs_or_sign(d, name, double)
+        "min" | "max" => for (size, second) in PAIRS { f.add_min_or_max(d, name, size, second, double) }
+        "mix" => {
+            let sizes: [Option<naga_ir.VectorSize>; 4] = [.Some(.Quad), .Some(.Bi), .Some(.Tri), .None]
+            for size in sizes { f.add_mix(d, size, .None, double) }
+            for size in sizes {
+                let ty = sized(size, double)
+                f.add_overload(d, [ty.clone(), ty, sized(size, naga_ir.SCALAR_BOOL)], .MixBoolean)
+            }
+            for size in sizes { if size.is_some() { f.add_mix(d, size, size, double) } }
+        }
+        "clamp" => {
+            for size in VECTORS_OR_SCALAR { f.add_clamp(d, size, size, double) }
+            for size in VECTORS { f.add_clamp(d, .Some(size), .None, double) }
+        }
+        _ => f.add_common(d, name, double)
+    }
+}
+
+/// Functions that exist for `float` and for `double`.
+fn Frontend.add_common(mut f: Frontend, d: u64, name: str, float: naga_ir.Scalar) {
+    match name {
+        "ceil" | "round" | "roundEven" | "floor" | "fract" | "trunc" | "sqrt" | "inversesqrt" | "normalize" | "length" | "isinf" | "isnan" => {
+            let macro: Macro = match name {
+                "ceil" => .Math { fun: .Ceil }
+                "round" | "roundEven" => .Math { fun: .Round }
+                "floor" => .Math { fun: .Floor }
+                "fract" => .Math { fun: .Fract }
+                "trunc" => .Math { fun: .Trunc }
+                "sqrt" => .Math { fun: .Sqrt }
+                "inversesqrt" => .Math { fun: .InverseSqrt }
+                "normalize" => .Math { fun: .Normalize }
+                "length" => .Math { fun: .Length }
+                "isinf" => .Relational { fun: .IsInf }
+                _ => .Relational { fun: .IsNan }
+            }
+            for size in SIZES { f.add_overload(d, [sized(size, float)], macro) }
+        }
+        "dot" | "reflect" | "distance" | "ldexp" => {
+            let fun: naga_ir.MathFunction = match name {
+                "dot" => .Dot
+                "reflect" => .Reflect
+                "distance" => .Distance
+                _ => .Ldexp
+            }
+            let second = if fun is .Ldexp { naga_ir.SCALAR_I32 } else { float }
+            for size in SIZES { f.add_overload(d, [sized(size, float), sized(size, second)], .Math { fun }) }
+        }
+        "transpose" => for rows in VECTORS { for columns in VECTORS {
+            f.add_overload(d, [.Matrix { columns, rows, scalar: float }], .Math { fun: .Transpose })
+        } }
+        "inverse" | "determinant" => for n in VECTORS {
+            let fun: naga_ir.MathFunction = if name == "inverse" { .Inverse } else { .Determinant }
+            f.add_overload(d, [.Matrix { columns: n, rows: n, scalar: float }], .Math { fun })
+        }
+        "mod" => for (size, second) in PAIRS { f.add_overload(d, [sized(size, float), sized(second, float)], .Mod { size }) }
+        "step" => for (size, second) in PAIRS {
+            f.add_overload(d, [sized(second, float), sized(size, float)], .Splatted { fun: .Step, size, index: 0 })
+        }
+        "cross" => f.add_overload(d, [.Vector { size: .Tri, scalar: float }, .Vector { size: .Tri, scalar: float }], .Math { fun: .Cross })
+        "outerProduct" => for a in VECTORS { for b in VECTORS {
+            f.add_overload(d, [.Vector { size: a, scalar: float }, .Vector { size: b, scalar: float }], .Math { fun: .Outer })
+        } }
+        "faceforward" | "fma" => for size in SIZES {
+            let ty = sized(size, float)
+            f.add_overload(d, [ty.clone(), ty.clone(), ty], .Math { fun: if name == "fma" { .Fma } else { .FaceForward } })
+        }
+        "refract" => for size in SIZES {
+            f.add_overload(d, [sized(size, float), sized(size, float), plain(naga_ir.SCALAR_F32)], .Math { fun: .Refract })
+        }
+        "smoothstep" => for size in SIZES {
+            let ty = sized(size, float)
+            f.add_overload(d, [ty.clone(), ty.clone(), ty.clone()], .SmoothStep { size })
+            if size.is_some() { f.add_overload(d, [plain(float), plain(float), ty], .SmoothStep { size }) }
+        }
+        _ => {}
+    }
+}
+
+// Calls ----------------------------------------------------------------------------------------------------------------
+
+struct Coordinates {
+    coordinate: naga_ir.Handle
+    depth_ref: Option<naga_ir.Handle> = .None
+    array_index: Option<naga_ir.Handle> = .None
+    /// The reference is in an argument of its own.
+    used_extra: bool = false
+}
+
+fn optional(args: [naga_ir.Handle], i: u64) -> Option<naga_ir.Handle> { if i < args.len() { .Some(args[i]) } else { .None } }
+
+fn Frontend.math(mut f: Frontend, fun: naga_ir.MathFunction, args: [naga_ir.Handle]) -> naga_ir.Handle fails { GlslError } {
+    f.append(.Math { fun, arg: args[0], arg1: optional(args, 1), arg2: optional(args, 2), arg3: optional(args, 3) }, naga_ir.SPAN_UNDEFINED)?
+}
+
+fn Frontend.cast(mut f: Frontend, expr: naga_ir.Handle, kind: naga_ir.ScalarKind) -> naga_ir.Handle fails { GlslError } {
+    f.append(.As { expr, kind, convert: .Some(4) }, naga_ir.SPAN_UNDEFINED)?
+}
+
+fn Frontend.call_macro(mut f: Frontend, macro: Macro, given: [naga_ir.Handle], span: naga_ir.Span) -> Option<naga_ir.Handle> fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    let args: Vec<naga_ir.Handle> = given.to_vec()
+    .Some(match macro {
+        .Sampler => {
+            f.cx.samplers.insert(args[0], args[1])
+            args[0]
+        }
+        .SamplerShadow => {
+            f.sampled_to_depth(args[0], span)
+            f.retype(args[0], span)?
+            f.cx.samplers.insert(args[0], args[1])
+            args[0]
+        }
+        .Texture { proj, offset, shadow, level } => f.sample(args, proj, offset, shadow, level, span)?
+        .TextureSize { arrayed } => {
+            let level: Option<naga_ir.Handle> = optional(args, 1)
+            let size = f.append(.ImageQuery { image: args[0], query: .Size { level } }, nowhere)?
+            if arrayed {
+                let components: Vec<naga_ir.Handle> = []
+                let whole: naga_ir.VectorSize = .Bi
+                if f.shape(size, span)? is .Vector { size: n, .. } {
+                    for index in 0..n.count() { components.push(f.append(.AccessIndex { base: size, index }, nowhere)?) }
+                    whole = if n is .Bi { .Tri } else { .Quad }
+                } else {
+                    components.push(size)
+                }
+                components.push(f.append(.ImageQuery { image: args[0], query: .NumLayers }, nowhere)?)
+                let ty = f.add_type(.Vector { size: whole, scalar: naga_ir.SCALAR_U32 })
+                size = f.append(.Compose { ty, components: move components }, span)?
+            }
+            f.cast(size, .Sint)?
+        }
+        .TextureQueryLevels => {
+            let levels = f.append(.ImageQuery { image: args[0], query: .NumLevels }, nowhere)?
+            f.cast(levels, .Sint)?
+        }
+        .ImageLoad { multi } => {
+            let c = f.coordinates(args[0], args[1], .None, span)?
+            let third: Option<naga_ir.Handle> = optional(args, 2)
+            f.append(.ImageLoad {
+                image: args[0],
+                coordinate: c.coordinate,
+                array_index: c.array_index,
+                sample: if multi { third } else { .None },
+                level: if multi { .None } else { third },
+            }, nowhere)?
+        }
+        .ImageStore => {
+            let c = f.coordinates(args[0], args[1], .None, span)?
+            f.push(.ImageStore { image: args[0], coordinate: c.coordinate, array_index: c.array_index, value: args[2] }, span)
+            return .None
+        }
+        .Math { fun } => f.math(fun, args)?
+        .FindBit { fun } => {
+            let found = f.math(fun, args)?
+            f.cast(found, .Sint)?
+        }
+        .BitfieldInsert => {
+            args[2] = f.cast(args[2], .Uint)?
+            args[3] = f.cast(args[3], .Uint)?
+            f.math(.InsertBits, args)?
+        }
+        .BitfieldExtract => {
+            args[1] = f.cast(args[1], .Uint)?
+            args[2] = f.cast(args[2], .Uint)?
+            f.math(.ExtractBits, args)?
+        }
+        .Relational { fun } => f.append(.Relational { fun, argument: args[0] }, nowhere)?
+        .Unary { op } => f.append(.Unary { op, expr: args[0] }, nowhere)?
+        .Binary { op } => f.append(.Binary { op, left: args[0], right: args[1] }, nowhere)?
+        .Mod { size } => {
+            let (left, right) = (args[0], args[1])
+            f.splat(mut right, span, size)?
+            let quotient = f.append(.Binary { op: .Divide, left, right }, nowhere)?
+            let whole = f.math(.Floor, [quotient])?
+            let taken = f.append(.Binary { op: .Multiply, left: whole, right }, nowhere)?
+            f.append(.Binary { op: .Subtract, left, right: taken }, nowhere)?
+        }
+        .Splatted { fun, size, index } => {
+            f.splat(mut args[index], span, size)?
+            f.math(fun, args)?
+        }
+        .MixBoolean => f.append(.Select { condition: args[2], accept: args[1], reject: args[0] }, nowhere)?
+        .Clamp { size } => {
+            f.splat(mut args[1], span, size)?
+            f.splat(mut args[2], span, size)?
+            f.math(.Clamp, args)?
+        }
+        .BitCast { kind } => f.append(.As { expr: args[0], kind, convert: .None }, nowhere)?
+        .Derivative { axis, ctrl } => f.append(.Derivative { axis, ctrl, expr: args[0] }, nowhere)?
+        .Barrier => {
+            let flags = naga_ir.BARRIER_STORAGE | naga_ir.BARRIER_WORK_GROUP | naga_ir.BARRIER_SUB_GROUP | naga_ir.BARRIER_TEXTURE
+            f.push(.ControlBarrier { flags }, span)
+            return .None
+        }
+        .SmoothStep { size } => {
+            f.splat(mut args[0], span, size)?
+            f.splat(mut args[1], span, size)?
+            f.math(.SmoothStep, args)?
+        }
+    })
+}
+
+fn Frontend.sample(mut f: Frontend, args: [naga_ir.Handle], proj: bool, offset: bool, shadow: bool, level: Level, span: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    let image = args[0]
+    let at = args[1]
+    if proj && f.shape(at, span)? is .Vector { size, .. } {
+        let right = f.append(.AccessIndex { base: at, index: size.count() - 1 }, nowhere)?
+        let left = if size is .Bi {
+            f.append(.AccessIndex { base: at, index: 0 }, nowhere)?
+        } else {
+            let smaller: naga_ir.VectorSize = if size is .Tri { .Bi } else { .Tri }
+            right = f.append(.Splat { size: smaller, value: right }, nowhere)?
+            f.resize(smaller, at, nowhere)?
+        }
+        at = f.append(.Binary { op: .Divide, left, right }, nowhere)?
+    }
+    let extra: Option<naga_ir.Handle> = optional(args, 2)
+    let c = f.coordinates(image, at, extra, span)?
+    let next: u64 = if c.used_extra { 3 } else { 2 }
+    let chosen: naga_ir.SampleLevel = .Auto
+    match level {
+        .Auto => {}
+        .Lod => {
+            // Comparisons can only choose the first level.
+            chosen = if shadow { .Zero } else { .Exact { expr: args[next] } }
+            next += 1
+        }
+        .Grad => {
+            chosen = if shadow { .Zero } else { .Gradient { x: args[next], y: args[next + 1] } }
+            next += 2
+        }
+    }
+    let by: Option<naga_ir.Handle> = .None
+    if offset {
+        by = .Some(args[next])
+        next += 1
+    }
+    if level is .Auto && next < args.len() { chosen = .Bias { expr: args[next] } }
+    let .Some(sampler) = f.cx.samplers.lookup(image) else { fail wrong(span, "Bad call") }
+    let array_index = c.array_index
+    if array_index is .Some(i) {
+        let layer = i
+        f.convert(mut layer, span, naga_ir.SCALAR_I32)?
+        array_index = .Some(layer)
+    }
+    f.append(.ImageSample { image, sampler, coordinate: c.coordinate, array_index, offset: by, level: chosen, depth_ref: c.depth_ref }, span)?
+}
+
+/// Take the coordinates of a texture function apart.
+fn Frontend.coordinates(mut f: Frontend, image: naga_ir.Handle, at: naga_ir.Handle, extra: Option<naga_ir.Handle>, span: naga_ir.Span) -> Coordinates fails { GlslError } {
+    let nowhere = naga_ir.SPAN_UNDEFINED
+    if f.shape(image, span)? is .Handle { handle } && f.inner(handle) is .Image { dim, arrayed, class } {
+        let size: Option<naga_ir.VectorSize> = match dim {
+            .D1 => .None
+            .D2 => .Some(.Bi)
+            .D3 | .Cube => .Some(.Tri)
+        }
+        let coordinate = at
+        if f.shape(at, span)? is .Vector { size: given, .. } {
+            if size is .Some(n) {
+                if n != given { coordinate = f.resize(n, at, nowhere)? }
+            } else {
+                coordinate = f.append(.AccessIndex { base: at, index: 0 }, nowhere)?
+            }
+        }
+        let c = Coordinates { coordinate }
+        let index = coordinates_of(dim)
+        if arrayed && !(class is .Storage { .. } && dim is .Cube) {
+            c.array_index = .Some(f.append(.AccessIndex { base: at, index }, nowhere)?)
+            index += 1
+        }
+        if class is .Depth { .. } {
+            if index == 4 {
+                c.used_extra = true
+                c.depth_ref = extra
+            } else {
+                c.depth_ref = .Some(f.append(.AccessIndex { base: at, index }, nowhere)?)
+            }
+        }
+        return c
+    }
+    fail wrong(span, "Type is not an image")
+}
+
+/// Make a depth texture of the variable or argument, which GLSL can sample with comparison without saying so.
+fn Frontend.sampled_to_depth(mut f: Frontend, image: naga_ir.Handle, span: naga_ir.Span) {
+    let e = f.ev.exprs.data[image.index_u64()].clone()
+    let ty = match e {
+        .GlobalVariable { handle } => f.ev.module.global_variables.data[handle.index_u64()].ty
+        .FunctionArgument { index } => {
+            f.cx.parameters_info[index.to_u64()].depth = true
+            f.cx.arguments[index.to_u64()].ty
+        }
+        _ => {
+            f.error(span, "Not a valid texture expression")
+            return
+        }
+    }
+    let .Image { dim, arrayed, class } = f.inner(ty) else {
+        f.error(span, "Not a texture")
+        return
+    }
+    if class is .Depth { .. } { return }
+    let .Sampled { multi, .. } = class else {
+        f.error(span, "Not a texture")
+        return
+    }
+    let depth = f.add_type(.Image { dim, arrayed, class: .Depth { multi } })
+    match e {
+        .GlobalVariable { handle } => { f.ev.module.global_variables.data[handle.index_u64()].ty = depth }
+        .FunctionArgument { index } => {
+            f.cx.arguments[index.to_u64()].ty = depth
+            f.cx.parameters[index.to_u64()] = depth
+        }
+        _ => {}
+    }
+}

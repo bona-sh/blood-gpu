@@ -1,0 +1,404 @@
+/// Parser of types, qualifiers and declarations.
+namespace naga_glsl
+
+fn Frontend.peek_type_name(mut f: Frontend) -> bool {
+    match f.peek() {
+        .TypeName | .Void | .Struct => true
+        .Identifier => f.named_types.contains(f.ahead[f.ahead.len() - 1].text)
+        _ => false
+    }
+}
+
+fn Frontend.peek_qualifier(mut f: Frontend) -> bool {
+    f.peek() is .Invariant | .Interpolation | .Sampling | .PrecisionQualifier | .Const | .In | .Out | .Uniform | .Shared | .Buffer
+        | .Restrict | .MemoryQualifier | .Layout
+}
+
+fn Frontend.parse_array_specifier(mut f: Frontend, mut ty: naga_ir.Handle) fails { GlslError } {
+    let dimensions: u32 = 0
+    let start = f.last
+    while f.accept(.LeftBracket)? {
+        dimensions += 1
+        if dimensions > MAX_NESTING { fail wrong(f.last, "The shader is nested too deeply") }
+        let size: naga_ir.ArraySize = .Dynamic
+        if !f.accept(.RightBracket)? {
+            let (count, span) = f.parse_uint_constant()?
+            if count == 0 { fail wrong(span, "Array size must be greater than zero") }
+            let _ = f.expect(.RightBracket)?
+            size = .Constant { count }
+        }
+        let span = start.subsume(f.last)
+        let stride = f.ev.stride_of(ty) catch { e => fail wrong(span, e.message) }
+        ty = f.ev.module.types.insert(naga_ir.Type { name: .None, inner: .Array { base: ty, size, stride } }, span)
+    }
+}
+
+/// A type with its array sizes, `.None` for `void`.
+fn Frontend.parse_type(mut f: Frontend) -> (Option<naga_ir.Handle>, naga_ir.Span) fails { GlslError } {
+    let t = f.bump()?
+    let ty = match t.kind {
+        .Void => return (.None, t.span)
+        .TypeName => {
+            let .Some(inner) = type_of_word(t.text) else { fail wrong(t.span, "Unknown type: ${t.text}") }
+            f.ev.module.types.insert(naga_ir.Type { name: .None, inner: move inner }, t.span)
+        }
+        .Struct => f.parse_struct(t.span)?
+        .Identifier => f.named_types.lookup(t.text) ?? { fail wrong(t.span, "Unknown type: ${t.text}") }
+        _ => fail unexpected_token(t, "Void, Struct or a type")
+    }
+    f.parse_array_specifier(mut ty)?
+    (.Some(ty), t.span.subsume(f.last))
+}
+
+fn Frontend.parse_type_non_void(mut f: Frontend) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    let (ty, span) = f.parse_type()?
+    (ty ?? { fail wrong(span, "Type can't be void") }, span)
+}
+
+fn Frontend.parse_struct(mut f: Frontend, start: naga_ir.Span) -> naga_ir.Handle fails { GlslError } {
+    let name = f.expect_ident()?.text
+    let _ = f.expect(.LeftBrace)?
+    f.enter()?
+    let inner = f.parse_members(false)?
+    f.leave()
+    let _ = f.expect(.RightBrace)?
+    let ty = f.ev.module.types.insert(naga_ir.Type { name: .Some(name.clone()), inner: move inner }, start.subsume(f.last))
+    f.named_types.insert(move name, ty)
+    ty
+}
+
+/// Members of a struct or block, up to the closing brace.
+fn Frontend.parse_members(mut f: Frontend, std430: bool) -> naga_ir.TypeInner fails { GlslError } {
+    let members: Vec<naga_ir.StructMember> = []
+    let end: u64 = 0
+    let align: u32 = 1
+    loop {
+        while f.accept(.PrecisionQualifier)? {}
+        let (base, _) = f.parse_type_non_void()?
+        loop {
+            let name = f.expect_ident()?
+            let ty = base
+            f.parse_array_specifier(mut ty)?
+            let span = name.span.subsume(f.last)
+            let m = f.layout_of(ty, std430, span)?
+            align = std.num.max(align, m.align)
+            let offset = checked_size(round_up(end, m.align), span)?
+            members.push(naga_ir.StructMember { name: .Some(name.text.clone()), ty: m.ty, offset })
+            end = offset.to_u64() + m.span.to_u64()
+            if !f.accept(.Comma)? { break }
+        }
+        let _ = f.expect(.Semicolon)?
+        if f.peek() is .RightBrace { break }
+    }
+    .Struct { members: move members, span: checked_size(round_up(end, align), f.last)? }
+}
+
+// Qualifiers -----------------------------------------------------------------------------------------------------------
+
+fn Frontend.parse_qualifiers(mut f: Frontend) -> Qualifiers fails { GlslError } {
+    let q = Qualifiers {}
+    while f.peek_qualifier() {
+        let t = f.bump()?
+        q.span = q.span.subsume(t.span)
+        let repeated: Option<str> = .None
+        match t.kind {
+            .Layout => f.parse_layout(mut q)?
+            .Invariant => {
+                if q.invariant.is_some() { repeated = .Some("invariant") }
+                q.invariant = .Some(t.span)
+            }
+            .Interpolation => {
+                if q.interpolation.is_some() { repeated = .Some("interpolation") }
+                let i: naga_ir.Interpolation = match t.text {
+                    "flat" => .Flat
+                    "noperspective" => .Linear
+                    _ => .Perspective
+                }
+                q.interpolation = .Some((i, t.span))
+            }
+            .Sampling => {
+                if q.sampling.is_some() { repeated = .Some("sampling") }
+                q.sampling = .Some((if t.text == "centroid" { .Centroid } else { .Sample }, t.span))
+            }
+            .PrecisionQualifier => {
+                if q.precision { repeated = .Some("precision") }
+                q.precision = true
+            }
+            .MemoryQualifier => {
+                let all = naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE
+                let kept = if t.text == "readonly" { naga_ir.STORAGE_ACCESS_LOAD } else { naga_ir.STORAGE_ACCESS_STORE }
+                let (access, span) = q.access ?? (all, t.span)
+                if access & all & ~kept == 0 { f.error(t.span, "The same memory qualifier can only be used once") }
+                q.access = .Some((access & kept, span.subsume(t.span)))
+            }
+            .Restrict => {}
+            _ => {
+                if !(q.storage is .Space { space: .Function }) { repeated = .Some("storage") }
+                q.storage = match t.kind {
+                    .Const => .Const
+                    .In => .Input
+                    .Out => .Output
+                    .Uniform => .Space { space: .Uniform }
+                    .Shared => .Space { space: .WorkGroup }
+                    _ => .Space { space: .Storage { access: naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE } }
+                }
+                q.storage_span = t.span
+            }
+        }
+        if repeated is .Some(what) { f.error(t.span, "Cannot use more than one $what qualifier per declaration") }
+    }
+    q
+}
+
+fn Frontend.parse_layout(mut f: Frontend, mut q: Qualifiers) fails { GlslError } {
+    let _ = f.expect(.LeftParen)?
+    loop {
+        let t = f.expect_ident()?
+        let key: LayoutKey = .Name { name: t.text.clone() }
+        let value: LayoutValue = .None
+        if t.text == "std140" || t.text == "std430" {
+            key = .Layout
+            value = .Layout { std430: t.text == "std430" }
+        } else if image_format(t.text) is .Some(format) {
+            key = .Format
+            value = .Format { format }
+        } else if t.text == "index" {
+            let _ = f.expect(.Assign)?
+            key = .Index
+            value = .Uint { v: f.parse_uint_constant()?.0 }
+        } else if f.accept(.Assign)? {
+            value = .Uint { v: f.parse_uint_constant()?.0 }
+        }
+        q.set(LayoutQualifier { key: move key, value, span: t.span.subsume(f.last) })
+        if !f.accept(.Comma)? { break }
+    }
+    let _ = f.expect(.RightParen)?
+    q.span = q.span.subsume(f.last)
+}
+
+// Declarations ---------------------------------------------------------------------------------------------------------
+
+/// Type of a member of the braces after `=`.
+fn Frontend.member_type(mut f: Frontend, ty: naga_ir.Handle, i: u64) -> naga_ir.Handle {
+    match f.ev.inner_owned(ty) {
+        .Vector { scalar, .. } => f.add_type(.Scalar { scalar })
+        .Matrix { rows, scalar, .. } => f.add_type(.Vector { size: rows, scalar })
+        .Array { base, .. } => base
+        .Struct { members, .. } => if i < members.len() { members[i].ty } else { ty }
+        _ => ty
+    }
+}
+
+fn Frontend.parse_initializer(mut f: Frontend, ty: naga_ir.Handle) -> (naga_ir.Handle, naga_ir.Span) fails { GlslError } {
+    if !f.accept(.LeftBrace)? {
+        let root = f.parse_assignment()?
+        let (value, span) = f.lower_value(root)?
+        f.convert_up_to(mut value, span, ty)?
+        return (value, span)
+    }
+    f.enter()?
+    let start = f.last
+    let components: Vec<naga_ir.Handle> = []
+    loop {
+        let member = f.member_type(ty, components.len())
+        components.push(f.parse_initializer(member)?.0)
+        let t = f.bump()?
+        if t.kind is .RightBrace { break }
+        if !(t.kind is .Comma) { fail unexpected_token(t, "Comma or RightBrace") }
+        if f.accept(.RightBrace)? { break }
+    }
+    f.leave()
+    let span = start.subsume(f.last)
+    (f.append(.Compose { ty, components: move components }, span)?, span)
+}
+
+/// Where a declaration stands.
+@derive(Copy)
+struct Place {
+    external: bool
+    in_loop: bool
+}
+
+fn Frontend.parse_declarators(mut f: Frontend, mut q: Qualifiers, base: naga_ir.Handle, place: Place) fails { GlslError } {
+    let _ = f.accept(.Comma)?
+    loop {
+        let t = f.bump()?
+        if t.kind is .Semicolon { return }
+        if !(t.kind is .Identifier) { fail unexpected_token(t, "identifier or Semicolon") }
+        let ty = base
+        f.parse_array_specifier(mut ty)?
+        let span = t.span.subsume(f.last)
+        let global_const = place.external && q.storage is .Const
+        let value: Option<naga_ir.Handle> = .None
+        if f.accept(.Assign)? {
+            let was_const = f.cx.is_const
+            f.set_const(global_const)
+            let (v, value_span) = f.parse_initializer(ty)?
+            f.set_const(was_const)
+            value = .Some(v)
+            span = span.subsume(value_span)
+        }
+        // What isn't constant is stored when the declaration is reached, before `main` for global variables.
+        let init = value
+        if value is .Some(v) && !global_const {
+            if place.external { init = f.lift(v) } else if place.in_loop || !(f.ev.kind(v) is .Const) { init = .None }
+        }
+        let d = Declaration { ty, name: .Some(t.text.clone()), init, span }
+        let pointer = if place.external {
+            match f.declare_global(mut q, d)? {
+                .Variable { handle } | .Member { block: handle, .. } => f.append(.GlobalVariable { handle }, span)?
+                .Constant { handle, .. } => f.append(.Constant { handle }, span)?
+                .Override { handle } => f.append(.Override { handle }, span)?
+            }
+        } else {
+            f.declare_local(q, d)?
+        }
+        if value is .Some(v) && init.is_none() { f.push(.Store { pointer, value: v }, span) }
+        let end = f.bump()?
+        if end.kind is .Semicolon { return }
+        if !(end.kind is .Comma) { fail unexpected_token(end, "Comma or Semicolon") }
+    }
+}
+
+/// Whether there was a declaration.
+fn Frontend.parse_declaration(mut f: Frontend, place: Place) -> bool fails { GlslError } {
+    if f.accept(.Precision)? {
+        let _ = f.expect(.PrecisionQualifier)?
+        let (ty, span) = f.parse_type_non_void()?
+        let numeric = f.inner(ty) is .Scalar { scalar } && scalar.kind is .Float | .Sint
+        if !numeric { f.error(span, "Precision statement can only work on floats and ints") }
+        let _ = f.expect(.Semicolon)?
+        return true
+    }
+    if !f.peek_qualifier() && !f.peek_type_name() { return false }
+    let q = f.parse_qualifiers()?
+    if f.peek_type_name() {
+        let (ty, span) = f.parse_type()?
+        if f.peek() is .Identifier {
+            let name = f.bump()?
+            if f.accept(.LeftParen)? {
+                f.parse_function(name.text, ty, span, place)?
+                return true
+            }
+            f.backtrack(move name)
+        }
+        let .Some(known) = ty else { fail wrong(span, "Declaration cannot have void type") }
+        f.parse_declarators(mut q, known, place)?
+        return true
+    }
+    let t = f.bump()?
+    if t.kind is .Semicolon {
+        if f.take_uint(mut q, "local_size_x") is .Some(x) { f.workgroup_size[0] = x }
+        if f.take_uint(mut q, "local_size_y") is .Some(y) { f.workgroup_size[1] = y }
+        if f.take_uint(mut q, "local_size_z") is .Some(z) { f.workgroup_size[2] = z }
+        if f.take_flag(mut q, "early_fragment_tests") { f.early_fragment_tests = true }
+        f.unused(q)
+        return true
+    }
+    if !(t.kind is .Identifier) { fail unexpected_token(t, "identifier or Semicolon") }
+    if f.accept(.LeftBrace)? {
+        f.parse_block(mut q, t.text, t.span)?
+        return true
+    }
+    if q.invariant.is_some() {
+        q.invariant = .None
+        f.make_invariant(t.text, t.span)?
+        f.unused(q)
+        let _ = f.expect(.Semicolon)?
+        return true
+    }
+    fail wrong(t.span, "Not implemented: variable qualifier")
+}
+
+fn Frontend.parse_block(mut f: Frontend, mut q: Qualifiers, name: str, start: naga_ir.Span) fails { GlslError } {
+    let std430 = q.storage is .Space { space: .Storage { .. } }
+    if q.take(.Layout) is .Some((.Layout { std430: chosen }, _)) { std430 = chosen }
+    let inner = f.parse_members(std430)?
+    let _ = f.expect(.RightBrace)?
+    let ty = f.ev.module.types.insert(naga_ir.Type { name: .Some(name.clone()), inner: inner.clone() }, naga_ir.SPAN_UNDEFINED)
+    let t = f.bump()?
+    let instance: Option<str> = .None
+    if t.kind is .Identifier {
+        f.parse_array_specifier(mut ty)?
+        let _ = f.expect(.Semicolon)?
+        instance = .Some(t.text.clone())
+    } else if !(t.kind is .Semicolon) {
+        fail unexpected_token(t, "identifier or Semicolon")
+    }
+    let named = instance.is_some()
+    let global = f.declare_global(mut q, Declaration { ty, name: move instance, init: .None, span: start.subsume(f.last) })?
+    // The members of a block with a name are only found through it.
+    if named { return }
+    let .Struct { members, .. } = inner else { return }
+    for i in 0..members.len() {
+        let .Some(member) = members[i].name else { continue }
+        let kind: GlobalKind = if global is .Variable { handle } { .Member { block: handle, index: i.to_u32() } } else { global }
+        let known = GlobalRef { kind, mutable: true }
+        f.add_global(member, known)?
+        f.globals.push((member.clone(), known))
+    }
+}
+
+// Functions ------------------------------------------------------------------------------------------------------------
+
+/// A function or its prototype, after the opening parenthesis.
+fn Frontend.parse_function(mut f: Frontend, name: str, result: Option<naga_ir.Handle>, start: naga_ir.Span, place: Place) fails { GlslError } {
+    let saved = f.push_context(false)?
+    f.parse_parameters()?
+    let _ = f.expect(.RightParen)?
+    let span = start.subsume(f.last)
+    let t = f.bump()?
+    let defined = t.kind is .LeftBrace && place.external
+    if defined {
+        f.parse_compound(false)?
+    } else if !(t.kind is .Semicolon) {
+        fail unexpected_token(t, if place.external { "LeftBrace or Semicolon" } else { "Semicolon" })
+    }
+    f.add_function(name, result, defined, span)
+    f.pop_context(move saved)
+}
+
+fn Frontend.parse_parameters(mut f: Frontend) fails { GlslError } {
+    if f.accept(.Void)? { return }
+    while f.peek_type_name() || f.peek() is .In | .Out | .InOut | .Const | .PrecisionQualifier {
+        let direction: Direction = .In
+        while !f.peek_type_name() {
+            match f.bump()?.kind {
+                .Const => { direction = .Const }
+                .Out => { direction = .Out }
+                .InOut => { direction = .InOut }
+                .In | .PrecisionQualifier => {}
+                _ => fail wrong(f.last, "Expected a type")
+            }
+        }
+        let (ty, _) = f.parse_type_non_void()?
+        if f.peek() is .Identifier {
+            let name = f.bump()?
+            f.parse_array_specifier(mut ty)?
+            f.add_parameter(.Some((name.text.clone(), name.span)), ty, direction)?
+        } else {
+            f.add_parameter(.None, ty, direction)?
+        }
+        if !f.accept(.Comma)? { return }
+    }
+}
+
+fn Frontend.translation_unit(mut f: Frontend) fails { GlslError } {
+    while !(f.peek() is .End) {
+        if f.parse_declaration(Place { external: true, in_loop: false })? { continue }
+        let t = f.bump()?
+        if !(t.kind is .Semicolon) || f.version != 460 {
+            fail unexpected_token(t, if f.version == 460 { "Semicolon or end of file" } else { "end of file" })
+        }
+    }
+    if f.function_names.lookup("main") is .Some(d) {
+        for i in 0..f.functions[d].overloads.len() {
+            let defined = f.functions[d].overloads[i].defined && f.functions[d].overloads[i].parameters.is_empty()
+            if defined && f.functions[d].overloads[i].kind is .Call { handle } {
+                f.add_entry_point(handle)?
+                return
+            }
+        }
+    }
+    fail wrong(naga_ir.SPAN_UNDEFINED, "Missing entry point")
+}
