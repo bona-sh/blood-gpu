@@ -5,6 +5,7 @@
  * With --time, prints how long each shader takes instead. */
 #include "common/bgn.h"
 #include "../../pkg/wgpu_native/csrc/bgn_shader_stack.h"
+#include <stdatomic.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -277,6 +278,49 @@ static void threads(void) {
     bgn_module_free(&shared_module);
 }
 
+/* Threads use modules that others are releasing. Each call sees the whole module or a stale handle. */
+static _Atomic uint64_t slots[4];
+
+static void *race_main(void *arg) {
+    uint32_t seed = (uint32_t)(uintptr_t)arg + 1;
+    uintptr_t bad = bgn.thread_enter() < 0;
+    const char *src = "@compute @workgroup_size(9) fn e() {}";
+    for (uint32_t i = 0; i < 2000; i++) {
+        seed = seed * 1664525 + 1013904223;
+        _Atomic uint64_t *slot = &slots[seed >> 30];
+        if (seed & 0x10000) {
+            uint64_t old = atomic_exchange(slot, bgn.module_create(BGN_SRC_WGSL, 0, (const uint8_t *)src, strlen(src)));
+            bgn.release(old);
+            bgn.release(old);
+            bad += bgn.ok(old);
+            continue;
+        }
+        uint64_t h = atomic_load(slot);
+        const uint32_t req[7] = {2, 7, 0x301, ~0u, ~0u, 0, 0};
+        uint64_t t = bgn.translate(h, (const uint8_t *)"e", 1, req, 7, NULL, 0);
+        char *text = bgn_text(t);
+        uint32_t words[8] = {0};
+        bgn.words_copy(t, words, 8);
+        if (bgn.ok(t)) bad += !strstr(text, "kernel void e_(") && !strstr(text, "kernel void e(") ? 1 : words[1] != 9;
+        else bad += strcmp(text, "The shader module handle is invalid or was released") != 0;
+        free(text);
+        bgn.release(t);
+    }
+    bgn.thread_leave();
+    return (void *)bad;
+}
+
+static void racing_handles(void) {
+    pthread_t t[THREADS];
+    for (uintptr_t i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, race_main, (void *)i);
+    for (uint32_t i = 0; i < THREADS; i++) {
+        void *bad;
+        pthread_join(t[i], &bad);
+        CHECK(bad == NULL, "racing thread %u had %lu wrong results", i, (unsigned long)bad);
+    }
+    for (uint32_t i = 0; i < 4; i++) bgn.release(slots[i]);
+}
+
 /* bgn_shader_stack.h calls the library directly; here it was opened by name. */
 uint64_t bgn_module_create(uint32_t kind, uint32_t stage, const uint8_t *src, size_t n) { return bgn.module_create(kind, stage, src, n); }
 uint64_t bgn_translate(uint64_t m, const uint8_t *e, size_t en, const uint32_t *r, size_t rn, const uint8_t *s, size_t sn) { return bgn.translate(m, e, en, r, rn, s, sn); }
@@ -426,6 +470,7 @@ int main(int argc, char **argv) {
     overrides();
     handles();
     threads();
+    racing_handles();
     deep_shaders();
     shaders(argv[2], argv + 3, argc - 3);
     printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "ok", checks, failures);
