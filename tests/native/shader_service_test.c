@@ -4,7 +4,7 @@
  *   ./service_test LIBRARY OUT_DIR SHADER.wgsl...
  * With --time, prints how long each shader takes instead. */
 #include "common/bgn.h"
-#include <pthread.h>
+#include "../../pkg/wgpu_native/csrc/bgn_shader_stack.h"
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -277,6 +277,42 @@ static void threads(void) {
     bgn_module_free(&shared_module);
 }
 
+/* bgn_shader_stack.h calls the library directly; here it was opened by name. */
+uint64_t bgn_module_create(uint32_t kind, uint32_t stage, const uint8_t *src, size_t n) { return bgn.module_create(kind, stage, src, n); }
+uint64_t bgn_translate(uint64_t m, const uint8_t *e, size_t en, const uint32_t *r, size_t rn, const uint8_t *s, size_t sn) { return bgn.translate(m, e, en, r, rn, s, sn); }
+int32_t blood_thread_enter(void) { return bgn.thread_enter(); }
+void blood_thread_leave(void) { bgn.thread_leave(); }
+
+/* Returns the number of failures: a deep shader compiles on this thread's 512 KB, a deeper one is refused. */
+static void *deep_thread(void *arg) {
+    (void)arg;
+    uintptr_t bad = bgn.thread_enter() < 0;
+    for (uint32_t levels = 900; levels < 200000; levels *= 200) {
+        const char *head = "@compute @workgroup_size(1) fn main() { var a = 1.0; a = a", *tail = "; }";
+        char *src = malloc(strlen(head) + 2 * levels + strlen(tail) + 1), *p = stpcpy(src, head);
+        for (uint32_t i = 0; i < levels; i++) p = stpcpy(p, "+a");
+        strcpy(p, tail);
+        uint64_t m = bgn_module_create_deep(BGN_SRC_WGSL, 0, (const uint8_t *)src, strlen(src));
+        const uint32_t req[7] = {2, 7, 0x301, ~0u, ~0u, 0, 0};
+        uint64_t t = bgn_translate_deep(m, (const uint8_t *)"main", 4, req, 7, NULL, 0);
+        bad += bgn.ok(m) != (levels == 900);
+        bad += bgn.ok(t) != (levels == 900);
+        bgn.release(t);
+        bgn.release(m);
+        free(src);
+    }
+    bgn.thread_leave();
+    return (void *)bad;
+}
+
+static void deep_shaders(void) {
+    pthread_t t;
+    void *bad;
+    pthread_create(&t, NULL, deep_thread, NULL);
+    pthread_join(t, &bad);
+    CHECK(bad == NULL, "deep shaders on a small stack: %lu wrong results", (unsigned long)bad);
+}
+
 /* Give overrides without a default the value 1. */
 static uint32_t default_constants(const BgnModule *m, BgnConst *c, char (*names)[64]) {
     uint32_t n = 0;
@@ -390,6 +426,7 @@ int main(int argc, char **argv) {
     overrides();
     handles();
     threads();
+    deep_shaders();
     shaders(argv[2], argv + 3, argc - 3);
     printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "ok", checks, failures);
     return failures != 0;

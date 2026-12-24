@@ -6,6 +6,9 @@ namespace naga_wgsl
 
 const MAX_RECURSION_DEPTH: u32 = 200
 const MAX_BRACE_NESTING: u32 = 127
+/// Deepest expression tree plus the `else if` chain around it. `a + b + c` nests without recursion here, but every
+/// later pass walks it recursively, and running out of stack would take the process down.
+const MAX_TREE_DEPTH: u32 = 1000
 
 @derive(Copy, Eq)
 priv struct SymParseSlot {
@@ -84,6 +87,10 @@ pub struct ParserState {
     next_local_id: u32
     lookup_suppressed: bool
     recursion_depth: u32
+    /// Depth of the expression parsed last.
+    expr_depth: u32
+    /// `else if` branches around the current statement.
+    else_depth: u32
 }
 
 pub fn parser_workspace_new() -> ParserState {
@@ -119,6 +126,8 @@ pub fn parser_workspace_new() -> ParserState {
         next_local_id: 0,
         lookup_suppressed: false,
         recursion_depth: 0,
+        expr_depth: 0,
+        else_depth: 0,
     }
 }
 
@@ -167,6 +176,8 @@ priv fn parser_new(src_len: u64, move lex: LexOutput) -> ParserState {
         next_local_id: 0,
         lookup_suppressed: false,
         recursion_depth: 0,
+        expr_depth: 0,
+        else_depth: 0,
     }
 }
 
@@ -365,6 +376,15 @@ priv fn enter_recursion(mut p: ParserState, span: Span) fails { WgslError } {
     if p.recursion_depth >= MAX_RECURSION_DEPTH {
         fail wgsl_error(.ExceededRecursionLimit, span, "parser recursion limit exceeded")
     }
+}
+
+/// The last expression became an operand of one `depth` deep.
+@inline
+priv fn set_expr_depth(mut p: ParserState, depth: u32, span: Span) fails { WgslError } {
+    if depth + p.else_depth > MAX_TREE_DEPTH {
+        fail wgsl_error(.ExceededRecursionLimit, span, "expression is nested more than $MAX_TREE_DEPTH levels deep")
+    }
+    p.expr_depth = depth
 }
 
 @inline
@@ -590,9 +610,11 @@ priv fn parse_type_specifier_idx(source: str, mut p: ParserState) -> u32 fails {
 priv fn parse_arguments(source: str, mut p: ParserState) -> (SliceRange, Span) fails { WgslError } {
     let start_span = expect_tag(mut p, TOK_LPAREN, "'('")?
     let mark = p.scratch_u32.len()
+    let depth: u32 = 0
     if !eat_tag(mut p, TOK_RPAREN) {
         while true {
             let arg = parse_expr(source, mut p)?
+            depth = std.num.max(depth, p.expr_depth)
             p.scratch_u32.push(arg)
             if eat_tag(mut p, TOK_COMMA) {
                 if eat_tag(mut p, TOK_RPAREN) { break }
@@ -602,30 +624,36 @@ priv fn parse_arguments(source: str, mut p: ParserState) -> (SliceRange, Span) f
             }
         }
     }
+    set_expr_depth(mut p, depth + 1, start_span)?
     (commit_u32_slice(mut p, mark), span_merge(start_span, prev_span(p)))
 }
 
 priv fn parse_postfix(source: str, mut p: ParserState, start_span: Span, base_id: u32) -> u32 fails { WgslError } {
     let cur = base_id
+    let depth = p.expr_depth
     while true {
         let tag = peek_tag(p)
         if tag == TOK_DOT {
             advance(mut p)
             let field = next_ident(source, mut p)?
             cur = push_expr(mut p, .Member { base: cur, field_sym: field.0, field_span: field.1 }, span_merge(start_span, field.1))
+            depth += 1
         } else if tag == TOK_LBRACKET {
             advance(mut p)
             let index = parse_expr(source, mut p)?
             let end_span = expect_tag(mut p, TOK_RBRACKET, "']'")?
             cur = push_expr(mut p, .Index { base: cur, index }, span_merge(start_span, end_span))
+            depth = std.num.max(depth, p.expr_depth) + 1
         } else {
             break
         }
+        set_expr_depth(mut p, depth, start_span)?
     }
     cur
 }
 
 priv fn parse_primary_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    p.expr_depth = 0
     let tok = next_tok(mut p)
     let sp = token_span(tok)
     let tag = tok.tag
@@ -745,6 +773,7 @@ priv fn parse_unary_expr(source: str, mut p: ParserState) -> u32 fails { WgslErr
         }
     }
     let expr = parse_singular_expr(source, mut p)?
+    set_expr_depth(mut p, p.expr_depth + (p.scratch_unary.len() - mark).to_u32(), p.exprs[expr.to_u64()].span)?
     let end_u32 = p.exprs[expr.to_u64()].span.end
     while p.scratch_unary.len() > mark {
         let last = p.scratch_unary.len() - 1
@@ -764,6 +793,7 @@ priv fn parse_unary_expr(source: str, mut p: ParserState) -> u32 fails { WgslErr
 @overflow(wrap)
 priv fn parse_expr_prec(source: str, mut p: ParserState, min_prec: u8) -> u32 fails { WgslError } {
     let left = parse_unary_expr(source, mut p)?
+    let depth = p.expr_depth
     while true {
         let op_tag = p.cur.tag
         let prec = BINOP_PREC[op_tag.to_u64()]
@@ -772,7 +802,10 @@ priv fn parse_expr_prec(source: str, mut p: ParserState, min_prec: u8) -> u32 fa
         let right = parse_expr_prec(source, mut p, prec + 1)?
         let span = span_merge(p.exprs[left.to_u64()].span, p.exprs[right.to_u64()].span)
         left = push_expr(mut p, .Binary { op: tag_to_binop(op_tag), left, right }, span)
+        depth = std.num.max(depth, p.expr_depth) + 1
+        set_expr_depth(mut p, depth, span)?
     }
+    p.expr_depth = depth
     left
 }
 
@@ -786,6 +819,7 @@ priv fn parse_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
 }
 
 priv fn parse_lhs_expr(source: str, mut p: ParserState) -> u32 fails { WgslError } {
+    p.expr_depth = 0
     let tok = next_tok(mut p)
     let sp = token_span(tok)
     enter_recursion(mut p, sp)?
@@ -1171,8 +1205,13 @@ priv fn parse_statement_push(source: str, mut p: ParserState, brace_depth: u32) 
             let accept = parse_compound_block(source, mut p, brace_depth)?
             let branches: Vec<ElseIfBranch> = []
             let reject = EMPTY_RANGE
+            let outer_depth = p.else_depth
             while eat_tag(mut p, TOK_KW_ELSE) {
                 let else_start = prev_span(p)
+                p.else_depth += 1
+                if p.else_depth > MAX_TREE_DEPTH {
+                    fail wgsl_error(.ExceededRecursionLimit, else_start, "more than $MAX_TREE_DEPTH nested 'else' branches")
+                }
                 if eat_tag(mut p, TOK_KW_IF) {
                     let c = parse_expr(source, mut p)?
                     let b = parse_compound_block(source, mut p, brace_depth)?
@@ -1183,6 +1222,7 @@ priv fn parse_statement_push(source: str, mut p: ParserState, brace_depth: u32) 
                     break
                 }
             }
+            p.else_depth = outer_depth
             let bi = branches.len()
             while bi > 0 {
                 bi -= 1
@@ -1746,6 +1786,8 @@ pub fn parse_into_workspace(source: str, mut p: ParserState) fails { WgslError }
     p.next_local_id = 0
     p.lookup_suppressed = false
     p.recursion_depth = 0
+    p.expr_depth = 0
+    p.else_depth = 0
 
     // Grow sym_slots only if needed (decl_seq/struct_seq stamps never need zeroing!)
     let n_syms = p.syms.entries.len()

@@ -86,10 +86,30 @@ static WGPUTextureView view_of(WGPUTexture t, id<MTLTexture> metal) {
     return wgpuTextureCreateView(t, &d);
 }
 
+/* wgpu can't derive a layout with binding arrays from the shader. */
+static WGPUPipelineLayout binding_array_layout(Run r) {
+    WGPUBindGroupLayoutEntry entries[16] = {0};
+    WGPUBindGroupLayoutEntryExtras extras[4];
+    uint32_t n = 0;
+    for (uint32_t a = 0; a < r.array_count; a++) {
+        extras[a] = (WGPUBindGroupLayoutEntryExtras){.chain = {.sType = (WGPUSType)WGPUSType_BindGroupLayoutEntryExtras}, .count = r.arrays[a].count};
+        entries[n] = (WGPUBindGroupLayoutEntry){.nextInChain = &extras[a].chain, .binding = r.arrays[a].binding, .visibility = WGPUShaderStage_Compute};
+        if ([r.arrays[a].resources[0] conformsToProtocol:@protocol(MTLTexture)]) entries[n++].texture = (WGPUTextureBindingLayout){.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D};
+        else entries[n++].sampler.type = WGPUSamplerBindingType_Filtering;
+    }
+    for (uint32_t b = 0; b < r.buffer_count; b++)
+        entries[n++] = (WGPUBindGroupLayoutEntry){.binding = r.buffers[b].binding, .visibility = WGPUShaderStage_Compute, .buffer.type = WGPUBufferBindingType_Storage};
+    WGPUBindGroupLayoutDescriptor gd = {.entryCount = n, .entries = entries};
+    WGPUBindGroupLayout group = wgpuDeviceCreateBindGroupLayout(bt.device, &gd);
+    WGPUPipelineLayoutDescriptor pd = {.bindGroupLayoutCount = 1, .bindGroupLayouts = &group};
+    return wgpuDeviceCreatePipelineLayout(bt.device, &pd);
+}
+
 static bool run(const char *wgsl, Run r) {
     WGPUConstantEntry constants[8];
     for (uint32_t i = 0; i < r.constant_count; i++) constants[i] = (WGPUConstantEntry){.key = bt_sv(r.constants[i].key), .value = r.constants[i].value};
-    WGPUComputePipelineDescriptor d = {.compute = {.module = bt_shader(&bt, current, wgsl), .entryPoint = bt_sv(r.entry), .constantCount = r.constant_count, .constants = constants}};
+    WGPUPipelineLayout layout = r.array_count ? binding_array_layout(r) : NULL;
+    WGPUComputePipelineDescriptor d = {.layout = layout, .compute = {.module = bt_shader(&bt, current, wgsl), .entryPoint = bt_sv(r.entry), .constantCount = r.constant_count, .constants = constants}};
     WGPUComputePipeline pipeline = wgpuDeviceCreateComputePipeline(bt.device, &d);
     WGPUBindGroupEntry entries[16];
     WGPUBindGroupEntryExtras extras[4];
@@ -158,7 +178,9 @@ static void open_wgpu(void) {
         (WGPUFeatureName)WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing};
     WGPULimits limits = {0};
     wgpuAdapterGetLimits(bt.adapter, &limits);
-    limits.nextInChain = NULL;
+    WGPUNativeLimits native = WGPU_NATIVE_LIMITS_INIT;
+    native.maxBindingArrayElementsPerShaderStage = native.maxBindingArraySamplerElementsPerShaderStage = 16;
+    limits.nextInChain = (void *)&native.chain;
     WGPUDeviceDescriptor d = {.requiredFeatureCount = 3, .requiredFeatures = features, .requiredLimits = &limits, .uncapturedErrorCallbackInfo = {.callback = on_wgpu_error}};
     bt.device = NULL;
     wgpuAdapterRequestDevice(bt.adapter, &d, (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents, .callback = on_wgpu_device, .userdata1 = &bt.device});

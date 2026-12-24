@@ -4,6 +4,7 @@
  * Every function may be called from any thread. The runtime calls blood_thread_enter() once per
  * thread before the first call, and never calls in with a lock held that a callback could need.
  * All integers are little-endian u32 words unless noted. Strings are UTF-8, not NUL-terminated.
+ * A thread with less than 6 MB of free stack must use bgn_shader_stack.h to compile.
  * Blood slices `[T]` / `mut [T]` cross the C ABI as (pointer, size_t length in elements).
  */
 #ifndef BGN_SHADER_H
