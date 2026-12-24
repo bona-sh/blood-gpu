@@ -27,6 +27,8 @@ static void capabilities(uint32_t i0) {
     (void)i0;
     id l = layer_new();
     WGPUSurface s = surface(l);
+    wgpuSurfaceAddRef(s);
+    wgpuSurfaceRelease(s);
     WGPUSurfaceCapabilities c = {0};
     WGPUStatus st = wgpuSurfaceGetCapabilities(s, g.adapter, &c);
     cf_out("status", "%d", (int)st);

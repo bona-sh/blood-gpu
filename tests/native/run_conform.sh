@@ -3,8 +3,8 @@
 #   [GPU_RUN="wrapper args"] [OUT=dir] tests/native/run_conform.sh REF_LIB TEST_LIB [group...]
 # REF_LIB and TEST_LIB are the directories holding each libwgpu_native.dylib. The same binary runs on both.
 # GPU_RUN goes in front of every program that uses the GPU, e.g. a script that takes a lock and sets a time limit.
-# REUSE_REF=1 keeps the reference results already in OUT. Differences reviewed and accepted are listed, each with its
-# reason, in conform/accepted.txt. Exits 1 when any other difference is found.
+# BATCH=n runs n groups in each such program instead of one. REUSE_REF=1 keeps the reference results already in OUT.
+# Differences reviewed and accepted are listed, each with its reason, in conform/accepted.txt. Exits 1 on any other.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -ge 2 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
@@ -26,14 +26,23 @@ groups=("$@")
 
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  results in $OUT"
 broken=0
-for s in "${groups[@]}"; do
-    for side in ref test; do
-        [ $side = ref ] && lib=$REF_LIB || lib=$TEST_LIB
-        [ $side = ref ] && [ "${REUSE_REF:-}" = 1 ] && [ -s "$OUT/ref/$s.txt" ] && continue
-        rm -f "$OUT/$side/$s".*
-        ${run[@]+"${run[@]}"} /usr/bin/env DYLD_LIBRARY_PATH="$lib" "$OUT/conform" --log "$OUT/$side/$s.log" "$s" > "$OUT/$side/$s.txt"
+batch=${BATCH:-1}
+for side in ref test; do
+    [ $side = ref ] && lib=$REF_LIB || lib=$TEST_LIB
+    todo=()
+    for s in "${groups[@]}"; do
+        [ $side = ref ] && [ "${REUSE_REF:-}" = 1 ] && [ -s "$OUT/ref/$s.txt" ] || todo+=("$s")
+    done
+    for ((at = 0; at < ${#todo[@]}; at += batch)); do
+        now=("${todo[@]:at:batch}")
+        : > "$OUT/$side.log"
+        ${run[@]+"${run[@]}"} /usr/bin/env DYLD_LIBRARY_PATH="$lib" "$OUT/conform" --log "$OUT/$side.log" "${now[@]}" > "$OUT/$side.out"
         code=$?
-        if [ $code -ne 0 ] || [ ! -s "$OUT/$side/$s.txt" ]; then echo "$s: the $side run exited $code, see $OUT/$side/$s.log"; broken=1; fi
+        for s in "${now[@]}"; do
+            grep "^$s/" "$OUT/$side.out" > "$OUT/$side/$s.txt"
+            grep -v '^stack backtrace\|^ *[0-9]*: \|^  *at ' "$OUT/$side.log" > "$OUT/$side/$s.log"
+            [ $code -eq 0 ] && [ -s "$OUT/$side/$s.txt" ] || { echo "$s: the $side run exited $code, see $OUT/$side/$s.log"; broken=1; }
+        done
     done
 done
 
