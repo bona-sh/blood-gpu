@@ -137,6 +137,26 @@ static void runtime_arrays(void) {
     check_words(tail, (uint32_t[]){1, 2, 3, 4, 20, 50, 54, 0, 3, 12, 9, 0}, 12);
 }
 
+static void array_length(void) {
+    current = "array_length";
+    const char *wgsl =
+        "struct Tail { head: vec3<u32>, items: array<vec3<f32>> }\n"
+        "@group(0) @binding(0) var<storage> tail: Tail;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "fn count() -> u32 { return arrayLength(&tail.items); }\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let p = &out;\n"
+        "  out[0] = count();\n"
+        "  if arrayLength(p) == 3u { out[1] = arrayLength(&(*p)) * 10u; }\n"
+        "  for (var i = 0u; i < arrayLength(&tail.items); i++) { out[2] += u32(tail.items[i].y); }\n"
+        "}\n";
+    float tail[20] = {0};                           /* 16 + 4 * 16 bytes */
+    for (uint32_t i = 0; i < 4; i++) tail[4 + 4 * i + 1] = i + 1;
+    uint32_t out[3] = {0};
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL, .buffer_count = 2, .buffers = {{0, tail, sizeof tail}, {1, out, sizeof out}}})) return;
+    check_words(out, (uint32_t[]){4, 30, 10}, 3);
+}
+
 static void nested_and_uniform(void) {
     current = "nested_and_uniform";
     const char *wgsl =
@@ -360,6 +380,7 @@ int main(int argc, char **argv) {
         queue = [device newCommandQueue];
         if (!queue) { fprintf(stderr, "no Metal device\n"); return 2; }
         runtime_arrays();
+        array_length();
         nested_and_uniform();
         atomics();
         clamped_indexing();
