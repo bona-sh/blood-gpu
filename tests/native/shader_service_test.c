@@ -289,7 +289,7 @@ static void *race_main(void *arg) {
         seed = seed * 1664525 + 1013904223;
         _Atomic uint64_t *slot = &slots[seed >> 30];
         if (seed & 0x10000) {
-            uint64_t old = atomic_exchange(slot, bgn.module_create(BGN_SRC_WGSL, 0, (const uint8_t *)src, strlen(src)));
+            uint64_t old = atomic_exchange(slot, bgn.module_create(BGN_SRC_WGSL, 0, ~0ull, (const uint8_t *)src, strlen(src)));
             bgn.release(old);
             bgn.release(old);
             bad += bgn.ok(old);
@@ -322,7 +322,7 @@ static void racing_handles(void) {
 }
 
 /* bgn_shader_stack.h calls the library directly; here it was opened by name. */
-uint64_t bgn_module_create(uint32_t kind, uint32_t stage, const uint8_t *src, size_t n) { return bgn.module_create(kind, stage, src, n); }
+uint64_t bgn_module_create(uint32_t kind, uint32_t stage, uint64_t caps, const uint8_t *src, size_t n) { return bgn.module_create(kind, stage, caps, src, n); }
 uint64_t bgn_translate(uint64_t m, const uint8_t *e, size_t en, const uint32_t *r, size_t rn, const uint8_t *s, size_t sn) { return bgn.translate(m, e, en, r, rn, s, sn); }
 int32_t blood_thread_enter(void) { return bgn.thread_enter(); }
 void blood_thread_leave(void) { bgn.thread_leave(); }
@@ -336,7 +336,7 @@ static void *deep_thread(void *arg) {
         char *src = malloc(strlen(head) + 2 * levels + strlen(tail) + 1), *p = stpcpy(src, head);
         for (uint32_t i = 0; i < levels; i++) p = stpcpy(p, "+a");
         strcpy(p, tail);
-        uint64_t m = bgn_module_create_deep(BGN_SRC_WGSL, 0, (const uint8_t *)src, strlen(src));
+        uint64_t m = bgn_module_create_deep(BGN_SRC_WGSL, 0, ~0ull, (const uint8_t *)src, strlen(src));
         const uint32_t req[7] = {2, 7, 0x301, ~0u, ~0u, 0, 0};
         uint64_t t = bgn_translate_deep(m, (const uint8_t *)"main", 4, req, 7, NULL, 0);
         bad += bgn.ok(m) != (levels == 900);

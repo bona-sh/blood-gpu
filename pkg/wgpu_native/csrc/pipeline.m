@@ -73,6 +73,42 @@ static char *glsl_with_defines(const WGPUShaderSourceGLSL *g, size_t *len) {
     return out;
 }
 
+/* The capabilities wgpu 29 gives naga for a device, see features_to_naga_capabilities in wgpu-naga-bridge. The last
+ * three don't depend on a feature: every Metal device here has them. */
+static uint64_t capabilities(WGPUDevice d) {
+    static const struct { uint32_t feature; uint64_t bits; } map[] = {
+        {WGPUNativeFeature_Immediates, BGN_CAP_IMMEDIATES},
+        {WGPUFeatureName_PrimitiveIndex, BGN_CAP_PRIMITIVE_INDEX},
+        {WGPUNativeFeature_TextureBindingArray, BGN_CAP_TEXTURE_BINDING_ARRAY},
+        {WGPUNativeFeature_BufferBindingArray, BGN_CAP_BUFFER_BINDING_ARRAY},
+        {WGPUFeatureName_ClipDistances, BGN_CAP_CLIP_DISTANCE},
+        {WGPUNativeFeature_TextureFormat16bitNorm, BGN_CAP_STORAGE_16BIT_NORM},
+        {WGPUNativeFeature_Multiview, BGN_CAP_MULTIVIEW},
+        {WGPUFeatureName_DualSourceBlending, BGN_CAP_DUAL_SOURCE_BLENDING},
+        {WGPUNativeFeature_ShaderInt64, BGN_CAP_INT64},
+        {WGPUNativeFeature_Subgroup, BGN_CAP_SUBGROUP},
+        {WGPUNativeFeature_SubgroupVertex, BGN_CAP_SUBGROUP | BGN_CAP_SUBGROUP_VERTEX},
+        {WGPUNativeFeature_SubgroupBarrier, BGN_CAP_SUBGROUP_BARRIER},
+        {WGPUNativeFeature_ShaderInt64AtomicMinMax, BGN_CAP_INT64_ATOMIC_MIN_MAX},
+        {WGPUNativeFeature_ShaderFloat32Atomic, BGN_CAP_FLOAT32_ATOMIC},
+        {WGPUNativeFeature_TextureAtomic, BGN_CAP_TEXTURE_ATOMIC},
+        {WGPUNativeFeature_TextureInt64Atomic, BGN_CAP_TEXTURE_INT64_ATOMIC},
+        {WGPUFeatureName_ShaderF16, BGN_CAP_FLOAT16},
+        {WGPUNativeFeature_ShaderBarycentrics, BGN_CAP_BARYCENTRICS},
+        {WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing, BGN_CAP_NON_UNIFORM_TEXTURE_ARRAY | BGN_CAP_NON_UNIFORM_STORAGE_BUFFER_ARRAY},
+        {WGPUNativeFeature_StorageTextureArrayNonUniformIndexing, BGN_CAP_NON_UNIFORM_STORAGE_TEXTURE_ARRAY},
+        {WGPUNativeFeature_MemoryDecorationCoherent, BGN_CAP_MEMORY_COHERENT},
+        {WGPUNativeFeature_MemoryDecorationVolatile, BGN_CAP_MEMORY_VOLATILE},
+    };
+    uint64_t caps = BGN_CAP_MULTISAMPLED_SHADING | BGN_CAP_CUBE_ARRAY | BGN_CAP_FLOAT16_IN_FLOAT32;
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (bgn_feature(d, map[i].feature)) caps |= map[i].bits;
+    if (bgn_feature(d, WGPUNativeFeature_StorageResourceBindingArray)) {
+        if (caps & BGN_CAP_TEXTURE_BINDING_ARRAY) caps |= BGN_CAP_STORAGE_TEXTURE_BINDING_ARRAY;
+        if (caps & BGN_CAP_BUFFER_BINDING_ARRAY) caps |= BGN_CAP_STORAGE_BUFFER_BINDING_ARRAY;
+    }
+    return caps;
+}
+
 static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShaderModuleDescriptor *desc, uint32_t checks) {
     if (!desc) bgn_panic("%s: invalid descriptor", fn);
     const WGPUShaderSourceWGSL *wgsl = (const void *)bgn_chain(desc->nextInChain, WGPUSType_ShaderSourceWGSL);
@@ -84,14 +120,15 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     m->obj.error = true;
     if (!bgn_alive(d, fn, bgn_label(m))) return m;
     enter_compiler();
-    if (spirv) m->handle = bgn_module_create_deep(BGN_SRC_SPIRV, 0, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
-    else if (wgsl) m->handle = bgn_module_create_deep(BGN_SRC_WGSL, 0, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
+    uint64_t caps = capabilities(d);
+    if (spirv) m->handle = bgn_module_create_deep(BGN_SRC_SPIRV, 0, caps, (const uint8_t *)spirv->code, (size_t)spirv->codeSize * 4);
+    else if (wgsl) m->handle = bgn_module_create_deep(BGN_SRC_WGSL, 0, caps, (const uint8_t *)(wgsl->code.data ? wgsl->code.data : ""), bgn_sv_len(wgsl->code));
     else {
         uint32_t stage = glsl->stage == WGPUShaderStage_Vertex ? BGN_STAGE_VERTEX : glsl->stage == WGPUShaderStage_Fragment ? BGN_STAGE_FRAGMENT : BGN_STAGE_COMPUTE;
         if (glsl->stage != WGPUShaderStage_Vertex && glsl->stage != WGPUShaderStage_Fragment && glsl->stage != WGPUShaderStage_Compute) bgn_panic("%s: invalid shader stage: 0x%llx", fn, (unsigned long long)glsl->stage);
         size_t n = 0;
         char *src = glsl_with_defines(glsl, &n);
-        m->handle = bgn_module_create_deep(BGN_SRC_GLSL, stage, (const uint8_t *)src, n);
+        m->handle = bgn_module_create_deep(BGN_SRC_GLSL, stage, caps, (const uint8_t *)src, n);
         free(src);
     }
     if (!bgn_result_ok(m->handle)) {

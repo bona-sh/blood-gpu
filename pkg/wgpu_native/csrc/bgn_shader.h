@@ -17,10 +17,50 @@ enum { BGN_SRC_WGSL = 0, BGN_SRC_SPIRV = 1, BGN_SRC_GLSL = 2 };
 /* naga stage numbering used everywhere in this header. */
 enum { BGN_STAGE_VERTEX = 0, BGN_STAGE_FRAGMENT = 1, BGN_STAGE_COMPUTE = 2 };
 
+/* What the shader may use: the bits of naga 29's `valid::Capabilities`, which wgpu derives from the
+ * device's features. A WGSL `enable` that needs a missing one is refused too. */
+#define BGN_CAP_IMMEDIATES                    (1ull << 0)
+#define BGN_CAP_FLOAT64                       (1ull << 1)
+#define BGN_CAP_PRIMITIVE_INDEX               (1ull << 2)
+#define BGN_CAP_TEXTURE_BINDING_ARRAY         (1ull << 3)   /* sampled textures and samplers */
+#define BGN_CAP_BUFFER_BINDING_ARRAY          (1ull << 4)
+#define BGN_CAP_STORAGE_TEXTURE_BINDING_ARRAY (1ull << 5)
+#define BGN_CAP_STORAGE_BUFFER_BINDING_ARRAY  (1ull << 6)
+#define BGN_CAP_CLIP_DISTANCE                 (1ull << 7)
+#define BGN_CAP_STORAGE_16BIT_NORM            (1ull << 9)
+#define BGN_CAP_MULTIVIEW                     (1ull << 10)
+#define BGN_CAP_EARLY_DEPTH_TEST              (1ull << 11)
+#define BGN_CAP_MULTISAMPLED_SHADING          (1ull << 12)
+#define BGN_CAP_RAY_QUERY                     (1ull << 13)
+#define BGN_CAP_DUAL_SOURCE_BLENDING          (1ull << 14)
+#define BGN_CAP_CUBE_ARRAY                    (1ull << 15)
+#define BGN_CAP_INT64                         (1ull << 16)
+#define BGN_CAP_SUBGROUP                      (1ull << 17)
+#define BGN_CAP_SUBGROUP_BARRIER              (1ull << 18)
+#define BGN_CAP_SUBGROUP_VERTEX               (1ull << 19)
+#define BGN_CAP_INT64_ATOMIC_MIN_MAX          (1ull << 20)
+#define BGN_CAP_INT64_ATOMIC_ALL_OPS          (1ull << 21)
+#define BGN_CAP_FLOAT32_ATOMIC                (1ull << 22)
+#define BGN_CAP_TEXTURE_ATOMIC                (1ull << 23)
+#define BGN_CAP_TEXTURE_INT64_ATOMIC          (1ull << 24)
+#define BGN_CAP_FLOAT16                       (1ull << 26)
+#define BGN_CAP_TEXTURE_EXTERNAL              (1ull << 27)
+#define BGN_CAP_FLOAT16_IN_FLOAT32            (1ull << 28)
+#define BGN_CAP_BARYCENTRICS                  (1ull << 29)
+#define BGN_CAP_NON_UNIFORM_TEXTURE_ARRAY         (1ull << 32)
+#define BGN_CAP_NON_UNIFORM_BUFFER_ARRAY          (1ull << 33)
+#define BGN_CAP_NON_UNIFORM_STORAGE_TEXTURE_ARRAY (1ull << 34)
+#define BGN_CAP_NON_UNIFORM_STORAGE_BUFFER_ARRAY  (1ull << 35)
+#define BGN_CAP_COOPERATIVE_MATRIX            (1ull << 36)
+#define BGN_CAP_PER_VERTEX                    (1ull << 37)
+#define BGN_CAP_DRAW_INDEX                    (1ull << 39)
+#define BGN_CAP_MEMORY_COHERENT               (1ull << 41)
+#define BGN_CAP_MEMORY_VOLATILE               (1ull << 42)
+
 /* Parse and validate. `stage` is only read for GLSL. Always returns a non-zero result handle;
  * bgn_result_ok() says whether it holds a module or an error message. A module result is
  * reference-free: it stays valid until bgn_result_release(), and may be read by many threads. */
-uint64_t bgn_module_create(uint32_t source_kind, uint32_t stage, const uint8_t *src, size_t src_len);
+uint64_t bgn_module_create(uint32_t source_kind, uint32_t stage, uint64_t capabilities, const uint8_t *src, size_t src_len);
 
 /* ---- Results (used by both module_create and translate) ----------------------------------- */
 uint32_t bgn_result_ok(uint64_t result);            /* 1 = success, 0 = error or stale handle */
