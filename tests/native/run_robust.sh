@@ -64,7 +64,7 @@ for p in "${programs[@]}"; do
 done
 mv "$script.new" "$script"
 # One wrapper call for every six programs.
-split -l 6 "$script" "$OUT/part."
+split -l 2 "$script" "$OUT/part."
 for b in "$OUT"/part.??; do ${run[@]+"${run[@]}"} /bin/bash "$b"; rm "$b"; done
 
 failed=0
