@@ -2,10 +2,11 @@
 #include "bgn_internal.h"
 #include <objc/message.h>
 
-static const WGPUTextureFormat formats[] = {WGPUTextureFormat_BGRA8Unorm, WGPUTextureFormat_BGRA8UnormSrgb, WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGB10A2Unorm};
+static const WGPUTextureFormat formats[] = {WGPUTextureFormat_BGRA8UnormSrgb, WGPUTextureFormat_BGRA8Unorm, WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGB10A2Unorm};
 static const WGPUPresentMode modes[] = {WGPUPresentMode_Fifo, WGPUPresentMode_Immediate};
 static const WGPUCompositeAlphaMode alphas[] = {WGPUCompositeAlphaMode_Opaque, WGPUCompositeAlphaMode_Unpremultiplied};
-#define USAGES (WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_StorageBinding)
+#define REPORTED (WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc) /* what the official library lists */
+#define USAGES (REPORTED | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding)
 
 WGPUSurface wgpuInstanceCreateSurface(WGPUInstance i, WGPUSurfaceDescriptor const *desc) {
     (void)i;
@@ -58,7 +59,7 @@ WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface s, WGPUAdapter a, WGPUSurfaceC
     memcpy(f, formats, sizeof formats);
     memcpy(m, modes, sizeof modes);
     memcpy(x, alphas, sizeof alphas);
-    c->usages = USAGES;
+    c->usages = REPORTED;
     c->formats = f;
     c->formatCount = COUNT_OF(formats);
     c->presentModes = m;
@@ -80,7 +81,7 @@ static char *config_problem(WGPUSurface s, const WGPUSurfaceConfiguration *c) {
     if (!c->width || !c->height) return bgn_format_text("Both `Surface` width and height must be non-zero. Wait to recreate the `Surface` until the window has non-zero area.");
     if (c->width > l->maxTextureDimension2D || c->height > l->maxTextureDimension2D) return bgn_format_text("`Surface` width and height must be within the maximum supported texture size. Requested was (%u, %u), maximum extent for either dimension is %u.", c->width, c->height, l->maxTextureDimension2D);
     for (uint32_t i = 0; i < COUNT_OF(formats); i++) ok |= c->format == formats[i];
-    if (!ok) return bgn_format_text("Requested format %s is not in list of supported formats: Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float, Rgb10a2Unorm", bgn_format_name(c->format));
+    if (!ok) return bgn_format_text("Requested format %s is not in list of supported formats: Bgra8UnormSrgb, Bgra8Unorm, Rgba16Float, Rgb10a2Unorm", bgn_format_name(c->format));
     if (c->usage & ~USAGES || !c->usage) return bgn_format_text("Requested usage 0x%llx is not in the list of supported usages: 0x%llx", (unsigned long long)c->usage, (unsigned long long)USAGES);
     if (c->presentMode != WGPUPresentMode_Undefined && c->presentMode != WGPUPresentMode_Fifo && c->presentMode != WGPUPresentMode_Immediate) return bgn_format_text("Requested present mode %u is not in the list of supported present modes: Fifo, Immediate", (unsigned)c->presentMode);
     if (c->alphaMode != WGPUCompositeAlphaMode_Auto && c->alphaMode != WGPUCompositeAlphaMode_Opaque && c->alphaMode != WGPUCompositeAlphaMode_Unpremultiplied) return bgn_format_text("Requested alpha mode %u is not in the list of supported alpha modes: Opaque, PostMultiplied", (unsigned)c->alphaMode);

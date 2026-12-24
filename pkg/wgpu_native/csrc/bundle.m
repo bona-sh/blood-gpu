@@ -15,6 +15,7 @@ WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURe
     WGPURenderBundleEncoder e = bgn_new(sizeof *e, BGN_BUNDLE_ENCODER, d, desc->label);
     const char *label = bgn_label(e);
     e->obj.error = true;
+    e->rec.device = d;
     e->rec.serial = 1ull << 63 | atomic_fetch_add(&next, 1); /* never equal to a real recording's */
     if (!bgn_alive(d, fn, label)) return e;
     if (desc->colorFormatCount > d->limits.maxColorAttachments || desc->colorFormatCount > BGN_MAX_COLOR) { bgn_error(d, fn, label, "The number of color attachments %zu exceeds the limit %u", desc->colorFormatCount, d->limits.maxColorAttachments); return e; }

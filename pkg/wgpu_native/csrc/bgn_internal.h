@@ -160,6 +160,7 @@ typedef struct {
 enum { INIT_NEEDED = 0, INIT_WRITTEN = 1, INIT_DISCARDED = 2 };
 
 typedef struct BgnRec {
+    WGPUDevice device;
     __strong id<MTLCommandBuffer> cb;
     __strong id<MTLBlitCommandEncoder> blit;
     __strong id<MTLComputeCommandEncoder> compute;

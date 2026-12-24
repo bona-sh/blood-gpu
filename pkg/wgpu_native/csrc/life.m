@@ -160,6 +160,7 @@ BgnRec *bgn_rec_new(WGPUDevice d) {
     os_unfair_lock_unlock(&d->life);
     if (!r) r = bgn_calloc(1, sizeof *r);
     r->next = NULL;
+    r->device = d;
     r->serial = bgn_epoch_begin(d);
     @autoreleasepool {
         r->cb = [d->mq commandBufferWithUnretainedReferences];

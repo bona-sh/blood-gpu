@@ -31,8 +31,8 @@ BgnRec *bgn_encoder_rec(WGPUCommandEncoder e, const char *fn) {
 
 bool bgn_check(BgnRec *r, const char *fn, const void *obj) {
     const BgnObj *o = obj;
-    if (likely(!o->error && !atomic_load_explicit(&o->destroyed, memory_order_relaxed))) return true;
-    bgn_rec_error(r, fn, NULL, "%s with '%s' label %s", bgn_kind_name(o->kind), bgn_label(o), o->error ? "is invalid" : "has been destroyed");
+    if (likely(!o->error && !atomic_load_explicit(&o->destroyed, memory_order_relaxed) && o->device == r->device)) return true;
+    bgn_rec_error(r, fn, NULL, "%s with '%s' label %s", bgn_kind_name(o->kind), bgn_label(o), o->error ? "is invalid" : o->device != r->device ? "belongs to another device" : "has been destroyed");
     return false;
 }
 

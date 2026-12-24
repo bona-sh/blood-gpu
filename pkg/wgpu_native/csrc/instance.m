@@ -384,7 +384,7 @@ void bgn_device_unref_inner(WGPUDevice d) {
     bgn_instance_unref(i);
 }
 
-/* The lost callback follows from the next poll, submit or failing call. */
+/* As in the official library the lost callback is for failures only, not for this. */
 void wgpuDeviceDestroy(WGPUDevice d) { atomic_store(&d->lost, true); }
 
 void wgpuDeviceGetFeatures(WGPUDevice d, WGPUSupportedFeatures *f) { list_features(&d->features, f); }

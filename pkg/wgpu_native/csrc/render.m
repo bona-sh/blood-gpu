@@ -372,7 +372,7 @@ void wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, WGPUColor co
 void wgpuRenderPassEncoderSetStencilReference(WGPURenderPassEncoder p, uint32_t v) {
     if (!begin(p, "wgpuRenderPassEncoderSetStencilReference") || p->m_stencil == v) return;
     p->m_stencil = v;
-    [p->enc setStencilReferenceValue:v & 0xff];
+    [p->enc setStencilReferenceValue:v];
 }
 
 void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float w, float h, float lo, float hi) {

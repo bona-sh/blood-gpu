@@ -673,7 +673,7 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
     bool write = s->depthWriteEnabled == WGPUOptionalBool_True;
     if (depth && s->depthWriteEnabled == WGPUOptionalBool_Undefined) return bgn_format_text("Depth/stencil state is invalid: Depth write enabled must be specified for format %s", f->name);
     const WGPUStencilFaceState *face[2] = {&s->stencilFront, &s->stencilBack};
-    bool on = false, writes = false, depth_fail = false;
+    bool on = false, writes = false;
     DepthKey k = {.compare = (uint8_t)(s->depthCompare ? s->depthCompare : WGPUCompareFunction_Always), .write = write};
     for (int i = 0; i < 2; i++) {
         uint8_t c = (uint8_t)(face[i]->compare ? face[i]->compare : WGPUCompareFunction_Always);
@@ -681,9 +681,7 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
         k.f[i][0] = c; k.f[i][1] = a; k.f[i][2] = b; k.f[i][3] = e;
         on |= c != WGPUCompareFunction_Always || a != 1 || b != 1 || e != 1;
         writes |= a != 1 || b != 1 || e != 1;
-        depth_fail |= b != 1;
     }
-    if (depth && (write || depth_fail) && !s->depthCompare) return bgn_format_text("Depth/stencil state is invalid: Depth compare must be specified for format %s", f->name);
     if (!depth && (write || k.compare != WGPUCompareFunction_Always)) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a depth aspect, but depth test/write is enabled", f->name);
     if (on && !stencil) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a stencil aspect, but stencil test/write is enabled", f->name);
     if (desc->multisample.count > 1 && !(bgn_format_flags(d, s->format) & FMT_MSAA)) return bgn_format_text("Depth/stencil state is invalid: format %s does not support multisampling", f->name);
@@ -803,10 +801,11 @@ static WGPUBindGroupLayout group_layout(WGPUDevice d, const char *fn, const BgnO
         bgn_ref(l->groups[i]);
         return l->groups[i];
     }
+    if (!p->error && i < d->limits.maxBindGroups) return bgn_layout_make(d, bgn_calloc(1, sizeof(BgnBinding)), 0, false, (WGPUStringView){0});
     WGPUBindGroupLayout g = bgn_new(sizeof *g, BGN_BIND_GROUP_LAYOUT, d, (WGPUStringView){0});
     g->obj.error = true;
     if (p->error) bgn_error(d, fn, bgn_label(p), "%s with '%s' label is invalid", bgn_kind_name(p->kind), bgn_label(p));
-    else bgn_error(d, fn, bgn_label(p), "Invalid group index %u", i);
+    else bgn_error(d, fn, bgn_label(p), "Bind group layout index %u is greater than the device's configured `max_bind_groups` limit %u", i, d->limits.maxBindGroups);
     return g;
 }
 WGPUBindGroupLayout wgpuRenderPipelineGetBindGroupLayout(WGPURenderPipeline p, uint32_t i) { return group_layout(p->obj.device, "wgpuRenderPipelineGetBindGroupLayout", &p->obj, p->layout, i); }

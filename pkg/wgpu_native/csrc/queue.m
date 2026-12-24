@@ -342,8 +342,6 @@ void bgn_deliver(WGPUDevice d) {
             w.cb.callback(WGPUQueueWorkDoneStatus_Success, bgn_sv(""), w.cb.userdata1, w.cb.userdata2);
         } else break;
     }
-    if (atomic_load(&d->lost) && !atomic_load(&d->lost_reported) && atomic_load(&d->completed) >= atomic_load(&d->submitted))
-        bgn_device_lose(d, WGPUDeviceLostReason_Destroyed, "Device destroyed");
 }
 
 WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *index) {
