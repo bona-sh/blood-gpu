@@ -3,7 +3,7 @@
   mutate.py LIST OUT COUNT [SEED] [garbage]
 Most changes keep the text close to valid WGSL, to look for shaders one compiler takes and the other refuses. With
 `garbage` they are cuts, repeats and random bytes, to look for crashes and hangs."""
-import os, random, re, sys
+import os, random, re, struct, sys
 
 TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|\s+|@?[A-Za-z_]\w*|0[xX][0-9a-fA-F.]+(?:[pP][+-]?\d+)?[iufh]?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[iufh]?|&&|\|\||->|<<=?|>>=?|[-+*/%&|^=!<>]=|\+\+|--|.', re.S)
 GROUPS = [g.split() for g in """
@@ -78,6 +78,30 @@ def mutate(rng, tokens, words):
     return t
 
 
+def mutate_spirv(rng, data):
+    """One instruction dropped, repeated, moved or with another operand or opcode."""
+    words = list(struct.unpack('<%dI' % (len(data) // 4), data[:len(data) // 4 * 4]))
+    insts, at = [], 5
+    while at < len(words):
+        n = max(1, words[at] >> 16)
+        insts.append(words[at:at + n])
+        at += n
+    if not insts: return data
+    i, how = rng.randrange(len(insts)), rng.random()
+    inst = insts[i]
+    if how < 0.15: del insts[i]
+    elif how < 0.25: insts.insert(i, list(inst))
+    elif how < 0.35: insts.insert(rng.randrange(len(insts)), insts.pop(i))
+    elif how < 0.50:  # the opcode of an instruction of the same length
+        same = [x for x in insts if len(x) == len(inst)]
+        inst[0] = rng.choice(same)[0]
+    elif len(inst) > 1:
+        k = rng.randrange(1, len(inst))
+        if how < 0.85: inst[k] = rng.randrange(1, max(2, words[3]))
+        else: inst[k] = rng.choice([0, 1, 2, 3, 4, 7, 16, 31, 32, 64, 0x7fffffff, 0x80000000, 0xffffffff])
+    return struct.pack('<%dI' % (5 + sum(map(len, insts))), *words[:5], *(w for x in insts for w in x))
+
+
 def garbage(rng, data):
     b = bytearray(data)
     for _ in range(rng.randint(1, 4)):
@@ -105,6 +129,9 @@ def main():
         path, data = rng.choice(sources)
         ext = os.path.splitext(path)[1]
         if rubbish: new = garbage(rng, data)
+        elif ext == '.spv':
+            new = data
+            for _ in range(rng.choice([1, 1, 1, 2])): new = mutate_spirv(rng, new)
         else:
             if path not in parsed:
                 tokens = TOKEN.findall(data.decode('utf-8', 'replace'))
