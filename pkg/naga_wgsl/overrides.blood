@@ -1,0 +1,149 @@
+/// Pipeline-overridable constants (`override`).
+///
+/// The IR has no node for an override, so lowering decides what each one is. A module is first
+/// lowered with every override unknown, which checks it and lists its overrides. When a pipeline
+/// supplies values, the source is lowered again with them, keeping only what one entry point
+/// reaches. That is naga's `process_overrides`: an override the entry point doesn't use needs no
+/// value, and expressions that use one are evaluated and checked with its real value.
+namespace naga_wgsl
+
+@derive(Copy, Eq)
+pub enum OverrideMode {
+    /// Every override is the constant its initializer gives.
+    Defaults
+    /// No override has a value yet.
+    Unknown
+    /// Overrides take their values from `OverridePlan.values`, then from their initializers.
+    Resolve
+}
+
+/// A value for one override. `key` is its `@id` in decimal if it has one, otherwise its name.
+pub struct OverrideValue {
+    pub key: str
+    pub value: f64
+}
+
+pub struct OverrideInfo {
+    pub name: str
+    pub id: Option<u32>
+    pub scalar: naga_ir_core.Scalar
+    pub has_default: bool
+}
+
+pub struct OverridePlan {
+    pub mode: OverrideMode
+    pub values: Vec<OverrideValue>
+    /// With `Resolve`, lower only the declarations this entry point reaches.
+    pub entry_stage: naga_ir_core.ShaderStage
+    pub entry_name: str
+    /// Filled in by lowering: the overrides, in source order of their first use.
+    pub found: Vec<OverrideInfo>
+    /// Filled in by lowering: per entry point, bit `i` is set when `workgroup_size` component `i`
+    /// depends on an override.
+    pub open_workgroup_axes: Vec<u8>
+}
+
+pub fn override_plan(mode: OverrideMode) -> OverridePlan {
+    OverridePlan {
+        mode,
+        values: [],
+        entry_stage: .Compute,
+        entry_name: "",
+        found: [],
+        open_workgroup_axes: [],
+    }
+}
+
+/// Whether `key` names the override called `name` with this `@id`.
+pub fn override_key_matches(key: str, name: str, id: Option<u32>) -> bool {
+    match id {
+        .Some(n) => (std.num.parse_u64(key) catch { _ => return false }) == n.to_u64()
+        .None => key == name
+    }
+}
+
+/// Convert a caller's number to an override's type, with naga's rules and messages.
+priv fn override_value_to_const(value: f64, scalar: naga_ir_core.Scalar, span: Span) -> ConstVal fails { WgslError } {
+    if scalar.kind is .Bool { return cv_bool(value != 0.0 && !value.is_nan()) }
+    if !value.is_finite() {
+        fail wgsl_error(.InvalidOverrideValue, span, "Source f64 value needs to be finite (NaNs and Inifinites are not allowed) for number destinations")
+    }
+    let fits = match scalar.kind {
+        .Sint => {
+            let t = std.f64.trunc(value)
+            scalar.width == 4 && t >= -2147483648.0 && t <= 2147483647.0
+        }
+        .Uint => {
+            let t = std.f64.trunc(value)
+            scalar.width == 4 && t >= 0.0 && t <= 4294967295.0
+        }
+        // The largest value that doesn't round up to infinity.
+        .Float => if scalar.width == 2 { std.f64.abs(value) < 65520.0 }
+            else if scalar.width == 4 { value.to_f32().is_finite() }
+            else { true }
+        _ => false
+    }
+    if !fits { fail wgsl_error(.InvalidOverrideValue, span, "Source f64 value doesn't fit in destination") }
+    match scalar.kind {
+        .Sint => cv_scalar(scalar, std.f64.trunc(value).to_i64().to_u64())
+        .Uint => cv_scalar(scalar, std.f64.trunc(value).to_u64())
+        _ => const_val_cast_scalar(cv_f64(SCALAR_ABSTRACT_FLOAT, value), scalar)
+    }
+}
+
+/// Order the declarations an entry point reaches, dependencies first.
+priv fn order_entry_decls(source: str, tu: TranslationUnit, plan: OverridePlan) -> Vec<u32> fails { WgslError } {
+    let full = order_global_decls(source, tu)?
+    let n = tu.decls.len()
+    let decl_by_sym: Vec<u32> = []
+    for _ in 0..tu.syms.entries.len() { decl_by_sym.push(NONE_U32) }
+    let keep: Vec<bool> = []
+    let work: Vec<u32> = []
+    for i in 0..n {
+        keep.push(false)
+        let sym = decl_sym_and_span(tu.decls[i]).0
+        if sym != NONE_U32 { decl_by_sym[sym.to_u64()] = i.to_u32() }
+        if tu.decls[i].kind is .Fn { decl } && decl.entry_point is .Some(ep) {
+            let name: view str = sym_text(source, tu.syms, decl.sym)
+            if ep.stage == plan.entry_stage && name == plan.entry_name {
+                keep[i] = true
+                work.push(i.to_u32())
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < work.len() {
+        let deps = tu.decls[work[at].to_u64()].dependencies
+        for di in deps.start.to_u64()..(deps.start + deps.len).to_u64() {
+            let d = decl_by_sym[tu.deps_pool[di].sym.to_u64()]
+            if d != NONE_U32 && !keep[d.to_u64()] {
+                keep[d.to_u64()] = true
+                work.push(d)
+            }
+        }
+        at += 1
+    }
+    let out: Vec<u32> = []
+    for d in full {
+        if keep[d.to_u64()] { out.push(d) }
+    }
+    out
+}
+
+/// Parse and lower `source`, treating overrides as `plan` says and recording what it finds there.
+pub fn frontend_parse_with_overrides(
+    mut fe: Frontend,
+    source: str,
+    mut plan: OverridePlan,
+) -> naga_ir_core.Module fails { WgslError } {
+    parse_into_workspace(source, mut fe.parser)?
+    plan.found.clear()
+    plan.open_workgroup_axes.clear()
+    std.mem.swap(mut fe.lower.plan, mut plan)
+    let res = try lower_from_workspaces(source, mut fe.parser, mut fe.lower)
+    std.mem.swap(mut fe.lower.plan, mut plan)
+    match move res {
+        .Ok(m) => m
+        .Err(e) => fail e
+    }
+}
