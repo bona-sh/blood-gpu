@@ -293,6 +293,36 @@ static void textures(void) {
     check_words(after, texels, 16);
 }
 
+/* Request flag 16, not in the header yet: clamp buffers and textures as wgpu 29 does. */
+static void clamped_memory(void) {
+    current = "clamped_memory";
+    const char *wgsl =
+        "@group(0) @binding(0) var<storage, read_write> d: array<u32>;\n"
+        "@group(0) @binding(1) var<storage, read_write> o: array<u32>;\n"
+        "@group(0) @binding(2) var t: texture_2d<u32>;\n"
+        "@group(0) @binding(3) var<uniform> u: array<vec4<u32>, 2>;\n"
+        "@group(0) @binding(4) var<storage, read_write> c: array<atomic<u32>>;\n"
+        "@group(0) @binding(5) var a: texture_2d_array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let i = o[0];\n"                        /* 9 */
+        "  o[1] = d[i];\n"
+        "  o[2] = textureLoad(t, vec2<u32>(i, 0u), 0).x;\n"
+        "  o[3] = textureLoad(t, vec2<i32>(-1, 0), 0).x;\n"
+        "  o[4] = textureLoad(t, vec2<u32>(0u, 0u), i).x;\n"
+        "  o[5] = u[i].x;\n"
+        "  o[6] = atomicAdd(&c[i], 2u);\n"
+        "  o[7] = textureLoad(a, vec2<u32>(i, 1u), i, 0).x;\n"
+        "  d[i] = 777u;\n"
+        "}\n";
+    uint32_t d[4] = {10, 11, 12, 13}, o[8] = {9}, u[8] = {1, 2, 3, 4, 5, 6, 7, 8}, c[2] = {1, 6}, texels[16];
+    for (uint32_t i = 0; i < 16; i++) texels[i] = 100 + i;
+    if (!run(wgsl, (Run){.entry = "main", .flags = ALL | 16, .buffer_count = 4, .buffers = {{0, d, sizeof d}, {1, o, sizeof o}, {3, u, sizeof u}, {4, c, sizeof c}},
+            .texture_count = 2, .textures = {{2, texture(MTLPixelFormatR32Uint, 4, 4, 0, 2, texels)}, {5, texture(MTLPixelFormatR32Uint, 4, 4, 2, 1, texels)}}})) return;
+    check_words(o, (uint32_t[]){9, 13, 103, 103, 100, 5, 6, 107}, 8);
+    check_words(d, (uint32_t[]){10, 11, 12, 777}, 4);
+    check_words(c, (uint32_t[]){1, 8}, 2);
+}
+
 static void overrides(void) {
     current = "overrides";
     const char *wgsl =
@@ -362,6 +392,7 @@ int main(int argc, char **argv) {
         atomics();
         clamped_indexing();
         textures();
+        clamped_memory();
         overrides();
         zeroed_workgroup_memory();
         printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "ok", checks, failures);
