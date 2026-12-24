@@ -456,6 +456,10 @@ priv fn resolve_type_spec(source: str, mut lw: Lowerer, ident: TemplateIdent) ->
         return naga_ir_core.Handle { index: lw.global_idx[sym.to_u64()] }
     }
 
+    if ident.local_id != NONE_U32 || lw.global_kind[sym.to_u64()] != GK_NONE {
+        let w: view str = sym_text(source, lw.tu.syms, sym)
+        fail wgsl_error(.UnknownType, span, "'$w' is not a type here")
+    }
     let pt = lw.tu.syms.entries[sym.to_u64()].predecl_ty
     if pt == PT_NONE {
         let w: view str = sym_text(source, lw.tu.syms, sym)
@@ -827,11 +831,14 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
         let mname = sym_text(source, lw.tu.syms, m.sym).to_owned()
         ir_members.push(naga_ir_core.StructMember { name: .Some(mname), ty: mty, binding, offset })
         lw.struct_meta_pool.push(StructMemberMeta { sym: m.sym, ty: mty })
+        if offset.to_u64() + member_size.to_u64() > MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, m.name_span, "struct member is too large: the most a type can take is $MAX_TYPE_SIZE bytes") }
         offset += member_size
         i += 1
     }
 
     let struct_span = round_up(offset, max_align)
+    if struct_span.to_u64() > MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, decl.name_span, "type is too large: the maximum size is $MAX_TYPE_SIZE bytes") }
+    check_blend_src(lw, ir_members, decl.name_span)?
     let sname = sym_text(source, lw.tu.syms, decl.sym).to_owned()
     let handle = push_type_raw(mut lw, .Some(sname), .Struct { members: ir_members, span: struct_span })
     lw.struct_meta_range[handle.index.to_u64()] = SliceRange { start: meta_start, len: m_len.to_u32() }
@@ -884,12 +891,12 @@ priv fn lower_override_decl(source: str, mut lw: Lowerer, decl: OverrideDecl) fa
     if has_def && (given.is_none() || declared.is_none()) {
         let (dv, open) = eval_override_expr(source, mut lw, decl.init)?
         if dv.lanes != 1 { fail wgsl_error(.TypeMismatch, decl.name_span, "override '$name' must have a scalar type") }
-        let goal = declared ?? scalar_concretize(dv.scalar)
+        let goal = declared ?? (if open { scalar_concretize(dv.scalar) } else { scalar_from_slot(lw.type_descs[concrete_type_of(mut lw, dv, decl.name_span)?.index.to_u64()].scalar) })
         // The stand-in for an expression that couldn't be evaluated yet has no type to compare.
         if !scalar_auto_converts_to(dv.scalar, goal) && !(open && dv.scalar == SCALAR_ABSTRACT_INT) {
             fail wgsl_error(.TypeMismatch, decl.name_span, "cannot assign ${scalar_name(dv.scalar)} to override of type ${scalar_name(goal)}")
         }
-        val = const_val_cast_scalar(dv, goal)
+        val = if open { const_val_cast_scalar(dv, goal) } else { cv_cast(dv, goal, decl.name_span)? }
         entry_state = if open { OVERRIDE_OPEN } else { OVERRIDE_SET }
     }
     let scalar = declared ?? (if has_def { val.scalar } else {
@@ -952,16 +959,12 @@ priv fn lower_global_var_decl(source: str, mut lw: Lowerer, decl: GlobalVarDecl)
     let ty = if decl.ty_idx != NONE_U32 {
         resolve_type_spec(source, mut lw, lw.tu.ty_pool[decl.ty_idx.to_u64()])?
     } else if has_init {
-        let init_ty = cv_type(mut lw, init_val)
-        concrete_type(mut lw, init_ty, decl.name_span)?
+        concrete_type_of(mut lw, init_val, decl.name_span)?
     } else {
         fail wgsl_error(.TypeNotInferable, decl.name_span, "global var requires either a type or an initializer")
     }
 
-    if !has_space {
-        let inner = lw.module.types[ty.index.to_u64()].inner
-        if !(inner is .Image || inner is .Sampler || inner is .BindingArray) { space = .Private }
-    }
+    if !has_space && has_init { fail wgsl_error(.TypeMismatch, decl.name_span, "a module variable with an initializer has to be `var<private>`") }
     if lw.module.types[ty.index.to_u64()].inner is .BindingArray { base, .. } {
         let elem = lw.module.types[base.index.to_u64()].inner
         if !(elem is .Image || elem is .Sampler) {
@@ -1070,7 +1073,7 @@ priv fn concretize_fn_expr(mut lw: Lowerer, mut f: FnOut, expr: naga_ir_core.Han
     let em = lw.f_expr_meta[expr.index.to_u64()]
     let d = lw.type_descs[em.ty.to_u64()]
     if em.const_idx == NONE_U32 || d.kind > TD_ARRAY || (d.kind <= TD_MAT && d.scalar < 10) { return expr }
-    let goal = concrete_type(mut lw, naga_ir_core.Handle { index: em.ty }, span)?
+    let goal = concrete_type_of(mut lw, lw.f_const_pool[em.const_idx.to_u64()], span)?
     try_auto_convert(mut lw, mut f, expr, goal, span)?
 }
 
@@ -2187,7 +2190,7 @@ priv fn lower_stmt(
                         let target_ty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[ty_idx.to_u64()])?
                         try_auto_convert(mut lw, mut f, val, target_ty, span)?
                     } else { concretize_fn_expr(mut lw, mut f, val, span)? }
-                    if is_runtime_sized(lw, expr_ty(lw, final_val)) {
+                    if is_runtime_sized(lw, expr_ty(lw, final_val)) || lw.open_arrays.contains(expr_ty(lw, final_val).index) {
                         fail wgsl_error(.TypeMismatch, span, "type `${type_label(lw, expr_ty(lw, final_val))}` is not constructible")
                     }
                     // `let` names a value, not a constant: it can't size an array, and an index it
