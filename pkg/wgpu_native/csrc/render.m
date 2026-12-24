@@ -218,6 +218,7 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
         bgn_render_state_init(p);
         if (!begin_pass(&b, m, desc)) return p;
         bgn_rec_close(r);
+        if (r->wrote_indirect && e->obj.device->instance->check_indirect) bgn_rec_split(r);
         p->enc = [r->cb renderCommandEncoderWithDescriptor:m];
         if (p->obj.label) p->enc.label = [NSString stringWithUTF8String:p->obj.label];
     }
@@ -394,9 +395,9 @@ void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y,
     BgnRec *r = begin(p, fn);
     if (!r) return;
     float max = (float)p->obj.device->limits.maxTextureDimension2D;
-    if (!(w >= 0 && h >= 0 && w <= max && h <= max)) { bgn_rec_error(r, fn, NULL, "Viewport size {w: %g, h: %g} greater than device's requested `max_texture_dimension_2d` limit %g, or less than zero", w, h, max); return; }
-    if (!(x >= -2 * max && y >= -2 * max && x + w <= 2 * max - 1 && y + h <= 2 * max - 1)) { bgn_rec_error(r, fn, NULL, "Viewport has invalid rect {x: %g, y: %g, w: %g, h: %g} for device's requested limits", x, y, w, h); return; }
-    if (!(lo >= 0 && hi <= 1 && lo <= hi)) { bgn_rec_error(r, fn, NULL, "Viewport minDepth %g and/or maxDepth %g are not in [0, 1]", lo, hi); return; }
+    if (w < 0 || h < 0 || w > max || h > max) { bgn_rec_error(r, fn, NULL, "Viewport size {w: %g, h: %g} greater than device's requested `max_texture_dimension_2d` limit %g, or less than zero", w, h, max); return; }
+    if (x < -2 * max || y < -2 * max || x + w > 2 * max - 1 || y + h > 2 * max - 1) { bgn_rec_error(r, fn, NULL, "Viewport has invalid rect {x: %g, y: %g, w: %g, h: %g} for device's requested limits", x, y, w, h); return; }
+    if (!(lo >= 0 && lo <= 1) || !(hi >= 0 && hi <= 1) || lo > hi) { bgn_rec_error(r, fn, NULL, "Viewport minDepth %g and/or maxDepth %g are not in [0, 1]", lo, hi); return; }
     [p->enc setViewport:(MTLViewport){x, y, w, h, lo, hi}];
 }
 
@@ -507,9 +508,13 @@ static void indirect(WGPURenderPassEncoder p, const char *fn, WGPUBuffer b, uint
     uint32_t stride = indexed ? 20 : 16;
     if (offset % 4) { bgn_rec_error(r, fn, NULL, "Indirect draw offset %llu is not a multiple of 4", offset); return; }
     if (offset > b->size || (uint64_t)stride * count > b->size - offset) { bgn_rec_error(r, fn, NULL, "Indirect buffer uses bytes %llu..%llu using count %u which overruns indirect buffer of size %llu", offset, offset + (uint64_t)stride * count, count, b->size); return; }
+    if (!p->enc) return;
+    bool check = r->device->instance->check_indirect;
     for (uint32_t i = 0; i < count; i++, offset += stride) {
-        if (indexed) [p->enc drawIndexedPrimitives:p->pipe->prim indexType:p->ib_format == WGPUIndexFormat_Uint32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib->mtl indexBufferOffset:p->ib_offset indirectBuffer:b->mtl indirectBufferOffset:offset];
-        else [p->enc drawPrimitives:p->pipe->prim indirectBuffer:b->mtl indirectBufferOffset:offset];
+        uint64_t at = check ? bgn_args_draw(r, b, offset, indexed, indexed ? p->index_limit : p->vertex_limit, p->instance_limit) : offset;
+        id<MTLBuffer> args = check ? r->args : b->mtl;
+        if (indexed) [p->enc drawIndexedPrimitives:p->pipe->prim indexType:p->ib_format == WGPUIndexFormat_Uint32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:p->ib->mtl indexBufferOffset:p->ib_offset indirectBuffer:args indirectBufferOffset:at];
+        else [p->enc drawPrimitives:p->pipe->prim indirectBuffer:args indirectBufferOffset:at];
     }
 }
 void wgpuRenderPassEncoderDrawIndirect(WGPURenderPassEncoder p, WGPUBuffer b, uint64_t o) { indirect(p, "wgpuRenderPassEncoderDrawIndirect", b, o, 1, false); }

@@ -143,6 +143,7 @@ bool bgn_set_group(BgnBindings *b, BgnRec *r, const char *fn, uint32_t index, WG
         }
         if (b->dyn[index][i] != offsets[i]) { b->dyn[index][i] = offsets[i]; changed = true; }
     }
+    r->wrote_indirect |= g->writes_indirect;
     if (changed) {
         b->bg[index] = g;
         b->dirty |= 1u << index;
@@ -251,6 +252,7 @@ WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBuff
     }
     @autoreleasepool {
         bgn_rec_close(r);
+        bgn_args_end(r);
         if (c->obj.label) r->cb.label = [NSString stringWithUTF8String:c->obj.label];
     }
     for (uint32_t i = 0; i < r->ndiscards; i++) {
@@ -272,6 +274,7 @@ void wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer src, 
     if (so % 4 || dof % 4) { bgn_rec_error(r, fn, NULL, "Buffer offset %llu is not aligned to block size or `COPY_BUFFER_ALIGNMENT`", so % 4 ? so : dof); return; }
     if (so > src->size || size > src->size - so) { bgn_rec_error(r, fn, NULL, "Copy of %llu..%llu would end up overrunning the bounds of the Source buffer of size %llu", so, so + size, src->size); return; }
     if (dof > dst->size || size > dst->size - dof) { bgn_rec_error(r, fn, NULL, "Copy of %llu..%llu would end up overrunning the bounds of the Destination buffer of size %llu", dof, dof + size, dst->size); return; }
+    bgn_rec_wrote(r, dst);
     if (size) [bgn_rec_blit(r) copyFromBuffer:src->mtl sourceOffset:so toBuffer:dst->mtl destinationOffset:dof size:size];
 }
 
@@ -284,6 +287,7 @@ void wgpuCommandEncoderClearBuffer(WGPUCommandEncoder e, WGPUBuffer b, uint64_t 
     if (offset % 4) { bgn_rec_error(r, fn, NULL, "Buffer clear offset %llu is not a multiple of `COPY_BUFFER_ALIGNMENT`", offset); return; }
     if (size % 4) { bgn_rec_error(r, fn, NULL, "Buffer clear size %llu is not a multiple of `COPY_BUFFER_ALIGNMENT`", size); return; }
     if (offset > b->size || size > b->size - offset) { bgn_rec_error(r, fn, NULL, "Clear of %llu..%llu would end up overrunning the bounds of the buffer of size %llu", offset, offset + size, b->size); return; }
+    bgn_rec_wrote(r, b);
     if (size) [bgn_rec_blit(r) fillBuffer:b->mtl range:NSMakeRange(offset, size) value:0];
 }
 
@@ -376,6 +380,7 @@ static void buffer_texture_copy(WGPUCommandEncoder e, const char *fn, const WGPU
     if (why) { bgn_rec_error(r, fn, NULL, "%s", why); free(why); return; }
     if (!size->width || !size->height || !size->depthOrArrayLayers) return;
     copy_init(r, t, size, ci.aspects, to_texture);
+    if (!to_texture) bgn_rec_wrote(r, b->buffer);
     WGPUTexture x = t->texture;
     bool d3 = x->dim == WGPUTextureDimension_3D;
     uint32_t slices = d3 ? 1 : size->depthOrArrayLayers;
@@ -473,6 +478,7 @@ void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder e, WGPUQuerySet q, uin
     if (offset > dst->size || bytes > dst->size - offset) { bgn_rec_error(r, fn, NULL, "Resolving queries %u..%u would end up overrunning the bounds of the destination buffer of size %llu using offsets %llu..%llu", first, first + count, dst->size, offset, offset + bytes); return; }
     bgn_rec_use(r, q);
     if (!count) return;
+    bgn_rec_wrote(r, dst);
     id<MTLBlitCommandEncoder> blit = bgn_rec_blit(r);
     if (q->type == WGPUQueryType_Occlusion) {
         [blit copyFromBuffer:q->buf sourceOffset:(uint64_t)first * 8 toBuffer:dst->mtl destinationOffset:offset size:bytes];
@@ -523,7 +529,12 @@ void wgpuCommandEncoderPushDebugGroup(WGPUCommandEncoder e, WGPUStringView label
     BgnRec *r = bgn_encoder_rec(e, "wgpuCommandEncoderPushDebugGroup");
     if (!r) return;
     e->debug_depth++;
-    @autoreleasepool { bgn_rec_close(r); [r->cb pushDebugGroup:sv_string(label)]; }
+    @autoreleasepool {
+        bgn_rec_close(r);
+        if (!r->groups) r->groups = [NSMutableArray new];
+        [r->groups addObject:sv_string(label)];
+        [r->cb pushDebugGroup:r->groups.lastObject];
+    }
 }
 void wgpuCommandEncoderPopDebugGroup(WGPUCommandEncoder e) {
     const char *fn = "wgpuCommandEncoderPopDebugGroup";
@@ -531,5 +542,5 @@ void wgpuCommandEncoderPopDebugGroup(WGPUCommandEncoder e) {
     if (!r) return;
     if (!e->debug_depth) { bgn_rec_error(r, fn, NULL, "Cannot pop debug group, because number of pushed debug groups is zero"); return; }
     e->debug_depth--;
-    @autoreleasepool { bgn_rec_close(r); [r->cb popDebugGroup]; }
+    @autoreleasepool { bgn_rec_close(r); [r->groups removeLastObject]; [r->cb popDebugGroup]; }
 }

@@ -254,8 +254,7 @@ static char *texture_problem(WGPUDevice d, const WGPUTextureDescriptor *t) {
         if (t->usage & WGPUTextureUsage_StorageBinding) return bgn_format_text("Multisampled textures can't have STORAGE_BINDING usage");
         if (!(t->usage & WGPUTextureUsage_RenderAttachment)) return bgn_format_text("Multisampled textures must have RENDER_ATTACHMENT usage");
         if (!(fl & FMT_MSAA)) return bgn_format_text("Format %s does not support multisampling", f->name);
-        bool any = bgn_feature(d, WGPUNativeFeature_TextureAdapterSpecificFormatFeatures) && [d->mtl supportsTextureSampleCount:t->sampleCount];
-        if (t->sampleCount != 4 && !any) return bgn_format_text("Sample count %u is not supported by format %s on this device", t->sampleCount, f->name);
+        if (!bgn_samples_ok(d, t->sampleCount)) return bgn_format_text("Sample count %u is not supported by format %s on this device", t->sampleCount, f->name);
     }
     if (t->usage & WGPUTextureUsage_RenderAttachment && !(fl & FMT_RENDER)) return bgn_format_text("Texture usages RENDER_ATTACHMENT are not allowed on a texture of type %s", f->name);
     if (t->usage & WGPUTextureUsage_StorageBinding && !(fl & (FMT_ST_R | FMT_ST_W | FMT_ST_RW))) return bgn_format_text("Texture usages STORAGE_BINDING are not allowed on a texture of type %s", f->name);
@@ -505,8 +504,8 @@ WGPUSampler wgpuDeviceCreateSampler(WGPUDevice d, WGPUSamplerDescriptor const *d
         bgn_error(d, fn, label, "Features ADDRESS_MODE_CLAMP_TO_ZERO are required but not enabled on the device");
         return s;
     }
-    if (!(k.lo >= 0)) { bgn_error(d, fn, label, "Invalid lod_min_clamp: %g. Must be greater or equal to 0.0", k.lo); return s; }
-    if (!(k.hi >= k.lo)) { bgn_error(d, fn, label, "Invalid lod_max_clamp: %g. Must be greater or equal to lod_min_clamp (which is %g).", k.hi, k.lo); return s; }
+    if (k.lo < 0) { bgn_error(d, fn, label, "Invalid lod_min_clamp: %g. Must be greater or equal to 0.0", k.lo); return s; }
+    if (k.hi < k.lo) { bgn_error(d, fn, label, "Invalid lod_max_clamp: %g. Must be greater or equal to lod_min_clamp (which is %g).", k.hi, k.lo); return s; }
     if (k.aniso < 1) { bgn_error(d, fn, label, "Invalid anisotropic clamp: %u. Must be at least 1.", k.aniso); return s; }
     if (k.aniso != 1 && !(k.mag && k.min && k.mip)) {
         bgn_error(d, fn, label, "Invalid filter mode for %s: Nearest. When anisotropic clamp is not 1 (it is %u), all filter modes must be linear.", !k.min ? "minFilter" : !k.mag ? "magFilter" : "mipmapFilter", k.aniso);

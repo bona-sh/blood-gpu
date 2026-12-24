@@ -177,7 +177,10 @@ void bgn_rec_close(BgnRec *r) {
 void bgn_rec_recycle(WGPUDevice d, BgnRec *r) {
     uint64_t serial = r->serial;
     r->cb = nil;
-    r->nused = r->ninits = r->ndiscards = 0;
+    [r->before removeAllObjects];
+    [r->groups removeAllObjects];
+    r->nused = r->ninits = r->ndiscards = r->nargs = 0;
+    r->wrote_indirect = false;
     free(r->err);
     r->err = NULL;
     os_unfair_lock_lock(&d->life);
@@ -190,6 +193,8 @@ void bgn_rec_recycle(WGPUDevice d, BgnRec *r) {
 void bgn_rec_drop(WGPUDevice d, BgnRec *r) {
     @autoreleasepool {
         bgn_rec_close(r);
+        r->run = 0;
+        bgn_args_end(r);
         bgn_rec_recycle(d, r);
     }
 }

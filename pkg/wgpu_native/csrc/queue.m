@@ -70,7 +70,7 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     s->recs = recs;
     uint32_t n = 0;
     for (BgnRec *r = recs; r; r = r->next) {
-        n++;
+        n += 1 + (uint32_t)r->before.count;
         for (uint32_t i = 0; i < r->nused; i++) {
             if (r->used[i]->kind != BGN_BUFFER) continue;
             WGPUBuffer b = (WGPUBuffer)r->used[i];
@@ -89,11 +89,16 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     atomic_store(&d->submitted, index);
     @autoreleasepool {
         /* The recordings may be recycled as soon as the last commit happens. */
-        for (BgnRec *r = recs, *next; n--; r = next) {
-            next = r->next;
-            id<MTLCommandBuffer> cb = r->cb;
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
-            [cb commit];
+        for (BgnRec *r = recs; n;) {
+            BgnRec *next = r->next;
+            NSArray *before = r->before.count ? [r->before copy] : nil;
+            id<MTLCommandBuffer> last = r->cb;
+            for (NSUInteger i = 0; i <= before.count; i++, n--) {
+                id<MTLCommandBuffer> cb = i < before.count ? before[i] : last;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
+                [cb commit];
+            }
+            r = next;
         }
     }
     return index;
@@ -376,6 +381,9 @@ void bgn_queue_free(WGPUDevice d) {
         free(r->used);
         free(r->inits);
         free(r->discards);
+        r->before = nil;
+        r->groups = nil;
+        r->args = nil;
         free(r);
     }
     free(d->maps);
