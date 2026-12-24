@@ -163,7 +163,7 @@ static bool begin_depth(Begin *b, MTLRenderPassDescriptor *m, const WGPURenderPa
 }
 
 void bgn_render_state_init(WGPURenderPassEncoder p) {
-    p->scope.id = bgn_pass_id();
+    bgn_scope_begin(&p->scope);
     p->query = BGN_NONE;
     p->s[0].sizes_slot = p->s[1].sizes_slot = 0xff;
 }
@@ -210,7 +210,7 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
     WGPURenderPassEncoder p = bgn_new(sizeof *p, BGN_RENDER_PASS, e->obj.device, desc->label);
     BgnRec *r = bgn_encoder_rec(e, fn);
     p->obj.error = true;
-    if (!r) return p;
+    if (!r) { p->end_error = e->finished || e->open; return p; }
     if (r->ndiscards) bgn_flush_discards(r);
     @autoreleasepool {
         MTLRenderPassDescriptor *m = [MTLRenderPassDescriptor new];
@@ -252,6 +252,7 @@ static void close_pass(WGPURenderPassEncoder p) {
         BGN_GROW(r->discards, r->ndiscards, r->cdiscards);
         r->discards[r->ndiscards++] = (BgnInit){v->tex, v->mip, 1, v->layer, 1, INIT_DISCARDED, (uint8_t)p->att[i].aspects};
     }
+    bgn_scope_end(&p->scope);
     p->rec = NULL;
     p->parent->open = NULL;
 }
@@ -259,10 +260,13 @@ static void close_pass(WGPURenderPassEncoder p) {
 void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     NEED(p, "render pass encoder");
     const char *fn = "wgpuRenderPassEncoderEnd";
+    bool again = p->end_error;
+    p->end_error = true;
     if (!p->rec) {
-        if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The render pass has already ended");
+        if (again) bgn_error(p->obj.device, fn, bgn_label(p), "The render pass has already ended, or its encoder could not begin it");
         return;
     }
+    if (p->parent->finished) bgn_error(p->obj.device, fn, bgn_label(p), "The command encoder was finished before the render pass ended");
     if (p->debug_depth) bgn_rec_error(p->rec, fn, NULL, "A debug group was not popped before the pass ended");
     if (p->query != BGN_NONE) bgn_rec_error(p->rec, fn, NULL, "An occlusion query was not ended before the pass ended");
     close_pass(p);
@@ -275,7 +279,7 @@ void bgn_render_pass_free(WGPURenderPassEncoder p) {
     }
     bgn_unref(p->parent);
     p->enc = nil;
-    free(p->scope.t);
+    bgn_scope_free(&p->scope);
     free(p->query_used);
     free(p);
 }
@@ -386,12 +390,11 @@ void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuffer b, 
 void wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, WGPUColor const *c) {
     if (!c) bgn_panic("wgpuRenderPassEncoderSetBlendConstant: invalid color");
     if (!begin(p, "wgpuRenderPassEncoderSetBlendConstant")) return;
-    p->blend_set = true;
     [p->enc setBlendColorRed:(float)c->r green:(float)c->g blue:(float)c->b alpha:(float)c->a];
 }
 
 void wgpuRenderPassEncoderSetStencilReference(WGPURenderPassEncoder p, uint32_t v) {
-    if (!begin(p, "wgpuRenderPassEncoderSetStencilReference") || p->m_stencil == v) return;
+    if (!begin(p, "wgpuRenderPassEncoderSetStencilReference") || p->m_stencil == (v &= 0xff)) return; /* Metal would compare the bits a stencil can't have */
     p->m_stencil = v;
     [p->enc setStencilReferenceValue:v];
 }
@@ -441,7 +444,6 @@ static bool vertex_limits(WGPURenderPassEncoder p, BgnRec *r, const char *fn, WG
 static __attribute__((noinline)) bool prepare(WGPURenderPassEncoder p, BgnRec *r, const char *fn) {
     WGPURenderPipeline q = p->pipe;
     if (unlikely(!q)) { bgn_rec_error(r, fn, NULL, "Render pipeline must be set"); return false; }
-    if (unlikely(q->needs_blend_constant && !p->blend_set)) { bgn_rec_error(r, fn, NULL, "Blend constant needs to be set"); return false; }
     BgnBindings *b = &p->b;
     WGPUPipelineLayout l = q->layout;
     uint32_t dirty = b->dirty;
@@ -457,14 +459,14 @@ static __attribute__((noinline)) bool prepare(WGPURenderPassEncoder p, BgnRec *r
             if (!same && unlikely(g->has_arrays)) use_arrays(e, g);
             b->applied[i] = g;
         }
-        if (dirty & (DIRTY_GROUPS | DIRTY_PIPE)) bgn_put_sizes(e, BGN_STAGE_FRAGMENT, &p->s[1], &q->fs, b, NULL);
+        if (dirty & (DIRTY_GROUPS | DIRTY_PIPE)) bgn_put_sizes(e, BGN_STAGE_FRAGMENT, &p->s[1], &q->fs, b, NULL, NULL);
         if (dirty & DIRTY_IMM && l->immediates) {
             if (q->vs.uses_immediates) bgn_put_bytes(e, BGN_STAGE_VERTEX, &p->s[0], 0, b->imm, l->immediates);
             if (q->fs.uses_immediates) bgn_put_bytes(e, BGN_STAGE_FRAGMENT, &p->s[1], 0, b->imm, l->immediates);
         }
     }
     if (dirty & DIRTY_VB && !vertex_limits(p, r, fn, q)) return false;
-    if (likely(e != nil)) bgn_put_sizes(e, BGN_STAGE_VERTEX, &p->s[0], &q->vs, b, p->vb);
+    if (likely(e != nil)) bgn_put_sizes(e, BGN_STAGE_VERTEX, &p->s[0], &q->vs, b, p->vb, q->vb);
     b->dirty = 0;
     return true;
 }

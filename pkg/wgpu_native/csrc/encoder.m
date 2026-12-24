@@ -18,7 +18,7 @@ void bgn_rec_error(BgnRec *r, const char *fn, const char *label, const char *fmt
 
 BgnRec *bgn_encoder_rec(WGPUCommandEncoder e, const char *fn) {
     if (unlikely(!e)) bgn_panic("%s: invalid command encoder (NULL)", fn);
-    BgnRec *r = e->obj.error ? NULL : e->rec;
+    BgnRec *r = e->finished ? NULL : e->rec;
     if (unlikely(!r)) {
         if (!e->obj.error) bgn_error(e->obj.device, fn, bgn_label(e), "Command encoder is already finished");
         return NULL;
@@ -50,41 +50,75 @@ bool bgn_use_buffer(BgnRec *r, const char *fn, WGPUBuffer b, WGPUBufferUsage nee
 }
 
 /* ---- Usage scopes ---------------------------------------------------------------------------------------- */
-uint64_t bgn_pass_id(void) {
-    static _Atomic uint64_t next = 1;
-    return atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+/* The object word holds what the last pass to use the object saw. A pass that finds the word of another one, which may
+ * have replaced its own, asks its list instead. When no other pass was open as this one began, only later ones may have. */
+static _Atomic uint64_t scopes = 1 << 20; /* next id << 20 | how many are open */
+void bgn_scope_begin(BgnScopeList *s) {
+    uint64_t w = atomic_fetch_add_explicit(&scopes, 1 << 20 | 1, memory_order_acq_rel);
+    s->id = w >> 20;
+    s->floor = w & 0xfffff ? 1 : s->id;
+    s->n = s->hashed = 0;
+}
+void bgn_scope_end(BgnScopeList *s) {
+    if (s->id) atomic_fetch_sub_explicit(&scopes, 1, memory_order_release);
+    s->id = 0;
 }
 
-/* The object word only holds what one pass saw last, so with several recording threads it can
- * miss a conflict but never invent one. */
-static inline uint32_t scope_add(BgnObj *o, uint64_t id, uint32_t use) {
-    uint64_t w = atomic_load_explicit(&o->scope, memory_order_relaxed);
-    uint32_t all = (w >> 8 == id ? (uint32_t)(w & 0xff) : 0) | use;
-    atomic_store_explicit(&o->scope, id << 8 | all, memory_order_relaxed);
-    return all;
+/* The place of `o` in the table: the one with its last entry, or a free one. */
+static uint32_t *scope_slot(BgnScopeList *s, const void *o) {
+    uint32_t i = (uint32_t)(((uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> 32) & (s->nhash - 1);
+    while (s->hash[i] && s->t[s->hash[i] - 1].obj != o) i = (i + 1) & (s->nhash - 1);
+    return &s->hash[i];
+}
+static __attribute__((noinline)) uint32_t scope_seen(BgnScopeList *s, const void *o) {
+    if (s->n <= 16) {
+        for (uint32_t i = s->n; i-- > 0;) if (s->t[i].obj == o) return s->t[i].seen;
+        return 0;
+    }
+    if (!s->hashed || s->n * 2 > s->nhash) {
+        if (s->n * 2 > s->nhash) { s->nhash = 64; while (s->nhash < s->n * 4) s->nhash *= 2; }
+        s->hash = bgn_realloc(s->hash, s->nhash * sizeof *s->hash);
+        memset(s->hash, 0, s->nhash * sizeof *s->hash);
+        s->hashed = 0;
+    }
+    for (; s->hashed < s->n; s->hashed++) *scope_slot(s, s->t[s->hashed].obj) = s->hashed + 1;
+    uint32_t at = *scope_slot(s, o);
+    return at ? s->t[at - 1].seen : 0;
+}
+/* Adds a use and gives the ones there were. */
+static inline uint32_t scope_add(BgnScopeList *s, BgnObj *o, uint32_t use) {
+    uint64_t w = atomic_load_explicit(&o->scope, memory_order_relaxed), id = w >> 8;
+    uint32_t seen = id == s->id ? (uint32_t)(w & 0xff) : unlikely(id >= s->floor) ? scope_seen(s, o) : 0;
+    if (id != s->id || (seen | use) != seen) atomic_store_explicit(&o->scope, s->id << 8 | seen | use, memory_order_relaxed);
+    return seen;
 }
 static inline bool conflicting(uint32_t uses) { return uses & USE_WRITES && uses & (uses - 1); }
 
 bool bgn_scope_texture(BgnScopeList *s, BgnRec *r, const char *fn, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, uint8_t use) {
-    uint32_t all = scope_add(&t->obj, s->id, use);
+    uint32_t all = scope_add(s, &t->obj, use) | use;
     if (unlikely(conflicting(all)))
         for (uint32_t i = 0; i < s->n; i++) {
-            BgnTexScope *x = &s->t[i];
-            if (x->tex == t && x->aspects & aspects && conflicting(x->use | use) && x->mip < mip + mips && mip < x->mip + x->mips && x->layer < layer + layers && layer < x->layer + x->layers) {
+            BgnScopeUse *x = &s->t[i];
+            if (x->obj == t && x->aspects & aspects && conflicting(x->use | use) && x->mip < mip + mips && mip < x->mip + x->mips && x->layer < layer + layers && layer < x->layer + x->layers) {
                 bgn_rec_error(r, fn, NULL, "Attempted to use Texture with '%s' label (mips %u..%u layers %u..%u) with conflicting usages in one usage scope: 0x%x and 0x%x", bgn_label(t), mip, mip + mips, layer, layer + layers, x->use, use);
                 return false;
             }
         }
     BGN_GROW(s->t, s->n, s->cap);
-    s->t[s->n++] = (BgnTexScope){t, mip, mips, layer, layers, aspects, use};
+    s->t[s->n++] = (BgnScopeUse){t, mip, mips, layer, layers, aspects, use, (uint8_t)all};
     return true;
 }
 
 bool bgn_scope_buffer(BgnScopeList *s, BgnRec *r, const char *fn, WGPUBuffer b, uint8_t use) {
-    uint32_t all = scope_add(&b->obj, s->id, use);
-    if (likely(!conflicting(all))) return true;
-    bgn_rec_error(r, fn, NULL, "Attempted to use Buffer with '%s' label with conflicting usages in one usage scope: 0x%x", bgn_label(b), all);
-    return false;
+    uint32_t seen = scope_add(s, &b->obj, use), all = seen | use;
+    if (likely(seen == all)) return true;
+    if (unlikely(conflicting(all))) {
+        bgn_rec_error(r, fn, NULL, "Attempted to use Buffer with '%s' label with conflicting usages in one usage scope: 0x%x", bgn_label(b), all);
+        return false;
+    }
+    BGN_GROW(s->t, s->n, s->cap);
+    s->t[s->n++] = (BgnScopeUse){.obj = b, .use = use, .seen = (uint8_t)all};
+    return true;
 }
 
 bool bgn_scope_group(BgnScopeList *s, BgnRec *r, const char *fn, WGPUBindGroup g) {
@@ -187,7 +221,6 @@ bool bgn_check_groups(BgnBindings *b, BgnRec *r, const char *fn, WGPUPipelineLay
         if (!need) continue;
         WGPUBindGroup g = b->bg[i];
         if (unlikely(!g)) {
-            if (!need->n) continue; /* an empty layout asks for nothing */
             bgn_rec_error(r, fn, NULL, "The BindGroupLayout with '%s' label at index %u is not compatible with the current pipeline: no bind group is set at this index", bgn_label(need), i);
             return false;
         }
@@ -231,7 +264,8 @@ WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBuff
     const char *fn = "wgpuCommandEncoderFinish";
     WGPUDevice d = e->obj.device;
     WGPUCommandBuffer c = bgn_new(sizeof *c, BGN_COMMAND_BUFFER, d, desc ? desc->label : (WGPUStringView){0});
-    BgnRec *r = e->obj.error ? NULL : e->rec;
+    BgnRec *r = e->finished ? NULL : e->rec;
+    e->finished = true;
     if (!r) {
         c->obj.error = true;
         bgn_error(d, fn, bgn_label(e), e->obj.error ? "Command encoder is invalid" : "Command encoder is already finished");
@@ -246,7 +280,6 @@ WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBuff
         c->obj.error = true;
         if (e->open) e->rec = r; /* the pass still needs it; dropped with the encoder */
         else bgn_rec_drop(d, r);
-        e->obj.error = true;
         bgn_error(d, fn, bgn_label(e), "%s", text);
         free(text);
         return c;
@@ -299,9 +332,10 @@ MTLBlitOption bgn_blit_option(WGPUTexture t, uint32_t aspects) {
 }
 
 /* Checks everything about the texture side; fills the clamped extent Metal wants. */
-static char *check_texture_side(const WGPUTexelCopyTextureInfo *t, const WGPUExtent3D *e, WGPUTextureUsage need, BgnCopyInfo *out) {
+static char *check_texture_side(WGPUDevice d, const WGPUTexelCopyTextureInfo *t, const WGPUExtent3D *e, WGPUTextureUsage need, BgnCopyInfo *out) {
     WGPUTexture x = t->texture;
     if (!x) bgn_panic("invalid texture for a copy operation");
+    if (x->obj.device != d) return bgn_format_text("Texture with '%s' label belongs to another device", bgn_label(x));
     if (x->obj.error || x->obj.destroyed) return bgn_format_text("Texture with '%s' label %s", bgn_label(x), x->obj.error ? "is invalid" : "has been destroyed");
     if (!(x->usage & need)) return bgn_format_text("Usage flags 0x%llx of Texture with '%s' label do not contain required usage flags %s", (unsigned long long)x->usage, bgn_label(x), need == WGPUTextureUsage_CopySrc ? "COPY_SRC" : "COPY_DST");
     if (t->mipLevel >= x->mips) return bgn_format_text("Texture mip level %u is out of range, the texture has %u", t->mipLevel, x->mips);
@@ -309,11 +343,11 @@ static char *check_texture_side(const WGPUTexelCopyTextureInfo *t, const WGPUExt
     out->aspects = bgn_aspect_mask(f, t->aspect);
     if (!out->aspects) return bgn_format_text("Texture aspect %u is not in the texture format %s", (unsigned)t->aspect, f->name);
     uint32_t vw = bgn_mip(x->size.width, t->mipLevel), vh = bgn_mip(x->size.height, t->mipLevel);
-    uint32_t d = x->dim == WGPUTextureDimension_3D ? bgn_mip(x->size.depthOrArrayLayers, t->mipLevel) : x->size.depthOrArrayLayers;
+    uint32_t vd = x->dim == WGPUTextureDimension_3D ? bgn_mip(x->size.depthOrArrayLayers, t->mipLevel) : x->size.depthOrArrayLayers;
     uint32_t w = ALIGN_UP(vw, f->bw), h = ALIGN_UP(vh, f->bh);
     if (t->origin.x > w || e->width > w - t->origin.x) return bgn_format_text("Copy of X %u..%llu would end up overrunning the bounds of the texture of size %u", t->origin.x, (unsigned long long)t->origin.x + e->width, w);
     if (t->origin.y > h || e->height > h - t->origin.y) return bgn_format_text("Copy of Y %u..%llu would end up overrunning the bounds of the texture of size %u", t->origin.y, (unsigned long long)t->origin.y + e->height, h);
-    if (t->origin.z > d || e->depthOrArrayLayers > d - t->origin.z) return bgn_format_text("Copy of Z %u..%llu would end up overrunning the bounds of the texture of size %u", t->origin.z, (unsigned long long)t->origin.z + e->depthOrArrayLayers, d);
+    if (t->origin.z > vd || e->depthOrArrayLayers > vd - t->origin.z) return bgn_format_text("Copy of Z %u..%llu would end up overrunning the bounds of the texture of size %u", t->origin.z, (unsigned long long)t->origin.z + e->depthOrArrayLayers, vd);
     if (t->origin.x % f->bw || t->origin.y % f->bh) return bgn_format_text("Copy origin (%u, %u) is not aligned to the block size of %s", t->origin.x, t->origin.y, f->name);
     if (e->width % f->bw || e->height % f->bh) return bgn_format_text("Copy size (%u, %u) is not a multiple of the block size of %s", e->width, e->height, f->name);
     if ((!(f->aspects & ASPECT_COLOR) || x->samples > 1) && (t->origin.x || t->origin.y || e->width != vw || e->height != vh))
@@ -325,8 +359,7 @@ static char *check_texture_side(const WGPUTexelCopyTextureInfo *t, const WGPUExt
 char *bgn_check_linear_copy(WGPUDevice d, const WGPUTexelCopyTextureInfo *t, const WGPUTexelCopyBufferLayout *l, uint64_t size, const WGPUExtent3D *e, bool to_texture, bool queue, BgnCopyInfo *out) {
     if (!l->bytesPerRow) bgn_panic("invalid bytesPerRow");
     if (!l->rowsPerImage) bgn_panic("invalid rowsPerImage");
-    if (t->texture && t->texture->obj.device != d) return bgn_format_text("Texture with '%s' label belongs to another device", bgn_label(t->texture));
-    char *why = check_texture_side(t, e, to_texture ? WGPUTextureUsage_CopyDst : WGPUTextureUsage_CopySrc, out);
+    char *why = check_texture_side(d, t, e, to_texture ? WGPUTextureUsage_CopyDst : WGPUTextureUsage_CopySrc, out);
     if (why) return why;
     WGPUTexture x = t->texture;
     const BgnFormat *f = x->fmt;
@@ -418,8 +451,8 @@ void wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, WGPUTexelCopyT
     BgnRec *r = bgn_encoder_rec(e, fn);
     if (!r) return;
     BgnCopyInfo a = {0}, b = {0};
-    char *why = check_texture_side(src, size, WGPUTextureUsage_CopySrc, &a);
-    if (!why) why = check_texture_side(dst, size, WGPUTextureUsage_CopyDst, &b);
+    char *why = check_texture_side(e->obj.device, src, size, WGPUTextureUsage_CopySrc, &a);
+    if (!why) why = check_texture_side(e->obj.device, dst, size, WGPUTextureUsage_CopyDst, &b);
     WGPUTexture s = src->texture, t = dst->texture;
     uint32_t n = size->depthOrArrayLayers;
     if (!why) {

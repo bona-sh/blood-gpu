@@ -49,6 +49,7 @@ if [ ${#programs[@]} -eq 0 ]; then
     for f in "$here"/scenes/*.c; do programs+=("scene-$(basename "$f" .c)"); done
 fi
 script=$OUT/batch.sh
+: > "$script.new"
 for p in "${programs[@]}"; do
     case $p in
         runtime | faults) c=("$OUT/$p") ;;

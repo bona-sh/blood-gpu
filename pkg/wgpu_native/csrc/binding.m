@@ -221,7 +221,7 @@ WGPUPipelineLayout bgn_pipeline_layout_make(WGPUDevice d, const char *fn, WGPUBi
         return l;
     }
     for (uint32_t i = 0; i < n; i++)
-        if (groups[i]) { bgn_ref(groups[i]); l->groups[i] = groups[i]; }
+        if (groups[i] && groups[i]->n) { bgn_ref(groups[i]); l->groups[i] = groups[i]; } /* an empty layout is a hole, as WebGPU says */
     return l;
 }
 

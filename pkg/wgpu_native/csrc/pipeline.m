@@ -269,7 +269,17 @@ static WGPUPipelineLayout derive_layout(WGPUDevice d, const char *fn, Stage *sta
         return NULL;
     }
     WGPUBindGroupLayout l[BGN_MAX_GROUPS] = {0};
-    for (uint32_t i = 0; i < ngroups; i++) l[i] = bgn_layout_make(d, groups[i].e ? groups[i].e : bgn_calloc(1, sizeof(BgnBinding)), groups[i].n, true, (WGPUStringView){0});
+    for (uint32_t i = 0; i < ngroups; i++) {
+        if (!groups[i].n) continue;
+        l[i] = bgn_layout_make(d, groups[i].e, groups[i].n, true, (WGPUStringView){0});
+        for (uint32_t j = 0; j < i; j++) /* equal groups of one pipeline are interchangeable */
+            if (l[j] && l[j]->n == l[i]->n && !memcmp(l[j]->e, l[i]->e, l[i]->n * sizeof *l[i]->e)) {
+                bgn_unref(l[i]);
+                bgn_ref(l[j]);
+                l[i] = l[j];
+                break;
+            }
+    }
     WGPUPipelineLayout p = bgn_pipeline_layout_make(d, fn, l, ngroups, immediates, (WGPUStringView){0});
     for (uint32_t i = 0; i < ngroups; i++) bgn_unref(l[i]);
     return p;
@@ -323,6 +333,7 @@ static char *match_layout(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, Bg
             if (g->kind != BGN_KIND_TEXTURE || !(g->flags & BGN_GLOBAL_SAMPLED_WITH_FILTERING)) continue;
             const BgnBinding *e = &l->groups[g->group]->e[bgn_layout_find(l->groups[g->group], g->binding)];
             if (e->sample_type == WGPUTextureSampleType_UnfilterableFloat) BAD("Non-filterable float textures can't be sampled with a filtering sampler");
+            if (e->sample_type == WGPUTextureSampleType_Sint || e->sample_type == WGPUTextureSampleType_Uint) BAD("Integer textures can't be sampled with a filtering sampler");
         }
 #undef BAD
     (void)d;
@@ -693,7 +704,6 @@ static char *color_targets(WGPUDevice d, const WGPUFragmentState *f, uint32_t sa
                 if (i) return bgn_format_text("Color state [%u] is invalid: Blend factors with a second source are only valid for render target 0", i);
                 *dual = true;
             }
-            p->needs_blend_constant |= s == WGPUBlendFactor_Constant || s == WGPUBlendFactor_OneMinusConstant || o == WGPUBlendFactor_Constant || o == WGPUBlendFactor_OneMinusConstant;
             if ((op == WGPUBlendOperation_Min || op == WGPUBlendOperation_Max) && ((s && s != WGPUBlendFactor_One) || o != WGPUBlendFactor_One))
                 return bgn_format_text("Color state [%u] is invalid: Blend factors for min and max operations must be `One`, but are %u and %u", i, s, o);
         }
