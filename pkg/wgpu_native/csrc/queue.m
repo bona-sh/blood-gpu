@@ -441,7 +441,7 @@ static id<MTLBuffer> zeros(WGPUDevice d) {
 }
 
 void bgn_clear_texture(WGPUDevice d, BgnRec *r, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers) {
-    if (!t->mtl) return; /* destroyed */
+    if (t->obj.destroyed) return;
     @autoreleasepool {
         bool d3 = t->dim == WGPUTextureDimension_3D, pass = t->mtl.usage & MTLTextureUsageRenderTarget;
         if (pass) bgn_rec_close(r);
@@ -484,7 +484,7 @@ void bgn_apply_init(WGPUDevice d, const BgnInit *i) {
 }
 
 void bgn_clear_plane(BgnRec *r, WGPUTexture t, uint32_t mip, uint32_t plane) {
-    if (!t->mtl) return; /* destroyed */
+    if (t->obj.destroyed) return;
     @autoreleasepool {
         bgn_rec_close(r);
         clear_with_pass(r, t, ASPECT_COLOR, mip, plane);

@@ -357,8 +357,6 @@ static char *check_texture_side(WGPUDevice d, const WGPUTexelCopyTextureInfo *t,
 }
 
 char *bgn_check_linear_copy(WGPUDevice d, const WGPUTexelCopyTextureInfo *t, const WGPUTexelCopyBufferLayout *l, uint64_t size, const WGPUExtent3D *e, bool to_texture, bool queue, BgnCopyInfo *out) {
-    if (!l->bytesPerRow) bgn_panic("invalid bytesPerRow");
-    if (!l->rowsPerImage) bgn_panic("invalid rowsPerImage");
     char *why = check_texture_side(d, t, e, to_texture ? WGPUTextureUsage_CopyDst : WGPUTextureUsage_CopySrc, out);
     if (why) return why;
     WGPUTexture x = t->texture;

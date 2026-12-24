@@ -184,9 +184,7 @@ void wgpuBufferDestroy(WGPUBuffer b) {
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&b->obj.destroyed, true)) {
         if (b->map_state != MAP_NONE) unmap(d, b);
-        id<MTLBuffer> m = b->mtl;
-        b->mtl = nil;
-        bgn_retire_id(d, m);
+        bgn_retire_mtl(b);
     }
     pthread_mutex_unlock(&d->qlock);
     bgn_deliver(d);
@@ -354,9 +352,7 @@ void wgpuTextureDestroy(WGPUTexture t) {
     WGPUDevice d = t->obj.device;
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&t->obj.destroyed, true)) {
-        id<MTLTexture> m = t->mtl;
-        t->mtl = nil;
-        bgn_retire_id(d, m);
+        bgn_retire_mtl(t);
     }
     pthread_mutex_unlock(&d->qlock);
 }
@@ -369,7 +365,7 @@ WGPUTextureFormat wgpuTextureGetFormat(WGPUTexture t) { NEED(t, "texture"); retu
 uint32_t wgpuTextureGetMipLevelCount(WGPUTexture t) { NEED(t, "texture"); return t->mips; }
 uint32_t wgpuTextureGetSampleCount(WGPUTexture t) { NEED(t, "texture"); return t->samples; }
 WGPUTextureUsage wgpuTextureGetUsage(WGPUTexture t) { NEED(t, "texture"); return t->usage; }
-void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { NEED(t, "texture"); return (__bridge void *)t->mtl; }
+void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { NEED(t, "texture"); return t->obj.destroyed ? NULL : (__bridge void *)t->mtl; }
 
 /* ---- Views -------------------------------------------------------------------------------------- */
 static WGPUTextureFormat aspect_format(WGPUTextureFormat f, uint32_t aspects) {
@@ -452,7 +448,9 @@ WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor c
     bool bound = v->usage & (WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding);
     if (bound || v->format != aspect_format(t->format, v->aspects)) @autoreleasepool {
         static const MTLTextureType types[] = {MTLTextureType2D, MTLTextureType1D, MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureTypeCubeArray, MTLTextureType3D};
+        os_unfair_lock_lock(&d->life); /* another thread may be destroying the texture */
         id<MTLTexture> base = t->mtl;
+        os_unfair_lock_unlock(&d->life);
         if (!base) { bgn_error(d, fn, bgn_label(v), "Texture with '%s' label has been destroyed", bgn_label(t)); return v; }
         MTLTextureType type = t->samples > 1 ? MTLTextureType2DMultisample : types[v->dim];
         MTLPixelFormat pf = bgn_format(v->format)->mtl;

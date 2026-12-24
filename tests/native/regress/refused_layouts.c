@@ -1,4 +1,5 @@
-/* The stride of a vertex buffer without attributes is checked too; a bind group layout entry has one kind. */
+/* The stride of a vertex buffer without attributes is checked too, a bind group layout entry has one kind, and rows of
+ * no bytes or images of no rows are errors only where something is copied. */
 #include "../common/bt.h"
 
 int main(void) {
@@ -20,5 +21,13 @@ int main(void) {
     n = bt_errors();
     wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &two});
     printf("a buffer and a texture: %d\n", bt_errors() - n);
+    n = bt_errors();
+    WGPUTexture t = bt_texture(&bt, "t", 4, 4, 1, 1, 1, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_CopyDst);
+    static const struct { uint32_t w, h, row, rows; } C[] = {{4, 4, 0, 4}, {4, 4, 16, 0}, {4, 4, 16, 4}, {0, 0, 0, 0}};
+    for (int i = 0; i < 4; i++) {
+        wgpuQueueWriteTexture(bt.queue, &(WGPUTexelCopyTextureInfo){.texture = t, .aspect = WGPUTextureAspect_All}, (uint8_t[64]){0}, 64, &(WGPUTexelCopyBufferLayout){0, C[i].row, C[i].rows}, &(WGPUExtent3D){C[i].w, C[i].h, 1});
+        printf("%ux%u texels, %u bytes per row, %u rows: %d\n", C[i].w, C[i].h, C[i].row, C[i].rows, bt_errors() - n);
+        n = bt_errors();
+    }
     return 0;
 }

@@ -69,5 +69,7 @@ int main(void) {
         bt_compute(&bt, "gather", m, "cs", wgpuDeviceCreatePipelineLayout(bt.device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 1, .bindGroupLayouts = &g}));
         n = said(filtering ? "integers with a filtering sampler" : "integers with a non-filtering sampler", n);
     }
+    bt_compute(&bt, "gather", m, "cs", NULL);
+    said("integers with an automatic layout", n);
     return 0;
 }
