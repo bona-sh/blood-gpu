@@ -120,3 +120,78 @@ test "bad translation requests" {
         release_result(m)
     }
 }
+
+test "SPIR-V modules reflect and translate" {
+    provide { Threads } {
+        let plan = naga_wgsl.override_plan(.Defaults)
+        let ir = lower_wgsl("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }", mut plan) catch {
+            CompileError { .. } => { assert false; return }
+        }
+        let bytes = naga_spv.write_module_bytes(ir)?
+        let m = compile(SOURCE_SPIRV, 0, bytes)
+        assert m.text == ""
+        assert m.words[1] == 1
+        assert m.words[2] == 1
+        let h = store_result(move m)
+        let req: Vec<u32> = [2, 7, 0x301, 30, NONE_WORD, 1, 0, 1, 4, 6, NONE_WORD, NONE_WORD, 1, 0]
+        let t = translate_result(h, "main", req, "")
+        assert t.text.contains("[[buffer(6)]]")
+        assert t.words[1] == 3
+        release_result(h)
+        let junk: Vec<u8> = [1, 2, 3, 4]
+        assert !compile(SOURCE_SPIRV, 0, junk).ok
+    }
+}
+
+test "GLSL modules reflect and translate" {
+    provide { Threads } {
+        let source = "#version 450\nlayout(location = 0) in vec3 p;\nlayout(set = 0, binding = 0) uniform U { mat4 m; } u;\nvoid main() { gl_Position = u.m * vec4(p, 1.0); }\n"
+        let m = compile(SOURCE_GLSL, 0, source)
+        assert m.text == ""
+        let h = store_result(move m)
+        let req: Vec<u32> = [0, 7, 0x301, 30, NONE_WORD, 1, 0, 0, 0, 2, NONE_WORD, NONE_WORD, 0, 0]
+        let t = translate_result(h, "main", req, "")
+        assert t.text.contains("[[buffer(2)]]")
+        assert t.text.contains("[[attribute(0)]]")
+        release_result(h)
+        assert compile(SOURCE_GLSL, 7, source).text == "Unknown shader stage 7"
+    }
+}
+
+test "point size is written only when asked for" {
+    provide { Threads } {
+        let h = store_result(compile(SOURCE_WGSL, 0, "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(); }"))
+        let req: Vec<u32> = [0, 7, 0x301, NONE_WORD, NONE_WORD, 0, 0]
+        assert !translate_result(h, "main", req, "").text.contains("[[point_size]]")
+        req[1] = 15
+        assert translate_result(h, "main", req, "").text.contains("[[point_size]]")
+        release_result(h)
+    }
+}
+
+priv const ATOMICS: str = "
+@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
+fn unused_helper(i: u32) { atomicStore(&a[i], 0u); }
+@compute @workgroup_size(1) fn other() { unused_helper(1u); }
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    atomicStore(&a[id.x], atomicAdd(&a[id.y], 2u));
+}
+"
+
+test "atomics are checked with either policy, and unreached functions left out" {
+    let plan = naga_wgsl.override_plan(.Defaults)
+    let ir = lower_wgsl(ATOMICS, mut plan) catch { CompileError { .. } => { assert false; return } }
+    let options = naga_msl.default_options()
+    let pipeline = naga_msl.default_pipeline_options()
+    pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: .Compute, name: "main" })
+    options.bounds_check_policies.buffer = .ReadZeroSkipWrite
+    let skipped = naga_msl.write_string(ir, options, pipeline)?.source
+    assert skipped.contains(" ? ")
+    assert skipped.contains(" : DefaultConstructible()")
+    assert skipped.contains("if (")
+    assert !skipped.contains("unused_helper")
+    options.bounds_check_policies.buffer = .Restrict
+    let clamped = naga_msl.write_string(ir, options, pipeline)?.source
+    assert clamped.contains("metal::min(")
+    assert !clamped.contains("DefaultConstructible()")
+}
