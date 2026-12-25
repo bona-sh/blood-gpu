@@ -1,1 +1,158 @@
+/// Benchmarks of the GLSL parser and the HLSL, GLSL and WGSL writers (`blood bench`): three shaders per iteration.
 namespace naga_hlsl_glsl
+
+priv fn bench_vertex_glsl() -> str {
+    """
+#version 450 core
+#define LIGHT_SCALE 1.25
+
+layout(std140, set = 0, binding = 0) uniform FrameUniforms {
+    mat4 view_proj;
+    mat4 model;
+    vec4 light_dir;
+    vec4 tint;
+} frame;
+
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_norm;
+layout(location = 2) in vec2 in_uv;
+
+layout(location = 0) out vec3 v_world_norm;
+layout(location = 1) out vec2 v_uv;
+layout(location = 2) out vec4 v_color;
+
+void main() {
+    vec4 local_p = vec4(in_pos.x, in_pos.y, in_pos.z, 1.0);
+    vec4 world_p = frame.model * local_p;
+    gl_Position = frame.view_proj * world_p;
+    v_world_norm = in_norm;
+    v_uv = in_uv;
+    v_color = frame.tint * LIGHT_SCALE;
+}
+"""
+}
+
+priv fn bench_fragment_glsl() -> str {
+    """
+#version 450 core
+
+layout(std140, set = 0, binding = 0) uniform Material {
+    vec4 albedo;
+    vec4 emissive;
+    float roughness;
+    float alpha_cutoff;
+} mat;
+
+layout(location = 0) in vec3 v_norm;
+layout(location = 1) in vec2 v_uv;
+layout(location = 2) in vec4 v_color;
+
+layout(location = 0) out vec4 out_color;
+
+vec3 apply_tint(vec3 c, vec3 e, float k) {
+    return c * k + e;
+}
+
+void main() {
+    if (mat.albedo.w < mat.alpha_cutoff) {
+        discard;
+    }
+    float side = gl_FrontFacing ? 1.0 : 0.5;
+    vec3 rgb = apply_tint(mat.albedo.xyz * v_color.xyz, mat.emissive.xyz, side);
+    out_color = vec4(rgb.x, rgb.y, rgb.z, mat.albedo.w);
+}
+"""
+}
+
+priv fn bench_compute_glsl() -> str {
+    """
+#version 450 core
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InData {
+    float values[];
+} src;
+
+layout(std430, set = 0, binding = 1) buffer OutData {
+    float values[];
+} dst;
+
+shared float cache[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationIndex;
+    float sum = src.values[gid];
+    for (int i = 0; i < 8; i++) {
+        sum += 0.125;
+    }
+    cache[lid] = sum;
+    memoryBarrierShared();
+    barrier();
+    dst.values[gid] = cache[lid] * 2.0;
+}
+"""
+}
+
+/// The three shaders as modules.
+priv fn bench_modules() -> Vec<(naga_ir_core.Module, GlslPipelineOptions)> fails { GlslParseError } {
+    [
+        (parse_glsl(bench_vertex_glsl(), .Vertex)?, GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }),
+        (parse_glsl(bench_fragment_glsl(), .Fragment)?, GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" }),
+        (parse_glsl(bench_compute_glsl(), .Compute)?, GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }),
+    ]
+}
+
+@derive(Copy, Eq)
+priv enum BenchTarget {
+    Hlsl
+    Glsl
+    Wgsl
+}
+
+/// Bytes of the three shaders in one language, 0 if one is refused.
+priv fn bytes_in(target: BenchTarget, modules: Vec<(naga_ir_core.Module, GlslPipelineOptions)>) -> u64 {
+    let n: u64 = 0
+    for m in modules {
+        let text = match target {
+            .Hlsl => (try write_hlsl(m.0, HlslOptions.default())).ok()
+            .Glsl => (try write_glsl(m.0, GlslOptions.default(), m.1)).ok()
+            .Wgsl => (try write_wgsl(m.0)).ok()
+        }
+        let .Some(t) = text else { return 0 }
+        n += t.len()
+    }
+    n
+}
+
+priv fn bench_writer(mut b: std.perf.Bencher, target: BenchTarget) -> u64 {
+    let modules = (try bench_modules()).ok() ?? []
+    b.set_bytes_per_iter(bytes_in(target, modules))
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bytes_in(target, modules)) }
+    acc
+}
+
+pub fn bench_glsl_parse_suite(mut b: std.perf.Bencher) -> u64 {
+    let sources = [(bench_vertex_glsl(), naga_ir_core.ShaderStage.Vertex), (bench_fragment_glsl(), naga_ir_core.ShaderStage.Fragment), (bench_compute_glsl(), naga_ir_core.ShaderStage.Compute)]
+    b.set_bytes_per_iter(sources[0].0.len() + sources[1].0.len() + sources[2].0.len())
+    let frontend = GlslFrontend.new()
+    let acc: u64 = 0
+    while b.step() {
+        for s in sources {
+            if (try frontend.parse(s.0, GlslParseOptions.from_stage(s.1))) is .Ok(m) { acc = acc.wrapping_add(m.types.len()) }
+        }
+    }
+    acc
+}
+
+pub fn bench_hlsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Hlsl) }
+
+pub fn bench_glsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Glsl) }
+
+pub fn bench_wgsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Wgsl) }
+
+test "the_benchmark_shaders_are_written_by_every_writer" {
+    let modules = bench_modules()?
+    for target in [BenchTarget.Hlsl, BenchTarget.Glsl, BenchTarget.Wgsl] { assert bytes_in(target, modules) > 0 }
+}
