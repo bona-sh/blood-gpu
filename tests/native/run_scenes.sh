@@ -1,8 +1,11 @@
 #!/bin/bash
 # Renders every scene on two builds of libwgpu_native.dylib and compares the pictures.
-#   REF_LIB=dir TEST_LIB=dir [GPU_RUN="wrapper args"] [OUT=dir] [FRAMES=n] tests/native/run_scenes.sh [scene...]
+#   REF_LIB=dir TEST_LIB=dir [GPU_RUN="wrapper args"] [OUT=dir] [FRAMES=n] [RUNS=6] tests/native/run_scenes.sh [scene...]
 # REF_LIB and TEST_LIB are the directories holding each libwgpu_native.dylib. The same binary runs on both.
 # GPU_RUN goes in front of every program that uses the GPU, e.g. a script that takes a lock and sets a time limit.
+# A few pixels of many_draws and ocean change from run to run on a busy M4, with the official library too. A scene that
+# differs is therefore drawn again on both, up to RUNS times. It passes if the reference gave more than one result and both
+# gave the same at least once, picture and extra buffers alike.
 # Exits non-zero if a scene does not build, run cleanly, or match.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,15 +17,7 @@ for d in "$REF_LIB" "$TEST_LIB"; do [ -f "$d/libwgpu_native.dylib" ] || { echo "
 OUT=${OUT:-$here/../../target/native-scenes}
 mkdir -p "$OUT/ref" "$OUT/test" "$OUT/again" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
-
-# Allowed difference per scene: channel values over T count as different, P percent of the pixels may be, PSNR at
-# least D dB. The official library gives byte-identical results from run to run, so a scene not listed here must
-# match exactly. Every entry needs its reason.
-# scene | T | P | D | reason
-tolerances='
-pbr_shadows | 1 | 0 | 110 | one pixel on an M4: Metal adds up the shadow filter in another order with our loop guard; the same with the loop unrolled
-'
-tolerance() { printf '%s\n' "$tolerances" | awk -F'|' -v s="$1" '{ gsub(/[ \t]/, "", $1) } $1 == s { print "--over", $2+0, "--percent", $3+0, "--psnr", $4+0 }'; }
+RUNS=${RUNS:-6}
 
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -I "$here/../../pkg/wgpu_native/include")
 cc "${flags[@]}" "$here/common/compare.c" -o "$OUT/compare" || exit 2
@@ -45,6 +40,9 @@ render() { # lib directory, ref|test, scene
     ${run[@]+"${run[@]}"} /usr/bin/env DYLD_LIBRARY_PATH="$1" BT_SHADER_DIR="$here/scenes" "$OUT/$3" --out "$OUT/$2/$3" ${extra[@]+"${extra[@]}"} > "$OUT/$2/$3.log" 2>&1
 }
 
+# Fails without a picture: two runs that drew nothing didn't draw the same.
+digest() { [ -s "$OUT/$1/$2.raw" ] && cat "$OUT/$1/$2".raw "$OUT/$1/$2".*.raw 2>/dev/null | shasum | cut -d' ' -f1; } # ref|test|again, scene
+
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  pictures in $OUT"
 printf '%-14s %9s %9s %9s %9s  %s\n' scene 'cpu ref' 'cpu test' 'wall ref' 'wall test' 'result (ms per frame)'
 failed=0
@@ -65,23 +63,21 @@ for s in "${scenes[@]}"; do
         extras=()
         while IFS= read -r x; do [ -n "$x" ] && extras+=(--extra "$x"); done < <(
             for f in "$OUT/ref/$s".*.raw "$OUT/test/$s".*.raw; do [ -f "$f" ] && basename "$f" .raw | cut -c$((${#s} + 2))-; done | sort -u)
-        read -r -a tol <<< "$(tolerance "$s")"
-        verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${tol[@]+"${tol[@]}"} ${extras[@]+"${extras[@]}"})
+        verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${extras[@]+"${extras[@]}"})
         code=$?
-        if [ $code -eq 1 ] && [ -z "${tol[*]:-}" ] && [[ "$verdict" != *DIFFERS* ]]; then
-            # Some GPUs don't give the reference the same picture twice. Then the test library may differ from it
-            # by no more than twice what two runs of the reference differ by, while all extra buffers must still match.
-            render "$REF_LIB" again "$s" && own=$("$OUT/compare" "$OUT/ref/$s" "$OUT/again/$s" ${extras[@]+"${extras[@]}"})
-            case ${own:-ok} in
-                "FAIL max "*)
-                    if [[ "$own" != *DIFFERS* ]]; then
-                        read -r over percent <<< "$(echo "$own" | awk '{ n = split($3, c, ","); for (i = 1; i <= n; i++) if (c[i] > m) m = c[i]; print m, 2 * $5 }')"
-                        now=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" --over "$over" --percent "0" ${extras[@]+"${extras[@]}"})
-                        [ -n "$now" ] && awk -v a="$(echo "$verdict" | awk '{ print $5 + 0 }')" -v b="$percent" 'BEGIN { exit !(a <= b) }' \
-                            && case $now in ok*) verdict="$now (two runs of the reference: ${own#FAIL })"; code=0 ;; esac
-                    fi ;;
-            esac
-            own=
+        if [ $code -eq 1 ] && [[ "$verdict" == "FAIL max "* && "$verdict" != *BLANK* ]]; then
+            refs=$(digest ref "$s") tests=$(digest test "$s")
+            for ((n = 2; n <= RUNS; n++)); do
+                render "$REF_LIB" again "$s" && refs+=$'\n'$(digest again "$s") && render "$TEST_LIB" again "$s" && tests+=$'\n'$(digest again "$s") \
+                    || { verdict="$verdict; run $n failed, see $OUT/again/$s.log"; break; }
+                both=$(comm -12 <(sort -u <<< "$refs") <(sort -u <<< "$tests") | head -1)
+                [ -n "$both" ] && [ "$(sort -u <<< "$refs" | grep -c .)" -gt 1 ] && { code=0; break; }
+            done
+            if [ $code -eq 0 ]; then
+                verdict="ok the reference varies: $(grep -c "$both" <<< "$refs") of its $n runs and $(grep -c "$both" <<< "$tests") of $n here gave the same (run 1: ${verdict#FAIL })"
+            else
+                verdict="$verdict ($(sort -u <<< "$refs" | grep -c .) different results in $(grep -c . <<< "$refs") runs of the reference, $(sort -u <<< "$tests" | grep -c .) in $(grep -c . <<< "$tests") here)"
+            fi
         fi
         [ $code -eq 0 ] || case $verdict in FAIL*) ;; *) verdict="FAIL compare exited $code: $verdict" ;; esac
     fi

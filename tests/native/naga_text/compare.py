@@ -3,18 +3,19 @@
 
 compare.py REFERENCE OURS [LIST] [--show N]
 
-Two texts count as the same if they differ in nothing but the language version line and how loops are kept from being
-assumed finite, which is different on purpose (see ModuleWriter.put_loop).
+Two texts count as the same if they differ in nothing but the language version line and what is different on purpose:
+how loops are kept from being assumed finite (ModuleWriter.put_loop) and the fence at the start (put_entry_point).
 """
 import collections
 import os
 import re
 import sys
 
-GUARD = re.compile(
+OURS = re.compile(
     r"^ *(uint2 loop_bound\w* = uint2\(\w+\);"
     r"|if \(metal::all\(loop_bound\w* == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*"
     r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);"
+    r"|metal::atomic_thread_fence\(metal::mem_flags::mem_device, metal::memory_order_relaxed\);"
     r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
     re.M,
 )
@@ -30,7 +31,7 @@ def entries(path):
         head, body = part.split("\n", 1)
         if not body.startswith("//ERR"):
             body = re.sub(r"^// language: metal.*\n", "", body, count=1, flags=re.M)
-            body = GUARD.sub("", body)
+            body = OURS.sub("", body)
         out[tuple(head.split(" ", 1))] = body
     return out
 

@@ -216,44 +216,57 @@ pub fn handle_wgsl_ndjson_line(mut sc: ShaderCompiler, line: str) -> str {
 
     out.push_str("{\"id\":")
     push_json_escaped(mut out, id)
-    let msl_result = try {
-        let m = sc.parse_and_validate(wgsl)?
-        let _ = sc.compile_msl_into(m)?
-        m
+    // Metal output comes from the core IR, the rest from the full one. Each backend refuses shaders of its own, which
+    // doesn't keep the others from writing them; `ok` is about Metal.
+    let core = try sc.parse_and_validate(wgsl)
+    let error = ""
+    let msl_src = ""
+    match core {
+        .Ok(m) => match (try sc.compile_msl_into(m)) {
+            .Ok(_) => { msl_src = sc.msl_str() }
+            .Err(e) => { error = pipeline_error_message(e) }
+        }
+        .Err(e) => { error = pipeline_error_message(e) }
     }
-    let module = match msl_result {
-        .Ok(m) => m
+    let refused: Vec<str> = []
+    let full: Option<naga_ir.Module> = match (try parse_wgsl_module(wgsl)) {
+        .Ok(m) => .Some(m)
         .Err(e) => {
-            out.push_str(",\"ok\":false,\"msl_bytes\":0,\"spv_words\":0,\"hlsl_bytes\":0,\"glsl_bytes\":0,\"msl\":\"\",\"error\":")
-            push_json_escaped(mut out, pipeline_error_message(e))
-            out.push_str("}")
-            return out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
+            if error.is_empty() { refused.push(pipeline_error_message(e)) }
+            .None
         }
     }
-    let msl_src = sc.msl_str()
-    out.push_str(",\"ok\":true,\"msl_bytes\":")
+    let spv_words: u64 = 0
+    let hlsl_bytes: u64 = 0
+    let glsl_bytes: u64 = 0
+    let spv_well_formed = false
+    if core is .Ok(m) {
+        spv_words = size_or_refusal(try sc.compile_spv_into(m), mut refused)
+        spv_well_formed = spv_words > 0 && sc.spv_checker.check_structure_fast(sc.spv_buf)
+    }
+    if full is .Some(m) {
+        hlsl_bytes = size_or_refusal(try sc.compile_hlsl_into(m), mut refused)
+        glsl_bytes = size_or_refusal(try sc.compile_glsl_into(m), mut refused)
+    }
+    let wgsl_out = ""
+    if core is .Ok(m) {
+        match (try naga_hlsl_glsl.write_wgsl(m)) {
+            .Ok(text) => { wgsl_out = text }
+            .Err(_) => refused.push("WGSL writer refused the module")
+        }
+    }
+    out.push_str(",\"ok\":")
+    push_bool(mut out, error.is_empty())
+    out.push_str(",\"msl_bytes\":")
     out.push_u64(msl_src.len())
-    // The other backends refuse some shaders Metal output supports. Report each refusal instead of
-    // failing the whole shader.
-    let refused: Vec<str> = []
     out.push_str(",\"spv_words\":")
-    let spv_words = size_or_refusal(try sc.compile_spv_into(module), mut refused)
     out.push_u64(spv_words)
-    out.push_str(",\"spv_valid\":")
-    push_bool(mut out, refused.is_empty() && sc.spv_verifier.verify_fast(sc.spv_buf))
+    out.push_str(",\"spv_well_formed\":")
+    push_bool(mut out, spv_well_formed)
     out.push_str(",\"hlsl_bytes\":")
-    let hlsl_bytes = size_or_refusal(try sc.compile_hlsl_into(module), mut refused)
     out.push_u64(hlsl_bytes)
     out.push_str(",\"glsl_bytes\":")
-    let glsl_bytes = size_or_refusal(try sc.compile_glsl_into(module), mut refused)
     out.push_u64(glsl_bytes)
-    let wgsl_out = match (try naga_hlsl_glsl.write_wgsl(module)) {
-        .Ok(text) => text
-        .Err(_) => {
-            refused.push("WGSL writer refused the module")
-            ""
-        }
-    }
     out.push_str(",\"refused\":[")
     for i in 0..refused.len() {
         if i > 0 { out.push_str(",") }
@@ -269,12 +282,14 @@ pub fn handle_wgsl_ndjson_line(mut sc: ShaderCompiler, line: str) -> str {
         }
     }
     out.push_str("],\"hlsl\":")
-    push_json_escaped(mut out, if hlsl_bytes > 0 { sc.hlsl_str() } else { "" })
+    push_json_escaped(mut out, if hlsl_bytes > 0 { sc.hlsl } else { "" })
     out.push_str(",\"glsl\":")
-    push_json_escaped(mut out, if glsl_bytes > 0 { sc.glsl_str() } else { "" })
+    push_json_escaped(mut out, if glsl_bytes > 0 { sc.glsl } else { "" })
     out.push_str(",\"wgsl\":")
     push_json_escaped(mut out, wgsl_out)
-    out.push_str(",\"error\":\"\"}")
+    out.push_str(",\"error\":")
+    push_json_escaped(mut out, error)
+    out.push_str("}")
     out.to_str() catch { std.Malformed { .. } => "{\"id\":\"\",\"ok\":false,\"error\":\"utf8\"}" }
 }
 
@@ -396,7 +411,9 @@ priv fn bench_stage(mut sc: ShaderCompiler, corpus: Vec<str>, iters: u64, stage:
                         n += sc.msl_str().len()
                     }
                     if stage == .AllBackends {
-                        n += sc.compile_spv_into(m)? + sc.compile_hlsl_into(m)? + sc.compile_glsl_into(m)?
+                        let full = parse_wgsl_module(s)?
+                        let sizes = sc.compile_text_into(full)?
+                        n += sc.compile_spv_into(m)? + sizes.0 + sizes.1
                     }
                     n
                 }
@@ -431,7 +448,7 @@ pub fn run_naga_benchmark(corpus: Vec<str>, iters_per_shader: u64) -> NagaBenchS
         }
         if compiled is .Ok(_) {
             ok.push(s.clone())
-            if (try sc.compile_all_into(s, true)) is .Ok(sz) && sz.spv_valid { all4.push(s.clone()) }
+            if (try sc.compile_all_into(s, true)) is .Ok(sz) && sz.spv_well_formed { all4.push(s.clone()) }
         }
     }
     let pv = bench_stage(mut sc, ok, iters, .ParseValidate)

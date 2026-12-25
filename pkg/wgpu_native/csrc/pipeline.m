@@ -503,6 +503,10 @@ static void mark_immutable(MTLPipelineBufferDescriptorArray *a, WGPUPipelineLayo
     }
 }
 
+/* Apple's compiler crashes on a few valid shaders with loops. It takes those with the other guard against endless loops,
+ * which is slower. The first error is the one to report if that fails too. */
+static const char retry_text[] = "Metal could not create pipeline '%s' (%s); trying again with other loop guards";
+
 /* ---- Compute pipelines ----------------------------------------------------------------------------------------- */
 static WGPUPipelineLayout pick_layout(WGPUDevice d, const char *fn, WGPUPipelineLayout given, Stage *s, uint32_t n, char **why) {
     if (!given) return derive_layout(d, fn, s, n, why);
@@ -542,6 +546,14 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             mark_immutable(m.buffers, p->layout, BGN_STAGE_COMPUTE, &p->cs);
             NSError *e = nil;
             p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:&e];
+            if (!p->pso) {
+                bgn_log(WGPULogLevel_Warn, retry_text, label, e.localizedDescription.UTF8String);
+                char *no = NULL;
+                m.computeFunction = translate(d, &s, p->layout, BGN_TRANSLATE_VOLATILE_LOOPS, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &no);
+                if (!no) p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:NULL];
+                if (no) bgn_log(WGPULogLevel_Warn, "%s", no);
+                free(no);
+            }
             p->wg = MTLSizeMake(w[0], w[1], w[2]);
             if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
             else if (total > p->pso.maxTotalThreadsPerThreadgroup) why = bgn_format_text("The workgroup has %llu invocations, but Metal can run only %lu at once for this shader", total, (unsigned long)p->pso.maxTotalThreadsPerThreadgroup);
@@ -861,7 +873,8 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             why = bgn_format_text("Error matching FRAGMENT shader requirements against the pipeline: Fragment shader writes depth, but pipeline does not have a depth attachment");
         uint32_t room = BGN_BUFFER_SLOTS - p->nvb;
         if (!why && p->layout->sizes_slot[0] > room) why = bgn_format_text("The vertex stage uses %u buffers and %u vertex buffers; Metal has room for %u in total", p->layout->sizes_slot[0], p->nvb, BGN_BUFFER_SLOTS);
-        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0, room, v, p, &p->vs, &why);
+        uint32_t points = desc->primitive.topology == WGPUPrimitiveTopology_PointList ? BGN_TRANSLATE_POINT_SIZE : 0;
+        if (!why) m.vertexFunction = translate(d, &s[0], p->layout, points, room, v, p, &p->vs, &why);
         if (!why && f) m.fragmentFunction = translate(d, &s[1], p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->fs, &why);
         if (!why) {
             if (*label) m.label = [NSString stringWithUTF8String:label];
@@ -876,6 +889,15 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
             mark_immutable(m.fragmentBuffers, p->layout, BGN_STAGE_FRAGMENT, &p->fs);
             NSError *e = nil;
             p->pso = [d->mtl newRenderPipelineStateWithDescriptor:m error:&e];
+            if (!p->pso) {
+                bgn_log(WGPULogLevel_Warn, retry_text, label, e.localizedDescription.UTF8String);
+                char *no = NULL;
+                m.vertexFunction = translate(d, &s[0], p->layout, points | BGN_TRANSLATE_VOLATILE_LOOPS, room, v, p, &p->vs, &no);
+                if (!no && f) m.fragmentFunction = translate(d, &s[1], p->layout, BGN_TRANSLATE_VOLATILE_LOOPS, BGN_BUFFER_SLOTS, NULL, NULL, &p->fs, &no);
+                if (!no) p->pso = [d->mtl newRenderPipelineStateWithDescriptor:m error:NULL];
+                if (no) bgn_log(WGPULogLevel_Warn, "%s", no);
+                free(no);
+            }
             if (!p->pso) why = bgn_format_text("Metal could not create the pipeline: %s", e.localizedDescription.UTF8String);
         }
         if (why) {

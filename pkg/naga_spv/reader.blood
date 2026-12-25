@@ -116,6 +116,13 @@ priv fn decor_empty() -> DecorInfo {
     }
 }
 
+/// The IR's `arrayLength` for one type of pointer.
+@derive(Copy, Eq)
+priv struct LengthFn {
+    pointer: u32
+    result: u32
+}
+
 @derive(Copy, Eq)
 priv struct PointerEntry {
     storage_class: u32
@@ -240,6 +247,8 @@ pub struct SpvDecoder {
     priv raw_fns: Vec<RawFnSpan>
     priv swapped_buf: Vec<u32>
     priv phi_stores: Vec<PhiStore>
+    priv length_fns: Vec<LengthFn>
+    priv helpers: u32                // number of functions with a body
     priv local_inits: Vec<(u32, u32)> // (local variable, initializer id) of the current function
     priv switch_merges: Vec<u32>     // merge labels of the switches being rebuilt
     priv in_branch: bool             // rebuilding a block that may not run exactly once
@@ -328,6 +337,8 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
         raw_fns: Vec.with_capacity<RawFnSpan>(16),
         swapped_buf: Vec.new<u32>(),
         phi_stores: Vec.with_capacity<PhiStore>(16),
+        length_fns: [],
+        helpers: 0,
         switch_merges: [],
         local_inits: [],
         in_branch: false,
@@ -339,7 +350,7 @@ priv fn decoder_with_cap(opts: ReadOptions, cap: u64) -> SpvDecoder {
         pool_locals: Vec.with_capacity<Vec<naga_ir_core.LocalVariable>>(16),
         pool_exprs: Vec.with_capacity<Vec<naga_ir_core.Expression>>(16),
         pool_stmts: Vec.with_capacity<Vec<naga_ir_core.Statement>>(32),
-        pool_handles: Vec.with_capacity<Vec<naga_ir_core.Handle>>(32),
+        pool_handles: Vec.with_capacity<Vec<naga_ir_core.Handle>>(128),
         pool_out_slots: Vec.with_capacity<Vec<Option<u32>>>(4),
         glsl_ext_id: 0,
         non_semantic_ids: Vec.with_capacity<u32>(4),
@@ -413,6 +424,7 @@ priv fn SpvDecoder.reset(mut r: SpvDecoder) -> u32 {
     r.decor_pool.clear()
     r.member_decors.clear()
     r.ptr_pool.clear()
+    r.length_fns.clear()
     r.const_lit_pool.clear()
     r.const_comp_pool.clear()
     r.const_comp_ids.clear()
@@ -1569,17 +1581,20 @@ priv fn SpvDecoder.decode_barrier_flags(r: SpvDecoder, sem_id: u32, bound: u32) 
     flags
 }
 
-priv fn SpvDecoder.build_entry_return_stmt(mut r: SpvDecoder, mut fb: FnBuild) -> naga_ir_core.Statement {
+/// End an entry point: return the values its output variables hold now.
+priv fn SpvDecoder.push_entry_return(mut r: SpvDecoder, mut fb: FnBuild, mut stmts: Vec<naga_ir_core.Statement>) {
     let nout = fb.output_slot_exprs.len()
     if nout == 0 {
-        return .Return { value: .None }
+        stmts.push(.Return { value: .None })
+        return
     }
     if nout == 1 && fb.output_struct_ty.is_none() {
         let vh: Option<naga_ir_core.Handle> = match fb.output_slot_exprs[0] {
             .Some(e) => .Some(naga_ir_core.Handle { index: e }),
             .None => .None,
         }
-        return .Return { value: vh }
+        stmts.push(.Return { value: vh })
+        return
     }
     if fb.output_struct_ty is .Some(sty) {
         let comps = r.take_handles(nout)
@@ -1594,9 +1609,11 @@ priv fn SpvDecoder.build_entry_return_stmt(mut r: SpvDecoder, mut fb: FnBuild) -
             }
         }
         let ce = fb.push_expr(.Compose { ty: naga_ir_core.Handle { index: sty }, components: comps })
-        return .Return { value: .Some(naga_ir_core.Handle { index: ce }) }
+        stmts.push(.Emit { start: ce, end: ce + 1 })
+        stmts.push(.Return { value: .Some(naga_ir_core.Handle { index: ce }) })
+        return
     }
-    .Return { value: .None }
+    stmts.push(.Return { value: .None })
 }
 
 /// Note the type of every id, so instructions can check their operands.
@@ -1616,6 +1633,63 @@ priv fn SpvDecoder.record_result_types(mut r: SpvDecoder, words: [u32], bound: u
 /// The type of a value that has already been resolved.
 priv fn SpvDecoder.value_type(r: SpvDecoder, id: u32, bound: u32) -> naga_ir_core.Handle fails { ReadError } {
     naga_ir_core.Handle { index: r.lookup_type_handle(r.id_ty[id.to_u64()], bound)? }
+}
+
+/// Where the memory that pointer expression `e` points into lives. A SPIR-V pointer type doesn't say
+/// whether a storage buffer can be written, so two variables that differ in that can share one.
+priv fn memory_space(out: naga_ir_core.Module, func: naga_ir_core.Function, e: u32) -> Option<naga_ir_core.AddressSpace> {
+    let at = e
+    loop {
+        match func.expressions[at.to_u64()] {
+            .Access { base, .. } | .AccessIndex { base, .. } => at = base.index
+            .GlobalVariable { handle } => return .Some(out.global_variables[handle.index.to_u64()].space)
+            .FunctionArgument { index } => match out.types[func.arguments[index.to_u64()].ty.index.to_u64()].inner {
+                .Pointer { space, .. } => return .Some(space)
+                _ => return .None
+            }
+            _ => return .None
+        }
+    }
+}
+
+/// Handle of the built-in that gives the length of member `member` of the block `owner` points to.
+/// `array` is the expression that points to that member. These functions come after all functions with a body.
+priv fn SpvDecoder.length_function(
+    mut r: SpvDecoder,
+    mut out: naga_ir_core.Module,
+    func: naga_ir_core.Function,
+    array: u32,
+    owner: u32,
+    member: u32,
+    result_ty: u32,
+    bound: u32,
+) -> naga_ir_core.Handle fails { ReadError } {
+    let owner_ty = r.id_ty[owner.to_u64()]
+    if owner_ty == 0 || owner_ty >= bound || r.get_id_kind(owner_ty) != R_POINTER { fail .InvalidId { id: owner } }
+    let owner_h = r.ptr_pool[r.id_val[owner_ty.to_u64()].to_u64()].handle
+    let .Pointer { base: block, .. } = out.types[owner_h.to_u64()].inner else { fail .InvalidId { id: owner } }
+    let .Some(space) = memory_space(out, func, array) else { fail .InvalidId { id: owner } }
+    let member_ty: Option<naga_ir_core.Handle> = match out.types[block.index.to_u64()].inner {
+        .Struct { members, .. } => if member.to_u64() < members.len() { .Some(members[member.to_u64()].ty) } else { .None }
+        .Array { size: .None, .. } => .Some(block)
+        _ => .None
+    }
+    let .Some(base) = member_ty else { fail .InvalidOperand { detail: "OpArrayLength needs a runtime-sized array" } }
+    let pointer: Option<u32> = .None
+    for i in 0..out.types.len() {
+        if out.types[i].inner is .Pointer { base: b, space: s } {
+            if b == base && s == space { pointer = .Some(i.to_u32()) }
+        }
+    }
+    let wanted = LengthFn {
+        pointer: pointer ?? push_module_type(mut out, .None, .Pointer { base, space }),
+        result: r.lookup_type_handle(result_ty, bound)?,
+    }
+    for i in 0..r.length_fns.len() {
+        if r.length_fns[i] == wanted { return naga_ir_core.Handle { index: r.helpers + i.to_u32() } }
+    }
+    r.length_fns.push(wanted)
+    naga_ir_core.Handle { index: r.helpers + r.length_fns.len().to_u32() - 1 }
 }
 
 /// SPIR-V puts the signedness in the instruction, and the IR takes it from the operand type. Refuse
@@ -2028,7 +2102,7 @@ priv fn SpvDecoder.emit_block_instructions(
             continue
         }
 
-        if op == OP_STORE || op == OP_ATOMIC_STORE || op == OP_IMAGE_WRITE || op == OP_COPY_MEMORY || op == OP_FUNCTION_CALL || op == OP_CONTROL_BARRIER || op == OP_MEMORY_BARRIER {
+        if op == OP_STORE || op == OP_ATOMIC_STORE || op == OP_IMAGE_WRITE || op == OP_COPY_MEMORY || op == OP_FUNCTION_CALL || op == OP_ARRAY_LENGTH || op == OP_CONTROL_BARRIER || op == OP_MEMORY_BARRIER {
             let cur_len = fb.func.expressions.len().to_u32()
             if cur_len > emit_start {
                 push_emits(mut stmts, fb.func.expressions, emit_start, cur_len)
@@ -2143,6 +2217,26 @@ priv fn SpvDecoder.emit_block_instructions(
                     .Some(naga_ir_core.Handle { index: cr })
                 }
                 stmts.push(.Call { function: naga_ir_core.Handle { index: fn_handle }, arguments: args, result: res_opt })
+                emit_start = fb.func.expressions.len().to_u32()
+            }
+            68 => {
+                if wc != 5 { fail .InvalidWordCount { op, wc: wc.to_u32() } }
+                let owner_id = words[s + 3]
+                let array = r.resolve_ssa(mut fb, owner_id, bound)?
+                if r.get_aux_kind(owner_id) != AUX_WRAPPED_GVAR {
+                    array = fb.push_expr(.AccessIndex { base: naga_ir_core.Handle { index: array }, index: words[s + 4] })
+                }
+                let function = r.length_function(mut out, fb.func, array, owner_id, words[s + 4], words[s + 1], bound)?
+                push_emits(mut stmts, fb.func.expressions, emit_start, fb.func.expressions.len().to_u32())
+                let result = fb.push_expr(.CallResult { function })
+                r.bind_ssa(words[s + 2], result)
+                let arguments = r.take_handles(4)
+                arguments.push(naga_ir_core.Handle { index: array })
+                stmts.push(.Call {
+                    function,
+                    arguments,
+                    result: .Some(naga_ir_core.Handle { index: result }),
+                })
                 emit_start = fb.func.expressions.len().to_u32()
             }
             245 => {
@@ -2576,7 +2670,7 @@ priv fn SpvDecoder.reconstruct_cfg(
             }
             253 => {
                 if fb.is_entry_point {
-                    out_stmts.push(r.build_entry_return_stmt(mut fb))
+                    r.push_entry_return(mut fb, mut out_stmts)
                 } else {
                     out_stmts.push(.Return { value: .None })
                 }
@@ -2738,7 +2832,7 @@ priv fn SpvDecoder.reconstruct_function(
             match top {
                 253 => {
                     if fb.is_entry_point {
-                        body.push(r.build_entry_return_stmt(mut fb))
+                        r.push_entry_return(mut fb, mut body)
                     } else {
                         body.push(.Return { value: .None })
                     }
@@ -3407,6 +3501,8 @@ pub fn SpvDecoder.decode_into(
         }
     }
 
+    r.helpers = helper_idx
+
     // Reconstruct deferred helper functions
     let rfi: u64 = 0
     let nfns = r.raw_fns.len()
@@ -3451,6 +3547,20 @@ pub fn SpvDecoder.decode_into(
             function: naga_fn,
         })
         epi += 1
+    }
+
+    for i in 0..r.length_fns.len() {
+        let l = r.length_fns[i]
+        let arguments = r.take_args(4)
+        arguments.push(naga_ir_core.FunctionArgument { name: .None, ty: naga_ir_core.Handle { index: l.pointer }, binding: .None })
+        out.functions.push(naga_ir_core.Function {
+            name: .Some("__builtin_arrayLength"),
+            arguments,
+            result: .Some(naga_ir_core.FunctionResult { ty: naga_ir_core.Handle { index: l.result }, binding: .None }),
+            local_variables: [],
+            expressions: [],
+            body: [],
+        })
     }
 }
 

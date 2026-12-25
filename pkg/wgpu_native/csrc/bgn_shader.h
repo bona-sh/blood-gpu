@@ -150,8 +150,10 @@ enum {
     BGN_TRANSLATE_LOOP_BOUNDS = 2,
     BGN_TRANSLATE_ZERO_WORKGROUP = 4,
     BGN_TRANSLATE_POINT_SIZE = 8,          /* vertex stage of a point-list pipeline */
-    BGN_TRANSLATE_VERTEX_PULLING = 16      /* the function reads the vertex buffers itself, as wgpu's
+    BGN_TRANSLATE_VERTEX_PULLING = 16,     /* the function reads the vertex buffers itself, as wgpu's
                                               do; indices past the end give zeros, not [[stage_in]] */
+    BGN_TRANSLATE_VOLATILE_LOOPS = 32      /* with LOOP_BOUNDS: the slower guard, for a shader whose
+                                              usual text crashes Apple's compiler */
 };
 uint64_t bgn_translate(uint64_t module,
                        const uint8_t *entry, size_t entry_len,
