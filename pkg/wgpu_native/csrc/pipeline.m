@@ -549,8 +549,11 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
             if (!p->pso) {
                 bgn_log(WGPULogLevel_Warn, retry_text, label, e.localizedDescription.UTF8String);
                 char *no = NULL;
-                m.computeFunction = translate(d, &s, p->layout, BGN_TRANSLATE_VOLATILE_LOOPS, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &no);
-                if (!no) p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:NULL];
+                /* Metal ends the process when a descriptor is given no function. */
+                if ((f = translate(d, &s, p->layout, BGN_TRANSLATE_VOLATILE_LOOPS, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &no))) {
+                    m.computeFunction = f;
+                    p->pso = [d->mtl newComputePipelineStateWithDescriptor:m options:0 reflection:nil error:NULL];
+                }
                 if (no) bgn_log(WGPULogLevel_Warn, "%s", no);
                 free(no);
             }
