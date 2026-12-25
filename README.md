@@ -299,8 +299,8 @@ A shader that Blood can't translate fails with a reason. How much of the other o
 
 - **WGSL to MSL:** `@interpolate(per_vertex)`, and what `naga` 29 refuses too.
 - **SPIR-V out:** any call to a WGSL built-in function except `arrayLength`, such as `dot`, `textureSample` or `atomicAdd`: 66 of the 138 GPU shaders. Also a uniform buffer with a matrix of two rows, and a pointer to part of a variable as an argument.
-- **GLSL out:** 16-bit floats, 64-bit integers, atomic floats, `bgra8unorm` storage, one texture with two samplers, and binding arrays, which GLSL doesn't have.
-- **HLSL out:** atomic floats, arrays of buffers, `draw_index`, and 64-bit bit counting.
+- **GLSL out:** 16-bit floats, 64-bit integers, atomic floats, `bgra8unorm` storage, one texture with two samplers, a depth texture that is both compared and read, and binding arrays, which GLSL doesn't have.
+- **HLSL out:** atomic floats, arrays of buffers, `draw_index`, 64-bit bit counting, and `frexp`, `modf` and vector `bitcast` of 16-bit floats.
 - **GLSL in, on the command line:** `continue` inside `switch`, `row_major`, array sizes that aren't numbers, atomics and textures.
 
 `@early_depth_test` is accepted but has no effect in MSL.
