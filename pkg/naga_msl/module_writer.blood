@@ -1,6 +1,6 @@
 /// Writes a `naga_ir.Module` as MSL, with the text of naga 29's `back::msl` (see `module_expr.blood` for why it has to
-/// be the same). Two differences are deliberate: how loops are kept from being assumed finite (`put_loop`), and the array
-/// layer of texture atomics, which naga leaves out.
+/// be the same). Three differences are deliberate: how loops are kept from being assumed finite (`put_loop`), a fence for
+/// buffers that are read and written (`rereads`), and the array layer of texture atomics, which naga leaves out.
 namespace naga_msl
 
 struct ModuleWriter {
@@ -771,6 +771,12 @@ fn ModuleWriter.put_entry_point(
     }
     w.emit(") {\n")
 
+    // Words that every thread reads alike are read once, before the threads start. Apple's compiler
+    // (metalfe-32023.928.1, macOS 26.6) also does so for words that a loop reads again after writing them, and then the
+    // loop sees old values. It doesn't behind a fence. There is none before Metal 3.2, where this can go wrong.
+    if !lang_version_lt(options.lang_version, 3, 2) && rereads(m, fi.globals) {
+        w.line(1, "metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_relaxed);")
+    }
     if pulls { w.put_pulled(cx, pulling, vertex_id ?? pulling.vertex_id, instance_id ?? pulling.instance_id, arguments)? }
     if clears_workgroup { w.put_workgroup_clear(m, fi.globals, local_id ?? "__local_invocation_id")? }
     for g in 0..fi.globals.len() {
@@ -960,6 +966,15 @@ fn check_resource_version(
         _ => fail .UnsupportedArrayOf { detail: "buffers" }
     }
     if lang_version_lt(version, needed.0, 0) { fail .UnsupportedArrayOf { detail: needed.1 } }
+}
+
+/// Whether an entry point reads a storage buffer that it also writes.
+fn rereads(m: naga_ir.Module, globals: [u8]) -> bool {
+    for g in 0..globals.len() {
+        let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
+        if v.space is .Storage { .. } && globals[g] & naga_ir.USE_READ != 0 && globals[g] & naga_ir.USE_WRITE != 0 { return true }
+    }
+    false
 }
 
 /// Globals that live in the entry point itself.
