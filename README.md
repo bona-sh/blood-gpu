@@ -150,7 +150,7 @@ Milliseconds per frame on an M1 Max, one GPU program at a time. Each figure is t
 
 GPU-driven culling was only timed on the M4 Max, with other programs running: 3.1 ms a frame against 3.3 for `wgpu-native`, and 0.22 ms of CPU time against 0.40 (middle of five runs).
 
-The time to start, on the same M4 Max: creating the device, the shader modules and the pipelines, in milliseconds. With a filled shader cache it's the middle of five runs, with an empty one the middle of three:
+The time to start, on the same M4 Max: creating the device, the shader modules and the pipelines, in milliseconds. Each library had a shader cache of its own. With a filled one it's the middle of five runs, with an empty one the middle of three:
 
 | Scene | Filled cache: `wgpu-native` | `blood-gpu` | Empty cache: `wgpu-native` | `blood-gpu` |
 |---|---:|---:|---:|---:|

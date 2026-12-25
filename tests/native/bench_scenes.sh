@@ -16,7 +16,8 @@
 #   cold         the same sum with an empty shader cache (only with COLD=1: it can take longer than all the rest)
 #   peak memory  largest footprint of the process, GPU memory included
 # Each library has its own shader cache, filled before the rounds. All command line programs of a user share Metal's
-# usual one, in files that programs running at the same time take in turn: whether a shader is found there is luck.
+# usual one. Where that had grown to gigabytes, opening it took half a second, and a few shaders of either library were
+# compiled again in every run.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 
