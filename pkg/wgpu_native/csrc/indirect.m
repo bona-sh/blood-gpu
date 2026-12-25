@@ -106,7 +106,7 @@ void bgn_args_end(BgnRec *r) {
 void bgn_rec_split(BgnRec *r) {
     bgn_rec_close(r);
     bgn_args_end(r);
-    r->wrote_indirect = false;
+    r->wrote_indirect = r->waited = false;
     @autoreleasepool {
         id<MTLCommandBuffer> old = r->cb;
         for (NSUInteger i = 0; i < r->groups.count; i++) [old popDebugGroup];

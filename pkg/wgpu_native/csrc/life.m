@@ -197,7 +197,8 @@ void bgn_rec_recycle(WGPUDevice d, BgnRec *r) {
     [r->before removeAllObjects];
     [r->groups removeAllObjects];
     r->nused = r->ninits = r->ndiscards = r->nargs = 0;
-    r->wrote_indirect = false;
+    r->wrote_indirect = r->timed = r->waited = false;
+    r->nwaits = 0;
     free(r->err);
     r->err = NULL;
     os_unfair_lock_lock(&d->life);

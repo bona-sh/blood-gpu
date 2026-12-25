@@ -61,6 +61,8 @@ Bt bt_open(void) {
     WGPUFeatureName features[8];
     size_t nf = 0;
     if (wgpuAdapterHasFeature(bt.adapter, WGPUFeatureName_TimestampQuery)) { features[nf++] = WGPUFeatureName_TimestampQuery; bt.has_timestamps = true; }
+    WGPUFeatureName inside = (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders;
+    if (wgpuAdapterHasFeature(bt.adapter, inside)) features[nf++] = inside;
     if (wgpuAdapterHasFeature(bt.adapter, WGPUFeatureName_Float32Filterable)) features[nf++] = WGPUFeatureName_Float32Filterable;
     if (wgpuAdapterHasFeature(bt.adapter, WGPUFeatureName_IndirectFirstInstance)) features[nf++] = WGPUFeatureName_IndirectFirstInstance;
     WGPUDeviceDescriptor dd = {
