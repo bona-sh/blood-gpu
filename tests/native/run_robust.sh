@@ -100,11 +100,12 @@ problems() { awk '/ redundant setting of / { next } / Validation$/ { held = $0; 
 # The leaks that count: made by a call into the library, but neither in the shader compiler, whose lists of free blocks the
 # checker can't follow (soak.c checks that they stop growing), nor the system's: pages of autorelease pools and CoreFoundation's
 # table (1128 bytes), which every thread keeps out of the checker's sight, and dispatch queues, which end a moment after their
-# owner. An owner that is itself lost, such as a Metal queue, has a report of its own.
+# owner. An owner that is itself lost, such as a Metal queue, has a report of its own. What a program allocates in a function
+# that the library calls is not the library's either: there the frame of the program, with its line, comes first.
 [ $mode = leaks ] && problems() {
     awk 'function end() { if (ours && !known) print "leak in the runtime: " head }
         /^(Direct|Indirect) leak/ { end(); head = $0; ours = known = 0; page = $4 == 4096 * $7; table = $4 == 1128 * $7; next }
-        /^ *#/ { if (/ in blood\$/ || (page && /#[12] .*libobjc/) || (table && /#2 .*CoreFoundation/) || /#3 .*libdispatch/) known = 1; if (/libwgpu_native/) ours = 1; next }
+        /^ *#/ { if (/ in blood\$/ || (page && /#[12] .*libobjc/) || (table && /#2 .*CoreFoundation/) || /#3 .*libdispatch/) known = 1; if (/\.[cm]:[0-9]+/ && !ours) known = 1; if (/libwgpu_native/) ours = 1; next }
         { print } END { end() }' "$1"
 }
 

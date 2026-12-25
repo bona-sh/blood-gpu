@@ -26,6 +26,7 @@ BPost b_post_create(Bt *bt, WGPUTextureView hdr, uint32_t w, uint32_t h, float e
     for (int i = 0; i < B_POST_LEVELS - 1; i++)
         p.g_up[i] = B_CGROUP(bt, p.up, 0, B_TEX(0, v[0][i]), B_SAMP(1, s), B_TEX(2, v[1][i]), B_TEX(3, i == B_POST_LEVELS - 2 ? v[0][i + 1] : v[1][i + 1]));
     p.g_final = B_RGROUP(bt, p.final, 0, B_TEX(0, hdr), B_SAMP(1, s), B_TEX(3, v[1][0]), B_BUF(4, u));
+    for (int i = 0; i < 2 * B_POST_LEVELS; i++) wgpuTextureViewRelease(v[i / B_POST_LEVELS][i % B_POST_LEVELS]);
     return p;
 }
 
