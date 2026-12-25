@@ -1322,15 +1322,18 @@ priv fn width_slot(w: u8) -> u64 {
     if w == 2 { 0u64 } else if w == 4 { 1u64 } else { 2u64 }
 }
 
-// wrapped_lo bits [0..59]:
+// wrapped_lo bits [0..60]:
 //   neg sint: bits 0..11   (width_slot * 4 + vec_slot)
 //   div sint: bits 12..23
 //   div uint: bits 24..35
 //   mod sint: bits 36..47
 //   mod uint: bits 48..59
+//   HIDE_FUNCTION: bit 60
 // wrapped_hi bits [0..63]:
 //   f2int: ((src_is_f32 ? 1 : 0) * 24 + dst_slot * 4 + vec_slot)
 //   dst_slot: 0=i16, 1=u16, 2=i32, 3=u32, 4=i64, 5=u64 (48 bits total)
+
+priv const HIDE_BIT: u64 = 0x1000000000000000
 
 @cold
 priv fn emit_wrapped_neg_slow(
@@ -1355,6 +1358,43 @@ priv fn emit_wrapped_neg_slow(
         emit(mut out, "-as_type<")
         put_vec_or_scalar_type(mut out, usc, vsz)?
         emit(mut out, ">(val));\n}\n\n")
+    }
+}
+
+/// Whether a numerator is a constant, or has a component, that Apple's compiler divides wrongly.
+priv fn has_misdivided(module: naga_ir_core.Module, fun: naga_ir_core.Function, h: naga_ir_core.Handle) -> bool {
+    match fun.expressions[h.index.to_u64()] {
+        .Literal { value } => literal_is_misdivided(value)
+        .Constant { handle } => constant_is_misdivided(module, handle)
+        .Compose { components, .. } => {
+            for c in components {
+                if has_misdivided(module, fun, c) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn constant_is_misdivided(module: naga_ir_core.Module, h: naga_ir_core.Handle) -> bool {
+    match module.constants[h.index.to_u64()].init {
+        .Literal { value } => literal_is_misdivided(value)
+        .Compose { components, .. } => {
+            for c in components {
+                if constant_is_misdivided(module, c) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn literal_is_misdivided(value: naga_ir_core.Literal) -> bool {
+    match value {
+        .U32 { v } => is_misdivided(v.to_i64())
+        .U64 { v } => v <= std.u32.MAX.to_u64() && is_misdivided(v.to_i64())
+        .I64 { v } => is_misdivided(v)
+        _ => false
     }
 }
 
@@ -1485,7 +1525,7 @@ priv fn write_wrapped_functions_for_fn(
                     }
                 }
             }
-            naga_ir_core.Expression.Binary { op, .. } => {
+            naga_ir_core.Expression.Binary { op, left, .. } => {
                 if w.emit_int_div_checks && (op == naga_ir_core.BinaryOperator.Divide || op == naga_ir_core.BinaryOperator.Modulo) {
                     let rt = analysis.expr_types[i]
                     if resolved_scalar(module, rt) is .Some(sc) {
@@ -1495,6 +1535,10 @@ priv fn write_wrapped_functions_for_fn(
                                 if sc.kind == naga_ir_core.ScalarKind.Sint { 12u64 } else { 24u64 }
                             } else {
                                 if sc.kind == naga_ir_core.ScalarKind.Sint { 36u64 } else { 48u64 }
+                            }
+                            if (w.wrapped_lo & HIDE_BIT) == 0u64 && has_misdivided(module, fun, left) {
+                                w.wrapped_lo = w.wrapped_lo | HIDE_BIT
+                                emit(mut w.out, "template <typename T>\nT $HIDE_FUNCTION(T val) {\n    volatile T hidden = val;\n    return hidden;\n}\n\n")
                             }
                             let bit = 1u64 << (base_bit + width_slot(sc.width) * 4u64 + vec_size_slot(vsz))
                             if (w.wrapped_lo & bit) == 0u64 {
@@ -2241,16 +2285,12 @@ priv fn put_unnamed_expression(
                 .Some(sc) => sc.kind
                 .None => fail MslError.UnsupportedBinaryOp { op: op }
             }
-            if op == naga_ir_core.BinaryOperator.Divide && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
-                w.out.push_str("naga_div(")
+            if (op == .Divide || op == .Modulo) && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
+                w.out.push_str(if op == .Divide { "naga_div(" } else { "naga_mod(" })
+                let hide = has_misdivided(module, fun, left)
+                if hide { w.out.push_str("$HIDE_FUNCTION(") }
                 put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
-                w.out.push_str(", ")
-                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, true)?
-                w.out.push_byte(41)
-            } else if op == naga_ir_core.BinaryOperator.Modulo && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
-                w.out.push_str("naga_mod(")
-                put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
-                w.out.push_str(", ")
+                w.out.push_str(if hide { "), " } else { ", " })
                 put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, true)?
                 w.out.push_byte(41)
             } else if op == naga_ir_core.BinaryOperator.Modulo && lkind == naga_ir_core.ScalarKind.Float {
