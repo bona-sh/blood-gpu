@@ -130,7 +130,7 @@ Blood refuses the rest, except for the two mismatches named above.
 - The W3C WebGPU conformance suite has been run only in part, to find bugs ([`run_cts.py`](tests/native/run_cts.py)). The conformance programs in this repo compare two libraries with each other.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max.
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. Of 800 random programs with loops, 5 gave a wrong number through this library and 8 through the official one on the M1 Max, and 3 against 4 of 800 on the M4 Max ([`run_loops.sh`](tests/native/run_loops.sh)). Very rarely it crashes instead, and the pipeline fails: once in 1,200 random programs through this library and twice in 1,000 through the official one.
-- In version 0.1.0 a 64-bit shift can lose its upper 32 bits on Metal, for example in `let b = u64(x) << 33u;`. A fix is being tested.
+- Known faults of version 0.1.0; fixes are being tested. **In the `blood-gpu` command and `compileWgsl`,** a shift whose result is used twice gets the type of its count: a shifted `i32` is then divided and compared as unsigned, and `u64(x) << 33u` loses its upper half. **In the library,** with 64-bit integers, `/` and `%` don't compile and a `vec3` followed by another struct member is read from the wrong place; the official library does the same.
 - SPIR-V, HLSL and GLSL output isn't reliable yet. In the last run, of 1,012 outputs for 338 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 386 and rejected 71; Rust `naga` gets 12 of those wrong too. Blood refused to write the remaining 555. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this.
 - Everything here has only been run on macOS.
 
