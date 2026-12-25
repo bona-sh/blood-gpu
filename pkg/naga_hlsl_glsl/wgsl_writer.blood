@@ -501,7 +501,7 @@ priv fn wgsl_push_type(
             out.push_byte(62)
         }
         .Array { base, size, stride } => {
-            let natural = round_up(type_size(module, base), type_align(module, base))
+            let natural = round_up(type_size(module, base), wgsl_align(module, base))
             if stride > natural {
                 fail .Custom { message: "WGSL has no array whose elements are $stride bytes apart where they need $natural" }
             }
@@ -690,17 +690,57 @@ priv fn wgsl_write_enables(module: naga_ir_core.Module, mut out: std.bytes.Bytes
     if any { out.push_byte(10) }
 }
 
+/// The alignment WGSL gives a type.
+priv fn wgsl_align(module: naga_ir_core.Module, ty: naga_ir_core.Handle) -> u32 {
+    match module.types[ty.index.to_u64()].inner {
+        .Array { base, .. } => wgsl_align(module, base)
+        .Struct { members, .. } => {
+            let most: u32 = 1
+            for m in members { most = std.num.max(most, wgsl_align(module, m.ty)) }
+            most
+        }
+        _ => type_align(module, ty)
+    }
+}
+
+/// What `@size` has to say for the next member, or the end of the struct, to be where the module has it.
+priv fn wgsl_member_size(
+    module: naga_ir_core.Module,
+    members: [naga_ir_core.StructMember],
+    span: u32,
+    i: u64,
+) -> Option<u32> fails { WgslError } {
+    let m = members[i]
+    // The places of inputs and outputs mean nothing.
+    if m.binding.is_some() { return .None }
+    let last = i + 1 == members.len()
+    if last && module.types[m.ty.index.to_u64()].inner is .Array { size: .None, .. } { return .None }
+    if i == 0 && m.offset > 0 { fail .Custom { message: "WGSL has no struct whose first member is at byte ${m.offset}" } }
+    let align: u32 = 1
+    if last {
+        for of in members { align = std.num.max(align, wgsl_align(module, of.ty)) }
+    } else {
+        align = wgsl_align(module, members[i + 1].ty)
+    }
+    let next = if last { span } else { members[i + 1].offset }
+    let size = type_size(module, m.ty)
+    if round_up(m.offset + size, align) == next { return .None }
+    if next % align != 0 || next < m.offset + size { fail .Custom { message: "WGSL can't end a struct member at byte $next" } }
+    .Some(next - m.offset)
+}
+
 priv fn wgsl_write_structs(module: naga_ir_core.Module, w: WgslWriter, mut out: std.bytes.Bytes) fails { WgslError } {
     for i in 0..module.types.len() {
         let t = module.types[i]
         match t.inner {
-            .Struct { members, .. } => {
+            .Struct { members, span } => {
                 out.push_str("struct ")
                 out.push_str(w.type_names[i])
                 out.push_str(" {\n")
                 for mi in 0..members.len() {
                     let m = members[mi]
                     push_indent_bytes(mut out, 1)
+                    if wgsl_member_size(module, members, span, mi)? is .Some(n) { out.push_str("@size($n) ") }
                     if m.binding is .Some(b) {
                         wgsl_push_binding_attr(module, mut out, b, m.ty, false)
                     }
