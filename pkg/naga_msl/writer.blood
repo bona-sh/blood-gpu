@@ -1440,13 +1440,7 @@ priv fn emit_wrapped_f2int_slow(
     vsz: Option<naga_ir_core.VectorSize>,
 ) fails { MslError } {
     let dst_sc = naga_ir_core.Scalar { kind: kind, width: dst_width }
-    let fn_name = match (kind, dst_width) {
-        (naga_ir_core.ScalarKind.Sint, 4) => F2I32_FUNCTION
-        (naga_ir_core.ScalarKind.Uint, 4) => F2U32_FUNCTION
-        (naga_ir_core.ScalarKind.Sint, 8) => F2I64_FUNCTION
-        (naga_ir_core.ScalarKind.Uint, 8) => F2U64_FUNCTION
-        _ => F2I32_FUNCTION
-    }
+    let fn_name = float_to_int_function(kind, dst_width)
     let (min_str, max_str) = float_to_int_clamp_literals(src_sc.width, kind, dst_width)
     put_vec_or_scalar_type(mut out, dst_sc, vsz)?
     out.push_byte(32)
@@ -1557,6 +1551,17 @@ priv fn write_wrapped_functions_for_fn(
     }
 }
 
+priv fn float_to_int_function(kind: naga_ir_core.ScalarKind, width: u8) -> str {
+    match (kind, width) {
+        (.Sint, 2) => F2I16_FUNCTION
+        (_, 2) => F2U16_FUNCTION
+        (.Sint, 8) => F2I64_FUNCTION
+        (_, 8) => F2U64_FUNCTION
+        (.Sint, _) => F2I32_FUNCTION
+        _ => F2U32_FUNCTION
+    }
+}
+
 priv fn float_to_int_clamp_literals(
     src_width: u8,
     dst_kind: naga_ir_core.ScalarKind,
@@ -1564,6 +1569,7 @@ priv fn float_to_int_clamp_literals(
 ) -> (str, str) {
     if src_width == 2 {
         match dst_kind {
+            naga_ir_core.ScalarKind.Sint if dst_width == 2 => ("-32768.0h", "32752.0h")
             naga_ir_core.ScalarKind.Sint => ("-65504.0h", "65504.0h")
             _ => ("0.0h", "65504.0h")
         }
@@ -2091,6 +2097,19 @@ priv fn put_expression(
     w.nesting -= 1
 }
 
+/// Whether Metal computes with values of this type as `int`: operators on a scalar of 16 bits don't wrap around.
+priv fn is_short(module: naga_ir_core.Module, ty: ResolvedType) -> bool {
+    let .Some(sc) = resolved_scalar(module, ty) else { return false }
+    sc.width == 2 && (sc.kind == .Sint || sc.kind == .Uint) && resolved_vector_size(module, ty).is_none()
+}
+
+/// The start of a cast to `ty`, up to the opening parenthesis.
+priv fn put_narrowing(mut out: std.bytes.Bytes, module: naga_ir_core.Module, ty: ResolvedType) fails { MslError } {
+    out.push_str("static_cast<")
+    if resolved_scalar(module, ty) is .Some(sc) { put_vec_or_scalar_type(mut out, sc, .None)? }
+    out.push_str(">(")
+}
+
 @overflow(wrap)
 priv fn put_unnamed_expression(
     mut w: Writer,
@@ -2197,6 +2216,8 @@ priv fn put_unnamed_expression(
             put_load(mut w, module, fun, expr_types, expr_flags, origin, policies, pointer.index, is_scoped)?
         }
         naga_ir_core.Expression.Unary { op, expr: inner } => {
+            let narrow = op == naga_ir_core.UnaryOperator.BitwiseNot && is_short(module, expr_types[idx_u])
+            if narrow { put_narrowing(mut w.out, module, expr_types[idx_u])? }
             let op_str = match op {
                 naga_ir_core.UnaryOperator.Negate => {
                     let is_sint = match resolved_scalar(module, expr_types[inner.index.to_u64()]) {
@@ -2212,6 +2233,7 @@ priv fn put_unnamed_expression(
             w.out.push_byte(40)
             put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, false)?
             w.out.push_byte(41)
+            if narrow { w.out.push_byte(41) }
         }
         naga_ir_core.Expression.Binary { op, left, right } => {
             let lty = expr_types[left.index.to_u64()]
@@ -2259,7 +2281,12 @@ priv fn put_unnamed_expression(
             } else {
                 // `bool & bool` is an `int` in Metal, which a braced initializer won't narrow back.
                 let parens = !is_scoped
-                if lkind == naga_ir_core.ScalarKind.Bool && (op == .And || op == .InclusiveOr) && resolved_vector_size(module, lty).is_none() {
+                let narrow = false
+                if is_short(module, expr_types[idx_u]) {
+                    put_narrowing(mut w.out, module, expr_types[idx_u])?
+                    parens = false
+                    narrow = true
+                } else if lkind == naga_ir_core.ScalarKind.Bool && (op == .And || op == .InclusiveOr) && resolved_vector_size(module, lty).is_none() {
                     w.out.push_str("bool")
                     parens = true
                 }
@@ -2267,7 +2294,7 @@ priv fn put_unnamed_expression(
                 put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, false)?
                 put_binary_op(mut w.out, op)
                 put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, right.index, false)?
-                if parens { w.out.push_byte(41) }
+                if parens || narrow { w.out.push_byte(41) }
             }
         }
         naga_ir_core.Expression.Select { condition, accept, reject } => {
@@ -2306,13 +2333,7 @@ priv fn put_unnamed_expression(
                             .None => false
                         }
                         if is_f2i {
-                            let fn_name = match (kind, dst_width) {
-                                (naga_ir_core.ScalarKind.Sint, 4) => F2I32_FUNCTION
-                                (naga_ir_core.ScalarKind.Uint, 4) => F2U32_FUNCTION
-                                (naga_ir_core.ScalarKind.Sint, 8) => F2I64_FUNCTION
-                                (naga_ir_core.ScalarKind.Uint, 8) => F2U64_FUNCTION
-                                _ => F2I32_FUNCTION
-                            }
+                            let fn_name = float_to_int_function(kind, dst_width)
                             w.out.push_str(fn_name)
                             w.out.push_byte(40)
                             put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, inner.index, true)?
