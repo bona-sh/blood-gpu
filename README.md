@@ -124,7 +124,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,028 tests** |
+| `blood test --release` | **1,037 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 71 tests, 41 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
@@ -516,10 +516,10 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`naga_ir_core`](pkg/naga_ir_core/) | 387 | 1 | Shared shader IR |
 | [`naga_ir`](pkg/naga_ir/) | 12,359 | 47 | Layout, type inference, constant evaluation, compaction |
 | [`naga_wgsl`](pkg/naga_wgsl/) | 16,049 | 99 | WGSL parser and lowering |
-| [`naga_valid`](pkg/naga_valid/) | 17,093 | 260 | IR validator |
-| [`naga_msl`](pkg/naga_msl/) | 16,530 | 65 | Metal output |
-| [`naga_spv`](pkg/naga_spv/) | 19,001 | 45 | SPIR-V reader, verifier and writer |
-| [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 13,432 | 19 | GLSL parser; HLSL, GLSL and WGSL output |
+| [`naga_valid`](pkg/naga_valid/) | 17,097 | 260 | IR validator |
+| [`naga_msl`](pkg/naga_msl/) | 16,614 | 65 | Metal output |
+| [`naga_spv`](pkg/naga_spv/) | 19,174 | 45 | SPIR-V reader, verifier and writer |
+| [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 13,476 | 19 | GLSL parser; HLSL, GLSL and WGSL output |
 | [`naga_glsl`](pkg/naga_glsl/) | 5,270 | 6 | GLSL reader |
 | [`naga_text`](pkg/naga_text/) | 517 | 3 | Writes the MSL of a list of shaders, for comparisons |
 | [`wgpu_core`](pkg/wgpu_core/) | 12,694 | 51 | Handles, state tracking, barriers, validation |
@@ -527,8 +527,8 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_hal_metal`](pkg/wgpu_hal_metal/) | 9,095 | 38 | Metal backend, over a small Objective-C bridge |
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
-| [`blood_gpu`](pkg/blood_gpu/) | 4,406 | 39 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,581 | 40 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,600 lines of Objective-C on Metal |
+| [`blood_gpu`](pkg/blood_gpu/) | 4,544 | 43 | WGSL-to-Metal pipeline and command-line tool |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,731 | 46 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,600 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 
