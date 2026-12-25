@@ -29,6 +29,7 @@ int main(void) {
         WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(e, NULL);
         wgpuComputePassEncoderSetPipeline(c, p); wgpuComputePassEncoderSetBindGroup(c, 0, g, 0, NULL);
         wgpuComputePassEncoderDispatchWorkgroups(c, 64, 16, 1); wgpuComputePassEncoderEnd(c);
+        wgpuComputePassEncoderRelease(c); wgpuComputePipelineRelease(p);
         bt_submit(&bt, e);
     }
     uint32_t *v = bt_read_buffer(&bt, b, 0, 32);

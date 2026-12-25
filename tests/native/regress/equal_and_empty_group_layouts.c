@@ -21,13 +21,16 @@ int main(void) {
             WGPUBindGroupLayout sl = wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &s});
             WGPUBindGroupLayout none = wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){0});
             layout = wgpuDeviceCreatePipelineLayout(bt.device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 4, .bindGroupLayouts = (WGPUBindGroupLayout[]){none, ul, ul, sl}});
+            wgpuBindGroupLayoutRelease(sl); wgpuBindGroupLayoutRelease(none);
         }
         WGPUComputePipeline p = bt_compute(&bt, "p", m, "cs", layout);
         WGPUBindGroup g[4];
+        WGPUBindGroupLayout of[4] = {NULL};
+        for (uint32_t i = 1; i < 4; i++) of[i] = wgpuComputePipelineGetBindGroupLayout(p, i);
         g[0] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = ul, .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = a, .size = 16}});
-        g[1] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = wgpuComputePipelineGetBindGroupLayout(p, 2), .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = a, .size = 16}});
-        g[2] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = wgpuComputePipelineGetBindGroupLayout(p, 1), .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = b, .size = 16}});
-        g[3] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = wgpuComputePipelineGetBindGroupLayout(p, 3), .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = out, .size = 16}});
+        g[1] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = of[2], .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = a, .size = 16}});
+        g[2] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = of[1], .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = b, .size = 16}});
+        g[3] = wgpuDeviceCreateBindGroup(bt.device, &(WGPUBindGroupDescriptor){.layout = of[3], .entryCount = 1, .entries = &(WGPUBindGroupEntry){.buffer = out, .size = 16}});
         WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
         WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(e, NULL);
         wgpuComputePassEncoderSetPipeline(c, p);
@@ -39,6 +42,9 @@ int main(void) {
         uint32_t *r = bt_read_buffer(&bt, out, 0, 16);
         printf("%s layout: %u, %d errors\n", automatic ? "automatic" : "explicit", r[0], bt_errors());
         free(r);
+        for (int i = 0; i < 4; i++) { wgpuBindGroupRelease(g[i]); if (of[i]) wgpuBindGroupLayoutRelease(of[i]); }
+        wgpuComputePipelineRelease(p); wgpuBindGroupLayoutRelease(ul);
+        if (layout) wgpuPipelineLayoutRelease(layout);
     }
     return bt_errors();
 }

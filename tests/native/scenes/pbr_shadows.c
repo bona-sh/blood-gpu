@@ -158,6 +158,15 @@ static void cascades(Frame *f, const AV3 near_far[8], const float ends[5], AV3 s
     }
 }
 
+/* One dispatch with a bind group of its own, which goes together with its views except `keep`. */
+static void once(Bt *bt, WGPUComputePassEncoder cp, WGPUComputePipeline p, const char *label, WGPUTextureView keep, size_t n, const WGPUBindGroupEntry *e, uint32_t x, uint32_t y, uint32_t z) {
+    WGPUBindGroupLayout l = wgpuComputePipelineGetBindGroupLayout(p, 0);
+    WGPUBindGroup g = a_group(bt, label, l, n, e);
+    a_dispatch(cp, p, g, x, y, z);
+    wgpuBindGroupRelease(g); wgpuBindGroupLayoutRelease(l);
+    for (size_t i = 0; i < n; i++) if (e[i].textureView && e[i].textureView != keep) wgpuTextureViewRelease(e[i].textureView);
+}
+
 int main(int argc, char **argv) {
     BtArgs a = bt_args(argc, argv, 1920, 1080, 30, 4);
     Bt bt = bt_open();
@@ -198,11 +207,11 @@ int main(int argc, char **argv) {
     WGPUBuffer cube_b = bt_buffer(&bt, "cube params", sizeof cube_params, WGPUBufferUsage_Uniform, cube_params);
     WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
     WGPUComputePassEncoder cp = a_compute_pass(e, "make textures");
-    a_dispatch(cp, mat_p, a_group(&bt, "materials", wgpuComputePipelineGetBindGroupLayout(mat_p, 0), A_LIST(WGPUBindGroupEntry,
-        a_e_view(0, a_view(albedo, U8, ARR, 0, 1, 0, LAYERS)), a_e_view(1, a_view(normal, U8, ARR, 0, 1, 0, LAYERS)), a_e_view(2, a_view(orm, U8, ARR, 0, 1, 0, LAYERS)))), TEX / 8, TEX / 8, LAYERS);
-    a_dispatch(cp, sky_p, a_group(&bt, "sky", wgpuComputePipelineGetBindGroupLayout(sky_p, 0), A_LIST(WGPUBindGroupEntry,
-        a_e_buf(3, cube_b, 0, 32), a_e_view(6, a_view(sky, HDR, ARR, 0, 1, 0, 6)))), 32, 32, 6);
-    a_dispatch(cp, lut_p, a_group(&bt, "brdf", wgpuComputePipelineGetBindGroupLayout(lut_p, 0), A_LIST(WGPUBindGroupEntry, a_e_view(7, a_view_all(lut)))), 16, 16, 1);
+    once(&bt, cp, mat_p, "materials", NULL, A_LIST(WGPUBindGroupEntry,
+        a_e_view(0, a_view(albedo, U8, ARR, 0, 1, 0, LAYERS)), a_e_view(1, a_view(normal, U8, ARR, 0, 1, 0, LAYERS)), a_e_view(2, a_view(orm, U8, ARR, 0, 1, 0, LAYERS))), TEX / 8, TEX / 8, LAYERS);
+    once(&bt, cp, sky_p, "sky", NULL, A_LIST(WGPUBindGroupEntry,
+        a_e_buf(3, cube_b, 0, 32), a_e_view(6, a_view(sky, HDR, ARR, 0, 1, 0, 6))), 32, 32, 6);
+    once(&bt, cp, lut_p, "brdf", NULL, A_LIST(WGPUBindGroupEntry, a_e_view(7, a_view_all(lut))), 16, 16, 1);
     a_compute_end(cp);
     bt_submit(&bt, e);
     a_make_mips(&bt, albedo, SRGB, LAYERS, mips);
@@ -212,12 +221,11 @@ int main(int argc, char **argv) {
     e = wgpuDeviceCreateCommandEncoder(bt.device, NULL);
     cp = a_compute_pass(e, "prefilter sky");
     WGPUTextureView sky_v = a_view(sky, HDR, CUBE, 0, 9, 0, 6);
-    WGPUBindGroupLayout pre_l = wgpuComputePipelineGetBindGroupLayout(pre_p, 0);
     for (uint32_t i = 0; i < 7; i++) {
         uint32_t size = i < 6 ? 128u >> i : 16;
         WGPUTextureView dst = i < 6 ? a_view(env, HDR, ARR, i, 1, 0, 6) : a_view(irr, HDR, ARR, 0, 1, 0, 6);
-        a_dispatch(cp, pre_p, a_group(&bt, "prefilter", pre_l, A_LIST(WGPUBindGroupEntry, a_e_buf(3, cube_b, (i < 6 ? i : 7) * 256, 32), a_e_view(4, sky_v), a_e_sampler(5, clamp), a_e_view(6, dst))),
-                   (size + 7) / 8, (size + 7) / 8, 6);
+        once(&bt, cp, pre_p, "prefilter", sky_v, A_LIST(WGPUBindGroupEntry, a_e_buf(3, cube_b, (i < 6 ? i : 7) * 256, 32), a_e_view(4, sky_v), a_e_sampler(5, clamp), a_e_view(6, dst)),
+             (size + 7) / 8, (size + 7) / 8, 6);
     }
     a_compute_end(cp);
     bt_submit(&bt, e);

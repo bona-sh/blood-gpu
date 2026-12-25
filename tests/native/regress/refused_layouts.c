@@ -10,16 +10,17 @@ int main(void) {
     uint64_t strides[] = {0, 16, 2048, 2052, 18};
     for (int i = 0; i < 5; i++) {
         WGPUVertexBufferLayout b = {.stepMode = WGPUVertexStepMode_Vertex, .arrayStride = strides[i]};
-        wgpuDeviceCreateRenderPipeline(bt.device, &(WGPURenderPipelineDescriptor){.vertex = {.module = m, .entryPoint = bt_sv("vs"), .bufferCount = 1, .buffers = &b}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList}, .depthStencil = &ds, .multisample = {.count = 1, .mask = ~0u}});
+        WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(bt.device, &(WGPURenderPipelineDescriptor){.vertex = {.module = m, .entryPoint = bt_sv("vs"), .bufferCount = 1, .buffers = &b}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList}, .depthStencil = &ds, .multisample = {.count = 1, .mask = ~0u}});
         printf("stride %d without attributes: %d\n", (int)strides[i], bt_errors() - n);
+        wgpuRenderPipelineRelease(p);
         n = bt_errors();
     }
     WGPUBindGroupLayoutEntry one = {.visibility = WGPUShaderStage_Compute, .buffer = {.type = WGPUBufferBindingType_Uniform}}, two = one;
     two.texture = (WGPUTextureBindingLayout){.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D};
-    wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &one});
+    wgpuBindGroupLayoutRelease(wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &one}));
     printf("a buffer: %d\n", bt_errors() - n);
     n = bt_errors();
-    wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &two});
+    wgpuBindGroupLayoutRelease(wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &two}));
     printf("a buffer and a texture: %d\n", bt_errors() - n);
     n = bt_errors();
     WGPUTexture t = bt_texture(&bt, "t", 4, 4, 1, 1, 1, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_CopyDst);
