@@ -393,6 +393,7 @@ fn TextWriter.put_function(mut w: TextWriter, cx: TextContext, f: naga_ir.Functi
     w.emit(") {\n")
     w.put_locals(cx, f)?
     w.put_block(cx, f, f.body, 1)?
+    if w.lang == .Hlsl && f.result.is_some() && can_end(f.body) { w.put_empty_return(cx, f, 1)? }
     w.emit("}\n\n")
 }
 
@@ -436,6 +437,40 @@ fn ends_block(b: naga_ir.Block) -> bool {
     match b.stmts[b.stmts.len() - 1] {
         .Break | .Continue | .Return { .. } | .Kill => true
         _ => false
+    }
+}
+
+/// Whether a compiler has to think that control reaches the end of a block. No loop is endless to it, because our own
+/// bound can end each one.
+fn can_end(b: naga_ir.Block) -> bool {
+    if b.stmts.is_empty() { return true }
+    match b.stmts[b.stmts.len() - 1] {
+        .Return { .. } | .Kill | .Continue => false
+        .Block { block } => can_end(block)
+        .If { accept, reject, .. } => can_end(accept) || can_end(reject)
+        .Switch { cases, .. } => {
+            for c in cases {
+                if has_break(c.body) || !c.fall_through && can_end(c.body) { break true }
+            } else {
+                false
+            }
+        }
+        _ => true
+    }
+}
+
+/// Whether a `break` in a block leaves the switch around it.
+fn has_break(b: naga_ir.Block) -> bool {
+    for s in b.stmts {
+        let found = match s {
+            .Break => true
+            .Block { block } => has_break(block)
+            .If { accept, reject, .. } => has_break(accept) || has_break(reject)
+            _ => false
+        }
+        if found { break true }
+    } else {
+        false
     }
 }
 
@@ -753,8 +788,8 @@ fn TextWriter.put_barrier(mut w: TextWriter, flags: u32, control: bool, level: u
     let group = flags & naga_ir.BARRIER_WORK_GROUP != 0
     let subgroup = flags & naga_ir.BARRIER_SUB_GROUP != 0
     if w.lang == .Hlsl {
-        // Direct3D has no barrier for a subgroup. One for the whole workgroup does more, and WGSL allows both only where
-        // the workgroup stays together.
+        // Direct3D has no barrier for a subgroup, so one for the whole workgroup stands in. It also waits for the other
+        // subgroups: right where the whole workgroup gets here, undefined where only some of its subgroups do.
         let memory = if subgroup || device && group { "AllMemoryBarrier" } else if device { "DeviceMemoryBarrier" } else { "GroupMemoryBarrier" }
         w.line(level, if control { "${memory}WithGroupSync();" } else { "$memory();" })
         return
