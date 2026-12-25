@@ -93,3 +93,154 @@ void main() { b.a[0] = 1.0; }
     let row_major = "#version 450 core\nlayout(std140, row_major, binding = 0) uniform U { mat4 m; } u;\nvoid main() {}"
     assert (try parse_glsl(row_major, .Fragment)) is .Err(.UnsupportedFeature { .. })
 }
+
+/// "" when `source`, a compute shader, is accepted, else the reason it isn't.
+priv fn glsl_refusal(source: str) -> str {
+    match (try parse_glsl("#version 450 core\nlayout(local_size_x = 1) in;\n$source\n", .Compute)) {
+        .Ok(_) => ""
+        .Err(.UnsupportedFeature { message, .. }) => message
+        .Err(_) => "another error"
+    }
+}
+
+test "glsl_parser_refuses_what_it_would_get_wrong" {
+    let refused: [(str, str); 11] = [
+        ("const int n = 2; void main() { float a[n]; }", "an array size that isn't a number"),
+        ("layout(row_major) uniform; void main() {}", "layout qualifier 'row_major'"),
+        ("layout(std430, binding = 0) buffer B { layout(offset = 16) float a; } b; void main() {}", "another error"),
+        ("struct S { float a; }; layout(std140, binding = 0) uniform B { S s[2]; } b; void main() {}", "a struct or two-row matrix in std140 block 'B' that needs a different layout"),
+        ("layout(std140, binding = 0) uniform B { mat2 m; } b; void main() {}", "a struct or two-row matrix in std140 block 'B' that needs a different layout"),
+        ("void main() { for (int i = 0; i < 2; i++) { switch (i) { case 0: continue; default: break; } } }", "'continue' inside 'switch'"),
+        ("uint n; uint next() { return n++; } void main() { bool a = n > 1u && next() > 2u; }", "a call or assignment inside '&&', '||' or '?:'"),
+        ("struct S { float a; }; void main() { S a = S(1.0); bool b = a == a; }", "a comparison of whole structs, arrays or matrices"),
+        ("shared int q = 3; void main() {}", "an initializer on an 'in', 'out', 'uniform' or 'shared' variable"),
+        ("void main() { float a = gl_NoSuchThing; }", "another error"),
+        ("void main() { float a[2] = float[](1.0, 2.0); }", "an array constructor without a size"),
+    ]
+    let wrong = ""
+    for c in refused {
+        let got = glsl_refusal(c.0)
+        if got != c.1 { wrong.push("\n${c.0}: got '$got'") }
+    }
+    assert wrong == ""
+    assert glsl_refusal("const float k = 2.0; void main() { float a[2]; a[0] = k; }") == ""
+}
+
+test "glsl_float_literals_have_the_nearest_f32" {
+    let src = """
+#version 450 core
+layout(location = 0) out vec4 o;
+void main() { o = vec4(.5, 1.5e-2f, 2.0e+1, 7.); o.x = 0.1; o.y = 16777217.0; o.z = 3.4028235e38; o.w = 1e-45; }
+"""
+    let bits: Set<u32> = Set.new()
+    for e in parse_glsl(src, .Fragment)?.entry_points[0].function.expressions {
+        if e is .Literal { value: .F32 { v } } { let _ = bits.insert(v) }
+    }
+    let want: [u32; 8] = [0x3f000000, 0x3c75c28f, 0x41a00000, 0x40e00000, 0x3dcccccd, 0x4b800000, 0x7f7fffff, 1]
+    for b in want { assert bits.contains(b) }
+}
+
+/// The attributes of a WGSL shader's variables, inputs and outputs, such as "@location(1)", in order of the text.
+priv fn attributes(wgsl: str) -> Vec<str> fails { NotFound } {
+    let found: Vec<str> = []
+    for part in wgsl.split("@") {
+        if part.starts_with("location(") || part.starts_with("interpolate(") || part.starts_with("builtin(") || part.starts_with("group(") || part.starts_with("binding(") {
+            found.push("@${part[0..part.find(")")? + 1]}")
+        }
+    }
+    found.sort()
+    found
+}
+
+/// What another GLSL round trip does to the attributes of `source`: "" when nothing changes.
+priv fn interface_changes(source: str, stage: naga_ir_core.ShaderStage, expected: [str]) -> str fails { NotFound, GlslParseError, GlslError, WgslError } {
+    let first = parse_glsl(source, stage)?
+    let again = parse_glsl(write_glsl(first, GlslOptions.default(), GlslPipelineOptions { shader_stage: stage, entry_point: "main" })?, stage)?
+    let want: Vec<str> = []
+    for e in expected { want.push(e.clone()) }
+    want.sort()
+    let wanted = std.text.join(want, " ")
+    let before = std.text.join(attributes(write_wgsl(first)?)?, " ")
+    let after = std.text.join(attributes(write_wgsl(again)?)?, " ")
+    if before != wanted { return "read as $before" }
+    if after != wanted { return "read again as $after" }
+    ""
+}
+
+test "locations_interpolation_built_ins_and_bindings_survive_a_glsl_round_trip" {
+    let vertex = """
+#version 450 core
+layout(std140, set = 0, binding = 2) uniform Camera { mat4 view; vec4 eye; };
+layout(location = 0) in vec3 pos;
+layout(location = 3) in uvec2 id;
+layout(location = 0) out vec4 color;
+layout(location = 1) flat out uint kind;
+layout(location = 2) noperspective centroid out vec2 uv;
+void main() {
+    gl_Position = view * vec4(pos, 1.0) + eye;
+    color = vec4(float(gl_VertexIndex));
+    kind = id.y;
+    uv = pos.xy;
+}
+"""
+    assert interface_changes(vertex, .Vertex, [
+        "@group(0)", "@binding(2)", "@location(0)", "@location(3)", "@builtin(vertex_index)", "@builtin(position)",
+        "@location(0)", "@location(1)", "@interpolate(flat)", "@location(2)", "@interpolate(linear, centroid)",
+    ])? == ""
+
+    let fragment = """
+#version 450 core
+layout(location = 0) flat in float id;
+layout(location = 1) noperspective centroid in vec2 uv;
+layout(location = 0) out vec4 color;
+layout(location = 2) out uint pick;
+void main() {
+    float a[2][3];
+    a[1][2] = 2.0;
+    color = vec4(uv, a[1][2], gl_FragCoord.x);
+    pick = 7u;
+    if (id < 1.0) { return; }
+    if (!gl_FrontFacing) { discard; }
+    color = vec4(float(1 << 2));
+}
+"""
+    assert interface_changes(fragment, .Fragment, [
+        "@location(0)", "@interpolate(flat)", "@location(1)", "@interpolate(linear, centroid)", "@builtin(position)",
+        "@builtin(front_facing)", "@location(0)", "@location(2)",
+    ])? == ""
+}
+
+/// Name, offset and array stride of each member of the module's structs.
+priv fn layouts(m: naga_ir_core.Module) -> str {
+    let out = ""
+    for ty in m.types {
+        if ty.inner is .Struct { members, span } {
+            for member in members {
+                out.push("${member.name ?? "?"}@${member.offset}")
+                if m.types[member.ty.index.to_u64()].inner is .Array { stride, .. } { out.push("/$stride") }
+                out.push(" ")
+            }
+            out.push("size $span; ")
+        }
+    }
+    out
+}
+
+test "blocks_have_the_layout_glsl_gives_them" {
+    let src = """
+#version 450 core
+layout(local_size_x = 1) in;
+struct Part { vec3 at; float weight; uint tags[3]; };
+layout(std140, binding = 0) uniform U { float gap[4]; vec3 n; float k; bool on; mat3 turn; } u;
+layout(std430, binding = 1) buffer S { float tight[4]; vec3 v; bvec2 flags; Part parts[]; } s;
+layout(push_constant) uniform P { vec2 a; vec4 b; uint c; } p;
+void main() { s.tight[0] = u.gap[1] + u.k + p.b.x; s.flags.x = u.on; s.parts[1].weight = float(p.c); }
+"""
+    let m = parse_glsl(src, .Compute)?
+    assert layouts(m) == "at@0 weight@12 tags@16/4 size 32; gap@0/16 n@64 k@76 on@80 turn@96 size 144; tight@0/4 v@16 flags@32 parts@48/32 size 80; a@0 b@16 c@32 size 48; "
+    let immediate: u64 = 0
+    for g in m.global_variables {
+        if g.space is .PushConstant { immediate += 1 }
+    }
+    assert immediate == 1
+}
