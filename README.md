@@ -175,13 +175,13 @@ And on an **Apple M4 Max** that other programs were using too, measured in the s
 | Scene | M1 Max: `wgpu-native` | `blood-gpu` | M4 Max: `wgpu-native` | `blood-gpu` |
 |---|---:|---:|---:|---:|
 | GPU-driven culling | 20.2 | **10.6** | 7.5 | **4.6** |
-| PBR with shadows | 18.2 | **11.9** | – | – |
+| PBR with shadows | 18.2 | **11.9** | 16.2 | **8.5** |
 | Ocean | 17.3 | **11.9** | 12.6 | **8.0** |
 | Particles | 14.5 | **12.1** | 10.8 | **7.4** |
 | Clouds | 14.0 | **13.1** | 14.0 | **9.8** |
-| Many draws | 41.9 | 41.9 | – | – |
+| Many draws | 41.9 | 41.9 | 21.4 | **11.2** |
 
-With an empty cache, measured on the M4 Max only, both need 1.4 to 2.5 seconds for a scene.
+With an empty cache, measured on the M4 Max only, both need 0.9 to 2.5 seconds for a scene.
 
 An earlier version of this page said that creating pipelines is much slower here. That was a fault of the measurement. The first shader a program compiles also has to open Metal's shader cache. `wgpu-native` does that while it creates the device, which wasn't timed; here it happens in the first pipeline, which was.
 
