@@ -1,0 +1,469 @@
+/// Behavioral, table-driven tests for the full-module HLSL and GLSL writers.
+/// Each test checks observable contracts (registers, version gates, refusals, semantic rules)
+/// that a buggy writer would break, without pinning exact generated source or temporary names.
+namespace naga_hlsl_glsl
+
+priv fn add_ty(mut m: naga_ir.Module, inner: naga_ir.TypeInner) -> naga_ir.Handle {
+    m.types.insert(naga_ir.Type { name: .None, inner: inner.clone() }, naga_ir.SPAN_UNDEFINED)
+}
+
+priv fn add_named_ty(mut m: naga_ir.Module, name: str, inner: naga_ir.TypeInner) -> naga_ir.Handle {
+    m.types.insert(naga_ir.Type { name: .Some(name.clone()), inner: inner.clone() }, naga_ir.SPAN_UNDEFINED)
+}
+
+priv fn add_gv(mut m: naga_ir.Module, move g: naga_ir.GlobalVariable) -> naga_ir.Handle {
+    m.global_variables.append(move g, naga_ir.SPAN_UNDEFINED)
+}
+
+priv fn add_ex(mut f: naga_ir.Function, move e: naga_ir.Expression) -> naga_ir.Handle {
+    f.expressions.append(move e, naga_ir.SPAN_UNDEFINED)
+}
+
+priv fn emit_range(first: naga_ir.Handle, last: naga_ir.Handle) -> naga_ir.Statement {
+    .Emit { range: naga_ir.HandleRange { start: first.index, end: last.index + 1 } }
+}
+
+priv fn compute_ep(name: str, move f: naga_ir.Function) -> naga_ir.EntryPoint {
+    naga_ir.EntryPoint {
+        name: name.clone(),
+        stage: .Compute,
+        workgroup_size: [1, 1, 1],
+        function: move f,
+    }
+}
+
+priv fn storage_u32_module(mut m: naga_ir.Module, group: u32, binding: u32) -> (naga_ir.Handle, naga_ir.Handle) {
+    let t_u32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_U32 })
+    let t_arr = add_ty(mut m, .Array { base: t_u32, size: .Dynamic, stride: 4 })
+    let gv = add_gv(mut m, naga_ir.GlobalVariable {
+        name: .Some("buf"),
+        space: .Storage { access: naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE },
+        binding: .Some(naga_ir.ResourceBinding { group, binding }),
+        ty: t_arr,
+        init: .None,
+    })
+    (t_u32, gv)
+}
+
+// ============================================================================
+// 1. Namer safety and termination on reserved prefixes and collisions
+// ============================================================================
+
+test "namers_avoid_reserved_names_and_terminate_on_collisions" {
+    let hlsl_cases: [str; 8] = ["float", "float4", "ASM", "Texture2D", "naga_div", "__priv", "_naga_x", "NagaBufferLength0"]
+    let hn = HlslNamer.new()
+    for raw in hlsl_cases {
+        let a = hn.call(raw)
+        let b = hn.call(raw)
+        let c = hn.call(raw)
+        assert a != b && b != c && a != c
+        assert !hlsl_is_reserved(a) && !hlsl_is_reserved(b) && !hlsl_is_reserved(c)
+    }
+
+    let glsl_cases: [str; 8] = ["vec4", "sampler2D", "gl_Position", "_group_0", "__dbl", "foo__", "x1_", "in"]
+    let gn = GlslNamer.new()
+    for raw in glsl_cases {
+        let a = gn.call(raw)
+        let b = gn.call(raw)
+        let c = gn.call(raw)
+        assert a != b && b != c && a != c
+        assert !glsl_is_reserved(a) && !glsl_is_reserved(b) && !glsl_is_reserved(c)
+        assert !a.contains("__") && !b.contains("__") && !c.contains("__")
+    }
+}
+
+// ============================================================================
+// 2. HLSL binding map, shader model gates, options, and conservative depth
+// ============================================================================
+
+test "hlsl_bindings_and_shader_model_register_spaces" {
+    let m = naga_ir.Module.new()
+    let (t_u32, gv) = storage_u32_module(mut m, 2, 3)
+    let f = naga_ir.Function.new(.Some("main"))
+    let e_gv = add_ex(mut f, .GlobalVariable { handle: gv })
+    let e_0 = add_ex(mut f, .Literal { value: .U32 { v: 0 } })
+    let e_ptr = add_ex(mut f, .Access { base: e_gv, index: e_0 })
+    let e_1 = add_ex(mut f, .Literal { value: .U32 { v: 1 } })
+    f.body.stmts.push(.Store { pointer: e_ptr, value: e_1 })
+    m.entry_points.push(compute_ep("main", move f))
+    let _ = t_u32
+
+    // Missing binding fails with exact group/binding when fake_missing_bindings = false.
+    let strict = HlslOptions.default()
+    strict.fake_missing_bindings = false
+    match (try write_module_hlsl(m, strict)) {
+        .Err(.MissingBinding { group, binding }) => assert group == 2 && binding == 3
+        _ => assert false
+    }
+
+    // Explicit binding_map places it in the requested register/space.
+    strict.binding_map.insert(naga_ir_core.ResourceBinding { group: 2, binding: 3 }, HlslBindTarget.new(4, 7))
+    let mapped = write_module_hlsl(m, strict)?
+    assert mapped.source.contains("register(u7, space4)")
+
+    // SM 5.0 refuses non-zero register spaces, accepts space 0 without `space`.
+    let sm50_nonzero = HlslOptions.default()
+    sm50_nonzero.shader_model = .V5_0
+    assert (try write_module_hlsl(m, sm50_nonzero)) is .Err(.Unsupported { .. })
+
+    let sm50_zero = HlslOptions.default()
+    sm50_zero.shader_model = .V5_0
+    sm50_zero.binding_map.insert(naga_ir_core.ResourceBinding { group: 2, binding: 3 }, HlslBindTarget.new(0, 5))
+    let out50 = write_module_hlsl(m, sm50_zero)?
+    assert out50.source.contains("register(u5)")
+    assert !out50.source.contains("space0")
+
+    // The offsets of a group are in a constant buffer of their own, four to a register.
+    let dyn_opts = HlslOptions.default()
+    dyn_opts.binding_map.insert(
+        naga_ir_core.ResourceBinding { group: 2, binding: 3 },
+        HlslBindTarget { space: 2, register: 3, dynamic_storage_buffer_offsets_index: .Some(1) },
+    )
+    dyn_opts.dynamic_offsets.insert(2, HlslBindTarget.new(10, 0))
+    let dyn_out = write_module_hlsl(m, dyn_opts)?
+    assert dyn_out.source.contains("dynamic_offsets2[0].y")
+    assert dyn_out.source.contains("register(b0, space10)")
+}
+
+test "hlsl_shader_model_feature_gates" {
+    // 1. Subgroup ballot needs SM 6.0.
+    let m_wave = naga_ir.Module.new()
+    let (_, gv_w) = storage_u32_module(mut m_wave, 0, 0)
+    let fw = naga_ir.Function.new(.Some("main"))
+    let ew_gv = add_ex(mut fw, .GlobalVariable { handle: gv_w })
+    let ew_0 = add_ex(mut fw, .Literal { value: .U32 { v: 0 } })
+    let ew_ptr = add_ex(mut fw, .Access { base: ew_gv, index: ew_0 })
+    let ew_bal = add_ex(mut fw, .SubgroupBallotResult)
+    let ew_x = add_ex(mut fw, .AccessIndex { base: ew_bal, index: 0 })
+    fw.body.stmts.push(.SubgroupBallot { result: ew_bal, predicate: .None })
+    fw.body.stmts.push(emit_range(ew_x, ew_x))
+    fw.body.stmts.push(.Store { pointer: ew_ptr, value: ew_x })
+    m_wave.entry_points.push(compute_ep("main", move fw))
+
+    // 2. 16-bit float needs SM 6.2.
+    let m_f16 = naga_ir.Module.new()
+    let t_f16 = add_ty(mut m_f16, .Scalar { scalar: naga_ir.SCALAR_F16 })
+    let ff = naga_ir.Function.new(.Some("main"))
+    let _ = ff.local_variables.append(naga_ir.LocalVariable { name: .Some("h"), ty: t_f16, init: .None }, naga_ir.SPAN_UNDEFINED)
+    m_f16.entry_points.push(compute_ep("main", move ff))
+
+    // 3. 64-bit atomic needs SM 6.6.
+    let m_a64 = naga_ir.Module.new()
+    let t_a64 = add_ty(mut m_a64, .Atomic { scalar: naga_ir.SCALAR_U64 })
+    let gv_a = add_gv(mut m_a64, naga_ir.GlobalVariable {
+        name: .Some("a"),
+        space: .Storage { access: naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE | naga_ir.STORAGE_ACCESS_ATOMIC },
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 0 }),
+        ty: t_a64,
+        init: .None,
+    })
+    let fa = naga_ir.Function.new(.Some("main"))
+    let ea_gv = add_ex(mut fa, .GlobalVariable { handle: gv_a })
+    let ea_one = add_ex(mut fa, .Literal { value: .U64 { v: 1 } })
+    fa.body.stmts.push(.Atomic { pointer: ea_gv, fun: .Add, value: ea_one, result: .None })
+    m_a64.entry_points.push(compute_ep("main", move fa))
+
+    let cases: [(naga_ir.Module, HlslShaderModel, HlslShaderModel, str); 3] = [
+        (m_wave, .V5_1, .V6_0, "WaveActiveBallot("),
+        (m_f16, .V6_1, .V6_2, "float16_t"),
+        (m_a64, .V6_5, .V6_6, "InterlockedAdd64("),
+    ]
+    for c in cases {
+        let low = HlslOptions.default()
+        low.shader_model = c.1
+        assert (try write_module_hlsl(c.0, low)) is .Err(.Unsupported { .. })
+        let ok_opts = HlslOptions.default()
+        ok_opts.shader_model = c.2
+        let out = write_module_hlsl(c.0, ok_opts)?
+        assert out.source.contains(c.3)
+    }
+}
+
+test "hlsl_conservative_depth_and_aggregate_zero_helper" {
+    // Fragment shader with conservative depth must qualify SV_Position with noperspective centroid.
+    let m = naga_ir.Module.new()
+    let t_f32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_F32 })
+    let t_v4 = add_ty(mut m, .Vector { size: .Quad, scalar: naga_ir.SCALAR_F32 })
+    let f = naga_ir.Function.new(.Some("fs"))
+    f.arguments.push(naga_ir.FunctionArgument {
+        name: .Some("pos"),
+        ty: t_v4,
+        binding: .Some(.BuiltIn { builtin: .Position { invariant: false } }),
+    })
+    f.result = .Some(naga_ir.FunctionResult {
+        ty: t_f32,
+        binding: .Some(.BuiltIn { builtin: .FragDepth }),
+    })
+    let e_arg = add_ex(mut f, .FunctionArgument { index: 0 })
+    let e_z = add_ex(mut f, .AccessIndex { base: e_arg, index: 2 })
+    f.body.stmts.push(emit_range(e_z, e_z))
+    f.body.stmts.push(.Return { value: .Some(e_z) })
+    m.entry_points.push(naga_ir.EntryPoint {
+        name: "fs",
+        stage: .Fragment,
+        early_depth_test: .Some(.Allow { conservative: .LessEqual }),
+        function: move f,
+    })
+
+    let out = write_module_hlsl(m, HlslOptions.default())?
+    assert out.source.contains("noperspective centroid float4")
+    assert out.source.contains("SV_DepthLessEqual")
+
+    // Indexing a ZeroValue struct/array inside a function must use a zero helper, not `((T)0).x` / `((T)0)[i]`.
+    let m2 = naga_ir.Module.new()
+    let (t_u32, gv) = storage_u32_module(mut m2, 0, 0)
+    let t_st = add_named_ty(mut m2, "Pair", .Struct {
+        members: [
+            naga_ir.StructMember { name: .Some("a"), ty: t_u32, binding: .None, offset: 0 },
+            naga_ir.StructMember { name: .Some("b"), ty: t_u32, binding: .None, offset: 4 },
+        ],
+        span: 8,
+    })
+    let f2 = naga_ir.Function.new(.Some("main"))
+    let e_gv = add_ex(mut f2, .GlobalVariable { handle: gv })
+    let e_0 = add_ex(mut f2, .Literal { value: .U32 { v: 0 } })
+    let e_ptr = add_ex(mut f2, .Access { base: e_gv, index: e_0 })
+    let e_z2 = add_ex(mut f2, .ZeroValue { ty: t_st })
+    let e_fld = add_ex(mut f2, .AccessIndex { base: e_z2, index: 1 })
+    f2.body.stmts.push(emit_range(e_fld, e_fld))
+    f2.body.stmts.push(.Store { pointer: e_ptr, value: e_fld })
+    m2.entry_points.push(compute_ep("main", move f2))
+
+    let out2 = write_module_hlsl(m2, HlslOptions.default())?
+    assert !out2.source.contains("((Pair)0).b")
+    assert out2.source.contains("zero_Pair()")
+}
+
+// ============================================================================
+// 3. GLSL versions, extensions, flags, reflection, and texture restrictions
+// ============================================================================
+
+test "glsl_versions_extensions_and_error_cases" {
+    let m = naga_ir.Module.new()
+    let (_, gv) = storage_u32_module(mut m, 0, 0)
+    let f = naga_ir.Function.new(.Some("main"))
+    let e_gv = add_ex(mut f, .GlobalVariable { handle: gv })
+    let e_0 = add_ex(mut f, .Literal { value: .U32 { v: 0 } })
+    let e_ptr = add_ex(mut f, .Access { base: e_gv, index: e_0 })
+    f.body.stmts.push(.Store { pointer: e_ptr, value: e_0 })
+    m.entry_points.push(compute_ep("main", move f))
+    let pipe = GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }
+
+    // Unsupported version & missing entry point return specific error variants.
+    let bad_ver = GlslOptions.default()
+    bad_ver.version = GlslVersion.desktop(120)
+    assert (try write_module_glsl(m, bad_ver, pipe)) is .Err(.VersionNotSupported)
+
+    let wrong_ep = GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }
+    assert (try write_module_glsl(m, GlslOptions.default(), wrong_ep)) is .Err(.EntryPointNotFound { .. })
+
+    // ES 300 refuses compute shaders; Desktop 330 auto-enables compute + SSBO extensions; ES 310 emits precision + binding.
+    let es300 = GlslOptions.default()
+    es300.version = GlslVersion.es(300)
+    assert (try write_module_glsl(m, es300, pipe)) is .Err(.Unsupported { .. })
+
+    let d330 = GlslOptions.default()
+    d330.version = GlslVersion.desktop(330)
+    let out330 = write_module_glsl(m, d330, pipe)?
+    assert out330.source.contains("#version 330 core")
+    assert out330.source.contains("#extension GL_ARB_compute_shader : require")
+    assert out330.source.contains("#extension GL_ARB_shader_storage_buffer_object : require")
+    assert !out330.source.contains("binding =")
+
+    let es310 = GlslOptions.default()
+    es310.version = GlslVersion.es(310)
+    let out310 = write_module_glsl(m, es310, pipe)?
+    assert out310.source.contains("#version 310 es")
+    assert out310.source.contains("precision highp float;")
+    assert out310.source.contains("binding = 0")
+}
+
+test "glsl_vertex_flags_and_first_instance_reflection" {
+    let m = naga_ir.Module.new()
+    let t_f32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_F32 })
+    let t_u32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_U32 })
+    let t_v4 = add_ty(mut m, .Vector { size: .Quad, scalar: naga_ir.SCALAR_F32 })
+    let f = naga_ir.Function.new(.Some("vs"))
+    f.arguments.push(naga_ir.FunctionArgument {
+        name: .Some("iid"),
+        ty: t_u32,
+        binding: .Some(.BuiltIn { builtin: .InstanceIndex }),
+    })
+    f.result = .Some(naga_ir.FunctionResult {
+        ty: t_v4,
+        binding: .Some(.BuiltIn { builtin: .Position { invariant: false } }),
+    })
+    let e_iid = add_ex(mut f, .FunctionArgument { index: 0 })
+    let e_flt = add_ex(mut f, .As { expr: e_iid, kind: .Float, convert: .Some(4) })
+    let e_pos = add_ex(mut f, .Splat { size: .Quad, value: e_flt })
+    f.body.stmts.push(emit_range(e_flt, e_pos))
+    f.body.stmts.push(.Return { value: .Some(e_pos) })
+    m.entry_points.push(naga_ir.EntryPoint { name: "vs", stage: .Vertex, function: move f })
+    let _ = t_f32
+    let pipe = GlslPipelineOptions { shader_stage: .Vertex, entry_point: "vs" }
+
+    // Default: adjusts clip space, uses uniform naga_vs_first_instance, no gl_PointSize.
+    let o1 = write_module_glsl(m, GlslOptions.default(), pipe)?
+    assert o1.needs_first_instance_uniform
+    assert o1.source.contains("naga_vs_first_instance")
+    assert o1.source.contains("gl_Position.yz =")
+    assert !o1.source.contains("gl_PointSize")
+
+    // With DRAW_PARAMETERS + FORCE_POINT_SIZE and without ADJUST_COORDINATE_SPACE on GLSL 460:
+    let opts2 = GlslOptions.default()
+    opts2.version = GlslVersion.desktop(460)
+    opts2.writer_flags = GLSL_FLAG_DRAW_PARAMETERS | GLSL_FLAG_FORCE_POINT_SIZE
+    let o2 = write_module_glsl(m, opts2, pipe)?
+    assert !o2.needs_first_instance_uniform
+    assert o2.source.contains("gl_BaseInstance")
+    assert o2.source.contains("gl_PointSize = 1.0;")
+    assert !o2.source.contains("gl_Position.yz =")
+}
+
+test "glsl_constant_texel_offset_and_texture_restrictions" {
+    // Baked constant offset used twice must still emit a compile-time constant in textureLodOffset.
+    let m = naga_ir.Module.new()
+    let t_f32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_F32 })
+    let t_i32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_I32 })
+    let t_v2f = add_ty(mut m, .Vector { size: .Bi, scalar: naga_ir.SCALAR_F32 })
+    let t_v2i = add_ty(mut m, .Vector { size: .Bi, scalar: naga_ir.SCALAR_I32 })
+    let t_v4f = add_ty(mut m, .Vector { size: .Quad, scalar: naga_ir.SCALAR_F32 })
+    let t_tex = add_ty(mut m, .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } })
+    let t_smp = add_ty(mut m, .Sampler { comparison: false })
+    let g_tex = add_gv(mut m, naga_ir.GlobalVariable {
+        name: .Some("tex"), space: .Handle,
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 0 }), ty: t_tex, init: .None,
+    })
+    let g_smp = add_gv(mut m, naga_ir.GlobalVariable {
+        name: .Some("smp"), space: .Handle,
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 1 }), ty: t_smp, init: .None,
+    })
+    let g_smp2 = add_gv(mut m, naga_ir.GlobalVariable {
+        name: .Some("smp2"), space: .Handle,
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 2 }), ty: t_smp, init: .None,
+    })
+    let f = naga_ir.Function.new(.Some("fs"))
+    f.result = .Some(naga_ir.FunctionResult { ty: t_v4f, binding: .Some(.Location { location: 0 }) })
+    let e_tex = add_ex(mut f, .GlobalVariable { handle: g_tex })
+    let e_smp = add_ex(mut f, .GlobalVariable { handle: g_smp })
+    let e_smp2 = add_ex(mut f, .GlobalVariable { handle: g_smp2 })
+    let e_half = add_ex(mut f, .Literal { value: .F32 { bits: std.f32.to_bits(0.5) } })
+    let e_uv = add_ex(mut f, .Splat { size: .Bi, value: e_half })
+    let e_one = add_ex(mut f, .Literal { value: .I32 { v: 1 } })
+    let e_two = add_ex(mut f, .Literal { value: .I32 { v: 2 } })
+    let e_off = add_ex(mut f, .Compose { ty: t_v2i, components: [e_one, e_two] })
+    let e_s1 = add_ex(mut f, .ImageSample {
+        image: e_tex, sampler: e_smp, coordinate: e_uv, offset: .Some(e_off), level: .Zero,
+    })
+    let e_s2 = add_ex(mut f, .ImageSample {
+        image: e_tex, sampler: e_smp, coordinate: e_uv, offset: .Some(e_off), level: .Zero,
+    })
+    let e_sum = add_ex(mut f, .Binary { op: .Add, left: e_s1, right: e_s2 })
+    f.body.stmts.push(emit_range(e_uv, e_sum))
+    f.body.stmts.push(.Return { value: .Some(e_sum) })
+    m.entry_points.push(naga_ir.EntryPoint { name: "fs", stage: .Fragment, function: move f })
+    let _ = (t_f32, t_i32, t_v2f)
+
+    let out = write_module_glsl(m, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Fragment, entry_point: "fs" })?
+    assert out.source.contains("textureLodOffset(tex, ")
+    assert out.source.contains("ivec2(1, 2))")
+    assert out.resources.len() == 1
+    assert out.resources[0].sampler is .Some(naga_ir_core.ResourceBinding { group: 0, binding: 1 })
+
+    // Using one texture with two distinct samplers must be refused in GLSL.
+    m.entry_points[0].function.expressions.data[e_s2.index.to_u64()] = .ImageSample {
+        image: e_tex, sampler: e_smp2, coordinate: e_uv, offset: .Some(e_off), level: .Zero,
+    }
+    assert (try write_module_glsl(m, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Fragment, entry_point: "fs" })) is .Err(.Unsupported { .. })
+}
+
+// ============================================================================
+// 4. Shared semantics: matrix multiply, vector select/compare, safe div, atomics
+// ============================================================================
+
+test "hlsl_and_glsl_shared_semantics_matrix_select_div_and_atomics" {
+    let m = naga_ir.Module.new()
+    let t_f32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_F32 })
+    let t_i32 = add_ty(mut m, .Scalar { scalar: naga_ir.SCALAR_I32 })
+    let t_v4 = add_ty(mut m, .Vector { size: .Quad, scalar: naga_ir.SCALAR_F32 })
+    let t_m4 = add_ty(mut m, .Matrix { columns: .Quad, rows: .Quad, scalar: naga_ir.SCALAR_F32 })
+    let t_ai = add_ty(mut m, .Atomic { scalar: naga_ir.SCALAR_I32 })
+    let t_buf = add_named_ty(mut m, "Data", .Struct {
+        members: [
+            naga_ir.StructMember { name: .Some("mat"), ty: t_m4, binding: .None, offset: 0 },
+            naga_ir.StructMember { name: .Some("vec"), ty: t_v4, binding: .None, offset: 64 },
+            naga_ir.StructMember { name: .Some("num"), ty: t_i32, binding: .None, offset: 80 },
+            naga_ir.StructMember { name: .Some("atom"), ty: t_ai, binding: .None, offset: 84 },
+        ],
+        span: 96,
+    })
+    let gv = add_gv(mut m, naga_ir.GlobalVariable {
+        name: .Some("d"),
+        space: .Storage { access: naga_ir.STORAGE_ACCESS_LOAD | naga_ir.STORAGE_ACCESS_STORE | naga_ir.STORAGE_ACCESS_ATOMIC },
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 0 }),
+        ty: t_buf,
+        init: .None,
+    })
+    let f = naga_ir.Function.new(.Some("main"))
+    let e_gv = add_ex(mut f, .GlobalVariable { handle: gv })
+    let e_mp = add_ex(mut f, .AccessIndex { base: e_gv, index: 0 })
+    let e_vp = add_ex(mut f, .AccessIndex { base: e_gv, index: 1 })
+    let e_np = add_ex(mut f, .AccessIndex { base: e_gv, index: 2 })
+    let e_ap = add_ex(mut f, .AccessIndex { base: e_gv, index: 3 })
+    let e_m = add_ex(mut f, .Load { pointer: e_mp })
+    let e_v = add_ex(mut f, .Load { pointer: e_vp })
+    let e_mv = add_ex(mut f, .Binary { op: .Multiply, left: e_m, right: e_v })
+    let e_zero = add_ex(mut f, .ZeroValue { ty: t_v4 })
+    let e_gt = add_ex(mut f, .Binary { op: .Greater, left: e_mv, right: e_zero })
+    let e_sel = add_ex(mut f, .Select { condition: e_gt, accept: e_mv, reject: e_v })
+    let e_n = add_ex(mut f, .Load { pointer: e_np })
+    let e_two = add_ex(mut f, .Literal { value: .I32 { v: 2 } })
+    let e_div = add_ex(mut f, .Binary { op: .Divide, left: e_n, right: e_two })
+    let e_ar = add_ex(mut f, .AtomicResult { ty: t_i32, comparison: false })
+    f.body.stmts.push(emit_range(e_m, e_div))
+    f.body.stmts.push(.Store { pointer: e_vp, value: e_sel })
+    f.body.stmts.push(.Atomic { pointer: e_ap, fun: .Min, value: e_div, result: .Some(e_ar) })
+    f.body.stmts.push(.Store { pointer: e_np, value: e_ar })
+    m.entry_points.push(compute_ep("main", move f))
+    let _ = t_f32
+
+    let hlsl = write_module_hlsl(m, HlslOptions.default())?
+    // HLSL reverses matrix*vector operands in `mul(v, m)`, uses safe div helper and InterlockedMin.
+    assert hlsl.source.contains("mul(")
+    assert hlsl.source.contains("InterlockedMin(")
+    assert hlsl.source.contains("-2147483647 - 1")
+
+    let glsl = write_module_glsl(m, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" })?
+    // GLSL uses greaterThan() for vector compare, mix(reject, accept, cond) for vector select, and CAS loop for signed atomicMin on uint SSBO.
+    assert glsl.source.contains("greaterThan(")
+    assert glsl.source.contains("mix(")
+    assert glsl.source.contains("atomicCompSwap(")
+    assert glsl.source.contains("-2147483647 - 1")
+}
+
+test "hlsl_and_glsl_refuse_unsupported_features_cleanly" {
+    // Overrides without values must be refused by both backends.
+    let m_ov = naga_ir.Module.new()
+    let t_u32 = add_ty(mut m_ov, .Scalar { scalar: naga_ir.SCALAR_U32 })
+    let _ = m_ov.overrides.append(naga_ir.Override { name: .Some("k"), id: .None, ty: t_u32, init: .None }, naga_ir.SPAN_UNDEFINED)
+    m_ov.entry_points.push(compute_ep("main", naga_ir.Function.new(.Some("main"))))
+
+    assert (try write_module_hlsl(m_ov, HlslOptions.default())) is .Err(.Unsupported { .. })
+    assert (try write_module_glsl(m_ov, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" })) is .Err(.Unsupported { .. })
+
+    // External textures must be refused by both backends.
+    let m_ext = naga_ir.Module.new()
+    let t_ext = add_ty(mut m_ext, .Image { dim: .D2, arrayed: false, class: .External })
+    let g_ext = add_gv(mut m_ext, naga_ir.GlobalVariable {
+        name: .Some("ext"), space: .Handle,
+        binding: .Some(naga_ir.ResourceBinding { group: 0, binding: 0 }), ty: t_ext, init: .None,
+    })
+    let fe = naga_ir.Function.new(.Some("main"))
+    let e_g = add_ex(mut fe, .GlobalVariable { handle: g_ext })
+    let e_q = add_ex(mut fe, .ImageQuery { image: e_g, query: .Size { level: .None } })
+    fe.body.stmts.push(emit_range(e_q, e_q))
+    m_ext.entry_points.push(compute_ep("main", move fe))
+
+    assert (try write_module_hlsl(m_ext, HlslOptions.default())) is .Err(.Unsupported { .. })
+    assert (try write_module_glsl(m_ext, GlslOptions.default(), GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" })) is .Err(.Unsupported { .. })
+}

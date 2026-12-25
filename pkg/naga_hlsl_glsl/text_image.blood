@@ -1,0 +1,668 @@
+/// Textures in HLSL and GLSL.
+namespace naga_hlsl_glsl
+
+/// The type of an image, taken apart.
+@derive(Copy)
+struct ImageShape {
+    dim: naga_ir.ImageDimension
+    arrayed: bool
+    class: naga_ir.ImageClass
+}
+
+fn TextContext.image(cx: TextContext, h: naga_ir.Handle) -> ImageShape fails { Refusal } {
+    match cx.ty(h) {
+        .Handle { handle } => image_shape(cx.inner(handle))?
+        _ => fail refuse("expected a texture")
+    }
+}
+
+fn image_shape(inner: naga_ir.TypeInner) -> ImageShape fails { Refusal } {
+    match inner {
+        .Image { dim, arrayed, class } => ImageShape { dim, arrayed, class }
+        _ => fail refuse("expected a texture")
+    }
+}
+
+fn dimension_name(dim: naga_ir.ImageDimension) -> str {
+    match dim {
+        .D1 => "1D"
+        .D2 => "2D"
+        .D3 => "3D"
+        .Cube => "Cube"
+    }
+}
+
+/// Numbers that find a texel or a direction, without a layer.
+fn ImageShape.coordinates(t: ImageShape) -> u32 {
+    match t.dim {
+        .D1 => 1
+        .D2 => 2
+        .D3 | .Cube => 3
+    }
+}
+
+/// Numbers that say how large it is.
+fn ImageShape.extents(t: ImageShape) -> u32 {
+    match t.dim {
+        .D1 => 1
+        .D2 | .Cube => 2
+        .D3 => 3
+    }
+}
+
+fn ImageShape.is_multi(t: ImageShape) -> bool {
+    t.class is .Sampled { multi: true, .. } | .Depth { multi: true }
+}
+
+fn external_texture() -> Refusal {
+    refuse("external textures aren't supported")
+}
+
+/// Components a storage format has and what HLSL calls them.
+fn hlsl_format(format: naga_ir.StorageFormat) -> (u32, str) {
+    let count: u32 = match format {
+        .R8Unorm | .R8Snorm | .R8Uint | .R8Sint | .R16Uint | .R16Sint | .R16Float | .R32Uint | .R32Sint | .R32Float | .R64Uint
+        | .R16Unorm | .R16Snorm => 1
+        .Rg8Unorm | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .Rg16Uint | .Rg16Sint | .Rg16Float | .Rg32Uint | .Rg32Sint | .Rg32Float
+        | .Rg16Unorm | .Rg16Snorm => 2
+        .Rg11b10Ufloat => 3
+        _ => 4
+    }
+    let scalar: str = match format {
+        .R8Unorm | .Rg8Unorm | .Rgba8Unorm | .Bgra8Unorm | .Rgb10a2Unorm | .R16Unorm | .Rg16Unorm | .Rgba16Unorm => "unorm float"
+        .R8Snorm | .Rg8Snorm | .Rgba8Snorm | .R16Snorm | .Rg16Snorm | .Rgba16Snorm => "snorm float"
+        .R64Uint => "uint64_t"
+        _ => match format.scalar().kind {
+            .Uint => "uint"
+            .Sint => "int"
+            _ => "float"
+        }
+    }
+    (count, if count == 1 { scalar } else { "$scalar$count" })
+}
+
+fn TextWriter.hlsl_image_type(w: TextWriter, inner: naga_ir.TypeInner) -> str fails { Refusal } {
+    let t = image_shape(inner)?
+    let arrayed = if t.arrayed { "Array" } else { "" }
+    let multi = if t.is_multi() { "MS" } else { "" }
+    let dim = dimension_name(t.dim)
+    match t.class {
+        .Sampled { kind, .. } => "Texture$dim$multi$arrayed<${w.vector_name(.Some(.Quad), naga_ir.Scalar { kind, width: 4 })?}>"
+        .Depth { .. } => "Texture$dim$multi$arrayed<float>"
+        .External => fail external_texture()
+        .Storage { format, .. } => {
+            if format is .R64Uint { w.need_model(.V6_6, "a 64-bit texture")? }
+            "RWTexture$dim$arrayed<${hlsl_format(format).1}>"
+        }
+    }
+}
+
+fn kind_prefix(kind: naga_ir.ScalarKind) -> str {
+    match kind {
+        .Sint => "i"
+        .Uint => "u"
+        _ => ""
+    }
+}
+
+/// `shadow` is whether a depth texture is only used to compare.
+fn TextWriter.glsl_image_type(w: TextWriter, inner: naga_ir.TypeInner, shadow: bool) -> str fails { Refusal } {
+    let t = image_shape(inner)?
+    let es = w.version.is_es()
+    if es && t.dim is .D1 { fail refuse("OpenGL ES has no one-dimensional textures") }
+    if t.arrayed && t.dim is .Cube && w.version.number() < (if es { 320 } else { 400 }) {
+        fail refuse("arrays of cube textures aren't in GLSL ${w.version.header_str()}")
+    }
+    if t.is_multi() && w.version.number() < (if !es { 150 } else if t.arrayed { 320 } else { 310 }) {
+        fail refuse("multisampled textures aren't in GLSL ${w.version.header_str()}")
+    }
+    let precision = if es { "highp " } else { "" }
+    let shape = "${dimension_name(t.dim)}${if t.is_multi() { "MS" } else { "" }}${if t.arrayed { "Array" } else { "" }}"
+    match t.class {
+        .Sampled { kind, .. } => "$precision${kind_prefix(kind)}sampler$shape"
+        .Depth { .. } => "${precision}sampler$shape${if shadow { "Shadow" } else { "" }}"
+        .External => fail external_texture()
+        .Storage { format, access } => {
+            let memory = if access & naga_ir.STORAGE_ACCESS_LOAD == 0 {
+                "writeonly "
+            } else if access & naga_ir.STORAGE_ACCESS_STORE == 0 {
+                "readonly "
+            } else {
+                ""
+            }
+            "$memory$precision${kind_prefix(format.scalar().kind)}image$shape"
+        }
+    }
+}
+
+/// What a storage format is called in a `layout`.
+fn TextWriter.glsl_format(w: TextWriter, format: naga_ir.StorageFormat) -> str fails { Refusal } {
+    let name: str = match format {
+        .R8Unorm => "r8"
+        .R8Snorm => "r8_snorm"
+        .R8Uint => "r8ui"
+        .R8Sint => "r8i"
+        .R16Uint => "r16ui"
+        .R16Sint => "r16i"
+        .R16Float => "r16f"
+        .Rg8Unorm => "rg8"
+        .Rg8Snorm => "rg8_snorm"
+        .Rg8Uint => "rg8ui"
+        .Rg8Sint => "rg8i"
+        .R32Uint => "r32ui"
+        .R32Sint => "r32i"
+        .R32Float => "r32f"
+        .Rg16Uint => "rg16ui"
+        .Rg16Sint => "rg16i"
+        .Rg16Float => "rg16f"
+        .Rgba8Unorm => "rgba8"
+        .Rgba8Snorm => "rgba8_snorm"
+        .Rgba8Uint => "rgba8ui"
+        .Rgba8Sint => "rgba8i"
+        .Rgb10a2Uint => "rgb10_a2ui"
+        .Rgb10a2Unorm => "rgb10_a2"
+        .Rg11b10Ufloat => "r11f_g11f_b10f"
+        .Rg32Uint => "rg32ui"
+        .Rg32Sint => "rg32i"
+        .Rg32Float => "rg32f"
+        .Rgba16Uint => "rgba16ui"
+        .Rgba16Sint => "rgba16i"
+        .Rgba16Float => "rgba16f"
+        .Rgba32Uint => "rgba32ui"
+        .Rgba32Sint => "rgba32i"
+        .Rgba32Float => "rgba32f"
+        .R16Unorm => "r16"
+        .R16Snorm => "r16_snorm"
+        .Rg16Unorm => "rg16"
+        .Rg16Snorm => "rg16_snorm"
+        .Rgba16Unorm => "rgba16"
+        .Rgba16Snorm => "rgba16_snorm"
+        .Bgra8Unorm => fail refuse("GLSL has no bgra8unorm storage textures")
+        .R64Uint => fail refuse("GLSL has no 64-bit storage textures")
+    }
+    if w.version.is_es() {
+        match format {
+            .R32Uint | .R32Sint | .R32Float | .Rgba8Unorm | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint | .Rgba16Uint | .Rgba16Sint
+            | .Rgba16Float | .Rgba32Uint | .Rgba32Sint | .Rgba32Float => {}
+            _ => fail refuse("OpenGL ES has no $name storage textures")
+        }
+    }
+    name
+}
+
+/// A coordinate with the layer behind it, and more numbers behind that.
+fn TextWriter.coordinate_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    kind: naga_ir.ScalarKind,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    more: Vec<str>,
+) -> str fails { Refusal } {
+    let p = cx.parts(coordinate)?
+    let count: u32 = if p.0 is .Some(n) { n.count() } else { 1 }
+    let to = naga_ir.Scalar { kind, width: 4 }
+    let c = w.text(cx, coordinate, true)?
+    let own = if p.1.kind == kind && p.1.width == 4 { c } else { "${w.vector_name(p.0, to)?}($c)" }
+    let total = count + more.len().to_u32() + (if array_index.is_some() { 1 } else { 0 })
+    if total == count { return own }
+    if total > 4 { fail refuse("a texture needs too many coordinates") }
+    let parts: Vec<str> = [own]
+    if array_index is .Some(i) {
+        let index = w.text(cx, i, true)?
+        parts.push(if cx.parts(i)?.1.kind == kind { index } else { "${w.vector_name(.None, to)?}($index)" })
+    }
+    for m in more { parts.push(m.clone()) }
+    "${w.vector_name(vector_size(total), to)?}(${std.text.join(parts, ", ")})"
+}
+
+/// A constant offset in texels, `""` for none.
+fn TextWriter.offset_text(mut w: TextWriter, cx: TextContext, offset: Option<naga_ir.Handle>) -> str fails { Refusal } {
+    let .Some(offset) = offset else { return "" }
+    // Emit the constant expression directly, never a baked local temporary.
+    let saved = std.mem.replace(mut w.named, [])
+    let res = try w.text(cx, offset, true)
+    w.named = move saved
+    res?
+}
+
+fn TextWriter.sample_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } = cx.at(h) else {
+        fail refuse("expected a sample")
+    }
+    let t = cx.image(image)?
+    if t.class is .External { fail external_texture() }
+    let texture = w.text(cx, image, false)?
+    let shift = w.offset_text(cx, offset)?
+    let compared: str = if depth_ref is .Some(d) { w.text(cx, d, true)? } else { "" }
+    let exact: str = match level {
+        .Exact { expr } | .Bias { expr } => {
+            let l = w.text(cx, expr, true)?
+            if cx.parts(expr)?.1.kind is .Float { l } else { "float($l)" }
+        }
+        .Zero => "0.0"
+        _ => ""
+    }
+    let gradients: str = if level is .Gradient { x, y } { "${w.text(cx, x, true)?}, ${w.text(cx, y, true)?}" } else { "" }
+    if clamp_to_edge {
+        if !(t.dim is .D2) || t.arrayed { fail refuse("only a plain 2D texture can be sampled with its edge clamped") }
+        let name = w.edge_sampler(cx, image)?
+        let c = w.text(cx, coordinate, true)?
+        return if w.lang == .Glsl { "$name($texture, $c)" } else { "$name($texture, ${w.text(cx, sampler, false)?}, $c)" }
+    }
+    if w.lang == .Glsl { return w.glsl_sample(cx, t, texture, gather, coordinate, array_index, shift, level, exact, gradients, compared)? }
+    let s = w.text(cx, sampler, false)?
+    let c = w.coordinate_text(cx, .Float, coordinate, array_index, [])?
+    let tail = if shift.is_empty() { "" } else { ", $shift" }
+    if gather is .Some(component) {
+        if !compared.is_empty() { return "$texture.GatherCmp($s, $c, $compared$tail)" }
+        if t.class is .Depth { .. } { return "$texture.Gather($s, $c$tail)" }
+        let channel = match component {
+            .X => "Red"
+            .Y => "Green"
+            .Z => "Blue"
+            .W => "Alpha"
+        }
+        return "$texture.Gather$channel($s, $c$tail)"
+    }
+    if !compared.is_empty() {
+        return match level {
+            .Auto => "$texture.SampleCmp($s, $c, $compared$tail)"
+            .Zero => "$texture.SampleCmpLevelZero($s, $c, $compared$tail)"
+            .Exact { .. } => {
+                w.need_model(.V6_7, "a comparison at a level")?
+                "$texture.SampleCmpLevel($s, $c, $compared, $exact$tail)"
+            }
+            _ => fail refuse("HLSL can't compare with a bias or gradients")
+        }
+    }
+    match level {
+        .Auto => "$texture.Sample($s, $c$tail)"
+        .Zero | .Exact { .. } => "$texture.SampleLevel($s, $c, $exact$tail)"
+        .Bias { .. } => "$texture.SampleBias($s, $c, $exact$tail)"
+        .Gradient { .. } => "$texture.SampleGrad($s, $c, $gradients$tail)"
+    }
+}
+
+fn TextWriter.glsl_sample(
+    mut w: TextWriter,
+    cx: TextContext,
+    t: ImageShape,
+    texture: str,
+    gather: Option<naga_ir.SwizzleComponent>,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    shift: str,
+    level: naga_ir.SampleLevel,
+    exact: str,
+    gradients: str,
+    compared: str,
+) -> str fails { Refusal } {
+    let depth = t.class is .Depth { .. }
+    let offset = if shift.is_empty() { "" } else { "Offset" }
+    let tail = if shift.is_empty() { "" } else { ", $shift" }
+    if gather is .Some(component) {
+        w.need_version(400, 310, "GL_ARB_texture_gather", "gathering texels")?
+        let c = w.coordinate_text(cx, .Float, coordinate, array_index, [])?
+        if !compared.is_empty() { return "textureGather$offset($texture, $c, $compared$tail)" }
+        return "textureGather$offset($texture, $c$tail, ${if depth { 0 } else { component.index() }})"
+    }
+    // The reference value is the last coordinate, unless there are four already.
+    let apart = !compared.is_empty() && t.arrayed && t.dim is .Cube
+    let more: Vec<str> = []
+    if !compared.is_empty() && !apart {
+        // GLSL has an unused coordinate before the reference of a 1D shadow.
+        if t.dim is .D1 && !t.arrayed { more.push("0.0") }
+        more.push(compared.clone())
+    }
+    let c = w.coordinate_text(cx, .Float, coordinate, array_index, more)?
+    let value: str = if apart {
+        if !(level is .Auto) || !shift.is_empty() { fail refuse("GLSL compares arrays of cube textures only at the implicit level") }
+        "texture($texture, $c, $compared)"
+    } else {
+        match level {
+            .Auto => "texture$offset($texture, $c$tail)"
+            .Zero if !compared.is_empty() && (t.arrayed || t.dim is .Cube) => {
+                // These have no `textureLod`; without a gradient it is level 0.
+                let none = w.vector_name(vector_size(t.coordinates()), naga_ir.SCALAR_F32)?
+                let zero = if t.dim is .D1 { "0.0" } else { "$none(0.0)" }
+                "textureGrad$offset($texture, $c, $zero, $zero$tail)"
+            }
+            .Zero | .Exact { .. } => {
+                if !compared.is_empty() && (t.arrayed || t.dim is .Cube) { fail refuse("GLSL can't compare layers at a level") }
+                "textureLod$offset($texture, $c, $exact$tail)"
+            }
+            .Bias { .. } => {
+                if !compared.is_empty() && t.arrayed { fail refuse("GLSL can't compare layers with a bias") }
+                "texture$offset($texture, $c$tail, $exact)"
+            }
+            .Gradient { .. } => "textureGrad$offset($texture, $c, $gradients$tail)"
+        }
+    }
+    if depth && compared.is_empty() { "$value.x" } else { value }
+}
+
+/// Samples level 0 half a texel or more away from the edges.
+fn TextWriter.edge_sampler(mut w: TextWriter, cx: TextContext, image: naga_ir.Handle) -> str fails { Refusal } {
+    if w.helper("edge") is .Some(made) { return made }
+    let _ = cx
+    let _ = image
+    let made = w.new_helper("edge", "sample_edge")
+    w.add_helper(if w.lang == .Hlsl {
+        "float4 $made(Texture2D<float4> t, SamplerState s, float2 p) {\n    float2 size;\n    t.GetDimensions(size.x, size.y);\n    float2 texel = 0.5 / size;\n    return t.SampleLevel(s, clamp(p, texel, 1.0 - texel), 0.0);\n}\n\n"
+    } else {
+        let precision = if w.version.is_es() { "highp " } else { "" }
+        "vec4 $made(${precision}sampler2D t, vec2 p) {\n    vec2 texel = 0.5 / vec2(textureSize(t, 0));\n    return textureLod(t, clamp(p, texel, 1.0 - texel), 0.0);\n}\n\n"
+    })
+    made
+}
+
+/// One texel. Coordinates outside of the texture read zeros in Direct3D and from a GLSL image; elsewhere they are clamped.
+fn TextWriter.image_load_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    image: naga_ir.Handle,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    sample: Option<naga_ir.Handle>,
+    level: Option<naga_ir.Handle>,
+) -> str fails { Refusal } {
+    let t = cx.image(image)?
+    let texture = w.text(cx, image, false)?
+    if w.lang == .Hlsl {
+        if t.class is .Storage { format, .. } {
+            let loaded = "$texture.Load(${w.coordinate_text(cx, .Sint, coordinate, array_index, [])?})"
+            let count = hlsl_format(format).0
+            return if count == 4 { loaded } else { "${w.widen_texel(format, count)?}($loaded)" }
+        }
+        if sample is .Some(s) {
+            return "$texture.Load(${w.coordinate_text(cx, .Sint, coordinate, array_index, [])?}, ${w.text(cx, s, true)?})"
+        }
+        let l: str = if level is .Some(l) { w.signed_text(cx, l)? } else { "0" }
+        return "$texture.Load(${w.coordinate_text(cx, .Sint, coordinate, array_index, [l])?})"
+    }
+    let c = w.coordinate_text(cx, .Sint, coordinate, array_index, [])?
+    if t.class is .Storage { .. } { return "imageLoad($texture, $c)" }
+    let last: str = if sample is .Some(s) { w.signed_text(cx, s)? } else if level is .Some(l) { w.signed_text(cx, l)? } else { "0" }
+    let fetched = if w.clamp_indices {
+        "${w.texel_fetcher(cx, image, t)?}($texture, $c, $last)"
+    } else {
+        "texelFetch($texture, $c, $last)"
+    }
+    if t.class is .Depth { .. } { "$fetched.x" } else { fetched }
+}
+
+fn TextWriter.signed_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let text = w.text(cx, h, true)?
+    if cx.parts(h)?.1.kind is .Sint { text } else { "int($text)" }
+}
+
+/// Fills the components a storage format lacks with 0, 0 and 1.
+fn TextWriter.widen_texel(mut w: TextWriter, format: naga_ir.StorageFormat, count: u32) -> str fails { Refusal } {
+    let s = format.scalar()
+    let from = w.vector_name(vector_size(count), s)?
+    let key = "widen/$from"
+    if w.helper(key) is .Some(made) { return made }
+    let made = w.new_helper(key, "widen_texel")
+    let to = w.vector_name(.Some(.Quad), s)?
+    let v = w.value_name.clone()
+    let rest = ["", ", 0, 0, 1", ", 0, 1", ", 1"][count.to_u64()]
+    w.add_helper("$to $made($from $v) {\n    return $to($v$rest);\n}\n\n")
+    made
+}
+
+fn TextWriter.texel_fetcher(mut w: TextWriter, cx: TextContext, image: naga_ir.Handle, t: ImageShape) -> str fails { Refusal } {
+    let ty = w.glsl_image_type(cx.inner(cx.handle_of(cx.ty(image))?), false)?
+    let key = "fetch/$ty"
+    if w.helper(key) is .Some(made) { return made }
+    let made = w.new_helper(key, "fetch_texel")
+    let prefix: str = if t.class is .Sampled { kind, .. } { kind_prefix(kind) } else { "" }
+    let count = t.coordinates() + (if t.arrayed { 1 } else { 0 })
+    let c = w.vector_name(vector_size(count), naga_ir.SCALAR_I32)?
+    let body = std.text.Builder.new()
+    if t.is_multi() {
+        body.push_str("    ivec$count size = textureSize(t);\n")
+    } else {
+        if w.version.number() >= 430 && !w.version.is_es() {
+            body.push_str("    level = clamp(level, 0, textureQueryLevels(t) - 1);\n")
+        }
+        body.push_str("    $c size = textureSize(t, level);\n")
+    }
+    let zero = if count == 1 { "0" } else { "$c(0)" }
+    w.add_helper("${prefix}vec4 $made($ty t, $c p, int level) {\n${body.finish()}    return texelFetch(t, clamp(p, $zero, size - 1), level);\n}\n\n")
+    made
+}
+
+fn TextWriter.image_query_text(
+    mut w: TextWriter,
+    cx: TextContext,
+    image: naga_ir.Handle,
+    query: naga_ir.ImageQuery,
+) -> str fails { Refusal } {
+    let t = cx.image(image)?
+    if t.class is .External { fail external_texture() }
+    let texture = w.text(cx, image, false)?
+    let storage = t.class is .Storage { .. }
+    let l: str = if query is .Size { level: .Some(l) } { w.text(cx, l, true)? } else { "0" }
+    if w.lang == .Glsl {
+        let size: str = if storage {
+            w.need_version(430, 310, "GL_ARB_shader_image_size", "the size of a storage texture")?
+            "imageSize($texture)"
+        } else if t.is_multi() {
+            "textureSize($texture)"
+        } else {
+            "textureSize($texture, ${if l == "0" { l } else { "int($l)" }})"
+        }
+        return match query {
+            .Size { .. } => {
+                let swizzle = if t.arrayed { [".x", ".xy", ".xyz"][t.extents().to_u64() - 1] } else { "" }
+                "${w.vector_name(vector_size(t.extents()), naga_ir.SCALAR_U32)?}($size$swizzle)"
+            }
+            .NumLayers => "uint($size.${COMPONENTS[t.extents().to_u64()]})"
+            .NumLevels => {
+                w.need_version(430, 1000, "GL_ARB_texture_query_levels", "the number of levels")?
+                "uint(textureQueryLevels($texture))"
+            }
+            .NumSamples => {
+                w.need_version(450, 1000, "GL_ARB_shader_texture_image_samples", "the number of samples")?
+                "uint(textureSamples($texture))"
+            }
+        }
+    }
+    let ty = w.hlsl_image_type(cx.inner(cx.handle_of(cx.ty(image))?))?
+    let what: str = match query {
+        .Size { .. } => "size"
+        .NumLevels => "levels"
+        .NumLayers => "layers"
+        .NumSamples => "samples"
+    }
+    let key = "query/$ty/$what"
+    let made: str = if w.helper(key) is .Some(made) { made } else { w.image_query_helper(t, ty, what, key)? }
+    if query is .Size { .. } { "$made($texture, uint($l))" } else { "$made($texture, 0u)" }
+}
+
+fn TextWriter.image_query_helper(mut w: TextWriter, t: ImageShape, ty: str, what: str, key: str) -> str fails { Refusal } {
+    let made = w.new_helper(key, "texture_$what")
+    let outputs: Vec<str> = []
+    let single = !(t.class is .Storage { .. }) && !t.is_multi()
+    if single { outputs.push("level") }
+    for i in 0..t.extents().to_u64() { outputs.push("size.${COMPONENTS[i]}") }
+    if t.arrayed { outputs.push("layers") }
+    if single { outputs.push("levels") }
+    if t.is_multi() { outputs.push("samples") }
+    let n = t.extents()
+    let result = if what == "size" && n > 1 { "uint$n" } else { "uint" }
+    let value: str = if what != "size" { what.clone() } else { ["size.x", "size.xy", "size"][n.to_u64() - 1] }
+    w.add_helper("$result $made($ty t, uint level) {\n    uint3 size;\n    uint layers;\n    uint levels;\n    uint samples;\n    t.GetDimensions(${std.text.join(outputs, ", ")});\n    return $value;\n}\n\n")
+    made
+}
+
+fn TextWriter.put_image_store(
+    mut w: TextWriter,
+    cx: TextContext,
+    image: naga_ir.Handle,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    value: naga_ir.Handle,
+    level: u32,
+) fails { Refusal } {
+    let texture = w.text(cx, image, false)?
+    let c = w.coordinate_text(cx, .Sint, coordinate, array_index, [])?
+    if w.lang == .Glsl {
+        w.line(level, "imageStore($texture, $c, ${w.text(cx, value, true)?});")
+        return
+    }
+    let .Storage { format, .. } = cx.image(image)?.class else { fail refuse("only a storage texture can be written") }
+    let swizzle = [".x", ".xy", ".xyz", ""][hlsl_format(format).0.to_u64() - 1]
+    let v = w.text(cx, value, false)?
+    w.line(level, "$texture[$c] = $v$swizzle;")
+}
+
+fn TextWriter.put_image_atomic(
+    mut w: TextWriter,
+    cx: TextContext,
+    image: naga_ir.Handle,
+    coordinate: naga_ir.Handle,
+    array_index: Option<naga_ir.Handle>,
+    fun: naga_ir.AtomicFunction,
+    value: naga_ir.Handle,
+    level: u32,
+) fails { Refusal } {
+    if fun is .Exchange { compare: .Some(_) } { fail refuse("a texture atomic can't compare") }
+    let texture = w.text(cx, image, false)?
+    let c = w.coordinate_text(cx, .Sint, coordinate, array_index, [])?
+    let v = w.atomic_value(cx, fun, value, cx.parts(value)?.1)?
+    if w.lang == .Hlsl {
+        let old: str = if fun is .Exchange { .. } { ", ${w.namer.call("unused")}" } else { "" }
+        w.line(level, "${atomic_name(w.lang, fun)}($texture[$c], $v$old);")
+    } else {
+        w.need_version(420, 320, "", "an atomic on a texture")?
+        w.line(level, "imageAtomic${atomic_name(w.lang, fun)}($texture, $c, $v);")
+    }
+}
+
+// Which textures compare ----------------------------------------------------------------------------------------------
+
+/// A texture or a sampler as a function sees it.
+@derive(Copy, Eq)
+enum Resource {
+    Global { index: u64 }
+    Argument { index: u64 }
+}
+
+@derive(Copy, Eq)
+struct SampledPair {
+    image: Resource
+    sampler: Resource
+}
+
+/// What the textures of a GLSL module turn into: a sampler that compares is another type, and a texture has its sampler
+/// inside.
+struct GlslTextures {
+    globals: Vec<bool>
+    /// Per function and argument.
+    arguments: Vec<Vec<bool>>
+    /// Per function, then per entry point, each texture with the sampler used for it.
+    pairs: Vec<Vec<SampledPair>>
+}
+
+struct TextureUses {
+    compared: Vec<Resource>
+    read: Vec<Resource>
+    pairs: Vec<SampledPair>
+}
+
+fn resource_of(f: naga_ir.Function, h: naga_ir.Handle) -> Resource fails { Refusal } {
+    match f.expressions.data[h.index.to_u64()] {
+        .GlobalVariable { handle } => .Global { index: handle.index.to_u64() }
+        .FunctionArgument { index } => .Argument { index: index.to_u64() }
+        _ => fail refuse("GLSL has no arrays of resources with bindings of their own")
+    }
+}
+
+fn add_once<T: std.Eq + std.Copy>(mut list: Vec<T>, move value: T) {
+    if !list.contains(value) { list.push(move value) }
+}
+
+fn texture_uses(m: naga_ir.Module, f: naga_ir.Function, others: [TextureUses]) -> TextureUses fails { Refusal } {
+    let uses = TextureUses { compared: [], read: [], pairs: [] }
+    for e in f.expressions.data {
+        match e {
+            .ImageSample { image, sampler, depth_ref, .. } => {
+                let i = resource_of(f, image)?
+                if depth_ref.is_some() { add_once(mut uses.compared, i) } else { add_once(mut uses.read, i) }
+                add_once(mut uses.pairs, SampledPair { image: i, sampler: resource_of(f, sampler)? })
+            }
+            .ImageLoad { image, .. } => add_once(mut uses.read, resource_of(f, image)?)
+            _ => {}
+        }
+    }
+    let _ = m
+    uses.calls(f, f.body, others)?
+    uses
+}
+
+fn passed(f: naga_ir.Function, arguments: [naga_ir.Handle], r: Resource) -> Resource fails { Refusal } {
+    match r {
+        .Global { .. } => r
+        .Argument { index } => resource_of(f, arguments[index])?
+    }
+}
+
+fn TextureUses.calls(mut uses: TextureUses, f: naga_ir.Function, b: naga_ir.Block, others: [TextureUses]) fails { Refusal } {
+    for s in b.stmts {
+        match s {
+            .Call { function, arguments, .. } => {
+                let callee: view TextureUses = others[function.index.to_u64()]
+                for r in callee.compared { add_once(mut uses.compared, passed(f, arguments, r)?) }
+                for r in callee.read { add_once(mut uses.read, passed(f, arguments, r)?) }
+                for p in callee.pairs {
+                    let pair = SampledPair { image: passed(f, arguments, p.image)?, sampler: passed(f, arguments, p.sampler)? }
+                    add_once(mut uses.pairs, pair)
+                }
+            }
+            .Block { block } => uses.calls(f, block, others)?
+            .If { accept, reject, .. } => {
+                uses.calls(f, accept, others)?
+                uses.calls(f, reject, others)?
+            }
+            .Switch { cases, .. } => { for c in cases { uses.calls(f, c.body, others)? } }
+            .Loop { body, continuing, .. } => {
+                uses.calls(f, body, others)?
+                uses.calls(f, continuing, others)?
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The textures of one entry point and the functions it can call, which come before their callers in the module.
+fn glsl_textures(m: naga_ir.Module, ep: naga_ir.EntryPoint) -> GlslTextures fails { Refusal } {
+    let functions: Vec<TextureUses> = []
+    for f in m.functions.data {
+        let uses = texture_uses(m, f, functions)?
+        functions.push(move uses)
+    }
+    let own = texture_uses(m, ep.function, functions)?
+    for r in own.compared {
+        if own.read.contains(r) { fail refuse("GLSL can't both compare a depth texture and read it") }
+    }
+    let out = GlslTextures { globals: [], arguments: [], pairs: [] }
+    for i in 0..m.global_variables.data.len() { out.globals.push(own.compared.contains(Resource.Global { index: i })) }
+    for i in 0..m.functions.data.len() {
+        let arguments: Vec<bool> = []
+        for j in 0..m.functions.data[i].arguments.len() {
+            arguments.push(functions[i].compared.contains(Resource.Argument { index: j }))
+        }
+        out.arguments.push(move arguments)
+    }
+    for i in 0..own.pairs.len() {
+        for j in 0..i {
+            if own.pairs[i].image == own.pairs[j].image {
+                fail refuse("GLSL can't use a texture with two samplers")
+            }
+        }
+    }
+    out.pairs.push(move own.pairs)
+    out
+}

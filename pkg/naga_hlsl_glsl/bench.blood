@@ -1,5 +1,4 @@
-/// Real timed benchmarks measuring zero-alloc buffer-reusing & one-shot GLSL 450 parsing
-/// and HLSL / GLSL / WGSL emission throughput in MB/s and µs/shader (`blood bench`).
+/// Benchmarks of the GLSL parser and the HLSL, GLSL and WGSL writers (`blood bench`): three shaders per iteration.
 namespace naga_hlsl_glsl
 
 priv fn bench_vertex_glsl() -> str {
@@ -95,288 +94,65 @@ void main() {
 """
 }
 
-priv fn bench_must_parse(mut fe: GlslFrontend, src: str, opts: GlslParseOptions) -> naga_ir_core.Module {
-    let r = try fe.parse(src, opts)
-    match r {
-        .Ok(m) => m,
-        .Err(_) => {
-            assert false
-            naga_ir_core.empty_module()
-        }
-    }
+/// The three shaders as modules.
+priv fn bench_modules() -> Vec<(naga_ir_core.Module, GlslPipelineOptions)> fails { GlslParseError } {
+    [
+        (parse_glsl(bench_vertex_glsl(), .Vertex)?, GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }),
+        (parse_glsl(bench_fragment_glsl(), .Fragment)?, GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" }),
+        (parse_glsl(bench_compute_glsl(), .Compute)?, GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }),
+    ]
 }
 
-priv fn bench_must_hlsl_into(mut w: HlslWriter, m: naga_ir_core.Module, opts: HlslOptions, mut out: std.bytes.Bytes) -> u64 {
-    out.clear()
-    let r = try w.write_into(m, opts, mut out)
-    match r {
-        .Ok(_) => out.len(),
-        .Err(_) => {
-            assert false
-            0
-        }
-    }
+@derive(Copy, Eq)
+priv enum BenchTarget {
+    Hlsl
+    Glsl
+    Wgsl
 }
 
-priv fn bench_must_glsl_into(
-    mut w: GlslWriter,
-    m: naga_ir_core.Module,
-    opts: GlslOptions,
-    pipe: GlslPipelineOptions,
-    mut out: std.bytes.Bytes,
-) -> u64 {
-    out.clear()
-    let r = try w.write_into(m, opts, pipe, mut out)
-    match r {
-        .Ok(_) => out.len(),
-        .Err(_) => {
-            assert false
-            0
+/// Bytes of the three shaders in one language, 0 if one is refused.
+priv fn bytes_in(target: BenchTarget, modules: Vec<(naga_ir_core.Module, GlslPipelineOptions)>) -> u64 {
+    let n: u64 = 0
+    for m in modules {
+        let text = match target {
+            .Hlsl => (try write_hlsl(m.0, HlslOptions.default())).ok()
+            .Glsl => (try write_glsl(m.0, GlslOptions.default(), m.1)).ok()
+            .Wgsl => (try write_wgsl(m.0)).ok()
         }
+        let .Some(t) = text else { return 0 }
+        n += t.len()
     }
+    n
 }
 
-priv fn bench_must_wgsl_into(mut w: WgslWriter, m: naga_ir_core.Module, mut out: std.bytes.Bytes) -> u64 {
-    out.clear()
-    let r = try w.write_into(m, 0, mut out)
-    match r {
-        .Ok(_) => out.len(),
-        .Err(_) => {
-            assert false
-            0
-        }
-    }
+priv fn bench_writer(mut b: std.perf.Bencher, target: BenchTarget) -> u64 {
+    let modules = (try bench_modules()).ok() ?? []
+    b.set_bytes_per_iter(bytes_in(target, modules))
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bytes_in(target, modules)) }
+    acc
 }
 
-/// Reusable zero-copy lexer + parser benchmark (3 shaders/iter).
 pub fn bench_glsl_parse_suite(mut b: std.perf.Bencher) -> u64 {
-    let vs = bench_vertex_glsl()
-    let fs = bench_fragment_glsl()
-    let cs = bench_compute_glsl()
-    let total_bytes = vs.len() + fs.len() + cs.len()
-    b.set_bytes_per_iter(total_bytes)
-    let fe = GlslFrontend.new()
-    let ov = GlslParseOptions.from_stage(.Vertex)
-    let of = GlslParseOptions.from_stage(.Fragment)
-    let oc = GlslParseOptions.from_stage(.Compute)
+    let sources = [(bench_vertex_glsl(), naga_ir_core.ShaderStage.Vertex), (bench_fragment_glsl(), naga_ir_core.ShaderStage.Fragment), (bench_compute_glsl(), naga_ir_core.ShaderStage.Compute)]
+    b.set_bytes_per_iter(sources[0].0.len() + sources[1].0.len() + sources[2].0.len())
+    let frontend = GlslFrontend.new()
     let acc: u64 = 0
     while b.step() {
-        let m1 = bench_must_parse(mut fe, vs, ov)
-        let m2 = bench_must_parse(mut fe, fs, of)
-        let m3 = bench_must_parse(mut fe, cs, oc)
-        acc = acc.wrapping_add(m1.types.len() + m2.types.len() + m3.types.len())
+        for s in sources {
+            if (try frontend.parse(s.0, GlslParseOptions.from_stage(s.1))) is .Ok(m) { acc = acc.wrapping_add(m.types.len()) }
+        }
     }
     acc
 }
 
-/// Zero-alloc buffer-reusing HLSL SM 5.1 emitter benchmark (3 shaders/iter).
-pub fn bench_hlsl_emit_suite(mut b: std.perf.Bencher) -> u64 {
-    let fe = GlslFrontend.new()
-    let m1 = bench_must_parse(mut fe, bench_vertex_glsl(), GlslParseOptions.from_stage(.Vertex))
-    let m2 = bench_must_parse(mut fe, bench_fragment_glsl(), GlslParseOptions.from_stage(.Fragment))
-    let m3 = bench_must_parse(mut fe, bench_compute_glsl(), GlslParseOptions.from_stage(.Compute))
-    let opts = HlslOptions.default()
-    let w = HlslWriter.new()
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let b1 = bench_must_hlsl_into(mut w, m1, opts, mut out)
-    let b2 = bench_must_hlsl_into(mut w, m2, opts, mut out)
-    let b3 = bench_must_hlsl_into(mut w, m3, opts, mut out)
-    b.set_bytes_per_iter(b1 + b2 + b3)
-    let acc: u64 = 0
-    while b.step() {
-        let n1 = bench_must_hlsl_into(mut w, m1, opts, mut out)
-        let n2 = bench_must_hlsl_into(mut w, m2, opts, mut out)
-        let n3 = bench_must_hlsl_into(mut w, m3, opts, mut out)
-        acc = acc.wrapping_add(n1 + n2 + n3)
-    }
-    acc
-}
+pub fn bench_hlsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Hlsl) }
 
-/// Zero-alloc buffer-reusing GLSL 450 emitter benchmark (3 shaders/iter).
-pub fn bench_glsl_emit_suite(mut b: std.perf.Bencher) -> u64 {
-    let fe = GlslFrontend.new()
-    let m1 = bench_must_parse(mut fe, bench_vertex_glsl(), GlslParseOptions.from_stage(.Vertex))
-    let m2 = bench_must_parse(mut fe, bench_fragment_glsl(), GlslParseOptions.from_stage(.Fragment))
-    let m3 = bench_must_parse(mut fe, bench_compute_glsl(), GlslParseOptions.from_stage(.Compute))
-    let opts = GlslOptions.default()
-    let p1 = GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }
-    let p2 = GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" }
-    let p3 = GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }
-    let w = GlslWriter.new()
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let b1 = bench_must_glsl_into(mut w, m1, opts, p1, mut out)
-    let b2 = bench_must_glsl_into(mut w, m2, opts, p2, mut out)
-    let b3 = bench_must_glsl_into(mut w, m3, opts, p3, mut out)
-    b.set_bytes_per_iter(b1 + b2 + b3)
-    let acc: u64 = 0
-    while b.step() {
-        let n1 = bench_must_glsl_into(mut w, m1, opts, p1, mut out)
-        let n2 = bench_must_glsl_into(mut w, m2, opts, p2, mut out)
-        let n3 = bench_must_glsl_into(mut w, m3, opts, p3, mut out)
-        acc = acc.wrapping_add(n1 + n2 + n3)
-    }
-    acc
-}
+pub fn bench_glsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Glsl) }
 
-/// Zero-alloc buffer-reusing WGSL emitter benchmark (3 shaders/iter).
-pub fn bench_wgsl_emit_suite(mut b: std.perf.Bencher) -> u64 {
-    let fe = GlslFrontend.new()
-    let m1 = bench_must_parse(mut fe, bench_vertex_glsl(), GlslParseOptions.from_stage(.Vertex))
-    let m2 = bench_must_parse(mut fe, bench_fragment_glsl(), GlslParseOptions.from_stage(.Fragment))
-    let m3 = bench_must_parse(mut fe, bench_compute_glsl(), GlslParseOptions.from_stage(.Compute))
-    let w = WgslWriter.new()
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let b1 = bench_must_wgsl_into(mut w, m1, mut out)
-    let b2 = bench_must_wgsl_into(mut w, m2, mut out)
-    let b3 = bench_must_wgsl_into(mut w, m3, mut out)
-    b.set_bytes_per_iter(b1 + b2 + b3)
-    let acc: u64 = 0
-    while b.step() {
-        let n1 = bench_must_wgsl_into(mut w, m1, mut out)
-        let n2 = bench_must_wgsl_into(mut w, m2, mut out)
-        let n3 = bench_must_wgsl_into(mut w, m3, mut out)
-        acc = acc.wrapping_add(n1 + n2 + n3)
-    }
-    acc
-}
+pub fn bench_wgsl_emit_suite(mut b: std.perf.Bencher) -> u64 { bench_writer(mut b, .Wgsl) }
 
-/// End-to-end full transpile pipeline benchmark: GLSL -> IR -> (HLSL + GLSL + WGSL).
-pub fn bench_full_roundtrip_pipeline(mut b: std.perf.Bencher) -> u64 {
-    let vs = bench_vertex_glsl()
-    let fs = bench_fragment_glsl()
-    let cs = bench_compute_glsl()
-    let fe = GlslFrontend.new()
-    let hw = HlslWriter.new()
-    let gw = GlslWriter.new()
-    let ww = WgslWriter.new()
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let ov = GlslParseOptions.from_stage(.Vertex)
-    let of = GlslParseOptions.from_stage(.Fragment)
-    let oc = GlslParseOptions.from_stage(.Compute)
-    let hopts = HlslOptions.default()
-    let gopts = GlslOptions.default()
-    let p1 = GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }
-    let p2 = GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" }
-    let p3 = GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }
-
-    // Measure total output bytes per iter
-    let m1 = bench_must_parse(mut fe, vs, ov)
-    let m2 = bench_must_parse(mut fe, fs, of)
-    let m3 = bench_must_parse(mut fe, cs, oc)
-    let total_out = bench_must_hlsl_into(mut hw, m1, hopts, mut out)
-        + bench_must_hlsl_into(mut hw, m2, hopts, mut out)
-        + bench_must_hlsl_into(mut hw, m3, hopts, mut out)
-        + bench_must_glsl_into(mut gw, m1, gopts, p1, mut out)
-        + bench_must_glsl_into(mut gw, m2, gopts, p2, mut out)
-        + bench_must_glsl_into(mut gw, m3, gopts, p3, mut out)
-        + bench_must_wgsl_into(mut ww, m1, mut out)
-        + bench_must_wgsl_into(mut ww, m2, mut out)
-        + bench_must_wgsl_into(mut ww, m3, mut out)
-    b.set_bytes_per_iter(total_out)
-
-    let acc: u64 = 0
-    while b.step() {
-        let r1 = bench_must_parse(mut fe, vs, ov)
-        let r2 = bench_must_parse(mut fe, fs, of)
-        let r3 = bench_must_parse(mut fe, cs, oc)
-        let s = bench_must_hlsl_into(mut hw, r1, hopts, mut out)
-            + bench_must_hlsl_into(mut hw, r2, hopts, mut out)
-            + bench_must_hlsl_into(mut hw, r3, hopts, mut out)
-            + bench_must_glsl_into(mut gw, r1, gopts, p1, mut out)
-            + bench_must_glsl_into(mut gw, r2, gopts, p2, mut out)
-            + bench_must_glsl_into(mut gw, r3, gopts, p3, mut out)
-            + bench_must_wgsl_into(mut ww, r1, mut out)
-            + bench_must_wgsl_into(mut ww, r2, mut out)
-            + bench_must_wgsl_into(mut ww, r3, mut out)
-        acc = acc.wrapping_add(s)
-    }
-    acc
-}
-
-/// Timed throughput summary helper.
-pub fn run_throughput_summary(iters: u64) -> str fails { GlslParseError, HlslError, GlslError, WgslError } {
-    let vs = bench_vertex_glsl()
-    let fs = bench_fragment_glsl()
-    let cs = bench_compute_glsl()
-    let in_bytes_per_iter = vs.len() + fs.len() + cs.len()
-
-    let fe = GlslFrontend.new()
-    let hw = HlslWriter.new()
-    let gw = GlslWriter.new()
-    let ww = WgslWriter.new()
-    let out = std.bytes.Bytes.with_capacity(4096)
-
-    let ov = GlslParseOptions.from_stage(.Vertex)
-    let of = GlslParseOptions.from_stage(.Fragment)
-    let oc = GlslParseOptions.from_stage(.Compute)
-    let m1 = fe.parse(vs, ov)?
-    let m2 = fe.parse(fs, of)?
-    let m3 = fe.parse(cs, oc)?
-
-    let hlsl_opts = HlslOptions.default()
-    let glsl_opts = GlslOptions.default()
-    let p1 = GlslPipelineOptions { shader_stage: .Vertex, entry_point: "main" }
-    let p2 = GlslPipelineOptions { shader_stage: .Fragment, entry_point: "main" }
-    let p3 = GlslPipelineOptions { shader_stage: .Compute, entry_point: "main" }
-
-    let t0 = std.perf.now_ns()
-    let parse_sink: u64 = 0
-    for _ in 0..iters {
-        let r1 = fe.parse(vs, ov)?
-        let r2 = fe.parse(fs, of)?
-        let r3 = fe.parse(cs, oc)?
-        parse_sink = parse_sink.wrapping_add(r1.types.len() + r2.types.len() + r3.types.len())
-    }
-    let parse_ns = std.perf.now_ns() - t0
-    let _ = parse_sink.black_box()
-
-    let t1 = std.perf.now_ns()
-    let hlsl_bytes: u64 = 0
-    for _ in 0..iters {
-        out.clear(); hw.write_into(m1, hlsl_opts, mut out)?; hlsl_bytes += out.len()
-        out.clear(); hw.write_into(m2, hlsl_opts, mut out)?; hlsl_bytes += out.len()
-        out.clear(); hw.write_into(m3, hlsl_opts, mut out)?; hlsl_bytes += out.len()
-    }
-    let hlsl_ns = std.perf.now_ns() - t1
-    let _ = hlsl_bytes.black_box()
-
-    let t2 = std.perf.now_ns()
-    let glsl_bytes: u64 = 0
-    for _ in 0..iters {
-        out.clear(); let _ = gw.write_into(m1, glsl_opts, p1, mut out)?; glsl_bytes += out.len()
-        out.clear(); let _ = gw.write_into(m2, glsl_opts, p2, mut out)?; glsl_bytes += out.len()
-        out.clear(); let _ = gw.write_into(m3, glsl_opts, p3, mut out)?; glsl_bytes += out.len()
-    }
-    let glsl_ns = std.perf.now_ns() - t2
-    let _ = glsl_bytes.black_box()
-
-    let t3 = std.perf.now_ns()
-    let wgsl_bytes: u64 = 0
-    for _ in 0..iters {
-        out.clear(); ww.write_into(m1, 0, mut out)?; wgsl_bytes += out.len()
-        out.clear(); ww.write_into(m2, 0, mut out)?; wgsl_bytes += out.len()
-        out.clear(); ww.write_into(m3, 0, mut out)?; wgsl_bytes += out.len()
-    }
-    let wgsl_ns = std.perf.now_ns() - t3
-    let _ = wgsl_bytes.black_box()
-
-    let total_shaders = (iters * 3).to_f64()
-    let parse_us = (parse_ns.to_f64() / 1000.0) / total_shaders
-    let parse_mbs = ((in_bytes_per_iter * iters).to_f64() / (1024.0 * 1024.0)) / (parse_ns.to_f64() / 1000000000.0)
-    let hlsl_us = (hlsl_ns.to_f64() / 1000.0) / total_shaders
-    let hlsl_mbs = (hlsl_bytes.to_f64() / (1024.0 * 1024.0)) / (hlsl_ns.to_f64() / 1000000000.0)
-    let glsl_us = (glsl_ns.to_f64() / 1000.0) / total_shaders
-    let glsl_mbs = (glsl_bytes.to_f64() / (1024.0 * 1024.0)) / (glsl_ns.to_f64() / 1000000000.0)
-    let wgsl_us = (wgsl_ns.to_f64() / 1000.0) / total_shaders
-    let wgsl_mbs = (wgsl_bytes.to_f64() / (1024.0 * 1024.0)) / (wgsl_ns.to_f64() / 1000000000.0)
-
-    "BENCH_SUMMARY(iters=${iters}, shaders=${iters * 3}):\n  glsl_parse: ${parse_us} us/shader, ${parse_mbs} MB/s\n  hlsl_emit:  ${hlsl_us} us/shader, ${hlsl_mbs} MB/s\n  glsl_emit:  ${glsl_us} us/shader, ${glsl_mbs} MB/s\n  wgsl_emit:  ${wgsl_us} us/shader, ${wgsl_mbs} MB/s"
-}
-
-test "benchmark_throughput_smoke" {
-    let summary = run_throughput_summary(10)?
-    assert summary.contains("glsl_parse:")
-    assert summary.contains("hlsl_emit:")
-    assert summary.contains("glsl_emit:")
-    assert summary.contains("wgsl_emit:")
+test "the_benchmark_shaders_are_written_by_every_writer" {
+    let modules = bench_modules()?
+    for target in [BenchTarget.Hlsl, BenchTarget.Glsl, BenchTarget.Wgsl] { assert bytes_in(target, modules) > 0 }
 }

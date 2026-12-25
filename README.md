@@ -25,7 +25,7 @@
 
 - **A drop-in `libwgpu_native.dylib` for Apple silicon.** It has the same headers and the same 228 functions as the official `wgpu-native` 29.0.1.1, so a program built against that release runs on it without a rebuild. Available as a [GitHub Release](https://github.com/julionav/blood-gpu/releases) tarball or via `npm install blood-gpu`. The shader compiler is Blood; the Metal runtime is Objective-C.
 - **The same pictures.** Twelve test scenes, most of them demanding, and thirteen official WebGPU samples render on both libraries. They come out **bit for bit** the same. In one scene the official library itself alternates between two pictures on an M4 Max, and this one draws one of the two.
-- **A fast shader compiler.** WGSL goes in; MSL, SPIR-V, HLSL and GLSL come out. Measured against Rust `naga 31.0.1` on an M1 Max, it is [4 to 5.5 times as fast](#shader-compiler). MSL is the most complete; [the others have gaps](#what-the-shader-compiler-refuses).
+- **A fast shader compiler.** WGSL goes in; MSL, SPIR-V, HLSL and GLSL come out. Against Rust `naga 31.0.1` it is [4.7 times as fast](#shader-compiler) to MSL on an M1 Max, and 1.8 times as fast to all four on an M4 Max. MSL is the most complete; [the others have gaps](#what-the-shader-compiler-refuses).
 - **An oracle, not a promise.** The repo compares its answers with the real Rust crates and the real `wgpu-native`. One command reruns the checks and another the benchmarks.
 
 > [!IMPORTANT]
@@ -37,7 +37,7 @@
 ./scripts/verify-all.sh
 ```
 
-That script runs the type check, lint, tests, library builds and the comparisons below, except the two that need downloads and other tools: `shader-corpus.sh` and `check-backends.sh`. It currently stops at its last step, on two shaders: Rust `naga` can't read the SPIR-V that Blood writes for `bool_ops`, and `nested_structs` gives another value in one word of padding when it arrives as GLSL. Neither is on the way from WGSL to Metal.
+That script runs the type check, lint, tests, library builds and the comparisons below, except the two that need downloads and other tools: `shader-corpus.sh` and `check-backends.sh`. The last step leaves out four routes that can't give the right answer through a fault of Rust `naga`'s GLSL or of Apple's compiler; [`cases.txt`](oracle/gpu/cases.txt) names them with the reasons.
 
 [CI](.github/workflows/ci.yml) runs the type check, the tests, the comparison of API decisions with Rust and `verify-native.sh` on Apple silicon runners, for pull requests and pushes to `main`. Their virtual GPU can't do what the tests of `wgpu_hal_metal` need. Those, the lint and the GPU comparison with Rust run only on a real Mac.
 
@@ -95,20 +95,20 @@ The same WGSL runs through `naga_wgsl → naga_valid → naga_msl → wgpu_hal_m
 | 256×256 RGB triangle, FNV-1a hash | `0x26c852ec2ad5d53d` | `0x26c852ec2ad5d53d` |
 | Center / corner pixel | `[127,63,65,255]` / `[0,0,0,255]` | identical |
 
-The oracle also runs the 128 small shaders in [`oracle/gpu/cases.txt`](oracle/gpu/cases.txt) on the GPU, each compiled by Rust `naga` and by Blood, and compares the words they write. They cover arithmetic, control flow, WGSL built-ins, atomics, textures, workgroup memory, subgroups, 16-bit floats and fragment shaders.
+The oracle also runs the 138 small shaders in [`oracle/gpu/cases.txt`](oracle/gpu/cases.txt) on the GPU, each compiled by Rust `naga` and by Blood, and compares the words they write. They cover arithmetic, control flow, WGSL built-ins, atomics, textures, workgroup memory, subgroups, 16-bit floats and fragment shaders.
 
 | Route to the GPU | Same result |
 |---|---:|
-| WGSL → Blood → MSL | **128** of 128 |
-| WGSL → Blood → WGSL → Rust → MSL | **125** |
-| WGSL → Blood → SPIR-V → Rust → MSL | **62** |
-| WGSL → Blood → SPIR-V → Blood → MSL | **61** |
-| WGSL → Rust → SPIR-V → Blood → MSL | **60** |
-| WGSL → Blood → GLSL → Rust → MSL | **57** |
-| WGSL → Blood → GLSL → Blood → MSL | **61** |
-| WGSL → Rust → GLSL → Blood → MSL | **59** |
+| WGSL → Blood → MSL | **138** of 138 |
+| WGSL → Blood → WGSL → Rust → MSL | **135** |
+| WGSL → Blood → SPIR-V → Rust → MSL | **72** |
+| WGSL → Blood → SPIR-V → Blood → MSL | **71** |
+| WGSL → Rust → SPIR-V → Blood → MSL | **69** |
+| WGSL → Blood → GLSL → Rust → MSL | **102** |
+| WGSL → Blood → GLSL → Blood → MSL | **110** |
+| WGSL → Rust → GLSL → Blood → MSL | **101** |
 
-Blood refuses the rest, except for the two mismatches named above.
+No result differs. In the rest Blood refuses to write or to read the shader, Rust `naga` can't write it or can't read Blood's GLSL (28 shaders), or it is one of the four skipped routes.
 
 ### Inside Blood
 
@@ -117,7 +117,7 @@ Blood refuses the rest, except for the two mismatches named above.
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
 | `blood test --release` | **1,046 tests** |
-| Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 58 tests, 39 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
+| Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 71 tests, 41 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
 | WGSL fuzzing | 3,000+ inputs |
@@ -132,7 +132,7 @@ Blood refuses the rest, except for the two mismatches named above.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max.
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. On the M4 Max, this library gave the right numbers for all 9,600 random programs with loops, and the official one was wrong for 64 of the 4,800 that it ran too ([`run_loops.sh`](tests/native/run_loops.sh)). On the M1 Max, an earlier version of this library got 5 of 800 wrong, and the official one 8. The present version hasn't run them there. Very rarely it crashes instead, and the pipeline fails: once in 1,200 random programs through this library and twice in 1,000 through the official one.
 - In version 0.1.0 a 64-bit shift can lose its upper 32 bits on Metal, for example in `let b = u64(x) << 33u;`. A fix is being tested.
-- SPIR-V, HLSL and GLSL output isn't reliable yet. In the last run, of 1,012 outputs for 338 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 386 and rejected 71; Rust `naga` gets 12 of those wrong too. Blood refused to write the remaining 555. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this.
+- SPIR-V, HLSL and GLSL output is checked less than MSL. In the last run, of 1,045 outputs for 349 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 762 and rejected 16, all of them shaders whose output from Rust `naga` they reject too. Blood refused to write the remaining 267. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this. No Vulkan, Direct3D or OpenGL driver has run any of it: the GPU results come from reading it back and running it on Metal.
 - Everything here has only been run on macOS.
 
 ## Benchmarks
@@ -197,11 +197,13 @@ Apple M1 Max, release builds (`Blood 0.0.22` vs Rust `wgpu 31.0.1` / `naga 31.0.
 |---|---:|---:|---:|
 | WGSL parse + validate (28 shaders) | 48.7 µs | **8.9 µs** | **5.5×** |
 | WGSL → MSL (28 shaders) | 73.3 µs | **15.7 µs** | **4.7×** |
-| WGSL → MSL + SPIR-V + HLSL + GLSL (12 shaders) | 92.5 µs | **22.5 µs** | **4.1×** |
+| WGSL → MSL + SPIR-V + HLSL + GLSL (12 shaders), on an M4 Max | 70.5 µs | **40.1 µs** | **1.8×** |
 
-Each time is the fastest of 12 runs. The machine was busy, and that made single runs up to ten times slower, on both sides; the fastest run is the one that was disturbed least. Blood was the faster one in all 12.
+Each time is the fastest of 12 runs. The machines were busy, and that made single runs up to ten times slower, on both sides; the fastest run is the one that was disturbed least. Blood was the faster one in all 12 for the first two rows, and in 11 for the last.
 
-Both sides compile the same shaders: 28 for the first two rows, and for the last row the 12 that every Blood backend accepts. Blood reuses its buffers between shaders, while Rust uses `naga`'s standard one-shot calls.
+The last row was measured later and on another machine, because the HLSL and GLSL writers have been rewritten since. The new ones give right results and refuse far less, but take almost four times as long as the old. They also need the shader in another form than MSL and SPIR-V do, so it is parsed and checked twice, which takes about 15 of the 40 µs.
+
+Both sides compile the same shaders: 28 for the first two rows, and for the last row the 12 that every Blood backend accepts. Blood reuses its buffers between shaders, except in the HLSL and GLSL writers, while Rust uses `naga`'s standard one-shot calls.
 
 #### Command recording and format tables
 
@@ -229,7 +231,8 @@ Medians from `blood bench --samples 15` (`-O3`, Blood 0.0.22 on Apple M1 Max):
 | Subsystem | Result |
 |---|---:|
 | SPIR-V verify / encode / decode, large module | 1.97 / 1.65 / 0.51 GB/s |
-| GLSL / WGSL / HLSL emit suite | 500 / 374 / 244 MB/s |
+| WGSL emit suite | 374 MB/s |
+| GLSL / HLSL emit suite, rewritten writers, on an M4 Max | 187 / 212 MB/s |
 | MSL emit, 30-shader suite (reused writer) | 1.48 µs per shader (`44.4 µs` total) |
 | IR validation, vertex + fragment module (`check` / `into`) | 262 ns / 295 ns |
 | `wgpu_core` validated draw / indexed draw | 2.47 ns / 4.46 ns |
@@ -275,8 +278,9 @@ More detail is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), which records an ear
 |---|---|---|
 | `libwgpu_native.dylib`, macOS on Apple silicon | ✅ **Working** | Drop-in for `wgpu-native` 29.0.1.1: compared picture by picture and call by call |
 | WGSL → MSL, WGSL → WGSL | ✅ **Working** | GPU results compared with Rust; gaps are listed below |
-| WGSL → SPIR-V and GLSL | 🟡 **Partial** | Refuses shaders that call WGSL built-in functions, and some output is invalid |
-| WGSL → HLSL | 🟡 **Partial, never run** | Same limits; `dxc` checks the output, but nothing has run it |
+| WGSL → GLSL | 🟡 **Tested without a driver** | Built-in functions included. `glslangValidator` accepts what it writes, and the results on Metal are right |
+| WGSL → SPIR-V | 🟡 **Partial** | Refuses shaders that call most WGSL built-in functions |
+| WGSL → HLSL | 🟡 **Tested without a driver** | Built-in functions included. `dxc` accepts what it writes; no Direct3D driver has run it |
 | SPIR-V and GLSL in | 🟡 **Partial** | `libwgpu_native.dylib` accepts both, checked with far fewer shaders than WGSL |
 | Metal backend, `wgpu_hal_metal` | ✅ **Live on hardware** | Compute, render, ray tracing and mesh shaders run under Apple's API validation |
 | Noop | ✅ **Working** | Deterministic CPU reference for headless tests |
@@ -287,16 +291,19 @@ More detail is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), which records an ear
 
 ### What the shader compiler refuses
 
-From WGSL to MSL, a shader that Blood can't translate fails with a reason. The other outputs aren't there yet: some of what they write is invalid, as [counted above](#what-this-doesnt-prove).
+A shader that Blood can't translate fails with a reason. How much of the other outputs has been checked is [counted above](#what-this-doesnt-prove).
 
 - **WGSL to MSL:** `@interpolate(per_vertex)`, and what `naga` 29 refuses too.
-- **SPIR-V, HLSL and GLSL out:** any call to a WGSL built-in function the backend has no code for, such as `dot`, `textureSample` or `atomicAdd`. About half of the 128 GPU shaders are refused for this.
+- **SPIR-V out:** any call to a WGSL built-in function except `arrayLength`, such as `dot`, `textureSample` or `atomicAdd`: 66 of the 138 GPU shaders. Also a uniform buffer with a matrix of two rows, and a pointer to part of a variable as an argument.
+- **GLSL out:** 16-bit floats, 64-bit integers, atomic floats, `bgra8unorm` storage, one texture with two samplers, and binding arrays, which GLSL doesn't have.
+- **HLSL out:** atomic floats, arrays of buffers, `draw_index`, and 64-bit bit counting.
+- **GLSL in, on the command line:** `continue` inside `switch`, `row_major`, array sizes that aren't numbers, atomics and textures.
 
 `@early_depth_test` is accepted but has no effect in MSL.
 
 MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong. A shader that reads and writes the same buffer starts with a memory fence, because Apple's compiler can otherwise read a value before the loop that changes it. The fence needs Metal 3.2, which the C library always uses; text for older versions goes without.
 
-**Next:** finish the SPIR-V, HLSL and GLSL output, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
+**Next:** finish the SPIR-V output, make the HLSL and GLSL writers faster, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
 
 ## Quickstart
 
@@ -493,26 +500,26 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_types_core`](pkg/wgpu_types_core/) | 377 | 1 | Shared enums, limits and usage flags |
 | [`wgpu_types`](pkg/wgpu_types/) | 10,782 | 133 | Packed format tables, limits, copy math, C layouts |
 | [`naga_ir_core`](pkg/naga_ir_core/) | 387 | 1 | Shared shader IR |
-| [`naga_ir`](pkg/naga_ir/) | 12,225 | 46 | Layout, type inference, constant evaluation, compaction |
-| [`naga_wgsl`](pkg/naga_wgsl/) | 15,948 | 98 | WGSL parser and lowering |
-| [`naga_valid`](pkg/naga_valid/) | 17,089 | 260 | IR validator |
-| [`naga_msl`](pkg/naga_msl/) | 16,350 | 65 | Metal output |
-| [`naga_spv`](pkg/naga_spv/) | 18,335 | 43 | SPIR-V reader, verifier and writer |
-| [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 15,063 | 74 | GLSL parser; HLSL, GLSL and WGSL output |
+| [`naga_ir`](pkg/naga_ir/) | 12,316 | 47 | Layout, type inference, constant evaluation, compaction |
+| [`naga_wgsl`](pkg/naga_wgsl/) | 15,946 | 98 | WGSL parser and lowering |
+| [`naga_valid`](pkg/naga_valid/) | 17,093 | 260 | IR validator |
+| [`naga_msl`](pkg/naga_msl/) | 16,178 | 65 | Metal output |
+| [`naga_spv`](pkg/naga_spv/) | 19,001 | 45 | SPIR-V reader, verifier and writer |
+| [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 13,432 | 19 | GLSL parser; HLSL, GLSL and WGSL output |
 | [`naga_glsl`](pkg/naga_glsl/) | 5,270 | 6 | GLSL reader |
-| [`naga_text`](pkg/naga_text/) | 512 | 3 | Writes the MSL of a list of shaders, for comparisons |
+| [`naga_text`](pkg/naga_text/) | 514 | 3 | Writes the MSL of a list of shaders, for comparisons |
 | [`wgpu_core`](pkg/wgpu_core/) | 12,694 | 51 | Handles, state tracking, barriers, validation |
 | [`wgpu_hal`](pkg/wgpu_hal/) | 14,283 | 119 | Direct3D 12, OpenGL ES and Noop backends |
 | [`wgpu_hal_metal`](pkg/wgpu_hal_metal/) | 9,095 | 38 | Metal backend, over a small Objective-C bridge |
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
-| [`blood_gpu`](pkg/blood_gpu/) | 3,484 | 20 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,381 | 22 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
+| [`blood_gpu`](pkg/blood_gpu/) | 4,297 | 33 | WGSL-to-Metal pipeline and command-line tool |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,368 | 25 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 
 - **Handles are generation-tagged integers.** Stale handles are rejected with one slot check instead of reference counting.
-- **Compiler stages keep their memory.** Reusing the same buffers for each shader keeps hot paths allocation-free.
+- **Compiler stages keep their memory.** Reusing the same buffers for each shader keeps hot paths allocation-free. The HLSL and GLSL writers are the exception: they build new text for each shader.
 - **Authority is explicit.** Thirteen packages declare neither capabilities nor foreign functions. Only `wgpu_hal_metal`, `wgpu_api`, `wgpu_native`, `blood_gpu` and the test tool `naga_text` can reach the host.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the internals.

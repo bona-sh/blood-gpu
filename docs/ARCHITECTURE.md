@@ -81,7 +81,7 @@ Every GPU object in `wgpu_core` (`Buffer`, `Texture`, `TextureView`, `Sampler`, 
 ```
 
 Key architectural choices for low latency and zero GC/heap churn:
-- **Reusable compiler workspaces**: `naga_wgsl.Frontend`, `naga_valid.Validator`, `naga_msl` writer, and `naga_spv` encoder/decoder retain their scratch arenas across compilations, achieving **0 heap allocations** in steady state and keeping peak RSS at **1.8–2.6 MiB**.
+- **Reusable compiler workspaces**: `naga_wgsl.Frontend`, `naga_valid.Validator`, `naga_msl` writer, and `naga_spv` encoder/decoder retain their scratch arenas across compilations, achieving **0 heap allocations** in steady state and keeping peak RSS at **1.8–2.6 MiB**. The HLSL and GLSL writers of `naga_hlsl_glsl` build new text for each shader.
 - **32-byte `CompactType` & generation-stamped scopes** in `naga_valid`: validates vertex/fragment shaders in **~95 ns** and 16-function modules in **~515 ns**.
 - **Zero-RC 24-byte buffers**: Blood's value-owned `Vec<T>` and inline `str` (≤23 bytes inline) avoid atomic reference-count traffic during AST/IR traversal.
 

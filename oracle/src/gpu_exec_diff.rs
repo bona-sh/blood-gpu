@@ -25,6 +25,10 @@ const TEXTURES: &str = "@group(0) @binding(1) var t: texture_2d<f32>;
 pub struct GpuCase {
     pub name: String,
     pub unsupported: bool,
+    /// Output words that hold struct padding, whose value WGSL leaves open.
+    pub padding: Vec<usize>,
+    /// Routes that can't give the right answer through no fault of Blood's; the header of `cases.txt` has the reasons.
+    pub skipped: Vec<String>,
     pub wgsl: String,
 }
 
@@ -74,17 +78,20 @@ pub fn gpu_cases() -> Vec<GpuCase> {
             } else {
                 src.push_str(&format!("@compute @workgroup_size(1) fn main() {{\n{body}\n}}\n"));
             }
-            GpuCase { name, unsupported: flags.contains(&"!unsupported"), wgsl: src }
+            let list = |prefix: &str| -> Vec<String> {
+                flags.iter().filter_map(|f| f.strip_prefix(prefix)).flat_map(|l| l.split(',')).map(String::from).collect()
+            };
+            let padding = list("!padding=").iter().map(|w| w.parse().expect("word number")).collect();
+            GpuCase { name, unsupported: flags.contains(&"!unsupported"), padding, skipped: list("!skip="), wgsl: src }
         })
         .collect()
 }
 
-/// MSL for the first entry point, with resources numbered in declaration order, as Blood does.
-fn to_msl(module: &naga::Module) -> Result<(String, String), String> {
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(module)
-        .map_err(|e| format!("{:?}", e.into_inner()))?;
-    let mut res = msl::EntryPointResources { sizes_buffer: Some(24), ..Default::default() };
+type Slots = std::collections::BTreeMap<naga::ResourceBinding, msl::BindTarget>;
+
+/// Metal slots of the shader's resources, numbered in declaration order as Blood does. A module read
+/// back from GLSL can lack the unused ones, so it takes its numbers from the WGSL module.
+fn slots(module: &naga::Module) -> Slots {
     let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
     let next = |n: &mut u8| {
         *n += 1;
@@ -92,6 +99,7 @@ fn to_msl(module: &naga::Module) -> Result<(String, String), String> {
     };
     let mut globals: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding?, g))).collect();
     globals.sort_by_key(|(b, _)| (b.group, b.binding));
+    let mut slots = Slots::new();
     for (binding, g) in globals {
         let mut target = msl::BindTarget { mutable: true, ..Default::default() };
         match module.types[g.ty].inner {
@@ -101,8 +109,17 @@ fn to_msl(module: &naga::Module) -> Result<(String, String), String> {
             }
             _ => target.buffer = next(&mut buffers),
         }
-        res.resources.insert(binding, target);
+        slots.insert(binding, target);
     }
+    slots
+}
+
+/// MSL for the first entry point.
+fn to_msl(module: &naga::Module, slots: &Slots) -> Result<(String, String), String> {
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(module)
+        .map_err(|e| format!("{:?}", e.into_inner()))?;
+    let res = msl::EntryPointResources { resources: slots.clone(), sizes_buffer: Some(24), ..Default::default() };
     let options = msl::Options {
         lang_version: (3, 1),
         fake_missing_bindings: false,
@@ -199,6 +216,15 @@ impl Runner {
     }
 }
 
+/// The words of `output` without those in `skip`.
+fn compared(output: &str, skip: &[usize]) -> String {
+    if skip.is_empty() || output.starts_with("ERROR") {
+        return output.to_string();
+    }
+    let word = |(i, w)| if skip.contains(&i) { "-" } else { w };
+    output.split(' ').enumerate().map(word).collect::<Vec<_>>().join(" ")
+}
+
 fn first_difference(want: &str, got: &str) -> String {
     if got.starts_with("ERROR") {
         return got.to_string();
@@ -226,8 +252,12 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
         let name = &case.name;
         let reference = wgsl::parse_str(&case.wgsl)
             .map_err(|e| e.emit_to_string(&case.wgsl))
-            .and_then(|m| to_msl(&m))
+            .and_then(|m| {
+                let slots = slots(&m);
+                to_msl(&m, &slots).map(|r| (r, slots))
+            })
             .map_err(|e| format!("Rust naga can't compile `{name}`: {e}"))?;
+        let (reference, slots) = reference;
         let accepted = resp["ok"].as_bool() == Some(true);
         if case.unsupported {
             if accepted {
@@ -244,7 +274,8 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
         runner.add(i, "rust", &reference.0, &reference.1)?;
         runner.add(i, "msl", resp["msl"].as_str().unwrap_or(""), "main_")?;
 
-        let mut read_back = |kind: &'static str, module: Result<naga::Module, String>| match module.and_then(|m| to_msl(&m)) {
+        let mut read_back = |kind: &'static str, module: Result<naga::Module, String>| match module.and_then(|m| to_msl(&m, &slots)) {
+            _ if case.skipped.iter().any(|s| s == kind) => Ok(()),
             Ok((src, entry)) => runner.add(i, kind, &src, &entry),
             Err(e) if kind == "glsl" => {
                 sum.glsl_unreadable.push(format!("{name}: {}", e.chars().take(160).collect::<String>()));
@@ -282,15 +313,13 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
             Ok(spv) => inputs.push((i, "rust_spv", serde_json::json!({ "spv": spv }))),
             Err(e) => sum.input_refused.push(format!("{} (rust_spv): {e}", case.name)),
         }
-        // Rust's GLSL writer has limits of its own. It also leaves division by zero as it is, which
-        // GLSL doesn't define, so there is no right answer to compare.
-        let glsl = if case.name == "div_zero" { Err(String::new()) } else {
-            std::panic::catch_unwind(|| to_glsl(&case.wgsl)).unwrap_or_else(|_| Err(String::new()))
-        };
+        // Rust's GLSL writer has limits of its own.
+        let glsl = std::panic::catch_unwind(|| to_glsl(&case.wgsl)).unwrap_or_else(|_| Err(String::new()));
         if let Ok(glsl) = glsl {
             inputs.push((i, "rust_glsl", serde_json::json!({ "glsl": glsl, "stage": stage })));
         }
     }
+    inputs.retain(|(i, kind, _)| !cases[*i].skipped.iter().any(|s| s == kind));
     let requests: Vec<_> = inputs.iter().map(|(_, _, r)| r.clone()).collect();
     for ((i, kind, _), resp) in inputs.iter().zip(crate::e2e_metal_diff::blood_to_msl_responses(blood_cli, &requests)?) {
         if resp["ok"].as_bool() == Some(true) {
@@ -303,7 +332,8 @@ pub fn run_gpu_exec_diff(blood_cli: &Path) -> Result<GpuExecSummary, String> {
     let keys = runner.keys.clone();
     let outputs = runner.run()?;
     for (i, kind) in keys {
-        let (want, got, name) = (&outputs[&(i, "rust")], &outputs[&(i, kind)], &cases[i].name);
+        let output = |kind| compared(&outputs[&(i, kind)], &cases[i].padding);
+        let (want, got, name) = (&output("rust"), &output(kind), &cases[i].name);
         if kind == "rust" {
             if want.starts_with("ERROR") {
                 sum.mismatches.push(format!("the Rust reference for `{name}` didn't run: {want}"));
