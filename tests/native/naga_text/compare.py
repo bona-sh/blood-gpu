@@ -4,7 +4,8 @@
 compare.py REFERENCE OURS [LIST] [--show N]
 
 Two texts count as the same if they differ in nothing but the language version line and what is different on purpose:
-how loops are kept from being assumed finite (ModuleWriter.put_loop) and the fence at the start (put_entry_point).
+how loops are kept from being assumed finite (ModuleWriter.put_loop), the fence at the start (put_entry_point) and the
+hidden zero in the numerators of divisions (put_binary).
 """
 import collections
 import os
@@ -15,6 +16,7 @@ OURS = re.compile(
     r"^ *(uint2 loop_bound\w* = uint2\(\w+\);"
     r"|if \(metal::all\(loop_bound\w* == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*"
     r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);"
+    r"|const uint zero\w* = metal::simd_or\(0u\);"
     r"|metal::atomic_thread_fence\(metal::mem_flags::mem_device, metal::memory_order_relaxed\);"
     r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
     re.M,
@@ -31,6 +33,8 @@ def entries(path):
         head, body = part.split("\n", 1)
         if not body.startswith("//ERR"):
             body = re.sub(r"^// language: metal.*\n", "", body, count=1, flags=re.M)
+            if "metal::simd_or(0u);" in body:
+                body = re.sub(r" \^ zero\w*(?=, )", "", body)
             body = OURS.sub("", body)
         out[tuple(head.split(" ", 1))] = body
     return out

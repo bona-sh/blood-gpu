@@ -247,16 +247,21 @@ fn ExprContext.is_misdivided(cx: ExprContext, exprs: naga_ir.Arena<naga_ir.Expre
     }
 }
 
-/// Whether Apple's compiler may work out a numerator that it divides wrongly.
-fn ModuleWriter.is_misdivided(w: ModuleWriter, cx: ExprContext, left: naga_ir.Handle, right: naga_ir.Handle) -> bool {
-    if cx.is_misdivided(cx.exprs, left) { return true }
-    if is_written(cx.exprs.data, left) || is_written(cx.exprs.data, right) || (cx.kind(left) is .Some(.Sint) && !cx.is_wide(left)) { return false }
-    let function = match cx.scope {
-        .Function { handle } => handle.index.to_u64()
-        .EntryPoint { index } => cx.module.functions.data.len() + index
-        .Module => return false
+/// Whether to hide a numerator: Apple's compiler may work it out and then divide it wrongly. It works out more than can be
+/// found here, even what comes from a buffer, for example inside `if a == 0xffffffffu`.
+fn ExprContext.may_be_misdivided(cx: ExprContext, left: naga_ir.Handle, right: naga_ir.Handle) -> bool {
+    if is_written(cx.exprs.data, left) { return cx.is_misdivided(cx.exprs, left) }
+    if is_written(cx.exprs.data, right) { return cx.is_misdivided(cx.exprs, left) }
+    !(cx.scope is .Module) && (cx.kind(left) is .Some(.Uint) || cx.is_wide(left))
+}
+
+/// Whether a number is written as a constant. Division by one is no division for the compiler.
+fn is_written(exprs: [naga_ir.Expression], h: naga_ir.Handle) -> bool {
+    match exprs[h.index.to_u64()] {
+        .Literal { .. } | .Constant { .. } => true
+        .Splat { value, .. } => exprs[value.index.to_u64()] is .Literal { .. }
+        _ => false
     }
-    w.known.is_misdivided(function, left.index.to_u64())
 }
 
 /// Apple's compiler divides 32-bit numbers as floats and is wrong for a numerator it knows that rounds to 2^32. It does
@@ -518,11 +523,12 @@ fn ModuleWriter.put_binary(
     let integer = cx.is_integer(left)
     if op is .Modulo || (op is .Divide && integer) {
         let name = if !integer { "metal::fmod" } else if op is .Divide { DIV_FUNCTION } else { MOD_FUNCTION }
-        if !integer || !w.is_misdivided(cx, left, right) { return w.put_call(cx, name, [left, right])? }
+        if !integer || !cx.may_be_misdivided(left, right) { return w.put_call(cx, name, [left, right])? }
         w.emit("$name(")
         w.put_expression(cx, left, false)?
-        // Nothing, which Metal doesn't work out.
-        return w.put_between(cx, " ^ metal::simd_or(0u), ", right, ")")?
+        if w.zero.is_empty() { w.zero = namer_call(mut w.namer, "zero") }
+        let hide = " ^ ${w.zero}, "
+        return w.put_between(cx, hide, right, ")")?
     }
     let text = operator_text(op)
     let arithmetic = match op {
