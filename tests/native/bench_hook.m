@@ -1,6 +1,7 @@
 /* Loaded into a scene by bench_scenes.sh to measure what the scene itself can't, in the same way for every library:
  * compile times around the API calls, GPU time from Metal's own clock, memory from the kernel.
- * Appends one line to $BENCH_OUT when the program ends: shader ms, pipeline ms, GPU ms, process CPU ms, peak MB. */
+ * Appends one line to $BENCH_OUT when the program ends: shader ms, pipeline ms, GPU ms, process CPU ms, peak MB,
+ * device ms. */
 #import <Metal/Metal.h>
 #include <libproc.h>
 #include <objc/runtime.h>
@@ -13,7 +14,14 @@
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 
-static double shader_ms, pipeline_ms;
+static double shader_ms, pipeline_ms, device_ms;
+/* The reference library compiles its own shaders in here, so its pipelines never pay for the start of Metal's compiler. */
+static WGPUFuture hook_wgpuAdapterRequestDevice(WGPUAdapter a, const WGPUDeviceDescriptor *desc, WGPURequestDeviceCallbackInfo info) {
+    double t = now();
+    WGPUFuture f = wgpuAdapterRequestDevice(a, desc, info);
+    device_ms += now() - t;
+    return f;
+}
 static WGPUShaderModule hook_wgpuDeviceCreateShaderModule(WGPUDevice d, const WGPUShaderModuleDescriptor *desc) {
     double t = now();
     WGPUShaderModule m = wgpuDeviceCreateShaderModule(d, desc);
@@ -32,6 +40,7 @@ static WGPURenderPipeline hook_wgpuDeviceCreateRenderPipeline(WGPUDevice d, cons
     pipeline_ms += now() - t;
     return p;
 }
+INTERPOSE(wgpuAdapterRequestDevice);
 INTERPOSE(wgpuDeviceCreateShaderModule);
 INTERPOSE(wgpuDeviceCreateComputePipeline);
 INTERPOSE(wgpuDeviceCreateRenderPipeline);
@@ -64,7 +73,7 @@ static void report(void) {
     double cpu = (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
     FILE *f = fopen(getenv("BENCH_OUT"), "a");
     if (!f) { perror("bench"); return; }
-    @autoreleasepool { fprintf(f, "%.4f %.4f %.4f %.2f %.1f\n", shader_ms, pipeline_ms, gpu_ms(), cpu, (double)r.ri_lifetime_max_phys_footprint / 1048576); }
+    @autoreleasepool { fprintf(f, "%.4f %.4f %.4f %.2f %.1f %.4f\n", shader_ms, pipeline_ms, gpu_ms(), cpu, (double)r.ri_lifetime_max_phys_footprint / 1048576, device_ms); }
     fclose(f);
 }
 
