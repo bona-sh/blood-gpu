@@ -81,12 +81,13 @@ for p in "${programs[@]}"; do
     # The variables go through env because the system strips DYLD_* from wrapper scripts.
     # Each has its own process-group time limit so forked children can't outlive a timed-out program.
     # Metal's shader validation now and then takes a texture made while other threads free some for one of the wrong type, and
-    # reads zeros. So it does to a program that uses Metal alone, and to the official library. A program with threads may start again.
+    # reads zeros. So it does to a program that uses Metal alone, and to the official library. A program with threads may start again,
+    # which the output says.
     again=1
     [ $mode = metal ] && case $p in *threads*) again=3 ;; esac
     printf 'for i in %s; do ' "$(seq -s ' ' $again)" >> "$script.new"
     printf '%q ' "$here/common/timeout.pl" 150 /usr/bin/env CF_SECONDS=60 "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" >> "$script.new"
-    printf '> %q 2>&1; echo $? > %q; grep -q "^Invalid texture type" %q || break; done\n' "$OUT/$p.log" "$OUT/$p.code" "$OUT/$p.log" >> "$script.new"
+    printf '> %q 2>&1; echo $? > %q; grep -q "^Invalid texture type" %q || break; echo %q; done\n' "$OUT/$p.log" "$OUT/$p.code" "$OUT/$p.log" "$p: Metal's checker took a texture for one of the wrong type" >> "$script.new"
 done
 mv "$script.new" "$script"
 rm -f "$OUT"/part.??
@@ -124,6 +125,8 @@ for p in "${programs[@]}"; do
             continue
         fi
     fi
+    # keep_stack.c loses blocks of this size on purpose.
+    [ $mode = leaks ] && ! awk '/^Direct leak/ && $4 == 12347 * $7 { found = 1 } END { exit !found }' "$OUT/$p.log" && code="$code, but the leak checker did not work"
     # The checkers keep freed memory for a while, so the soak test's own measurement means nothing here.
     [ "$code" = 1 ] && grep -q '"result":"memory grows"' "$OUT/$p.log" && code=0
     [ "$code" = 0 ] && [ "$n" = 0 ] && continue
