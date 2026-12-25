@@ -3,7 +3,7 @@
 This document records the exact hardware, compiler toolchains, benchmark methodology, **Round 1 → Final** optimization progression, head-to-head results against **Rust `wgpu 31.0.1` + `naga 31.0.1`**, and what does and does not translate to real-world game frame times.
 
 > [!NOTE]
-> These figures come from an earlier version of the code. Later fixes changed what some of it does: the shader writers and readers now handle more or refuse, and the C library checks handles and buffers and copies its recorded commands. Some figures got faster and some slower: the HLSL and GLSL writers have been rewritten to give right results, no longer reuse buffers, and take about six times as long as the versions in sections 3 and 4. Current ones are in the [README](../README.md#benchmarks).
+> These figures come from an earlier version of the code. Later fixes changed what some of it does: the shader writers and readers now handle more or refuse, and the C library checks handles and buffers and copies its recorded commands. Some figures got faster and some slower: the HLSL and GLSL writers have been rewritten to give right results, no longer reuse buffers, and take almost four times as long as the versions they replaced. Current ones are in the [README](../README.md#benchmarks).
 
 ---
 
