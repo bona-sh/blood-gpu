@@ -391,7 +391,7 @@ def validate_hlsl(hlsl_src, entry_points, emitted_names, tmpdir, tag):
     with open(hlsl_path, "w", encoding="utf-8") as f:
         f.write(hlsl_src)
 
-    needs_16bit = bool(re.search(r"\b(?:float16_t|uint16_t|int16_t|min16\w+)\b", hlsl_src))
+    needs_16bit = bool(re.search(r"\b(?:float16_t|uint16_t|int16_t|min16)\w*", hlsl_src))
     needs_65 = "RayQuery<" in hlsl_src
     needs_66 = bool(re.search(r"\b(?:uint64_t|int64_t|pack_s8|pack_u8|unpack_s8s32|unpack_u8u32|dot4add_)\b", hlsl_src))
 
