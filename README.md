@@ -49,9 +49,9 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 
 | Compared | Result |
 |---|---|
-| [Scenes](tests/native/scenes/): PBR with shadows, deferred lighting, ocean, clouds, fluid, path tracer, GPU culling, reflection probe, 10,000s of draws | **12 / 12** bit-identical. On the M4 Max the official library draws GPU culling in one of two ways from run to run, and this one matches one of them exactly |
+| [Scenes](tests/native/scenes/): PBR with shadows, deferred lighting, ocean, clouds, fluid, path tracer, GPU culling, reflection probe, 10,000s of draws | **12 / 12** bit-identical. On the M4 Max the official library draws GPU culling in one of two ways from run to run, and this one matches one of them exactly. On a busy M4 Max a few pixels of the ocean and of the many draws change from run to run with either library; both then have to give the same picture at least once |
 | [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
-| [Compute shaders](tests/native/compute/), result against result | 249 shaders: 180 the same, 69 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs |
+| [Compute shaders](tests/native/compute/), result against result | 251 shaders: 180 the same, 71 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs. The last two have only run on the M4 Max |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
 | [Programs for past bugs](tests/native/regress/) | **32 / 32** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
@@ -65,6 +65,7 @@ Where the official library breaks the WebGPU or WGSL specification, this one fol
 
 - **leaves workgroup memory as it was.** WGSL says it starts at zero. On an M1 Max, shaders read what earlier ones left there; an M4 Max happens to give zeros.
 - doesn't reset a variable declared in a loop.
+- adds up old numbers in a loop that reads a buffer and writes to it: Apple's compiler takes the first value for all rounds, unless a [fence](pkg/naga_msl/module_writer.blood) stops it.
 - gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
 
 ### Against Rust `wgpu` and `naga` 31.0.1
@@ -113,7 +114,7 @@ Blood refuses the rest, except for the two mismatches named above.
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,045 tests** |
+| `blood test --release` | **1,046 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 58 tests, 39 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
@@ -127,7 +128,7 @@ Blood refuses the rest, except for the two mismatches named above.
 - The 2,250 validation vectors test the rules in [`pkg/wgpu_api`](pkg/wgpu_api/). `pkg/wgpu_core` has its own tests but isn't compared with Rust yet.
 - The W3C WebGPU conformance suite has been run only in part, to find bugs ([`run_cts.py`](tests/native/run_cts.py)). The conformance programs in this repo compare two libraries with each other.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max. The GPU culling scene hasn't run on the M1 Max since it was changed to clear its own workgroup memory.
-- Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. Of 800 random programs with loops, 5 gave a wrong number through this library and 8 through the official one on the M1 Max, and 3 against 4 of 800 on the M4 Max ([`run_loops.sh`](tests/native/run_loops.sh)).
+- Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. On the M4 Max, this library gave the right numbers for all 9,600 random programs with loops, and the official one was wrong for 64 of the 4,800 that it ran too ([`run_loops.sh`](tests/native/run_loops.sh)). On the M1 Max, an earlier version of this library got 5 of 800 wrong, and the official one 8. The present version hasn't run them there.
 - SPIR-V, HLSL and GLSL output isn't reliable yet. In the last run, of 1,012 outputs for 338 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 386 and rejected 71; Rust `naga` gets 12 of those wrong too. Blood refused to write the remaining 555. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this.
 - Everything here has only been run on macOS.
 
