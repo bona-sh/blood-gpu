@@ -208,6 +208,42 @@ fn main() {
     assert msl.contains(" == 0u) { return ulong(0); } return metal::extract_bits(")
 }
 
+// Apple's compiler divides these numerators as floats, which round to 2^32.
+test "numerators_near_two_to_the_32_are_hidden" {
+    let before = "@group(0) @binding(0) var<storage, read_write> o: array<u32, 8>; const TOP = 0xffffffffu; const PAIR = vec2<u32>(3u, 0xffffff80u); @compute @workgroup_size(1) fn main() { let d = o[0]; o[1] ="
+    for (numerator, hidden) in [
+        ("TOP / d", "naga_div(naga_hide64(4294967295u), "),
+        ("0xffffff80u % d", "naga_mod(naga_hide64(4294967168u), "),
+        ("(PAIR / vec2(d)).y", "naga_div(naga_hide64(metal::uint2(3u, 4294967168u)), "),
+        ("(vec2(d, TOP) % vec2(d)).y", ", 4294967295u)), metal::uint2("),
+        ("u32(4294967295lu / u64(d))", "naga_div(naga_hide64(4294967295uL), "),
+        ("u32(-4294967295li % i64(d))", "naga_mod(naga_hide64(-4294967295L), "),
+    ] {
+        let msl = compile_wgsl_to_msl("$before $numerator + 0xffffffffu / 7u; }")?.source
+        assert msl.contains(hidden)
+        assert msl.split("template <typename T>").len() == 2
+    }
+    for other in ["0xffffff7fu / d", "d / TOP", "u32(-1i / i32(d))", "u32(4294967296lu / u64(d))"] {
+        assert !compile_wgsl_to_msl("$before $other; }")?.source.contains("naga_hide64")
+    }
+}
+
+// Apple's compiler takes bit fields for undefined when it can tell that the offset is 32, or a signed one has no bits.
+test "bit_fields_that_may_have_no_bits" {
+    let before = "@group(0) @binding(0) var<storage, read_write> o: array<u32, 8>; @compute @workgroup_size(1) fn main() { let a = o[0]; let n = o[1]; if n > 2u { o[2] ="
+    for (call, body) in [
+        ("extractBits(a, n, 8u)", "return metal::extract_bits(param, metal::min(o, 31u), metal::min(uint(param_2), 32u - o));"),
+        ("insertBits(a, 7u, 32u, 8u)", ", metal::min(o, 31u), metal::min(uint(param_3), 32u - o));"),
+        ("extractBits(a, 3u, 8u) + extractBits(a, n, 8u)", ", metal::min(o, 31u), "),
+        ("u32(extractBits(i32(a), 3u, n))", " == 0u) { return int(0); } return metal::extract_bits(param, o, "),
+        ("extractBits(a, 3u, n)", "uint o = metal::min(uint(param_1), 32u); return metal::extract_bits(param, o, metal::min(uint(param_2), 32u - o));"),
+        ("u32(extractBits(i32(a), 3u, 8u))", "uint o = metal::min(uint(param_1), 32u); return metal::extract_bits(param, o, metal::min(uint(param_2), 32u - o));"),
+        ("insertBits(a, 7u, 3u, n)", "uint o = metal::min(uint(param_2), 32u); return metal::insert_bits(param, param_1, o, metal::min(uint(param_3), 32u - o));"),
+    ] {
+        assert compile_wgsl_to_msl("$before $call; } }")?.source.contains(body)
+    }
+}
+
 test "pipeline_rejects_invalid_wgsl_syntax_and_semantics" {
     let bad_syntax = "@compute fn broken( { ??? }"
     assert (try compile_wgsl_to_msl(bad_syntax)) is .Err(.WgslParse { .. })

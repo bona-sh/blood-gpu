@@ -201,12 +201,56 @@ fn ModuleWriter.put_between(mut w: ModuleWriter, cx: ExprContext, before: str, h
 }
 
 /// Starts `(there are no bits ? `. Apple's compiler takes `extract_bits` and `insert_bits` for undefined when it can
-/// tell that the count is 0 or the offset is the width.
-/// TODO: those of 32 bits have the same fault, in naga's text too.
-fn ModuleWriter.put_no_bits(mut w: ModuleWriter, cx: ExprContext, offset: naga_ir.Handle, count: naga_ir.Handle) fails { MslError } {
-    w.put_between(cx, "(metal::min(", count, ", 64u - metal::min(")?
+/// tell that the offset is the width, and those of 64 bits and the signed `extract_bits` when the count is 0.
+fn ModuleWriter.put_no_bits(mut w: ModuleWriter, cx: ExprContext, bits: u32, offset: naga_ir.Handle, count: naga_ir.Handle) fails { MslError } {
+    w.put_between(cx, "(metal::min(", count, ", ${bits}u - metal::min(")?
     w.put_expression(cx, offset, true)?
-    w.emit(", 64u)) == 0u ? ")
+    w.emit(", ${bits}u)) == 0u ? ")
+}
+
+/// Whether the text of a bit field has to give the result of a field without bits by itself.
+fn ExprContext.guards_no_bits(cx: ExprContext, arg: naga_ir.Handle, offset: naga_ir.Handle, count: naga_ir.Handle) -> bool {
+    if cx.is_wide(arg) { return true }
+    let known = match cx.module.const_u32(count, cx.exprs) {
+        .Value(v) => v > 0
+        _ => false
+    }
+    cx.kind(arg) is .Some(.Sint) && !(known && cx.is_inside(offset))
+}
+
+/// Whether the offset of a field of 32 bits is known to be below 32.
+fn ExprContext.is_inside(cx: ExprContext, offset: naga_ir.Handle) -> bool {
+    match cx.module.const_u32(offset, cx.exprs) {
+        .Value(v) => v < 32
+        _ => false
+    }
+}
+
+/// Whether a numerator is a constant, or has a component, that Apple's compiler divides wrongly.
+fn ExprContext.is_misdivided(cx: ExprContext, exprs: naga_ir.Arena<naga_ir.Expression>, h: naga_ir.Handle) -> bool {
+    match exprs.data[h.index.to_u64()] {
+        .Literal { value } => match value {
+            .U32 { v } => is_misdivided(v.to_i64())
+            .U64 { v } => v <= std.u32.MAX.to_u64() && is_misdivided(v.to_i64())
+            .I64 { v } => is_misdivided(v)
+            _ => false
+        }
+        .Constant { handle } => cx.is_misdivided(cx.module.global_expressions, cx.module.constants.data[handle.index.to_u64()].init)
+        .Splat { value, .. } => cx.is_misdivided(exprs, value)
+        .Compose { components, .. } => {
+            for c in components {
+                if cx.is_misdivided(exprs, c) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Apple's compiler divides 32-bit numbers as floats and is wrong for a numerator it knows that rounds to 2^32. It does
+/// so for 64 bits too when it can tell that the divisor has 32.
+fn is_misdivided(numerator: i64) -> bool {
+    (numerator >= 0xffffff80 && numerator <= 0xffffffff) || (numerator >= -0xffffffff && numerator <= -0xffffff80)
 }
 
 fn ModuleWriter.put_constant(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
@@ -460,9 +504,13 @@ fn ModuleWriter.put_binary(
     scoped: bool,
 ) fails { MslError } {
     let integer = cx.is_integer(left)
-    if op is .Divide && integer { return w.put_call(cx, DIV_FUNCTION, [left, right])? }
-    if op is .Modulo {
-        return w.put_call(cx, if integer { MOD_FUNCTION } else { "metal::fmod" }, [left, right])?
+    if op is .Modulo || (op is .Divide && integer) {
+        let name = if !integer { "metal::fmod" } else if op is .Divide { DIV_FUNCTION } else { MOD_FUNCTION }
+        if !integer || !cx.is_misdivided(cx.exprs, left) { return w.put_call(cx, name, [left, right])? }
+        w.emit("$name(")
+        w.put_expression(cx, left, false)?
+        // Nothing, which Metal doesn't work out.
+        return w.put_between(cx, " ^ metal::simd_or(0u), ", right, ")")?
     }
     let text = operator_text(op)
     let arithmetic = match op {
@@ -697,28 +745,33 @@ fn ModuleWriter.put_math(mut w: ModuleWriter, cx: ExprContext, fun: naga_ir.Math
             w.emit(around.1)
         }
         .ExtractBits => {
-            if cx.is_wide(arg) {
-                w.put_no_bits(cx, a[1], a[2])?
+            let guard = cx.guards_no_bits(arg, a[1], a[2])
+            if guard {
+                w.put_no_bits(cx, bits, a[1], a[2])?
                 w.emit("${cx.integer_name(arg, false)?}(0) : ")
             }
             w.put_between(cx, "metal::extract_bits(", arg, ", metal::min(")?
             w.put_expression(cx, a[1], true)?
-            w.put_between(cx, ", ${bits}u), metal::min(", a[2], ", ${bits}u - metal::min(")?
+            // Without bits any offset will do, and one of 32 won't.
+            let last = if guard || cx.is_inside(a[1]) { bits } else { 31 }
+            w.put_between(cx, ", ${last}u), metal::min(", a[2], ", ${bits}u - metal::min(")?
             w.put_expression(cx, a[1], true)?
             w.emit(", ${bits}u)))")
-            if cx.is_wide(arg) { w.emit(")") }
+            if guard { w.emit(")") }
         }
         .InsertBits => {
-            if cx.is_wide(arg) {
-                w.put_no_bits(cx, a[2], a[3])?
+            let wide = cx.is_wide(arg)
+            if wide {
+                w.put_no_bits(cx, bits, a[2], a[3])?
                 w.put_between(cx, "", arg, " : ")?
             }
             w.put_between(cx, "metal::insert_bits(", arg, ", ")?
             w.put_expression(cx, a[1], true)?
-            w.put_between(cx, ", metal::min(", a[2], ", ${bits}u), metal::min(")?
+            let last = if wide || cx.is_inside(a[2]) { bits } else { 31 }
+            w.put_between(cx, ", metal::min(", a[2], ", ${last}u), metal::min(")?
             w.put_expression(cx, a[3], true)?
             w.put_between(cx, ", ${bits}u - metal::min(", a[2], ", ${bits}u)))")?
-            if cx.is_wide(arg) { w.emit(")") }
+            if wide { w.emit(")") }
         }
         .Modf => w.put_call(cx, MODF_FUNCTION, a)?
         .Frexp => w.put_call(cx, FREXP_FUNCTION, a)?
