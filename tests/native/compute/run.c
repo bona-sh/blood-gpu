@@ -480,7 +480,7 @@ static bool runner_init(Runner *r) {
         WGPUFeatureName_ShaderF16, WGPUFeatureName_Float32Filterable, WGPUFeatureName_ClipDistances,
         WGPUFeatureName_DualSourceBlending, WGPUFeatureName_PrimitiveIndex, WGPUFeatureName_BGRA8UnormStorage,
         (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures,
-        (WGPUFeatureName)WGPUNativeFeature_TextureFormat16bitNorm,
+        (WGPUFeatureName)WGPUNativeFeature_TextureFormat16bitNorm, (WGPUFeatureName)WGPUNativeFeature_ShaderInt64,
     };
     WGPUFeatureName feats[sizeof wanted / sizeof *wanted];
     size_t nf = 0;
