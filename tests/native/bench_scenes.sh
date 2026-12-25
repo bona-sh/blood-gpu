@@ -8,11 +8,15 @@
 #   wall/frame   frame time with the CPU and GPU overlapping
 #   gpu/frame    time the GPU was busy in the whole run, by the number of frames
 #   process cpu  CPU time of the whole process, with setup and Metal's threads
+#   device       wgpuAdapterRequestDevice
 #   shaders      all wgpuDeviceCreateShaderModule calls
-#   pipelines    all wgpuDeviceCreate{Compute,Render}Pipeline calls, with Metal's shader cache filled
-#   cold         shaders and pipelines when Metal has never seen the program: a fresh signature has an empty cache
-#                (only with COLD=1: it can take longer than all the rest)
+#   pipelines    all wgpuDeviceCreate{Compute,Render}Pipeline calls
+#   start        the three together. The first compile of a process also starts Metal's compiler, and which of the three
+#                pays for that differs from library to library: only this sum compares them.
+#   cold         the same sum with an empty shader cache (only with COLD=1: it can take longer than all the rest)
 #   peak memory  largest footprint of the process, GPU memory included
+# Each library has its own shader cache, filled before the rounds. All command line programs of a user share Metal's
+# usual one, in files that programs running at the same time take in turn: whether a shader is found there is luck.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -22,27 +26,28 @@ if [ "${1:-}" = --measure ]; then # scene; everything else comes from the outer 
         local extra=() line hook
         [ -n "${FRAMES:-}" ] && extra=(--frames "$FRAMES")
         rm -f "$OUT/hook"
-        line=$(/usr/bin/env DYLD_LIBRARY_PATH="$1" DYLD_INSERT_LIBRARIES="$OUT/bench_hook.dylib" BENCH_OUT="$OUT/hook" \
+        line=$(/usr/bin/env DIRHELPER_USER_DIR_SUFFIX="$suffix" DYLD_LIBRARY_PATH="$1" DYLD_INSERT_LIBRARIES="$OUT/bench_hook.dylib" BENCH_OUT="$OUT/hook" \
             BT_SHADER_DIR="$here/scenes" "$2" ${extra[@]+"${extra[@]}"} 2> "$OUT/err") || { echo "$s failed with $1:"; cat "$OUT/err"; exit 1; }
         read -r hook < "$OUT/hook" || { echo "$s wrote no measurements"; exit 1; }
         echo "$(sed -n 's/.*"frames":\([0-9]*\).*"cpu_ms_per_frame":\([0-9.]*\).*"wall_ms_per_frame":\([0-9.]*\).*/\1 \2 \3/p' <<< "$line") $hook" >> "$3"
     }
     rm -f "$OUT/$s".{ref,test,coldref,coldtest}
-    [ "$COLD" = 1 ] && for i in 1 2; do
+    caches=$(getconf DARWIN_USER_CACHE_DIR)
+    [ "$COLD" = 1 ] && for i in 1 2 3; do
         for side in ref test; do
             [ $side = ref ] && lib=$REF_LIB || lib=$TEST_LIB
-            fresh=$OUT/$s-$side-$$-$i
-            cp "$OUT/$s" "$fresh"
-            codesign --force --sign - --identifier "$s-$side-$$-$i" "$fresh" 2> /dev/null || exit 1
-            run "$lib" "$fresh" "$OUT/$s.cold$side"
-            rm "$fresh"
+            suffix=blood-gpu-bench-$$-$i-$side
+            run "$lib" "$OUT/$s" "$OUT/$s.cold$side"
+            [ -d "$caches$suffix/com.apple.metal" ] || { echo "Metal did not use its own cache for the cold start"; exit 1; }
+            rm -rf "${caches:?}${suffix:?}"
         done
     done
-    run "$REF_LIB" "$OUT/$s" /dev/null
-    run "$TEST_LIB" "$OUT/$s" /dev/null
+    ref() { suffix=blood-gpu-bench-ref; run "$REF_LIB" "$OUT/$s" "$1"; }
+    ours() { suffix=blood-gpu-bench-test; run "$TEST_LIB" "$OUT/$s" "$1"; }
+    ref /dev/null
+    ours /dev/null
     for ((i = 0; i < ROUNDS; i++)); do
-        if ((i % 2)); then run "$TEST_LIB" "$OUT/$s" "$OUT/$s.test"; run "$REF_LIB" "$OUT/$s" "$OUT/$s.ref"
-        else run "$REF_LIB" "$OUT/$s" "$OUT/$s.ref"; run "$TEST_LIB" "$OUT/$s" "$OUT/$s.test"; fi
+        if ((i % 2)); then ours "$OUT/$s.test"; ref "$OUT/$s.ref"; else ref "$OUT/$s.ref"; ours "$OUT/$s.test"; fi
     done
     exit 0
 fi
@@ -87,14 +92,16 @@ failed=0
 for s in "${scenes[@]}"; do
     if ! cc -std=c11 -Wall -Wextra -Werror -O2 "${inc[@]}" "$here/scenes/$s.c" "${helpers[@]}" -L"$REF_LIB" -lwgpu_native -o "$OUT/$s" ||
         ! ${wrapper[@]+"${wrapper[@]}"} "${settings[@]}" /bin/bash "$here/bench_scenes.sh" --measure "$s"; then failed=1; continue; fi
-    # columns: frames, cpu, wall, shader, pipeline, gpu, process cpu, peak
+    # columns: frames, cpu, wall, shader, pipeline, gpu, process cpu, peak, device
     row "$s" 'cpu/frame ms' '$2' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'wall/frame ms' '$3' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'gpu/frame ms' '$6 / $1' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'process cpu ms' '$7' "$OUT/$s.ref" "$OUT/$s.test"
+    row '' 'device ms' '$9' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'shaders ms' '$4' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'pipelines ms' '$5' "$OUT/$s.ref" "$OUT/$s.test"
-    [ "$COLD" = 1 ] && row '' 'cold ms' '$4 + $5' "$OUT/$s.coldref" "$OUT/$s.coldtest"
+    row '' 'start ms' '$4 + $5 + $9' "$OUT/$s.ref" "$OUT/$s.test"
+    [ "$COLD" = 1 ] && row '' 'cold ms' '$4 + $5 + $9' "$OUT/$s.coldref" "$OUT/$s.coldtest"
     row '' 'peak memory MB' '$8' "$OUT/$s.ref" "$OUT/$s.test"
 done
 exit $failed
