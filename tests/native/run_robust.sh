@@ -14,7 +14,7 @@ LIB=$(cd "$2" && pwd) || exit 2
 shift 2
 [ -f "$LIB/libwgpu_native.dylib" ] || { echo "no libwgpu_native.dylib in $LIB" >&2; exit 2; }
 flags=(-std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include")
-vars=() frames=600
+vars=() keep=() frames=600
 bad='ERROR: AddressSanitizer|runtime error:|: bad memory access$|: exit$|: timeout$|WARNING: ThreadSanitizer'
 cc=cc llvm=${LLVM:-/opt/homebrew/opt/llvm}/bin
 # atos, the default, is slow, and waits for a password unless developer mode is on.
@@ -25,10 +25,10 @@ case $mode in
     tsan) flags+=(-fsanitize=thread); vars=(TSAN_OPTIONS=exitcode=66:second_deadlock_stack=1:$names) ;;
     # Shader validation slows a frame down ten to thirty times.
     metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150
-        bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Shader Validation Error| Validation$' ;;
+        bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Invalid texture type|Shader Validation Error| Validation$' ;;
     leaks) cc=$llvm/clang; [ -x "$cc" ] || { echo "leaks needs LLVM's clang, not found in $llvm" >&2; exit 2; }
         nm "$LIB/libwgpu_native.dylib" | grep -q ' _bgn_panic$' || { echo "leaks needs a library built with KEEP_SYMBOLS=1" >&2; exit 2; }
-        flags+=(-fsanitize=address); vars=(ASAN_OPTIONS=detect_leaks=1:exitcode=0:$names); bad+='|^leak in the runtime' ;;
+        flags+=(-fsanitize=address -O0 -Dmain=program_main); keep=("$here/keep_stack.c"); vars=(ASAN_OPTIONS=detect_leaks=1:exitcode=0:$names); bad+='|^leak in the runtime' ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 # Metal opens the shader cache that all command line programs share, which takes a checker minutes once it is large.
@@ -41,7 +41,7 @@ read -r -a run <<< "${GPU_RUN:-}"
 
 helpers=()
 for f in "$here"/common/*.c; do [ "$(basename "$f")" = compare.c ] || helpers+=("$f"); done
-link=(-L"$LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc)
+link=(${keep[@]+"${keep[@]}"} -L"$LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc)
 "$cc" "${flags[@]}" "$here"/conform/*.c "$here/common/bt.c" "${link[@]}" -o "$OUT/conform" || exit 2
 "$cc" "${flags[@]}" "$here/unit/runtime.c" "$here/common/bt.c" "${link[@]}" -o "$OUT/runtime" || exit 2
 "$cc" -fobjc-arc "${flags[@]:1}" "$here/unit/faults.m" "$here/common/bt.c" "${link[@]}" -framework Metal -o "$OUT/faults" || exit 2
@@ -80,8 +80,13 @@ for p in "${programs[@]}"; do
     rm -f "$OUT/$p.log" "$OUT/$p.code"
     # The variables go through env because the system strips DYLD_* from wrapper scripts.
     # Each has its own process-group time limit so forked children can't outlive a timed-out program.
+    # Metal's shader validation now and then takes a texture made while other threads free some for one of the wrong type, and
+    # reads zeros. So it does to a program that uses Metal alone, and to the official library. A program with threads may start again.
+    again=1
+    [ $mode = metal ] && case $p in *threads*) again=3 ;; esac
+    printf 'for i in %s; do ' "$(seq -s ' ' $again)" >> "$script.new"
     printf '%q ' "$here/common/timeout.pl" 150 /usr/bin/env CF_SECONDS=60 "${vars[@]}" DYLD_LIBRARY_PATH="$LIB" BT_SHADER_DIR="$here/scenes" "${c[@]}" >> "$script.new"
-    printf '> %q 2>&1; echo $? > %q\n' "$OUT/$p.log" "$OUT/$p.code" >> "$script.new"
+    printf '> %q 2>&1; echo $? > %q; grep -q "^Invalid texture type" %q || break; done\n' "$OUT/$p.log" "$OUT/$p.code" "$OUT/$p.log" >> "$script.new"
 done
 mv "$script.new" "$script"
 rm -f "$OUT"/part.??
@@ -93,11 +98,13 @@ for b in "$OUT"/part.??; do ${run[@]+"${run[@]}"} /bin/bash "$b"; rm "$b"; done
 problems() { awk '/ redundant setting of / { next } / Validation$/ { held = $0; next } held && /^(unused binding in|endEncoding without|previous setVisibilityResultMode was unused|newBufferWith.*must not exceed)/ { held = ""; next } held { print held; held = "" } { print } END { if (held) print held }' "$1"; }
 
 # The leaks that count: made by a call into the library, but neither in the shader compiler, whose lists of free blocks the
-# checker can't follow (soak.c checks that they stop growing), nor a page of an autorelease pool, which every thread keeps.
+# checker can't follow (soak.c checks that they stop growing), nor the system's: pages of autorelease pools and CoreFoundation's
+# table (1128 bytes), which every thread keeps out of the checker's sight, and dispatch queues, which end a moment after their
+# owner. An owner that is itself lost, such as a Metal queue, has a report of its own.
 [ $mode = leaks ] && problems() {
     awk 'function end() { if (ours && !known) print "leak in the runtime: " head }
-        /^(Direct|Indirect) leak/ { end(); head = $0; ours = known = 0; page = / of 4096 byte/; next }
-        /^ *#/ { if (/ in blood\$/ || (page && /#[12] .*libobjc/)) known = 1; if (/libwgpu_native/) ours = 1; next }
+        /^(Direct|Indirect) leak/ { end(); head = $0; ours = known = 0; page = $4 == 4096 * $7; table = $4 == 1128 * $7; next }
+        /^ *#/ { if (/ in blood\$/ || (page && /#[12] .*libobjc/) || (table && /#2 .*CoreFoundation/) || /#3 .*libdispatch/) known = 1; if (/libwgpu_native/) ours = 1; next }
         { print } END { end() }' "$1"
 }
 

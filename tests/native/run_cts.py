@@ -83,7 +83,8 @@ def run(cts, lib, out, cases, seconds, workers):
         code = p.wait()
         if not hung and time.time() >= end:
             return [c for c in left if c in wanted]
-        if code == 0 and current:
+        # The suite prints the results of a case together, once it is over: what ended the process is the next one.
+        if current:
             finish(current)
         left = [c for c in left if c in wanted]
         # After a lost device the suite ends with a positive code to be started again.

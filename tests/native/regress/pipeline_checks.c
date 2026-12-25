@@ -26,9 +26,10 @@ int main(void) {
     for (int f = 0; f < 2; f++)
         for (int less = 0; less < 2; less++)
             for (int mask = 0; mask < 2; mask++) {
-                pipeline(plain, WGPUPrimitiveTopology_TriangleList, F[f].f, less ? WGPUCompareFunction_Less : WGPUCompareFunction_Always, mask ? 0xff : 0);
+                WGPURenderPipeline p = pipeline(plain, WGPUPrimitiveTopology_TriangleList, F[f].f, less ? WGPUCompareFunction_Less : WGPUCompareFunction_Always, mask ? 0xff : 0);
                 snprintf(text, sizeof text, "%s, stencil %s, mask %x", F[f].name, less ? "less" : "always", mask ? 0xff : 0);
                 said(text);
+                wgpuRenderPipelineRelease(p);
             }
 
     static const char *const INPUT[] = {"", "@builtin(front_facing) a: bool, ", "@builtin(front_facing) a: bool, @builtin(sample_index) b: u32, @builtin(position) c: vec4f, "};
@@ -42,9 +43,11 @@ int main(void) {
                 for (int i = 0; i < n; i++) k += snprintf(vary + k, sizeof vary - (size_t)k, "@location(%d) v%d: f32, ", i, i);
                 snprintf(src, sizeof src, "struct V { %s@builtin(position) p: vec4f }\n@vertex fn vs() -> V { return V(); }\n@fragment fn fs(%s%.*s) -> @location(0) vec4f { return vec4f(v0); }\n", vary, INPUT[in], k - 2, vary);
                 WGPUShaderModule m = bt_shader(&bt, "inputs", src);
-                pipeline(m, points ? WGPUPrimitiveTopology_PointList : WGPUPrimitiveTopology_TriangleList, 0, 0, 0);
+                WGPURenderPipeline p = pipeline(m, points ? WGPUPrimitiveTopology_PointList : WGPUPrimitiveTopology_TriangleList, 0, 0, 0);
                 snprintf(text, sizeof text, "maximum - %d variables, %d built-in, %s", less, in, points ? "points" : "triangles");
                 said(text);
+                wgpuRenderPipelineRelease(p);
+                wgpuShaderModuleRelease(m);
             }
 
     static const char *const ACCESS[] = {"write", "read", "read_write"};
@@ -54,9 +57,12 @@ int main(void) {
             snprintf(src, sizeof src, "@group(0) @binding(0) var t: texture_storage_2d<r32float, %s>;\n@compute @workgroup_size(1) fn cs() { _ = textureDimensions(t); }\n", ACCESS[s]);
             WGPUBindGroupLayoutEntry e = {.visibility = WGPUShaderStage_Compute, .storageTexture = {.access = A[l], .format = WGPUTextureFormat_R32Float, .viewDimension = WGPUTextureViewDimension_2D}};
             WGPUBindGroupLayout g = wgpuDeviceCreateBindGroupLayout(bt.device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 1, .entries = &e});
-            bt_compute(&bt, "access", bt_shader(&bt, "access", src), "cs", wgpuDeviceCreatePipelineLayout(bt.device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 1, .bindGroupLayouts = &g}));
+            WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(bt.device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 1, .bindGroupLayouts = &g});
+            WGPUShaderModule m = bt_shader(&bt, "access", src);
+            WGPUComputePipeline p = bt_compute(&bt, "access", m, "cs", pl);
             snprintf(text, sizeof text, "shader %s, layout %s", ACCESS[s], ACCESS[l]);
             said(text);
+            wgpuComputePipelineRelease(p); wgpuShaderModuleRelease(m); wgpuPipelineLayoutRelease(pl); wgpuBindGroupLayoutRelease(g);
         }
     return 0;
 }
