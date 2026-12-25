@@ -40,7 +40,8 @@ render() { # lib directory, ref|test, scene
     ${run[@]+"${run[@]}"} /usr/bin/env DYLD_LIBRARY_PATH="$1" BT_SHADER_DIR="$here/scenes" "$OUT/$3" --out "$OUT/$2/$3" ${extra[@]+"${extra[@]}"} > "$OUT/$2/$3.log" 2>&1
 }
 
-digest() { cat "$OUT/$1/$2".raw "$OUT/$1/$2".*.raw 2>/dev/null | shasum | cut -d' ' -f1; } # ref|again, scene
+# Fails without a picture: two runs that drew nothing didn't draw the same.
+digest() { [ -s "$OUT/$1/$2.raw" ] && cat "$OUT/$1/$2".raw "$OUT/$1/$2".*.raw 2>/dev/null | shasum | cut -d' ' -f1; } # ref|test|again, scene
 
 echo "reference $(shasum -a 256 "$REF_LIB/libwgpu_native.dylib" | cut -c1-16)  test $(shasum -a 256 "$TEST_LIB/libwgpu_native.dylib" | cut -c1-16)  pictures in $OUT"
 printf '%-14s %9s %9s %9s %9s  %s\n' scene 'cpu ref' 'cpu test' 'wall ref' 'wall test' 'result (ms per frame)'
@@ -64,7 +65,7 @@ for s in "${scenes[@]}"; do
             for f in "$OUT/ref/$s".*.raw "$OUT/test/$s".*.raw; do [ -f "$f" ] && basename "$f" .raw | cut -c$((${#s} + 2))-; done | sort -u)
         verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${extras[@]+"${extras[@]}"})
         code=$?
-        if [ $code -eq 1 ] && [[ "$verdict" != *BLANK* ]]; then
+        if [ $code -eq 1 ] && [[ "$verdict" == "FAIL max "* && "$verdict" != *BLANK* ]]; then
             refs=$(digest ref "$s") tests=$(digest test "$s")
             for ((n = 2; n <= RUNS; n++)); do
                 render "$REF_LIB" again "$s" && refs+=$'\n'$(digest again "$s") && render "$TEST_LIB" again "$s" && tests+=$'\n'$(digest again "$s") \
