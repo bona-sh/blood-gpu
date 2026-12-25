@@ -1585,6 +1585,8 @@ const MAX_NESTING: u32 = 500
 
 priv struct GlslParser {
     pub nesting: u32
+    /// The components of the vector just parsed that the coming assignment writes.
+    pub assigned: Option<Token>
     pub global_inits: Vec<GlobalInit>
     pub src: str
     pub tokens: Vec<Token>
@@ -2115,6 +2117,7 @@ priv fn GlslParser.parse_struct_body(mut p: GlslParser, sname: str, is_std140: b
             .Some(h) => h,
             .None => fail .InvalidType { line: ty_tok.line, message: "unknown member type '${p.tok_view(ty_tok)}'" },
         }
+        base_ty = p.parse_optional_array_suffix(base_ty, is_std140)?
         let mname_tok = p.expect(.Ident, "member name")?
         let mname = p.tok_str(mname_tok)
         let mty = p.parse_optional_array_suffix(base_ty, is_std140)?
@@ -2175,7 +2178,12 @@ priv fn GlslParser.check_no_side_effects(
     from: u64,
 ) fails { GlslParseError } {
     for i in from..stmts.len() {
-        if !(stmts[i] is .Emit { .. }) {
+        let computes = match stmts[i] {
+            .Emit { .. } => true
+            .Call { function, .. } => naga_ir_core.wgsl_builtin_name(p.module.functions[function.index.to_u64()]).is_some()
+            _ => false
+        }
+        if !computes {
             fail .UnsupportedFeature { line: p.cur().line, message: "a call or assignment inside '&&', '||' or '?:'" }
         }
     }
@@ -2517,6 +2525,9 @@ priv fn GlslParser.parse_binary(
         let right_raw = p.parse_binary(mut ctx, mut stmts, prec + 1)?
         if op == .LogicalAnd || op == .LogicalOr { p.check_no_side_effects(stmts, before)? }
         let right = p.load_if_ptr(mut ctx, right_raw)
+        if (op == .Equal || op == .NotEqual) && !(resolve_expr_type(p.module, ctx.func, lval) is .Scalar { .. } | .Vector { .. }) {
+            fail .UnsupportedFeature { line: p.cur().line, message: "a comparison of whole structs, arrays or matrices" }
+        }
         left = p.binary(mut ctx, op, lval, right)
         if op == .Equal || op == .NotEqual {
             // Comparing vectors gives one bool.
@@ -2578,6 +2589,7 @@ priv fn GlslParser.parse_unary_inner(
             let is_inc = tok.kind == .PlusPlus
             let _ = p.bump()
             let target = p.parse_unary(mut ctx, mut stmts)?
+            if !p.expr_is_pointer(ctx, target) { fail .SyntaxError { line: tok.line, message: "only a variable can be counted up or down" } }
             let cur_val = p.load_if_ptr(mut ctx, target)
             let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, cur_val))
             let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
@@ -2643,6 +2655,10 @@ priv fn GlslParser.parse_postfix(
             let field_tok = p.expect(.Ident, "field or swizzle name")?
             let field = p.tok_view(field_tok)
             let base_ty = resolve_expr_type(p.module, ctx.func, expr)
+            if p.cur().kind == .LParen {
+                expr = p.parse_length(mut ctx, mut stmts, expr, field_tok)?
+                continue
+            }
             let handled_struct = false
             if base_ty is .Handle { ty } {
                 let ti = ty.index.to_u64()
@@ -2667,6 +2683,8 @@ priv fn GlslParser.parse_postfix(
                     if fb.len() == 1 {
                         let ci = swizzle_component_idx(fb[0]) ?? 0u32
                         expr = ctx.emit_expr(.AccessIndex { base: expr, index: ci })
+                    } else if (p.cur().kind == .Eq || compound_assign_op(p.cur().kind).is_some()) && p.expr_is_pointer(ctx, expr) {
+                        p.assigned = .Some(field_tok)
                     } else {
                         let base_val = p.load_if_ptr(mut ctx, expr)
                         let comps: Vec<naga_ir_core.Handle> = Vec.with_capacity(fb.len())
@@ -2690,6 +2708,7 @@ priv fn GlslParser.parse_postfix(
         } else if k == .PlusPlus || k == .MinusMinus {
             let is_inc = k == .PlusPlus
             let _ = p.bump()
+            if !p.expr_is_pointer(ctx, expr) { fail .SyntaxError { line: p.cur().line, message: "only a variable can be counted up or down" } }
             let old_val = p.load_if_ptr(mut ctx, expr)
             let one = p.make_one_literal(mut ctx, resolve_expr_type(p.module, ctx.func, old_val))
             let op: naga_ir_core.BinaryOperator = if is_inc { .Add } else { .Subtract }
@@ -2702,6 +2721,275 @@ priv fn GlslParser.parse_postfix(
         }
     }
     expr
+}
+
+/// A matrix from columns, from scalars and vectors in column order, or from another matrix, whose missing parts are those
+/// of the identity.
+priv fn GlslParser.matrix_of(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    tok: Token,
+    ty: naga_ir_core.Handle,
+    args: Vec<naga_ir_core.Handle>,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    let .Matrix { columns, rows, scalar } = p.module.types[ty.index.to_u64()].inner else {
+        fail .SyntaxError { line: tok.line, message: "'${p.tok_view(tok)}' isn't a matrix" }
+    }
+    let height = vector_size_u32(rows).to_u64()
+    let width = vector_size_u32(columns).to_u64()
+    let are_columns = args.len() == width
+    for a in args {
+        are_columns = are_columns && resolve_expr_type(p.module, ctx.func, a) is .Vector { size, scalar: s } && size == rows && s == scalar
+    }
+    if are_columns { return ctx.emit_expr(.Compose { ty, components: args.clone() }) }
+    let flat: Vec<naga_ir_core.Handle> = []
+    if args.len() == 1 && resolve_expr_type(p.module, ctx.func, args[0]) is .Matrix { columns: from_columns, rows: from_rows, .. } {
+        let one = ctx.emit_expr(.Literal { value: .F32 { v: 1065353216 } })
+        let zero = ctx.emit_expr(.Literal { value: .F32 { v: 0 } })
+        for c in 0..width {
+            for r in 0..height {
+                if c < vector_size_u32(from_columns).to_u64() && r < vector_size_u32(from_rows).to_u64() {
+                    let column = ctx.emit_expr(.AccessIndex { base: args[0], index: c.to_u32() })
+                    flat.push(ctx.emit_expr(.AccessIndex { base: column, index: r.to_u32() }))
+                } else {
+                    flat.push(if c == r { one } else { zero })
+                }
+            }
+        }
+    }
+    if flat.is_empty() { flat = p.scalars_as(mut ctx, args, scalar) } else { flat = p.scalars_as(mut ctx, flat, scalar) }
+    if flat.len() != width * height {
+        fail .SyntaxError { line: tok.line, message: "'${p.tok_view(tok)}' got the wrong number of components" }
+    }
+    let column_ty = p.intern_vector(rows, scalar.kind, scalar.width)
+    let made: Vec<naga_ir_core.Handle> = []
+    for c in 0..width { made.push(ctx.emit_expr(.Compose { ty: column_ty, components: flat.slice(c * height, (c + 1) * height) })) }
+    ctx.emit_expr(.Compose { ty, components: made })
+}
+
+/// `.length()`, a signed integer.
+priv fn GlslParser.parse_length(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    of: naga_ir_core.Handle,
+    name: Token,
+) -> naga_ir_core.Handle fails { GlslParseError } {
+    if p.tok_view(name) != "length" { fail .UnknownIdentifier { line: name.line, name: p.tok_str(name) } }
+    let _ = p.expect(.LParen, "'('")?
+    let _ = p.expect(.RParen, "')'")?
+    let count: Option<u32> = match resolve_expr_type(p.module, ctx.func, of) {
+        .Vector { size, .. } => .Some(vector_size_u32(size))
+        .Matrix { columns, .. } => .Some(vector_size_u32(columns))
+        .Handle { ty } => match p.module.types[ty.index.to_u64()].inner {
+            .Array { size, .. } => size
+            _ => fail .SyntaxError { line: name.line, message: "a struct has no length" }
+        }
+        _ => fail .SyntaxError { line: name.line, message: "only an array, a vector or a matrix has a length" }
+    }
+    if count is .Some(n) { return ctx.emit_expr(.Literal { value: .I32 { v: n.to_i32() } }) }
+    // Only the last member of a buffer has no size of its own.
+    let root = of
+    while ctx.func.expressions[root.index.to_u64()] is .AccessIndex { base, .. } { root = base }
+    let .GlobalVariable { handle } = ctx.func.expressions[root.index.to_u64()] else {
+        fail .UnsupportedFeature { line: name.line, message: "the length of an array without a size" }
+    }
+    let .Handle { ty } = resolve_expr_type(p.module, ctx.func, of) else {
+        fail .UnsupportedFeature { line: name.line, message: "the length of an array without a size" }
+    }
+    let space = p.module.global_variables[handle.index.to_u64()].space
+    let pointer = p.pointer_type(ty, space)
+    let u = p.intern_scalar(.Uint, 4)
+    let n = p.call_builtin(mut ctx, mut stmts, "arrayLength", [of], [pointer], u)
+    ctx.emit_expr(.As { expr: n, kind: .Sint, convert: .Some(4) })
+}
+
+priv fn GlslParser.pointer_type(mut p: GlslParser, base: naga_ir_core.Handle, space: naga_ir_core.AddressSpace) -> naga_ir_core.Handle {
+    for i in 0..p.module.types.len() {
+        if p.module.types[i].inner is .Pointer { base: b, space: s } {
+            if b == base && s == space { return naga_ir_core.Handle { index: i.to_u32() } }
+        }
+    }
+    p.add_type(.None, .Pointer { base, space })
+}
+
+/// Call a WGSL built-in: a function without a body, as `naga_wgsl` makes them.
+priv fn GlslParser.call_builtin(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    name: str,
+    arguments: Vec<naga_ir_core.Handle>,
+    types: Vec<naga_ir_core.Handle>,
+    result: naga_ir_core.Handle,
+) -> naga_ir_core.Handle {
+    let full = "wgsl_builtin_$name"
+    let found: Option<u64> = .None
+    for i in 0..p.module.functions.len() {
+        let f: view naga_ir_core.Function = p.module.functions[i]
+        if !(f.name is .Some(n) && n == full) || f.arguments.len() != types.len() { continue }
+        let same = f.result is .Some(r) && r.ty == result
+        for a in 0..types.len() { same = same && f.arguments[a].ty == types[a] }
+        if same { found = .Some(i) }
+    }
+    let index: u64 = found ?? {
+        let f = naga_ir_core.Function {
+            name: .Some(full),
+            arguments: [],
+            result: .Some(naga_ir_core.FunctionResult { ty: result, binding: .None }),
+            local_variables: [],
+            expressions: [],
+            body: [],
+        }
+        for ty in types { f.arguments.push(naga_ir_core.FunctionArgument { name: .None, ty, binding: .None }) }
+        p.module.functions.push(move f)
+        p.module.functions.len() - 1
+    }
+    let function = naga_ir_core.Handle { index: index.to_u32() }
+    let value = ctx.emit_expr(.CallResult { function })
+    ctx.flush(mut stmts)
+    stmts.push(.Call { function, arguments: arguments.clone(), result: .Some(value) })
+    value
+}
+
+priv fn GlslParser.type_handle(mut p: GlslParser, ty: ResolvedType) -> Option<naga_ir_core.Handle> {
+    match ty {
+        .Unknown => .None
+        .Handle { ty } => .Some(ty)
+        .Scalar { scalar } => .Some(p.intern_scalar(scalar.kind, scalar.width))
+        .Vector { size, scalar } => .Some(p.intern_vector(size, scalar.kind, scalar.width))
+        .Matrix { columns, rows, scalar } => .Some(p.intern_matrix(columns, rows, scalar.width))
+    }
+}
+
+/// Give the arguments of a built-in the same type, as GLSL's overloads with a scalar and implicit conversions do.
+priv fn GlslParser.alike(mut p: GlslParser, mut ctx: FnBuildCtx, mut arguments: Vec<naga_ir_core.Handle>) {
+    let widest = resolve_expr_type(p.module, ctx.func, arguments[0])
+    let size: Option<naga_ir_core.VectorSize> = .None
+    for a in arguments {
+        let ty = resolve_expr_type(p.module, ctx.func, a)
+        if ty is .Vector { size: n, .. } { size = .Some(n) }
+        if resolved_scalar(ty) is .Some(s) && resolved_scalar(widest) is .Some(w) && conversion_rank(s) > conversion_rank(w) { widest = ty }
+    }
+    for i in 0..arguments.len() {
+        let a = p.convert(mut ctx, arguments[i], widest)
+        if size is .Some(n) && resolve_expr_type(p.module, ctx.func, a) is .Scalar { .. } { a = p.splat(mut ctx, a, n) }
+        arguments[i] = a
+    }
+}
+
+/// `min` or `max` as GLSL defines them: `right` only if it is beyond `left`.
+priv fn FnBuildCtx.lesser(mut ctx: FnBuildCtx, left: naga_ir_core.Handle, right: naga_ir_core.Handle, least: bool) -> naga_ir_core.Handle {
+    let take = if least {
+        ctx.emit_expr(.Binary { op: .Less, left: right, right: left })
+    } else {
+        ctx.emit_expr(.Binary { op: .Less, left, right })
+    }
+    ctx.emit_expr(.Select { condition: take, accept: right, reject: left })
+}
+
+/// What WGSL calls a GLSL function, and which arguments have to be alike: from the first up to this many.
+priv fn wgsl_function(name: str, arguments: u64) -> Option<(str, u64)> {
+    match name {
+        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
+        | "exp" | "log" | "exp2" | "log2" | "sqrt" | "abs" | "sign" | "floor" | "trunc" | "round" | "ceil" | "fract" | "length"
+        | "normalize" | "determinant" | "transpose" | "any" | "all" => if arguments == 1 { .Some((name.clone(), 1)) } else { .None }
+        "atan" => if arguments == 1 { .Some(("atan", 1)) } else if arguments == 2 { .Some(("atan2", 2)) } else { .None }
+        "inversesqrt" if arguments == 1 => .Some(("inverseSqrt", 1))
+        "roundEven" if arguments == 1 => .Some(("round", 1))
+        "bitCount" if arguments == 1 => .Some(("countOneBits", 1))
+        "bitfieldReverse" if arguments == 1 => .Some(("reverseBits", 1))
+        "findLSB" if arguments == 1 => .Some(("firstTrailingBit", 1))
+        "findMSB" if arguments == 1 => .Some(("firstLeadingBit", 1))
+        "dFdx" if arguments == 1 => .Some(("dpdx", 1))
+        "dFdy" if arguments == 1 => .Some(("dpdy", 1))
+        "dFdxFine" if arguments == 1 => .Some(("dpdxFine", 1))
+        "dFdyFine" if arguments == 1 => .Some(("dpdyFine", 1))
+        "dFdxCoarse" if arguments == 1 => .Some(("dpdxCoarse", 1))
+        "dFdyCoarse" if arguments == 1 => .Some(("dpdyCoarse", 1))
+        "fwidth" | "fwidthFine" | "fwidthCoarse" if arguments == 1 => .Some((name.clone(), 1))
+        "packUnorm4x8" if arguments == 1 => .Some(("pack4x8unorm", 1))
+        "packSnorm4x8" if arguments == 1 => .Some(("pack4x8snorm", 1))
+        "packUnorm2x16" if arguments == 1 => .Some(("pack2x16unorm", 1))
+        "packSnorm2x16" if arguments == 1 => .Some(("pack2x16snorm", 1))
+        "packHalf2x16" if arguments == 1 => .Some(("pack2x16float", 1))
+        "unpackUnorm4x8" if arguments == 1 => .Some(("unpack4x8unorm", 1))
+        "unpackSnorm4x8" if arguments == 1 => .Some(("unpack4x8snorm", 1))
+        "unpackUnorm2x16" if arguments == 1 => .Some(("unpack2x16unorm", 1))
+        "unpackSnorm2x16" if arguments == 1 => .Some(("unpack2x16snorm", 1))
+        "unpackHalf2x16" if arguments == 1 => .Some(("unpack2x16float", 1))
+        "pow" | "step" | "distance" | "dot" | "cross" | "reflect" if arguments == 2 => .Some((name.clone(), 2))
+        "smoothstep" | "fma" if arguments == 3 => .Some((name.clone(), 3))
+        "refract" if arguments == 3 => .Some(("refract", 2))
+        "faceforward" if arguments == 3 => .Some(("faceForward", 3))
+        _ => .None
+    }
+}
+
+/// A call to a function of the language, whose arguments are still to be parsed. `.None` if there is no such function.
+priv fn GlslParser.parse_glsl_function(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    tok: Token,
+) -> Option<naga_ir_core.Handle> fails { GlslParseError } {
+    let name = p.tok_str(tok)
+    let limits = name == "min" || name == "max" || name == "clamp"
+    let known = limits
+    for n in 1..=3 { known = known || wgsl_function(name, n).is_some() }
+    if !known { return .None }
+    let arguments = p.parse_call_args(mut ctx, mut stmts)?
+    if limits {
+        if arguments.len() != (if name == "clamp" { 3 } else { 2 }) {
+            fail .SyntaxError { line: tok.line, message: "'$name' got the wrong number of arguments" }
+        }
+        p.alike(mut ctx, mut arguments)
+        let first = ctx.lesser(arguments[0], arguments[1], name == "min")
+        return .Some(if name == "clamp" { ctx.lesser(first, arguments[2], true) } else { first })
+    }
+    let (wgsl, alike) = wgsl_function(name, arguments.len()) ?? {
+        fail .SyntaxError { line: tok.line, message: "'$name' got the wrong number of arguments" }
+    }
+    let float = ResolvedType.Scalar { scalar: naga_ir_core.Scalar { kind: .Float, width: 4 } }
+    let bits = name == "abs" || name == "sign" || name.starts_with("bit") || name.starts_with("find") || name.starts_with("unpack")
+    if !bits { arguments[0] = p.convert(mut ctx, arguments[0], float) }
+    if alike > 1 {
+        let same: Vec<naga_ir_core.Handle> = []
+        for i in 0..alike { same.push(arguments[i]) }
+        p.alike(mut ctx, mut same)
+        for i in 0..alike { arguments[i] = same[i] }
+    }
+    let first = resolve_expr_type(p.module, ctx.func, arguments[0])
+    let scalar = resolved_scalar(first) ?? { fail .SyntaxError { line: tok.line, message: "'$name' doesn't take this type" } }
+    if first is .Scalar { .. } && (name == "any" || name == "all") {
+        fail .SyntaxError { line: tok.line, message: "'$name' takes a vector" }
+    }
+    let result: ResolvedType = match name {
+        "length" | "distance" | "dot" | "determinant" | "any" | "all" => .Scalar { scalar }
+        "transpose" => match first {
+            .Matrix { columns, rows, scalar } => .Matrix { columns: rows, rows: columns, scalar }
+            _ => fail .SyntaxError { line: tok.line, message: "'transpose' takes a matrix" }
+        }
+        "packUnorm4x8" | "packSnorm4x8" | "packUnorm2x16" | "packSnorm2x16" | "packHalf2x16" => {
+            .Scalar { scalar: naga_ir_core.Scalar { kind: .Uint, width: 4 } }
+        }
+        "unpackUnorm4x8" | "unpackSnorm4x8" => .Vector { size: .Quad, scalar: naga_ir_core.Scalar { kind: .Float, width: 4 } }
+        "unpackUnorm2x16" | "unpackSnorm2x16" | "unpackHalf2x16" => .Vector { size: .Bi, scalar: naga_ir_core.Scalar { kind: .Float, width: 4 } }
+        _ => first
+    }
+    let types: Vec<naga_ir_core.Handle> = []
+    for a in arguments {
+        types.push(p.type_handle(resolve_expr_type(p.module, ctx.func, a)) ?? {
+            fail .SyntaxError { line: tok.line, message: "'$name' doesn't take this type" }
+        })
+    }
+    let of = p.type_handle(result) ?? { fail .SyntaxError { line: tok.line, message: "'$name' doesn't take this type" } }
+    let value = p.call_builtin(mut ctx, mut stmts, wgsl, arguments, types, of)
+    // GLSL counts bits in signed integers.
+    if scalar.kind == .Uint && (name == "bitCount" || name.starts_with("find")) {
+        value = ctx.emit_expr(.As { expr: value, kind: .Sint, convert: .Some(4) })
+    }
+    .Some(value)
 }
 
 /// The scalars in `args`, converted to `scalar`. Empty when one of them isn't a scalar or vector.
@@ -2749,11 +3037,24 @@ priv fn GlslParser.parse_call_args(
     args
 }
 
+/// Whether a pointer is to a local variable or a part of one that has a type of its own, which a vector's component hasn't.
+priv fn GlslParser.is_function_memory(p: GlslParser, ctx: FnBuildCtx, h: naga_ir_core.Handle) -> bool {
+    match ctx.func.expressions[h.index.to_u64()] {
+        .LocalVariable { .. } | .FunctionArgument { .. } => true
+        .Access { base, .. } | .AccessIndex { base, .. } => {
+            !(resolve_expr_type(p.module, ctx.func, base) is .Vector { .. } | .Matrix { .. }) && p.is_function_memory(ctx, base)
+        }
+        _ => false
+    }
+}
+
+/// Arguments of a user's function. `back` gets the places to write after the call, each with the local that holds the value.
 priv fn GlslParser.parse_fn_call_args_with_ptrs(
     mut p: GlslParser,
     mut ctx: FnBuildCtx,
     mut stmts: Vec<naga_ir_core.Statement>,
     fn_h: naga_ir_core.Handle,
+    mut back: Vec<(naga_ir_core.Handle, naga_ir_core.Handle)>,
 ) -> Vec<naga_ir_core.Handle> fails { GlslParseError } {
     let args: Vec<naga_ir_core.Handle> = Vec.with_capacity(4)
     let fi = fn_h.index.to_u64()
@@ -2770,7 +3071,26 @@ priv fn GlslParser.parse_fn_call_args_with_ptrs(
             false
         }
         if wants_ptr {
-            args.push(p.parse_expr_lvalue(mut ctx, mut stmts)?)
+            let place = p.parse_expr_lvalue(mut ctx, mut stmts)?
+            let .Pointer { base, .. } = p.module.types[p.module.functions[fi].arguments[ai].ty.index.to_u64()].inner else {
+                fail .UnsupportedFeature { line: p.cur().line, message: "this 'inout' parameter" }
+            }
+            if !p.expr_is_pointer(ctx, place) {
+                fail .SyntaxError { line: p.cur().line, message: "an 'out' or 'inout' argument has to be a variable, not some of its components" }
+            }
+            if p.is_function_memory(ctx, place) {
+                args.push(place)
+            } else {
+                // The IR only passes pointers to locals, so a local stands in for anything else.
+                let h = naga_ir_core.Handle { index: ctx.func.local_variables.len().to_u32() }
+                ctx.func.local_variables.push(naga_ir_core.LocalVariable { name: .Some("copy"), ty: base, init: .None })
+                let copy = ctx.emit_expr(.LocalVariable { handle: h })
+                let value = ctx.emit_expr(.Load { pointer: place })
+                ctx.flush(mut stmts)
+                stmts.push(.Store { pointer: copy, value })
+                back.push((place, copy))
+                args.push(copy)
+            }
         } else {
             args.push(p.parse_expr_rvalue(mut ctx, mut stmts)?)
         }
@@ -2882,10 +3202,15 @@ priv fn GlslParser.parse_primary(
                         }
                         130 => {
                             let args = p.parse_call_args(mut ctx, mut stmts)?
-                            if args.len() == 3 {
+                            if args.len() != 3 { fail .SyntaxError { line: tok.line, message: "mix expects 3 arguments" } }
+                            if resolved_scalar(resolve_expr_type(p.module, ctx.func, args[2])) is .Some(s) && s.kind == .Bool {
                                 return ctx.emit_expr(.Select { condition: args[2], accept: args[1], reject: args[0] })
                             }
-                            fail .SyntaxError { line: tok.line, message: "mix expects 3 arguments" }
+                            p.alike(mut ctx, mut args)
+                            let ty = p.type_handle(resolve_expr_type(p.module, ctx.func, args[0])) ?? {
+                                fail .SyntaxError { line: tok.line, message: "'mix' doesn't take this type" }
+                            }
+                            return p.call_builtin(mut ctx, mut stmts, "mix", args, [ty, ty, ty], ty)
                         }
                         _ => {}
                     }
@@ -2951,6 +3276,15 @@ priv fn GlslParser.parse_primary(
                                     if args.len() == 0 {
                                         return ctx.emit_expr(.ZeroValue { ty: ty_h })
                                     }
+                                    return p.matrix_of(mut ctx, tok, ty_h, args)?
+                                }
+                                .Struct { members, .. } => {
+                                    if args.len() != members.len() {
+                                        fail .SyntaxError { line: tok.line, message: "'${p.tok_view(tok)}' got the wrong number of members" }
+                                    }
+                                    for i in 0..args.len() {
+                                        args[i] = p.convert(mut ctx, args[i], resolve_handle_to_resolved(p.module, members[i].ty))
+                                    }
                                     return ctx.emit_expr(.Compose { ty: ty_h, components: args })
                                 }
                                 _ => {
@@ -2967,20 +3301,25 @@ priv fn GlslParser.parse_primary(
 
                 // User-defined function call (preserving pointer args for `inout`/`out`)
                 if p.lookup_func(p.tok_view(tok)) is .Some(fn_h) {
-                    let args = p.parse_fn_call_args_with_ptrs(mut ctx, mut stmts, fn_h)?
+                    let back: Vec<(naga_ir_core.Handle, naga_ir_core.Handle)> = []
+                    let args = p.parse_fn_call_args_with_ptrs(mut ctx, mut stmts, fn_h, mut back)?
                     let fi = fn_h.index.to_u64()
                     let has_ret = fi < p.module.functions.len() && p.module.functions[fi].result.is_some()
                     if has_ret {
                         let res_h = ctx.emit_expr(.CallResult { function: fn_h })
                         ctx.flush(mut stmts)
                         stmts.push(.Call { function: fn_h, arguments: args, result: .Some(res_h) })
+                        ctx.write_back(mut stmts, back)
                         return res_h
                     } else {
                         ctx.flush(mut stmts)
                         stmts.push(.Call { function: fn_h, arguments: args, result: .None })
+                        ctx.write_back(mut stmts, back)
                         return ctx.emit_expr(.Literal { value: .I32 { v: 0 } })
                     }
                 }
+
+                if p.parse_glsl_function(mut ctx, mut stmts, tok)? is .Some(value) { return value }
 
                 fail .UnknownIdentifier { line: tok.line, name: p.tok_str(tok) }
             }
@@ -3054,13 +3393,22 @@ priv fn GlslParser.is_var_decl_start(p: GlslParser) -> bool {
     if sub == SUB_QUAL_CONST || sub == SUB_QUAL_PREC {
         return true
     }
-    if sub >= 50 && sub <= 82 {
-        return p.peek_kind(1) == .Ident
+    if !p.name_follows_type() { return false }
+    if sub >= 50 && sub <= 82 { return true }
+    sub == SUB_NONE && p.struct_names.len() > 0 && p.lookup_struct(p.tok_view(tok)).is_some()
+}
+
+/// Whether a type here would declare something: a name comes after it, or after its array sizes as in `float[4] a`.
+priv fn GlslParser.name_follows_type(p: GlslParser) -> bool {
+    let i: u64 = 1
+    while p.peek_kind(i) == .LBracket {
+        while p.peek_kind(i) != .RBracket {
+            if p.peek_kind(i) == .Eof { return false }
+            i += 1
+        }
+        i += 1
     }
-    if sub == SUB_NONE && p.struct_names.len() > 0 && p.peek_kind(1) == .Ident {
-        return p.lookup_struct(p.tok_view(tok)).is_some()
-    }
-    false
+    p.peek_kind(i) == .Ident
 }
 
 priv fn GlslParser.parse_var_decl_no_semi(
@@ -3076,18 +3424,22 @@ priv fn GlslParser.parse_var_decl_no_semi(
         .Some(h) => h,
         .None => fail .InvalidType { line: ty_tok.line, message: "unknown type '${p.tok_view(ty_tok)}'" },
     }
+    base_ty = p.parse_optional_array_suffix(base_ty, false)?
     while true {
         let vname_tok = p.expect(.Ident, "variable name")?
         let vname = p.tok_str(vname_tok)
         let vty = p.parse_optional_array_suffix(base_ty, false)?
-        let lh = ctx.add_local(vname, vty, .None)
         if p.cur().kind == .Eq {
             let _ = p.bump()
+            // The name is visible after its initializer: `int s = s + 1` reads an outer `s`.
             let init_raw = p.parse_expr_rvalue(mut ctx, mut stmts)?
             let init_val = p.convert(mut ctx, init_raw, resolve_handle_to_resolved(p.module, vty))
+            let lh = ctx.add_local(vname, vty, .None)
             let ptr_expr = ctx.emit_expr(.LocalVariable { handle: lh })
             ctx.flush(mut stmts)
             stmts.push(.Store { pointer: ptr_expr, value: init_val })
+        } else {
+            let _ = ctx.add_local(vname, vty, .None)
         }
         if p.cur().kind == .Comma {
             let _ = p.bump()
@@ -3102,41 +3454,69 @@ priv fn GlslParser.parse_assign_or_expr(
     mut ctx: FnBuildCtx,
     mut stmts: Vec<naga_ir_core.Statement>,
 ) fails { GlslParseError } {
-    if p.cur().kind == .Ident && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Ident && p.peek_kind(3) == .Eq {
-        let field_tok = p.tokens[p.pos + 2]
-        let flen = field_tok.end - field_tok.start
-        if flen >= 2 && flen <= 4 && is_pure_swizzle(p.tok_view(field_tok)) {
-            let base_expr = p.parse_primary(mut ctx, mut stmts)?
-            let _ = p.bump()
-            let _ = p.bump()
-            let _ = p.bump()
-            let rhs = p.parse_expr_rvalue(mut ctx, mut stmts)?
-            let fb: [u8] = p.tok_view(field_tok)
-            for si in 0..fb.len() {
-                let dst_ci = swizzle_component_idx(fb[si]) ?? 0u32
-                let dst_ptr = ctx.emit_expr(.AccessIndex { base: base_expr, index: dst_ci })
-                let src_comp = ctx.emit_expr(.AccessIndex { base: rhs, index: si.to_u32() })
-                ctx.flush(mut stmts)
-                stmts.push(.Store { pointer: dst_ptr, value: src_comp })
-            }
-            return
-        }
+    p.parse_assignment(mut ctx, mut stmts)?
+    while p.cur().kind == .Comma {
+        let _ = p.bump()
+        ctx.flush(mut stmts)
+        p.parse_assignment(mut ctx, mut stmts)?
     }
+}
 
+priv fn GlslParser.parse_assignment(
+    mut p: GlslParser,
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+) fails { GlslParseError } {
+    p.assigned = .None
     let lhs = p.parse_expr_lvalue(mut ctx, mut stmts)?
-    if p.cur().kind == .Eq {
-        let _ = p.bump()
-        let value = p.parse_expr_rvalue(mut ctx, mut stmts)?
-        let rhs = p.convert(mut ctx, value, resolve_expr_type(p.module, ctx.func, lhs))
+    let line = p.cur().line
+    let op = compound_assign_op(p.cur().kind)
+    if p.cur().kind != .Eq && op.is_none() { return }
+    let assigned = std.mem.replace(mut p.assigned, .None)
+    let _ = p.bump()
+    if !p.expr_is_pointer(ctx, lhs) { fail .SyntaxError { line, message: "only a variable can be assigned to" } }
+    let raw = p.parse_expr_rvalue(mut ctx, mut stmts)?
+    let .Some(swizzle) = assigned else {
+        let value = if op is .Some(op) {
+            let old = p.load_if_ptr(mut ctx, lhs)
+            p.binary(mut ctx, op, old, raw)
+        } else {
+            raw
+        }
+        let converted = p.convert(mut ctx, value, resolve_expr_type(p.module, ctx.func, lhs))
         ctx.flush(mut stmts)
-        stmts.push(.Store { pointer: lhs, value: rhs })
-    } else if compound_assign_op(p.cur().kind) is .Some(op) {
-        let _ = p.bump()
-        let value = p.parse_expr_rvalue(mut ctx, mut stmts)?
-        let lval = p.load_if_ptr(mut ctx, lhs)
-        let combined = p.binary(mut ctx, op, lval, value)
+        stmts.push(.Store { pointer: lhs, value: converted })
+        return
+    }
+    let at: Vec<u32> = []
+    for c in std.bytes.of_str(p.tok_str(swizzle)) { at.push(swizzle_component_idx(c) ?? 0) }
+    let scalar = resolved_scalar(resolve_expr_type(p.module, ctx.func, lhs)) ?? {
+        fail .SyntaxError { line, message: "only a vector has these components" }
+    }
+    let size: naga_ir_core.VectorSize = match at.len() {
+        2 => .Bi
+        3 => .Tri
+        _ => .Quad
+    }
+    let value = raw
+    if op is .Some(op) {
+        let old: Vec<naga_ir_core.Handle> = []
+        let whole = p.load_if_ptr(mut ctx, lhs)
+        for index in at { old.push(ctx.emit_expr(.AccessIndex { base: whole, index })) }
+        let ty = p.intern_vector(size, scalar.kind, scalar.width)
+        let left = ctx.emit_expr(.Compose { ty, components: old })
+        value = p.binary(mut ctx, op, left, value)
+    }
+    value = p.convert(mut ctx, value, .Vector { size, scalar })
+    if !(resolve_expr_type(p.module, ctx.func, value) is .Vector { size: n, .. } && n == size) {
+        fail .SyntaxError { line, message: "'${p.tok_view(swizzle)}' got the wrong number of components" }
+    }
+    let parts: Vec<naga_ir_core.Handle> = []
+    for i in 0..at.len() { parts.push(ctx.emit_expr(.AccessIndex { base: value, index: i.to_u32() })) }
+    for i in 0..at.len() {
+        let pointer = ctx.emit_expr(.AccessIndex { base: lhs, index: at[i] })
         ctx.flush(mut stmts)
-        stmts.push(.Store { pointer: lhs, value: combined })
+        stmts.push(.Store { pointer, value: parts[i] })
     }
 }
 
@@ -3163,6 +3543,26 @@ priv fn GlslParser.parse_block(
     stmts
 }
 
+/// Whether control never gets past the end of `stmts`.
+priv fn never_ends(stmts: [naga_ir_core.Statement]) -> bool {
+    if stmts.is_empty() { return false }
+    match stmts[stmts.len() - 1] {
+        .Break | .Continue | .Return { .. } | .Kill => true
+        .Block { body } => never_ends(body)
+        .If { accept, reject, .. } => never_ends(accept) && never_ends(reject)
+        _ => false
+    }
+}
+
+/// Labels of a `switch` with the statements up to the next one.
+priv struct CaseGroup {
+    /// `.None` is `default`.
+    pub labels: Vec<Option<naga_ir_core.Handle>>
+    pub body: Vec<naga_ir_core.Statement>
+}
+
+/// The core IR has no `switch`. It becomes a loop of one round, with an `if` for each group of labels; what they compare
+/// is known before the first body runs, so no body appears twice.
 priv fn GlslParser.parse_switch_stmt(
     mut p: GlslParser,
     mut ctx: FnBuildCtx,
@@ -3174,66 +3574,110 @@ priv fn GlslParser.parse_switch_stmt(
     ctx.flush(mut stmts)
     let outer_switch = std.mem.replace(mut ctx.in_switch, true)
     let _ = p.expect(.LBrace, "'{'")?
+    ctx.push_scope()
 
-    let case_vals: Vec<Option<naga_ir_core.Handle>> = []
-    let case_bodies: Vec<Vec<naga_ir_core.Statement>> = []
-
+    let groups: Vec<CaseGroup> = []
     while p.cur().kind != .RBrace && p.cur().kind != .Eof {
         let sub = p.cur().sub
-        if p.cur().kind == .Ident && sub == SUB_KW_CASE {
+        if p.cur().kind == .Ident && (sub == SUB_KW_CASE || sub == SUB_KW_DEFAULT) {
             let _ = p.bump()
-            let val = p.parse_expr_rvalue(mut ctx, mut stmts)?
-            let _ = p.expect(.Colon, "':' after case")?
+            let label: Option<naga_ir_core.Handle> = if sub == SUB_KW_CASE {
+                .Some(p.parse_expr_rvalue(mut ctx, mut stmts)?)
+            } else {
+                .None
+            }
+            let _ = p.expect(.Colon, "':' after a case")?
             ctx.flush(mut stmts)
-            let body: Vec<naga_ir_core.Statement> = []
-            while p.cur().kind != .RBrace && p.cur().kind != .Eof && p.cur().sub != SUB_KW_CASE && p.cur().sub != SUB_KW_DEFAULT {
-                p.parse_stmt(mut ctx, mut body)?
+            if groups.is_empty() || !groups[groups.len() - 1].body.is_empty() {
+                groups.push(CaseGroup { labels: [], body: [] })
             }
-            case_vals.push(.Some(val))
-            case_bodies.push(body)
-        } else if p.cur().kind == .Ident && sub == SUB_KW_DEFAULT {
-            let _ = p.bump()
-            let _ = p.expect(.Colon, "':' after default")?
-            let body: Vec<naga_ir_core.Statement> = []
-            while p.cur().kind != .RBrace && p.cur().kind != .Eof && p.cur().sub != SUB_KW_CASE && p.cur().sub != SUB_KW_DEFAULT {
-                p.parse_stmt(mut ctx, mut body)?
-            }
-            case_vals.push(.None)
-            case_bodies.push(body)
+            groups[groups.len() - 1].labels.push(label)
+        } else if groups.is_empty() {
+            fail .SyntaxError { line: p.cur().line, message: "expected 'case' or 'default' in switch" }
         } else {
-            let tok = p.cur()
-            fail .SyntaxError { line: tok.line, message: "expected 'case' or 'default' in switch" }
+            p.parse_stmt(mut ctx, mut groups[groups.len() - 1].body)?
         }
     }
     let _ = p.expect(.RBrace, "'}' after switch")?
-
+    ctx.pop_scope()
     ctx.in_switch = outer_switch
 
-    // A body that doesn't leave the switch runs on into the next one.
-    let ci = case_bodies.len()
-    while ci > 1 {
-        ci -= 1
-        let last = case_bodies[ci - 1].len()
-        let leaves = last > 0 && case_bodies[ci - 1][last - 1] is (.Break | .Continue | .Return { .. } | .Kill)
-        if !leaves { std.Vec.append_cloned(mut case_bodies[ci - 1], case_bodies[ci].clone()) }
+    let any: Option<naga_ir_core.Handle> = .None
+    let chosen: Vec<Option<naga_ir_core.Handle>> = []
+    for g in groups {
+        let here: Option<naga_ir_core.Handle> = .None
+        for label in g.labels {
+            let .Some(value) = label else { continue }
+            let equal = p.binary(mut ctx, .Equal, selector, value)
+            here = .Some(ctx.either(here, equal))
+            any = .Some(ctx.either(any, equal))
+        }
+        chosen.push(here)
     }
-    let chain: Vec<naga_ir_core.Statement> = []
-    for i in 0..case_vals.len() {
-        if case_vals[i].is_none() { chain = case_bodies[i].clone() }
-    }
-    ci = case_vals.len()
-    while ci > 0 {
-        ci -= 1
-        if case_vals[ci] is .Some(cval) {
-            let cmp = ctx.emit_expr(.Binary { op: .Equal, left: selector, right: cval })
-            let next: Vec<naga_ir_core.Statement> = []
-            ctx.flush(mut next)
-            next.push(.If { condition: cmp, accept: case_bodies[ci].clone(), reject: chain })
-            chain = next
+    // A body that can reach its end runs on into the next one.
+    let runs_on: Option<naga_ir_core.Handle> = .None
+    for i in 1..std.num.max(groups.len(), 1) {
+        if !never_ends(groups[i - 1].body) && runs_on.is_none() {
+            let h = naga_ir_core.Handle { index: ctx.func.local_variables.len().to_u32() }
+            ctx.func.local_variables.push(naga_ir_core.LocalVariable { name: .Some("falls_through"), ty: p.intern_scalar(.Bool, 1), init: .None })
+            runs_on = .Some(h)
         }
     }
-    chain.push(.Break)
-    stmts.push(.Loop { body: chain, continuing: [], break_if: .None })
+    if runs_on is .Some(flag) { ctx.set_bool(mut stmts, flag, false) }
+    let body: Vec<naga_ir_core.Statement> = []
+    for i in 0..groups.len() {
+        let condition = chosen[i]
+        for label in groups[i].labels {
+            if label.is_some() { continue }
+            // `default` is for what no label takes.
+            let other: naga_ir_core.Handle = if any is .Some(a) {
+                ctx.emit_expr(.Unary { op: .LogicalNot, expr: a })
+            } else {
+                ctx.emit_expr(.Literal { value: .Bool { v: true } })
+            }
+            condition = .Some(ctx.either(condition, other))
+        }
+        let .Some(taken) = condition else { continue }
+        if runs_on is .Some(flag) && i > 0 && !never_ends(groups[i - 1].body) {
+            let pointer = ctx.emit_expr(.LocalVariable { handle: flag })
+            let fell = ctx.emit_expr(.Load { pointer })
+            taken = ctx.either(.Some(fell), taken)
+        }
+        ctx.flush(mut body)
+        let accept = std.mem.replace(mut groups[i].body, [])
+        let falls = i + 1 < groups.len() && !never_ends(accept)
+        if falls && runs_on is .Some(flag) { ctx.set_bool(mut accept, flag, true) }
+        body.push(.If { condition: taken, accept: accept.clone(), reject: [] })
+        groups[i].body = accept
+    }
+    body.push(.Break)
+    ctx.flush(mut stmts)
+    stmts.push(.Loop { body, continuing: [], break_if: .None })
+}
+
+/// `a || b`, or `b` alone.
+priv fn FnBuildCtx.either(mut ctx: FnBuildCtx, a: Option<naga_ir_core.Handle>, b: naga_ir_core.Handle) -> naga_ir_core.Handle {
+    let .Some(left) = a else { return b }
+    ctx.emit_expr(.Binary { op: .LogicalOr, left, right: b })
+}
+
+priv fn FnBuildCtx.write_back(
+    mut ctx: FnBuildCtx,
+    mut stmts: Vec<naga_ir_core.Statement>,
+    back: Vec<(naga_ir_core.Handle, naga_ir_core.Handle)>,
+) {
+    for b in back {
+        let value = ctx.emit_expr(.Load { pointer: b.1 })
+        ctx.flush(mut stmts)
+        stmts.push(.Store { pointer: b.0, value })
+    }
+}
+
+priv fn FnBuildCtx.set_bool(mut ctx: FnBuildCtx, mut stmts: Vec<naga_ir_core.Statement>, local: naga_ir_core.Handle, v: bool) {
+    let pointer = ctx.emit_expr(.LocalVariable { handle: local })
+    let value = ctx.emit_expr(.Literal { value: .Bool { v } })
+    ctx.flush(mut stmts)
+    stmts.push(.Store { pointer, value })
 }
 
 priv fn GlslParser.parse_stmt(
@@ -3444,25 +3888,13 @@ priv fn GlslParser.parse_stmt_inner(
                         return
                     }
                 }
-                29 | 30 => { // const / precision qualifier -> var decl
-                    p.parse_var_decl_no_semi(mut ctx, mut stmts)?
-                    let _ = p.expect(.Semicolon, "';'")?
-                    return
-                }
-                _ => {
-                    if sub >= 50 && sub <= 82 && p.peek_kind(1) == .Ident {
-                        p.parse_var_decl_no_semi(mut ctx, mut stmts)?
-                        let _ = p.expect(.Semicolon, "';'")?
-                        return
-                    }
-                }
+                _ => {}
             }
-        } else if p.struct_names.len() > 0 && p.peek_kind(1) == .Ident {
-            if p.lookup_struct(p.tok_view(tok)).is_some() {
-                p.parse_var_decl_no_semi(mut ctx, mut stmts)?
-                let _ = p.expect(.Semicolon, "';'")?
-                return
-            }
+        }
+        if p.is_var_decl_start() {
+            p.parse_var_decl_no_semi(mut ctx, mut stmts)?
+            let _ = p.expect(.Semicolon, "';'")?
+            return
         }
     }
 
@@ -3622,6 +4054,7 @@ priv fn GlslParser.parse_top_level(mut p: GlslParser) fails { GlslParseError } {
                 .None => fail .InvalidType { line: ty_tok.line, message: "unknown type '${p.tok_view(ty_tok)}'" },
             }
         }
+        if decl_ty is .Some(h) { decl_ty = .Some(p.parse_optional_array_suffix(h, layout.is_std140)?) }
         let name_tok = p.expect(.Ident, "declaration name")?
         let name = p.tok_str(name_tok)
 
@@ -3753,6 +4186,51 @@ priv fn GlslParser.return_outputs(p: GlslParser, mut ctx: FnBuildCtx, mut body: 
     }
 }
 
+/// Whether the block at the current token may write the variable `name`, going by the tokens alone.
+priv fn GlslParser.may_write(p: GlslParser, name: str) -> bool {
+    let has_out = false
+    for f in p.module.functions {
+        for a in f.arguments { has_out = has_out || p.module.types[a.ty.index.to_u64()].inner is .Pointer { .. } }
+    }
+    let depth: u32 = 0
+    for i in p.pos..p.tokens.len() {
+        match p.tokens[i].kind {
+            .LBrace => { depth += 1 }
+            .RBrace => {
+                if depth <= 1 { break false }
+                depth -= 1
+            }
+            _ => {}
+        }
+        if p.tokens[i].kind != .Ident || p.tok_view(p.tokens[i]) != name { continue }
+        let before = p.tokens[i - 1].kind
+        if before == .PlusPlus || before == .MinusMinus { break true }
+        // Past `.member` and `[index]`.
+        let after = i + 1
+        while after < p.tokens.len() {
+            if p.tokens[after].kind == .Dot {
+                after += 2
+            } else if p.tokens[after].kind == .LBracket {
+                let open: u32 = 0
+                while after < p.tokens.len() {
+                    if p.tokens[after].kind == .LBracket { open += 1 }
+                    if p.tokens[after].kind == .RBracket { open -= 1 }
+                    after += 1
+                    if open == 0 { break }
+                }
+            } else {
+                break
+            }
+        }
+        let next: TokKind = if after < p.tokens.len() { p.tokens[after].kind } else { .Eof }
+        if next == .Eq || next == .PlusPlus || next == .MinusMinus || compound_assign_op(next).is_some() { break true }
+        // It may be the argument of an `out` parameter.
+        if has_out && (before == .LParen || before == .Comma) && (next == .Comma || next == .RParen) { break true }
+    } else {
+        false
+    }
+}
+
 priv fn GlslParser.parse_function_def(
     mut p: GlslParser,
     name: str,
@@ -3788,6 +4266,7 @@ priv fn GlslParser.parse_function_def(
                 fail .InvalidType { line: pty_tok.line, message: "unknown param type '${p.tok_view(pty_tok)}'" }
             }
         }
+        pty = p.parse_optional_array_suffix(pty, false)?
         let pname = if p.cur().kind == .Ident {
             p.tok_str(p.bump())
         } else {
@@ -3865,6 +4344,18 @@ priv fn GlslParser.parse_function_def(
     }
 
     let body: Vec<naga_ir_core.Statement> = Vec.with_capacity(if is_ep { 8 } else { 2 })
+    if !is_ep {
+        // An `in` parameter is a variable of the function, which the IR's arguments aren't.
+        for i in 0..ctx.func.arguments.len() {
+            let ty = ctx.func.arguments[i].ty
+            if p.module.types[ty.index.to_u64()].inner is .Pointer { .. } | .Image { .. } | .Sampler { .. } { continue }
+            let pname = ctx.func.arguments[i].name ?? ""
+            if !p.may_write(pname) { continue }
+            let pointer = ctx.emit_expr(.LocalVariable { handle: ctx.add_local(pname, ty, .None) })
+            let value = ctx.emit_expr(.FunctionArgument { index: i.to_u32() })
+            body.push(.Store { pointer, value })
+        }
+    }
     if is_ep {
         let after = p.pos
         for i in 0..p.global_inits.len() {
@@ -3922,7 +4413,6 @@ priv fn GlslParser.parse_function_def(
             p.return_outputs(mut ctx, mut body)
         }
         ctx.func.body = body
-        promote_single_store_locals(mut ctx.func)
         p.module.entry_points.push(naga_ir_core.EntryPoint {
             name: p.entry_point_name.clone(),
             stage: p.stage,
@@ -3933,275 +4423,11 @@ priv fn GlslParser.parse_function_def(
         })
     } else {
         ctx.func.body = body
-        promote_single_store_locals(mut ctx.func)
         let fh = naga_ir_core.Handle { index: p.module.functions.len().to_u32() }
         p.module.functions.push(ctx.func)
         p.func_names.push(name.clone())
         p.func_handles.push(fh)
     }
-}
-
-priv fn scan_local_stmt_uses(
-    exprs: [naga_ir_core.Expression],
-    stmts: [naga_ir_core.Statement],
-    is_top: bool,
-    mut ok: Vec<bool>,
-    mut store_count: Vec<u32>,
-    mut store_val: Vec<u32>,
-    mut store_ptr: Vec<u32>,
-    mut store_stmt: Vec<u64>,
-) {
-    for si in 0..stmts.len() {
-        match stmts[si] {
-            .Store { pointer, value } => {
-                if exprs[pointer.index.to_u64()] is .LocalVariable { handle } {
-                    let li = handle.index.to_u64()
-                    if !is_top {
-                        ok[li] = false
-                    } else {
-                        store_count[li] += 1
-                        store_val[li] = value.index
-                        store_ptr[li] = pointer.index
-                        store_stmt[li] = si
-                    }
-                }
-                if exprs[value.index.to_u64()] is .LocalVariable { handle } {
-                    ok[handle.index.to_u64()] = false
-                }
-            }
-            .Call { arguments, .. } => {
-                for a in arguments {
-                    if exprs[a.index.to_u64()] is .LocalVariable { handle } {
-                        ok[handle.index.to_u64()] = false
-                    }
-                }
-            }
-            .Block { body } => scan_local_stmt_uses(exprs, body, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-            .If { accept, reject, .. } => {
-                scan_local_stmt_uses(exprs, accept, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-                scan_local_stmt_uses(exprs, reject, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-            }
-            .Loop { body, continuing, .. } => {
-                scan_local_stmt_uses(exprs, body, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-                scan_local_stmt_uses(exprs, continuing, false, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-            }
-            _ => {}
-        }
-    }
-}
-
-priv fn remap_handle(h: naga_ir_core.Handle, remap: [u32]) -> naga_ir_core.Handle {
-    naga_ir_core.Handle { index: remap[h.index.to_u64()] }
-}
-
-priv fn rewrite_stmts_for_promoted(
-    stmts: Vec<naga_ir_core.Statement>,
-    is_top: bool,
-    drop_stmt: [bool],
-    remap: [u32],
-    removed_expr: [bool],
-) -> Vec<naga_ir_core.Statement> {
-    let out: Vec<naga_ir_core.Statement> = Vec.with_capacity(stmts.len())
-    for si in 0..stmts.len() {
-        if is_top && drop_stmt[si] { continue }
-        match stmts[si] {
-            .Emit { start, end } => {
-                let seg_start = start
-                let cur = start
-                while cur < end {
-                    if removed_expr[cur.to_u64()] {
-                        if seg_start < cur { out.push(.Emit { start: seg_start, end: cur }) }
-                        seg_start = cur + 1
-                    }
-                    cur += 1
-                }
-                if seg_start < end { out.push(.Emit { start: seg_start, end }) }
-            }
-            .Block { body } => out.push(.Block { body: rewrite_stmts_for_promoted(body.clone(), false, drop_stmt, remap, removed_expr) })
-            .If { condition, accept, reject } => out.push(.If {
-                condition: remap_handle(condition, remap),
-                accept: rewrite_stmts_for_promoted(accept.clone(), false, drop_stmt, remap, removed_expr),
-                reject: rewrite_stmts_for_promoted(reject.clone(), false, drop_stmt, remap, removed_expr),
-            })
-            .Loop { body, continuing, break_if } => out.push(.Loop {
-                body: rewrite_stmts_for_promoted(body.clone(), false, drop_stmt, remap, removed_expr),
-                continuing: rewrite_stmts_for_promoted(continuing.clone(), false, drop_stmt, remap, removed_expr),
-                break_if: match break_if { .Some(b) => .Some(remap_handle(b, remap)), .None => .None },
-            })
-            .Return { value } => out.push(.Return {
-                value: match value { .Some(v) => .Some(remap_handle(v, remap)), .None => .None },
-            })
-            .Store { pointer, value } => out.push(.Store {
-                pointer: remap_handle(pointer, remap),
-                value: remap_handle(value, remap),
-            })
-            .Call { function, arguments, result } => {
-                let new_args: Vec<naga_ir_core.Handle> = Vec.with_capacity(arguments.len())
-                for a in arguments { new_args.push(remap_handle(a, remap)) }
-                out.push(.Call { function, arguments: move new_args, result })
-            }
-            .Break => out.push(.Break)
-            .Continue => out.push(.Continue)
-            .Kill => out.push(.Kill)
-            .Barrier { flags } => out.push(.Barrier { flags })
-        }
-    }
-    out
-}
-
-/// Promote single-assignment top-level local variables directly to their initializer expression
-/// so read-only GLSL locals do not create unnecessary zero-initialized stack copies.
-priv fn promote_single_store_locals(mut func: naga_ir_core.Function) {
-    let nloc = func.local_variables.len()
-    let nexpr = func.expressions.len()
-    if nloc == 0 || nexpr == 0 { return }
-
-    let ok: Vec<bool> = Vec.with_capacity(nloc)
-    let store_count: Vec<u32> = Vec.with_capacity(nloc)
-    let store_val: Vec<u32> = Vec.with_capacity(nloc)
-    let store_ptr: Vec<u32> = Vec.with_capacity(nloc)
-    let store_stmt: Vec<u64> = Vec.with_capacity(nloc)
-    for i in 0..nloc {
-        ok.push(func.local_variables[i].init.is_none())
-        store_count.push(0)
-        store_val.push(0)
-        store_ptr.push(0)
-        store_stmt.push(0)
-    }
-
-    // Disqualify any local whose address is used for anything other than direct Load/Store.
-    for e in func.expressions {
-        match e {
-            .Access { base, index } => {
-                if func.expressions[base.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-                if func.expressions[index.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-            }
-            .AccessIndex { base, .. } => {
-                if func.expressions[base.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-            }
-            .Compose { components, .. } => {
-                for c in components {
-                    if func.expressions[c.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-                }
-            }
-            .Unary { expr, .. } | .As { expr, .. } => {
-                if func.expressions[expr.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-            }
-            .Binary { left, right, .. } => {
-                if func.expressions[left.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-                if func.expressions[right.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-            }
-            .Select { condition, accept, reject } => {
-                if func.expressions[condition.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-                if func.expressions[accept.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-                if func.expressions[reject.index.to_u64()] is .LocalVariable { handle } { ok[handle.index.to_u64()] = false }
-            }
-            _ => {}
-        }
-    }
-
-    scan_local_stmt_uses(func.expressions, func.body, true, mut ok, mut store_count, mut store_val, mut store_ptr, mut store_stmt)
-
-    for i in 0..nloc {
-        if !ok[i] || store_count[i] != 1 || store_val[i] >= store_ptr[i] {
-            ok[i] = false
-        }
-    }
-    // Every load of a promoted local must occur after its single store.
-    for ei in 0..nexpr {
-        if func.expressions[ei] is .Load { pointer } {
-            if func.expressions[pointer.index.to_u64()] is .LocalVariable { handle } {
-                let li = handle.index.to_u64()
-                if ok[li] && ei.to_u32() <= store_ptr[li] {
-                    ok[li] = false
-                }
-            }
-        }
-    }
-
-    let any_promoted = false
-    for i in 0..nloc { if ok[i] { any_promoted = true } }
-    if !any_promoted { return }
-
-    let remap: Vec<u32> = Vec.with_capacity(nexpr)
-    let removed_expr: Vec<bool> = Vec.with_capacity(nexpr)
-    for ei in 0..nexpr {
-        remap.push(ei.to_u32())
-        removed_expr.push(false)
-    }
-    for ei in 0..nexpr {
-        match func.expressions[ei] {
-            .Load { pointer } => {
-                if func.expressions[pointer.index.to_u64()] is .LocalVariable { handle } {
-                    let li = handle.index.to_u64()
-                    if ok[li] {
-                        remap[ei] = store_val[li]
-                        removed_expr[ei] = true
-                    }
-                }
-            }
-            .LocalVariable { handle } => {
-                if ok[handle.index.to_u64()] {
-                    removed_expr[ei] = true
-                }
-            }
-            _ => {}
-        }
-    }
-    for ei in 0..nexpr {
-        let cur = remap[ei]
-        while remap[cur.to_u64()] != cur { cur = remap[cur.to_u64()] }
-        remap[ei] = cur
-    }
-
-    let drop_stmt: Vec<bool> = Vec.with_capacity(func.body.len())
-    for _ in 0..func.body.len() { drop_stmt.push(false) }
-    for li in 0..nloc {
-        if ok[li] { drop_stmt[store_stmt[li]] = true }
-    }
-
-    // Compact remaining local variables and remap their handles.
-    let loc_remap: Vec<u32> = Vec.with_capacity(nloc)
-    let new_locals: Vec<naga_ir_core.LocalVariable> = Vec.with_capacity(nloc)
-    for li in 0..nloc {
-        if ok[li] {
-            loc_remap.push(0)
-        } else {
-            loc_remap.push(new_locals.len().to_u32())
-            new_locals.push(func.local_variables[li].clone())
-        }
-    }
-    func.local_variables = move new_locals
-
-    for ei in 0..nexpr {
-        if removed_expr[ei] {
-            func.expressions[ei] = .Literal { value: .Bool { v: false } }
-            continue
-        }
-        func.expressions[ei] = match func.expressions[ei] {
-            .Compose { ty, components } => {
-                let nc: Vec<naga_ir_core.Handle> = Vec.with_capacity(components.len())
-                for c in components { nc.push(remap_handle(c, remap)) }
-                .Compose { ty, components: move nc }
-            }
-            .Access { base, index } => .Access { base: remap_handle(base, remap), index: remap_handle(index, remap) }
-            .AccessIndex { base, index } => .AccessIndex { base: remap_handle(base, remap), index }
-            .LocalVariable { handle } => .LocalVariable { handle: naga_ir_core.Handle { index: loc_remap[handle.index.to_u64()] } }
-            .Load { pointer } => .Load { pointer: remap_handle(pointer, remap) }
-            .Unary { op, expr } => .Unary { op, expr: remap_handle(expr, remap) }
-            .Binary { op, left, right } => .Binary { op, left: remap_handle(left, remap), right: remap_handle(right, remap) }
-            .Select { condition, accept, reject } => .Select {
-                condition: remap_handle(condition, remap),
-                accept: remap_handle(accept, remap),
-                reject: remap_handle(reject, remap),
-            }
-            .As { expr, kind, convert } => .As { expr: remap_handle(expr, remap), kind, convert }
-            other => other.clone()
-        }
-    }
-
-    let old_body = std.mem.replace(mut func.body, [])
-    func.body = rewrite_stmts_for_promoted(old_body, true, drop_stmt, remap, removed_expr)
 }
 
 /// Reusable GLSL 450 frontend preserving all preprocessor, lexer, and parser scratch buffers across parses.
@@ -4218,6 +4444,7 @@ pub fn GlslFrontend.new() -> GlslFrontend {
     GlslFrontend {
         parser: GlslParser {
             nesting: 0,
+            assigned: .None,
             global_inits: [],
             src: "",
             tokens: Vec.with_capacity(256),
