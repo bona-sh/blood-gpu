@@ -55,9 +55,10 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
 | [Compute shaders](tests/native/compute/), result against result | 249 shaders: 180 the same, 69 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
-| [Programs for past bugs](tests/native/regress/) | **32 / 32** |
+| [Programs for past bugs](tests/native/regress/) | **34 / 34** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
-| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 64 programs, on the M4 Max and on GitHub's Apple silicon runners |
+| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 66 programs on the M4 Max, and from the 64 there were before on GitHub's Apple silicon runners |
+| The same programs with a data race checker, and all but the API ones with a leak checker | no reports from 66 and 50 programs, on the M4 Max |
 
 [`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29, apart from [known faults and limits of `naga`](tests/native/shader_diff/accepted.txt). Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
 
@@ -127,7 +128,7 @@ Blood refuses the rest, except for the two mismatches named above.
 ### What this doesn't prove
 
 - The 2,250 validation vectors test the rules in [`pkg/wgpu_api`](pkg/wgpu_api/). `pkg/wgpu_core` has its own tests but isn't compared with Rust yet.
-- The W3C WebGPU conformance suite has been run only in part, to find bugs ([`run_cts.py`](tests/native/run_cts.py)). The conformance programs in this repo compare two libraries with each other.
+- The W3C WebGPU conformance suite has been run only in part, through its C++ port ([`run_cts.py`](tests/native/run_cts.py)): 15,080 of its 283,799 cases. Of those, 11,684 pass here and 9,569 with the official library; 832 and 1,213 fail, 583 and 1,808 end the process, here mostly at functions that `wgpu-native` doesn't implement, and the rest are skipped. The official library passes 13 cases that this one fails, [with their reason](tests/native/cts_accepted.txt). The conformance programs in this repo compare two libraries with each other.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max.
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. Of 800 random programs with loops, 5 gave a wrong number through this library and 8 through the official one on the M1 Max, and 3 against 4 of 800 on the M4 Max ([`run_loops.sh`](tests/native/run_loops.sh)). Very rarely it crashes instead, and the pipeline fails: once in 1,200 random programs through this library and twice in 1,000 through the official one.
 - In version 0.1.0 a 64-bit shift can lose its upper 32 bits on Metal, for example in `let b = u64(x) << 33u;`. A fix is being tested.
