@@ -49,7 +49,11 @@ struct TextWriter {
     members: Vec<Vec<str>>
     functions: Vec<FunctionNames>
     entry_points: Vec<FunctionNames>
+    /// Per entry point, the HLSL structs of its inputs and its outputs.
+    io_structs: Vec<(str, str)>
     globals: Vec<str>
+    /// Per global, the name of the GLSL block it is in, or its own name.
+    blocks: Vec<str>
     constants: Vec<str>
     /// Per global in a buffer, the array of words that holds it.
     words: Vec<str>
@@ -70,6 +74,7 @@ struct TextWriter {
     nesting: u32
     /// Constant buffer member for what Direct3D doesn't say about a draw or dispatch, and whether anything needs it.
     draw_constants: str
+    draw_constants_buffer: str
     uses_draw_constants: bool
     /// Inputs and outputs of a GLSL entry point, the names of its outputs, and whether to change its clip space.
     interface: std.bytes.Bytes
@@ -176,7 +181,9 @@ fn new_text_writer(lang: Language, m: naga_ir.Module) -> TextWriter {
         members: [],
         functions: [],
         entry_points: [],
+        io_structs: [],
         globals: [],
+        blocks: [],
         constants: [],
         words: [],
         dynamic_offsets: [],
@@ -189,6 +196,7 @@ fn new_text_writer(lang: Language, m: naga_ir.Module) -> TextWriter {
         flows: [],
         nesting: 0,
         draw_constants: "",
+        draw_constants_buffer: "",
         uses_draw_constants: false,
         interface: std.bytes.Bytes.new(),
         outputs: [],
@@ -438,11 +446,25 @@ fn TextWriter.put_block(
     b: naga_ir.Block,
     level: u32,
 ) fails { Refusal } {
+    w.put_statements(cx, f, b, level)?
+    w.end_block(b)
+}
+
+fn TextWriter.put_statements(
+    mut w: TextWriter,
+    cx: TextContext,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    level: u32,
+) fails { Refusal } {
     w.nesting += 1
     if w.nesting > MAX_TEXT_NESTING { fail refuse("blocks are nested too deeply") }
     for s in b.stmts { w.put_statement(cx, f, s, level)? }
     w.nesting -= 1
-    // Their temporaries end with the block.
+}
+
+/// Forget the temporaries of a block, which end with it.
+fn TextWriter.end_block(mut w: TextWriter, b: naga_ir.Block) {
     for s in b.stmts {
         if s is .Emit { range } {
             for i in range.start..range.end {
@@ -546,7 +568,7 @@ fn TextWriter.put_statement(
 
 fn TextWriter.put_empty_return(mut w: TextWriter, cx: TextContext, f: naga_ir.Function, level: u32) fails { Refusal } {
     if cx.scope is .EntryPoint { index } {
-        if f.result.is_some() { w.line(level, "return (${w.entry_points[index].name}_out)0;") } else { w.line(level, "return;") }
+        if f.result.is_some() { w.line(level, "return (${w.io_structs[index].1})0;") } else { w.line(level, "return;") }
     } else if f.result is .Some(r) {
         w.line(level, "return ${w.zero(cx, r.ty)?};")
     } else {
@@ -709,8 +731,10 @@ fn TextWriter.put_loop(
     if gated {
         w.line(level + 1, "if (!$gate) {")
         for h in hoisted { w.set_name(h, "_e${h.index}") }
-        w.put_block(cx, f, continuing, level + 2)?
+        w.put_statements(cx, f, continuing, level + 2)?
+        // The condition sees the values of the block, not what memory holds after it.
         if break_if is .Some(condition) { w.line(level + 2, "if (${w.text(cx, condition, true)?}) { break; }") }
+        w.end_block(continuing)
         w.line(level + 1, "}")
         w.line(level + 1, "$gate = false;")
         for h in hoisted { w.named[h.index.to_u64()] = .None }
@@ -729,8 +753,9 @@ fn TextWriter.put_barrier(mut w: TextWriter, flags: u32, control: bool, level: u
     let group = flags & naga_ir.BARRIER_WORK_GROUP != 0
     let subgroup = flags & naga_ir.BARRIER_SUB_GROUP != 0
     if w.lang == .Hlsl {
-        if subgroup { fail refuse("HLSL has no subgroup barrier") }
-        let memory = if device && group { "AllMemoryBarrier" } else if device { "DeviceMemoryBarrier" } else { "GroupMemoryBarrier" }
+        // Direct3D has no barrier for a subgroup. One for the whole workgroup does more, and WGSL allows both only where
+        // the workgroup stays together.
+        let memory = if subgroup || device && group { "AllMemoryBarrier" } else if device { "DeviceMemoryBarrier" } else { "GroupMemoryBarrier" }
         w.line(level, if control { "${memory}WithGroupSync();" } else { "$memory();" })
         return
     }

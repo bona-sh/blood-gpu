@@ -190,20 +190,12 @@ fn io_fields(m: naga_ir.Module, ty: naga_ir.Handle, binding: Option<naga_ir.Bind
     out
 }
 
-fn TextWriter.set_policy(mut w: TextWriter, policy: BoundsCheckPolicy) fails { Refusal } {
-    match policy {
-        .Restrict => { w.clamp_indices = true }
-        .Unchecked => { w.clamp_indices = false }
-        .ReadZeroSkipWrite => fail refuse("only the Restrict and Unchecked policies are supported")
-    }
-}
-
 fn hlsl_module(m: naga_ir.Module, options: HlslOptions) -> HlslOutput fails { Refusal } {
     let info = module_info(m)?
     let w = new_text_writer(.Hlsl, m)
     w.shader_model = options.shader_model
     w.bound_loops = options.force_loop_bounding
-    w.set_policy(options.bounds_check_policy)?
+    w.clamp_indices = options.bounds_check_policy == .Restrict
     w.put_types(m)?
     w.emit("\n")
     w.put_constants(m, info)?
@@ -215,7 +207,7 @@ fn hlsl_module(m: naga_ir.Module, options: HlslOptions) -> HlslOutput fails { Re
     for i in 0..m.entry_points.len() { w.put_hlsl_entry_point(m, info, i, options)? }
     let functions = w.take()
     if w.uses_draw_constants {
-        w.emit("cbuffer ${w.draw_constants}_buffer${w.register("b", options.draw_constants)?} { uint3 ${w.draw_constants}; }\n\n")
+        w.emit("cbuffer ${w.draw_constants_buffer}${w.register("b", options.draw_constants)?} { uint3 ${w.draw_constants}; }\n\n")
     }
     let text = std.text.Builder.new()
     text.push_str(finish_text(w.take())?)
@@ -235,6 +227,9 @@ fn TextWriter.register(w: TextWriter, class: str, target: HlslBindTarget) -> str
     " : register($class${target.register})"
 }
 
+/// Offsets there is room for in the constant buffer of a group.
+const MAX_DYNAMIC_OFFSETS: u32 = 256
+
 fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_ir.ModuleInfo, options: HlslOptions) fails { Refusal } {
     let groups: Vec<u32> = []
     for i in 0..m.global_variables.data.len() {
@@ -246,7 +241,8 @@ fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_
             if b.group > 255 { fail refuse("a group above 255 has no register space") }
             target = known ?? HlslBindTarget.new(b.group.to_u8(), b.binding)
             if target.dynamic_storage_buffer_offsets_index is .Some(index) {
-                w.dynamic_offsets[i] = "dynamic_offsets${b.group}[$index].x"
+                if index >= MAX_DYNAMIC_OFFSETS { fail refuse("a group has too many dynamic offsets") }
+                w.dynamic_offsets[i] = "dynamic_offsets${b.group}[${index / 4}].${COMPONENTS[(index % 4).to_u64()]}"
                 if !groups.contains(b.group) { groups.push(b.group) }
             }
         }
@@ -301,7 +297,7 @@ fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_
     for g in groups {
         let target = options.dynamic_offsets.lookup(g) ?? fail refuse("no register for the dynamic offsets of group $g")
         // Offsets of one group are in a row, four to a register.
-        w.emit("cbuffer dynamic_offsets_buffer$g${w.register("b", target)?} { uint4 dynamic_offsets${g}[64]; }\n")
+        w.emit("cbuffer dynamic_offsets_buffer$g${w.register("b", target)?} { uint4 dynamic_offsets${g}[${MAX_DYNAMIC_OFFSETS / 4}]; }\n")
     }
     if m.global_variables.data.len() > 0 { w.emit("\n") }
 }
@@ -352,6 +348,12 @@ struct HlslInputs {
     fields: Vec<HlslField>
 }
 
+/// Where a system value comes in a struct: behind the locations, the position first. The registers of two stages line up
+/// when what both have is in the same order.
+fn system_order(semantic: str, nth: u64) -> u32 {
+    if semantic == "SV_Position" { 1000 } else { 1001 + nth.to_u32() }
+}
+
 /// The input with a system value, declared on first use.
 fn HlslInputs.system(mut inputs: HlslInputs, ty: str, semantic: str, modifiers: str) -> str {
     for f in inputs.fields {
@@ -363,7 +365,7 @@ fn HlslInputs.system(mut inputs: HlslInputs, ty: str, semantic: str, modifiers: 
         ty: ty.clone(),
         name: name.clone(),
         semantic: semantic.clone(),
-        order: 1000 + inputs.fields.len().to_u32(),
+        order: system_order(semantic, inputs.fields.len()),
     })
     "${inputs.name}.$name"
 }
@@ -520,7 +522,7 @@ fn TextWriter.hlsl_outputs(
                     .PrimitiveIndex => "SV_PrimitiveID"
                     _ => fail unsupported_builtin(builtin)
                 }
-                out.push((HlslField { modifiers, ty, name: "system${system}_", semantic, order: system }, part))
+                out.push((HlslField { modifiers, ty, name: "system${system}_", order: system_order(semantic, system.to_u64()), semantic }, part))
             }
         }
     }
@@ -570,16 +572,16 @@ fn TextWriter.put_hlsl_entry_point(
         }
     }
     let first: str = if shared.is_empty() { "" } else { inputs.system("uint", "SV_GroupIndex", "") }
-    if !inputs.fields.is_empty() { w.put_hlsl_struct("${names.name}_in", inputs.fields) }
+    if !inputs.fields.is_empty() { w.put_hlsl_struct(w.io_structs[index].0, inputs.fields) }
     if f.result is .Some(r) {
         let fields: Vec<HlslField> = []
         for o in w.hlsl_outputs(m, ep, r, "")? { fields.push(o.0.clone()) }
-        w.put_hlsl_struct("${names.name}_out", fields)
+        w.put_hlsl_struct(w.io_structs[index].1, fields)
     }
     w.emit(attributes)
-    w.emit(if f.result.is_some() { "${names.name}_out" } else { "void" })
+    w.emit(if f.result.is_some() { w.io_structs[index].1 } else { "void" })
     w.emit(" ${names.name}(")
-    if !inputs.fields.is_empty() { w.emit("${names.name}_in ${inputs.name}") }
+    if !inputs.fields.is_empty() { w.emit("${w.io_structs[index].0} ${inputs.name}") }
     w.emit(") {\n")
     if !shared.is_empty() {
         w.line(1, "if ($first == 0u) {")
@@ -616,7 +618,7 @@ fn TextWriter.put_return(
     w.line(level, "${w.type_name(cx.module, r.ty)?} $result = $of;")
     if w.lang == .Glsl { return w.put_glsl_outputs(cx.module, ep, r, result, level)? }
     let out = w.namer.call("output")
-    w.line(level, "${w.entry_points[index].name}_out $out;")
+    w.line(level, "${w.io_structs[index].1} $out;")
     for o in w.hlsl_outputs(cx.module, ep, r, result)? { w.line(level, "$out.${o.0.name} = ${o.1};") }
     w.line(level, "return $out;")
 }

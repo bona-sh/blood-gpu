@@ -12,10 +12,12 @@ struct Place {
     global: naga_ir.Handle
     offset: u32
     steps: Vec<Step>
+    /// Inside a helper, whose argument has the buffer's own offset in it.
+    in_helper: bool = false
 }
 
 fn Place.at(p: Place, offset: u32) -> Place {
-    Place { global: p.global, offset: p.offset + offset, steps: p.steps.clone() }
+    Place { global: p.global, offset: p.offset + offset, steps: p.steps.clone(), in_helper: p.in_helper }
 }
 
 fn Place.step(p: Place, index: str, stride: u32) -> Place {
@@ -29,6 +31,11 @@ fn Place.unit(p: Place) -> u32 {
     let bits = p.offset | 16
     for s in p.steps { bits = bits | s.stride }
     if bits & 15 == 0 { 16 } else if bits & 3 == 0 { 4 } else if bits & 1 == 0 { 2 } else { 1 }
+}
+
+/// Bytes a scalar takes in a buffer. A bool there is a whole word, true unless it is zero.
+fn stored_width(s: naga_ir.Scalar) -> u32 {
+    if s.kind is .Bool { 4 } else { s.width.to_u32() }
 }
 
 fn column_stride(rows: naga_ir.VectorSize, s: naga_ir.Scalar) -> u32 {
@@ -65,7 +72,7 @@ fn TextWriter.place_of(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) ->
             let stride: u32 = match cx.pointee(base) {
                 .Vector { size, scalar } => {
                     limit = .Some(size.count())
-                    scalar.width.to_u32()
+                    stored_width(scalar)
                 }
                 .Matrix { columns, rows, scalar } => {
                     limit = .Some(columns.count())
@@ -92,7 +99,7 @@ fn TextWriter.place_of(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) ->
         .AccessIndex { base, index } => {
             let .Some(p) = w.place_of(cx, base)? else { return .None }
             let offset: u32 = match cx.pointee(base) {
-                .Vector { scalar, .. } => index * scalar.width.to_u32()
+                .Vector { scalar, .. } => index * stored_width(scalar)
                 .Matrix { rows, scalar, .. } => index * column_stride(rows, scalar)
                 .Array { stride, .. } => index * stride
                 .Handle { handle } => match cx.inner(handle) {
@@ -112,7 +119,7 @@ fn TextWriter.address(w: TextWriter, p: Place, extra: u32, unit: u32) -> str {
     let out = std.text.Builder.new()
     let first = true
     let dynamic: view str = w.dynamic_offsets[p.global.index.to_u64()]
-    if !dynamic.is_empty() {
+    if !dynamic.is_empty() && !p.in_helper {
         out.push_str(if unit == 1 { "$dynamic" } else { "$dynamic / ${unit}u" })
         first = false
     }
@@ -145,7 +152,7 @@ fn TextWriter.words_text(mut w: TextWriter, cx: TextContext, p: Place, extra: u3
         let strides: u32 = 0
         for s in p.steps { strides = strides | s.stride }
         if strides % 16 == 0 && inside + count <= 4 {
-            let row = "$words[${w.address(Place { global: p.global, offset: p.offset + extra - inside * 4, steps: p.steps.clone() }, 0, 16)}]"
+            let row = "$words[${w.address(Place { global: p.global, offset: p.offset + extra - inside * 4, steps: p.steps.clone(), in_helper: p.in_helper }, 0, 16)}]"
             if count == 4 { return row }
             return "$row.${"xyzw"[inside.to_u64()..(inside + count).to_u64()]}"
         }
@@ -200,13 +207,15 @@ fn TextWriter.load_parts(
 ) -> str fails { Refusal } {
     let count: u32 = if size is .Some(n) { n.count() } else { 1 }
     let name = w.vector_name(size, s)?
-    if s.width == 4 {
+    if stored_width(s) == 4 {
         let words = w.words_text(cx, p, 0, count)?
         return match s.kind {
             .Uint => words
             .Sint => if w.lang == .Hlsl { "asint($words)" } else { "$name($words)" }
             .Float => if w.lang == .Hlsl { "asfloat($words)" } else { "uintBitsToFloat($words)" }
-            _ => fail refuse("a bool can't be in a buffer")
+            .Bool if w.lang == .Glsl && size.is_some() => "notEqual($words, ${w.vector_name(size, naga_ir.SCALAR_U32)?}(0u))"
+            .Bool => "($words != 0u)"
+            .AbstractInt | .AbstractFloat => fail refuse("an abstract number can't be in a buffer")
         }
     }
     if s.width == 2 && w.is_raw(cx, p) { return "${w.globals[p.global.index.to_u64()]}.Load<$name>(${w.address(p, 0, 1)})" }
@@ -270,7 +279,7 @@ fn TextWriter.load_type(mut w: TextWriter, cx: TextContext, p: Place, ty: naga_i
     let o = w.offset_name.clone()
     let v = w.value_name.clone()
     let i = w.index_name.clone()
-    let here = Place { global: p.global, offset: 0, steps: [Step { index: o.clone(), stride: unit }] }
+    let here = Place { global: p.global, offset: 0, steps: [Step { index: o.clone(), stride: unit }], in_helper: true }
     let name = w.type_name(cx.module, ty)?
     let body = std.text.Builder.new()
     match cx.inner(ty) {
@@ -290,7 +299,6 @@ fn TextWriter.load_type(mut w: TextWriter, cx: TextContext, p: Place, ty: naga_i
         }
         _ => fail refuse("a type can't be read from a buffer")
     }
-    // The helper of a buffer with an offset of its own already added it.
     w.add_helper("$name $made(uint $o) {\n    $name $v;\n${body.finish()}    return $v;\n}\n\n")
     "$made($at)"
 }
@@ -323,18 +331,21 @@ fn TextWriter.store_parts(
     value: str,
 ) -> str fails { Refusal } {
     let count: u32 = if size is .Some(n) { n.count() } else { 1 }
-    if s.width == 4 {
+    if stored_width(s) == 4 {
         let words: str = match s.kind {
             .Uint => value.clone()
             .Sint => if w.lang == .Hlsl { "asuint($value)" } else { "${w.vector_name(size, naga_ir.SCALAR_U32)?}($value)" }
             .Float => if w.lang == .Hlsl { "asuint($value)" } else { "floatBitsToUint($value)" }
-            _ => fail refuse("a bool can't be in a buffer")
+            .Bool => "${w.vector_name(size, naga_ir.SCALAR_U32)?}($value)"
+            .AbstractInt | .AbstractFloat => fail refuse("an abstract number can't be in a buffer")
         }
         return w.store_words(cx, p, 0, count, words)?
     }
     let name = w.vector_name(size, s)?
     if w.lang == .Hlsl {
-        if s.width == 8 { w.need_model(.V6_2, "writing a 64-bit value to a buffer")? }
+        if s.width == 8 && w.shader_model.number() < HlslShaderModel.V6_0.number() {
+            return w.store_doubles(cx, p, name, count, value)?
+        }
         return "${w.globals[p.global.index.to_u64()]}.Store<$name>(${w.address(p, 0, 1)}, $value);"
     }
     if count == 1 { return w.store_words(cx, p, 0, 2, "unpackDouble2x32($value)")? }
@@ -351,6 +362,22 @@ fn TextWriter.store_parts(
     "${made.0}(${w.address(p, 0, 4)}, $value);"
 }
 
+/// Shader model 5 has no `Store<double>`: its `asuint` takes one double apart.
+fn TextWriter.store_doubles(mut w: TextWriter, cx: TextContext, p: Place, name: str, count: u32, value: str) -> str fails { Refusal } {
+    let made = w.storer(cx, p, name, name, 1)?
+    if made.1 {
+        let v = w.value_name.clone()
+        let o = w.offset_name.clone()
+        let i = w.index_name.clone()
+        let buffer = w.globals[p.global.index.to_u64()].clone()
+        let one = if count == 1 { v.clone() } else { "$v[$i]" }
+        let halves = "        uint low0, high0;\n        asuint($one, low0, high0);\n"
+        let write = "        $buffer.Store2($o + $i * 8u, uint2(low0, high0));\n"
+        w.add_helper("void ${made.0}(uint $o, $name $v) {\n    for (uint $i = 0u; $i < ${count}u; $i++) {\n$halves$write    }\n}\n\n")
+    }
+    "${made.0}(${w.address(p, 0, 1)}, $value);"
+}
+
 /// The function that stores a type in a buffer, and whether it is still to be written.
 fn TextWriter.storer(mut w: TextWriter, cx: TextContext, p: Place, ty: str, name: str, unit: u32) -> (str, bool) fails { Refusal } {
     let _ = cx
@@ -361,7 +388,7 @@ fn TextWriter.storer(mut w: TextWriter, cx: TextContext, p: Place, ty: str, name
 }
 
 fn TextWriter.store_here(w: TextWriter, p: Place, unit: u32) -> Place {
-    Place { global: p.global, offset: 0, steps: [Step { index: w.offset_name.clone(), stride: unit }] }
+    Place { global: p.global, offset: 0, steps: [Step { index: w.offset_name.clone(), stride: unit }], in_helper: true }
 }
 
 /// Statement that writes a value of any type to a buffer.
@@ -572,8 +599,9 @@ fn TextWriter.signed_atomic(mut w: TextWriter, g: u64, fun: naga_ir.AtomicFuncti
     let made = w.new_helper(key, if least { "atomic_min" } else { "atomic_max" })
     let o = w.offset_name.clone()
     let v = w.value_name.clone()
+    // Names that end in a digit can't be those of the shader.
     let word = "${w.words[g]}[$o]"
     let pick = if least { "min" } else { "max" }
-    w.add_helper("int $made(uint $o, int $v) {\n    uint seen = atomicOr($word, 0u);\n    while (true) {\n        uint old = atomicCompSwap($word, seen, uint($pick(int(seen), $v)));\n        if (old == seen) { return int(old); }\n        seen = old;\n    }\n    return 0;\n}\n\n")
+    w.add_helper("int $made(uint $o, int $v) {\n    uint seen0 = atomicOr($word, 0u);\n    while (true) {\n        uint old0 = atomicCompSwap($word, seen0, uint($pick(int(seen0), $v)));\n        if (old0 == seen0) { return int(old0); }\n        seen0 = old0;\n    }\n    return 0;\n}\n\n")
     made
 }
