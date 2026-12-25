@@ -148,10 +148,18 @@ Milliseconds per frame on an M1 Max, one GPU program at a time. Each figure is t
 | Clouds | 8.8 | **7.8** | 1.3 | **0.4** | **7.4** | 7.7 |
 | Fluid | 34.4 | **33.2** | 4.5 | **1.7** | **32.1** | 32.7 |
 
-Two things are slower here:
+GPU-driven culling was only timed on the M4 Max, with other programs running: 3.1 ms a frame against 3.3 for `wgpu-native`, and 0.22 ms of CPU time against 0.40 (middle of five runs).
 
-- **GPU-driven culling.** On the M4 Max, one run took 8.2 ms a frame against 4.4. The reason isn't known yet. It hasn't been timed on the M1 Max.
-- **Creating pipelines**, in some scenes: 19 ms against 5 ms for the whole of ocean, and 15 against 6 for clouds.
+The time to start, on the same M4 Max: creating the device, the shader modules and the pipelines, in milliseconds. With a filled shader cache it's the middle of five runs, with an empty one the middle of three:
+
+| Scene | Filled cache: `wgpu-native` | `blood-gpu` | Empty cache: `wgpu-native` | `blood-gpu` |
+|---|---:|---:|---:|---:|
+| GPU-driven culling | 7.5 | **4.6** | 1,855 | 1,765 |
+| Ocean | 12.6 | **8.0** | 2,445 | 2,320 |
+| Clouds | 14.0 | **9.8** | 2,468 | 2,339 |
+| Particles | 10.8 | **7.4** | 1,420 | 1,401 |
+
+With an empty cache the single runs of the two overlap, so call that a draw. Creating the pipelines alone takes 0.4 to 1.2 ms longer here in three of the four: the first shader a program compiles also has to set up Metal's compiler and its cache. `wgpu-native` pays for that while it creates the device, because it compiles shaders of its own there; here the first pipeline does. These times haven't been repeated on the M1 Max.
 
 [`tests/native/bench_scenes.sh`](tests/native/bench_scenes.sh) runs both libraries in turn and prints medians.
 
