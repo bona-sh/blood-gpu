@@ -101,6 +101,7 @@ pub struct Writer {
     pub wrapped_hi: u64
     pub emit_int_div_checks: bool
     pub has_packed_vec3: bool
+    known: KnownValues
     /// Expressions being written inside one another.
     pub nesting: u32
 }
@@ -134,6 +135,7 @@ pub fn new_writer() -> Writer {
         wrapped_hi: 0u64,
         emit_int_div_checks: true,
         has_packed_vec3: false,
+        known: KnownValues.none(),
         nesting: 0,
     }
 }
@@ -183,6 +185,7 @@ priv fn new_writer_for_module(module: naga_ir_core.Module) -> Writer {
         wrapped_hi: 0u64,
         emit_int_div_checks: true,
         has_packed_vec3: false,
+        known: KnownValues.none(),
         nesting: 0,
     }
 }
@@ -1361,6 +1364,25 @@ priv fn emit_wrapped_neg_slow(
     }
 }
 
+/// Whether Apple's compiler may work out a numerator that it divides wrongly. `kind` is the type of both numbers.
+priv fn may_misdivide(
+    w: Writer,
+    module: naga_ir_core.Module,
+    fun: naga_ir_core.Function,
+    origin: FunctionOrigin,
+    kind: naga_ir_core.Scalar,
+    left: naga_ir_core.Handle,
+    right: naga_ir_core.Handle,
+) -> bool {
+    if has_misdivided(module, fun, left) { return true }
+    if is_written_core(fun.expressions, left) || is_written_core(fun.expressions, right) || (kind.kind is .Sint && kind.width < 8) { return false }
+    let function = match origin {
+        .Helper { handle } => handle.to_u64()
+        .EntryPoint { index } => module.functions.len() + index.to_u64()
+    }
+    w.known.is_misdivided(function, left.index.to_u64())
+}
+
 /// Whether a numerator is a constant, or has a component, that Apple's compiler divides wrongly.
 priv fn has_misdivided(module: naga_ir_core.Module, fun: naga_ir_core.Function, h: naga_ir_core.Handle) -> bool {
     match fun.expressions[h.index.to_u64()] {
@@ -1502,6 +1524,7 @@ priv fn write_wrapped_functions_for_fn(
     module: naga_ir_core.Module,
     fun: naga_ir_core.Function,
     analysis: FunctionAnalysis,
+    origin: FunctionOrigin,
 ) fails { MslError } {
     let i: u64 = 0
     for expr in fun.expressions {
@@ -1525,7 +1548,7 @@ priv fn write_wrapped_functions_for_fn(
                     }
                 }
             }
-            naga_ir_core.Expression.Binary { op, left, .. } => {
+            naga_ir_core.Expression.Binary { op, left, right } => {
                 if w.emit_int_div_checks && (op == naga_ir_core.BinaryOperator.Divide || op == naga_ir_core.BinaryOperator.Modulo) {
                     let rt = analysis.expr_types[i]
                     if resolved_scalar(module, rt) is .Some(sc) {
@@ -1536,7 +1559,7 @@ priv fn write_wrapped_functions_for_fn(
                             } else {
                                 if sc.kind == naga_ir_core.ScalarKind.Sint { 36u64 } else { 48u64 }
                             }
-                            if (w.wrapped_lo & HIDE_BIT) == 0u64 && has_misdivided(module, fun, left) {
+                            if (w.wrapped_lo & HIDE_BIT) == 0u64 && may_misdivide(w, module, fun, origin, sc, left, right) {
                                 w.wrapped_lo = w.wrapped_lo | HIDE_BIT
                                 emit(mut w.out, "template <typename T>\nT $HIDE_FUNCTION(T val) {\n    volatile T hidden = val;\n    return hidden;\n}\n\n")
                             }
@@ -2281,13 +2304,11 @@ priv fn put_unnamed_expression(
         }
         naga_ir_core.Expression.Binary { op, left, right } => {
             let lty = expr_types[left.index.to_u64()]
-            let lkind = match resolved_scalar(module, lty) {
-                .Some(sc) => sc.kind
-                .None => fail MslError.UnsupportedBinaryOp { op: op }
-            }
+            let .Some(numerator) = resolved_scalar(module, lty) else { fail MslError.UnsupportedBinaryOp { op: op } }
+            let lkind = numerator.kind
             if (op == .Divide || op == .Modulo) && (lkind == naga_ir_core.ScalarKind.Sint || lkind == naga_ir_core.ScalarKind.Uint) && w.emit_int_div_checks {
                 w.out.push_str(if op == .Divide { "naga_div(" } else { "naga_mod(" })
-                let hide = has_misdivided(module, fun, left)
+                let hide = may_misdivide(w, module, fun, origin, numerator, left, right)
                 if hide { w.out.push_str("$HIDE_FUNCTION(") }
                 put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, left.index, true)?
                 w.out.push_str(if hide { "), " } else { ", " })
@@ -3172,7 +3193,7 @@ priv fn write_helper_functions(
         let origin = FunctionOrigin.Helper { handle: f_idx }
 
         w.out.push_byte(10)
-        write_wrapped_functions_for_fn(mut w, module, fun, analysis)?
+        write_wrapped_functions_for_fn(mut w, module, fun, analysis, origin)?
 
         let pass_through_count: u64 = 0
         let g_c: u64 = 0
@@ -3690,7 +3711,7 @@ priv fn write_entry_points_into(
         ep_names.push(EntryPointNameResult.Ok { name: fun_name.clone() })
 
         w.out.push_byte(10)
-        write_wrapped_functions_for_fn(mut w, module, fun, analysis)?
+        write_wrapped_functions_for_fn(mut w, module, fun, analysis, origin)?
 
         let (stage_kw, in_mode, out_mode) = match ep.stage {
             naga_ir_core.ShaderStage.Vertex => ("vertex ", LocationMode.VertexInput, LocationMode.VertexOutput)
@@ -3972,6 +3993,7 @@ pub fn writer_write_into(
     w.nesting = 0
     w.wrapped_hi = 0u64
     w.has_packed_vec3 = false
+    w.known = if options.emit_int_div_checks { KnownValues.from_core(module) } else { KnownValues.none() }
 
     namer_reset_flat(mut w.namer, mut w.local_namer, mut w.ep_fallbacks, module, mut w.names)
     analyze_module_into(module, options.bounds_check_policies, mut w.analysis_scratch, mut w.analysis)

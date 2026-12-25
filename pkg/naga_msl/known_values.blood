@@ -1,0 +1,276 @@
+/// Numerators that Apple's compiler works out by itself.
+///
+/// It divides a numerator from 0xffffff80 to 0xffffffff wrongly when it knows it and not the divisor: `is_misdivided`. It
+/// knows more than the constants of the shader: `~i << 2u` in a loop that runs once, the argument of a function that is
+/// called with a constant, or the counter of a loop that it unrolls. An index made with `%` can then point outside its
+/// buffer, and the compiler has removed the clamp behind it, since a remainder is always smaller than the divisor.
+///
+/// Hiding every numerator would cost time and change the text of ordinary shaders, so `KnownValues` looks for those that
+/// can be such a number.
+namespace naga_msl
+
+/// What a value can be, as bits. None: not known yet.
+priv const KNOWN: u8 = 1
+/// Known, and negative or so large that a few operations can lead to the 128 largest numbers of 32 bits.
+priv const LARGE: u8 = 2
+/// Read from memory, or in some other way different from run to run.
+priv const RUNTIME: u8 = 4
+
+priv const LARGE_FROM: u32 = 0x1000000
+
+struct KnownValues {
+    /// Per function, entry points last, what its expressions, variables and arguments can be. Empty when no division has a
+    /// divisor that the compiler may not know.
+    expressions: Vec<Vec<u8>>
+    locals: Vec<Vec<u8>>
+    arguments: Vec<Vec<u8>>
+    results: Vec<u8>
+    /// Per global variable and per constant.
+    globals: Vec<u8>
+    constants: Vec<u8>
+    changed: bool
+}
+
+priv fn function_at(m: naga_ir.Module, index: u64) -> view naga_ir.Function {
+    let count = m.functions.data.len()
+    if index < count { m.functions.data[index] } else { m.entry_points[index - count].function }
+}
+
+/// Whether a divisor is written as a constant. The compiler then doesn't divide at all.
+fn is_written(exprs: [naga_ir.Expression], h: naga_ir.Handle) -> bool {
+    match exprs[h.index.to_u64()] {
+        .Literal { .. } | .Constant { .. } => true
+        .Splat { value, .. } => exprs[value.index.to_u64()] is .Literal { .. }
+        _ => false
+    }
+}
+
+fn is_written_core(exprs: [naga_ir_core.Expression], h: naga_ir_core.Handle) -> bool {
+    let e = exprs[h.index.to_u64()]
+    e is .Literal { .. } || e is .Constant { .. }
+}
+
+/// Whether a function divides by something that isn't written as a constant.
+priv fn divides_by_values(m: naga_ir.Module) -> bool {
+    for i in 0..m.functions.data.len() + m.entry_points.len() {
+        let exprs = function_at(m, i).expressions.data
+        for e in exprs {
+            let .Binary { op, right, .. } = e else { continue }
+            if (op is .Divide || op is .Modulo) && !is_written(exprs, right) { return true }
+        }
+    }
+    false
+}
+
+priv fn core_divides_by_values(m: naga_ir_core.Module) -> bool {
+    for f in m.functions { if core_function_divides(f) { return true } }
+    for ep in m.entry_points { if core_function_divides(ep.function) { return true } }
+    false
+}
+
+priv fn core_function_divides(f: naga_ir_core.Function) -> bool {
+    for e in f.expressions {
+        let .Binary { op, right, .. } = e else { continue }
+        if (op is .Divide || op is .Modulo) && !is_written_core(f.expressions, right) { return true }
+    }
+    false
+}
+
+priv fn literal_value(l: naga_ir.Literal) -> u8 {
+    let large = match l {
+        .U32 { v } => v >= LARGE_FROM
+        .U64 { v } => v >= LARGE_FROM.to_u64()
+        .I32 { v } => v < 0 || v >= LARGE_FROM.to_i32()
+        .I64 { v } | .AbstractInt { v } => v < 0 || v >= LARGE_FROM.to_i64()
+        _ => false
+    }
+    if large { KNOWN | LARGE } else { KNOWN }
+}
+
+/// What a value can be that is one of several, or has several parts: one that is large and known is enough.
+priv fn any_of(bits: u8) -> u8 {
+    if bits & LARGE != 0 { KNOWN | LARGE } else { bits }
+}
+
+/// What an expression that is made of others can be.
+priv fn combined(e: naga_ir.Expression, own: [u8]) -> u8 {
+    if e is .Compose { components, .. } {
+        let bits: u8 = 0
+        for c in components { bits = bits | own[c.index.to_u64()] }
+        return any_of(bits)
+    }
+    let bits: u8 = 0
+    let unknown = false
+    let operands = e.operands()
+    if operands.is_empty() { return RUNTIME }
+    for h in operands {
+        let v = own[h.index.to_u64()]
+        if v & RUNTIME != 0 { return RUNTIME }
+        if v == 0 { unknown = true }
+        bits = bits | v
+    }
+    if unknown { return 0 }
+    match e {
+        .Binary { op: .Subtract, .. } | .Unary { op: .Negate, .. } | .Unary { op: .BitwiseNot, .. } => bits | LARGE
+        _ => bits
+    }
+}
+
+fn KnownValues.none() -> KnownValues {
+    KnownValues { expressions: [], locals: [], arguments: [], results: [], globals: [], constants: [], changed: false }
+}
+
+fn KnownValues.from_module(m: naga_ir.Module) -> KnownValues {
+    if !divides_by_values(m) { return KnownValues.none() }
+    let global: Vec<u8> = []
+    for e in m.global_expressions.data {
+        let v: u8 = match e {
+            .Literal { value } => literal_value(value)
+            .Constant { handle } => global[m.constants.data[handle.index.to_u64()].init.index.to_u64()]
+            .ZeroValue { .. } => KNOWN
+            .Override { .. } => KNOWN | LARGE
+            _ => combined(e, global)
+        }
+        global.push(v)
+    }
+    let constants: Vec<u8> = []
+    for c in m.constants.data { constants.push(global[c.init.index.to_u64()]) }
+    let globals: Vec<u8> = []
+    for v in m.global_variables.data {
+        globals.push(if !(v.space is .Private) { RUNTIME } else if v.init is .Some(init) { global[init.index.to_u64()] } else { KNOWN })
+    }
+    KnownValues.in_functions(m, move constants, move globals)
+}
+
+/// The same for the smaller IR, whose constants are expressions of their own.
+fn KnownValues.from_core(m: naga_ir_core.Module) -> KnownValues {
+    if !core_divides_by_values(m) { return KnownValues.none() }
+    let constants: Vec<u8> = []
+    for c in m.constants {
+        let v: u8 = match c.init {
+            .Literal { value } => literal_value(naga_ir.literal_from_core(value))
+            .Compose { components, .. } => {
+                let bits: u8 = 0
+                for part in components { bits = bits | constants[part.index.to_u64()] }
+                any_of(bits)
+            }
+            _ => KNOWN
+        }
+        constants.push(v)
+    }
+    let globals: Vec<u8> = []
+    for v in m.global_variables {
+        globals.push(if !(v.space is .Private) { RUNTIME } else if v.init is .Some(init) { constants[init.index.to_u64()] } else { KNOWN })
+    }
+    KnownValues.in_functions(naga_ir.from_core_module(m), move constants, move globals)
+}
+
+priv fn KnownValues.in_functions(m: naga_ir.Module, move constants: Vec<u8>, move globals: Vec<u8>) -> KnownValues {
+    let k = KnownValues.none()
+    k.constants = move constants
+    k.globals = move globals
+    let count = m.functions.data.len() + m.entry_points.len()
+    for i in 0..count {
+        let f = function_at(m, i)
+        k.expressions.push(Vec.new<u8>())
+        k.locals.push(Vec.new<u8>())
+        for _ in 0..f.local_variables.data.len() { k.locals[i].push(0) }
+        k.arguments.push(Vec.new<u8>())
+        for _ in 0..f.arguments.len() { k.arguments[i].push(if i < m.functions.data.len() { 0 } else { RUNTIME }) }
+        k.results.push(0)
+    }
+    // Values go from callers to the functions they call, which come before them. A few rounds do for what loops and
+    // results add; a value that takes longer to arrive isn't found.
+    for _ in 0..8 {
+        k.changed = false
+        for i in 0..count { k.visit(m, count - 1 - i) }
+        if !k.changed { break }
+    }
+    k
+}
+
+priv fn KnownValues.visit(mut k: KnownValues, m: naga_ir.Module, index: u64) {
+    let f = function_at(m, index)
+    let own: Vec<u8> = Vec.with_capacity(f.expressions.data.len())
+    for e in f.expressions.data {
+        let v: u8 = match e {
+            .Literal { value } => literal_value(value)
+            .ZeroValue { .. } => KNOWN
+            .Constant { handle } => k.constants[handle.index.to_u64()]
+            .Override { .. } => KNOWN | LARGE
+            // The compiler makes a copy of the function for each call, and looks at each value of a variable by itself.
+            .FunctionArgument { index: argument } => any_of(k.arguments[index][argument.to_u64()])
+            .GlobalVariable { handle } => any_of(k.globals[handle.index.to_u64()])
+            .LocalVariable { handle } => any_of(k.locals[index][handle.index.to_u64()])
+            .CallResult { function } => any_of(k.results[function.index.to_u64()])
+            _ => combined(e, own)
+        }
+        own.push(v)
+    }
+    for i in 0..f.local_variables.data.len() {
+        add(mut k.locals[index][i], mut k.changed, if f.local_variables.data[i].init is .Some(init) { own[init.index.to_u64()] } else { KNOWN })
+    }
+    k.block(m, f, index, f.body, own)
+    k.expressions[index] = move own
+}
+
+priv fn KnownValues.block(mut k: KnownValues, m: naga_ir.Module, f: naga_ir.Function, index: u64, b: naga_ir.Block, own: [u8]) {
+    for s in b.stmts {
+        match s {
+            .Block { block } => k.block(m, f, index, block, own)
+            .If { accept, reject, .. } => {
+                k.block(m, f, index, accept, own)
+                k.block(m, f, index, reject, own)
+            }
+            .Switch { cases, .. } => { for c in cases { k.block(m, f, index, c.body, own) } }
+            .Loop { body, continuing, .. } => {
+                k.block(m, f, index, body, own)
+                k.block(m, f, index, continuing, own)
+            }
+            .Return { value: .Some(value) } => add(mut k.results[index], mut k.changed, own[value.index.to_u64()])
+            .Store { pointer, value } => k.store(m, f, index, pointer, own[value.index.to_u64()])
+            .Call { function, arguments, .. } => {
+                let called = function.index.to_u64()
+                for i in 0..arguments.len() {
+                    add(mut k.arguments[called][i], mut k.changed, own[arguments[i].index.to_u64()])
+                    // What the function writes when this is a pointer.
+                    k.store(m, f, index, arguments[i], k.arguments[called][i])
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn add(mut bits: u8, mut changed: bool, value: u8) {
+    if bits | value != bits {
+        bits = bits | value
+        changed = true
+    }
+}
+
+/// Adds what is written through a pointer to its variable. Does nothing for a value.
+priv fn KnownValues.store(mut k: KnownValues, m: naga_ir.Module, f: naga_ir.Function, index: u64, pointer: naga_ir.Handle, value: u8) {
+    let at = pointer
+    loop {
+        match f.expressions.data[at.index.to_u64()] {
+            .Access { base, .. } | .AccessIndex { base, .. } => { at = base }
+            .LocalVariable { handle } => return add(mut k.locals[index][handle.index.to_u64()], mut k.changed, value)
+            .GlobalVariable { handle } => return add(mut k.globals[handle.index.to_u64()], mut k.changed, value)
+            .FunctionArgument { index: argument } => {
+                let a = argument.to_u64()
+                let inner = m.types.data[f.arguments[a].ty.index.to_u64()].inner
+                if inner is .Pointer { .. } || inner is .ValuePointer { .. } { add(mut k.arguments[index][a], mut k.changed, value) }
+                return
+            }
+            _ => return
+        }
+    }
+}
+
+/// Whether a value of a function can be a number that Apple's compiler divides wrongly.
+fn KnownValues.is_misdivided(k: KnownValues, function: u64, value: u64) -> bool {
+    if k.expressions.is_empty() { return false }
+    let v = k.expressions[function][value]
+    v & LARGE != 0 && v & RUNTIME == 0
+}
