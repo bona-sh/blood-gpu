@@ -58,6 +58,8 @@ ROUNDS=${ROUNDS:-5}
 COLD=${COLD:-0}
 export REF_LIB TEST_LIB OUT ROUNDS COLD
 read -r -a wrapper <<< "${GPU_RUN:-}"
+# A wrapper that hands the program to a queue may not pass the environment on.
+settings=(/usr/bin/env REF_LIB="$REF_LIB" TEST_LIB="$TEST_LIB" OUT="$OUT" ROUNDS="$ROUNDS" COLD="$COLD" FRAMES="${FRAMES:-}")
 
 inc=(-I "$here/../../pkg/wgpu_native/include")
 cc -dynamiclib -fobjc-arc -Wall -Wextra -Werror -O2 "${inc[@]}" "$here/bench_hook.m" -framework Metal -framework Foundation \
@@ -84,7 +86,7 @@ printf '%-12s %-15s %-30s  %-30s  %s\n' scene '' 'reference [min max]' 'test [mi
 failed=0
 for s in "${scenes[@]}"; do
     if ! cc -std=c11 -Wall -Wextra -Werror -O2 "${inc[@]}" "$here/scenes/$s.c" "${helpers[@]}" -L"$REF_LIB" -lwgpu_native -o "$OUT/$s" ||
-        ! ${wrapper[@]+"${wrapper[@]}"} /bin/bash "$here/bench_scenes.sh" --measure "$s"; then failed=1; continue; fi
+        ! ${wrapper[@]+"${wrapper[@]}"} "${settings[@]}" /bin/bash "$here/bench_scenes.sh" --measure "$s"; then failed=1; continue; fi
     # columns: frames, cpu, wall, shader, pipeline, gpu, process cpu, peak
     row "$s" 'cpu/frame ms' '$2' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'wall/frame ms' '$3' "$OUT/$s.ref" "$OUT/$s.test"
