@@ -52,7 +52,7 @@ int main(void) {
     bt = bt_open();
     out = bt_buffer(&bt, "out", SLOTS * 2048, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, NULL);
     WGPUTexture color = texture(RGBA, 2, SAMPLED | SRC), depth = texture(DS, 1, SAMPLED), target = texture(RGBA, 1, SRC);
-    WGPUTextureView layer[2] = {view(color, 0, WGPUTextureAspect_All), view(color, 1, WGPUTextureAspect_All)}, dv = view(depth, 0, WGPUTextureAspect_All), dread = view(depth, 0, WGPUTextureAspect_DepthOnly), tv = view(target, 0, WGPUTextureAspect_All);
+    WGPUTextureView layer[2] = {view(color, 0, WGPUTextureAspect_All), view(color, 1, WGPUTextureAspect_All)}, dv = view(depth, 0, WGPUTextureAspect_All), dread = view(depth, 0, WGPUTextureAspect_DepthOnly), tv = view(target, 0, WGPUTextureAspect_All), only = view(texture(DS, 1, 0), 0, WGPUTextureAspect_All);
     WGPURenderPipeline show_color = show("textureLoad(t, vec2i(p.xy), 0).x", 0, false), show_depth = show("textureLoad(t, vec2i(p.xy), 0)", DS, false), if_stencil_0 = show("textureLoad(t, vec2i(p.xy), 0) + 0.25", DS, true);
     WGPUBindGroupLayout cl = wgpuRenderPipelineGetBindGroupLayout(show_color, 0), dl = wgpuRenderPipelineGetBindGroupLayout(show_depth, 0), sl = wgpuRenderPipelineGetBindGroupLayout(if_stencil_0, 0);
     WGPUBindGroup g[2] = {group(cl, layer[0]), group(cl, layer[1])}, dg = group(dl, dread), sg = group(sl, dread);
@@ -103,6 +103,11 @@ int main(void) {
     depth_only(dv, WGPUStoreOp_Store, 1);
     depth_only(dv, WGPUStoreOp_Discard, 1);
     SHOW("depth dropped, stencil 0", if_stencil_0, sg, &ro);
+    /* Nothing but a pass can read this one, so it is only zeroed when a pass loads it. */
+    depth_only(only, WGPUStoreOp_Store, 1);
+    depth_only(only, WGPUStoreOp_Discard, 1);
+    WGPURenderPassDepthStencilAttachment loaded = {.view = only, .depthLoadOp = WGPULoadOp_Load, .depthStoreOp = WGPUStoreOp_Store, .stencilLoadOp = WGPULoadOp_Load, .stencilStoreOp = WGPUStoreOp_Store};
+    SHOW("dropped and loaded, stencil 0", if_stencil_0, sg, &loaded);
     DROP(0);
     bt_submit(&bt, e);
     e = wgpuDeviceCreateCommandEncoder(bt.device, NULL);

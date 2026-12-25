@@ -232,8 +232,9 @@ id<MTLBlitCommandEncoder> bgn_rec_blit(BgnRec *r) {
 }
 
 void bgn_rec_init(BgnRec *r, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, uint8_t op) {
-    /* Nothing to track once everything holds data; only a discard can change that. */
-    if (op != INIT_DISCARDED && !atomic_load_explicit(&t->uninit, memory_order_acquire) && !r->ndiscards) return;
+    /* Nothing to track once everything holds data. Only a discard can change that, also one in an encoder that is recorded
+     * later but submitted earlier, so what can be discarded is always tracked. */
+    if (op != INIT_DISCARDED && !(t->usage & WGPUTextureUsage_RenderAttachment) && !atomic_load_explicit(&t->uninit, memory_order_acquire)) return;
     if (r->ndiscards && op != INIT_DISCARDED) {
         for (uint32_t i = 0; i < r->ndiscards;) {
             BgnInit *x = &r->discards[i];
