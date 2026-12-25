@@ -548,9 +548,8 @@ void wgpuCommandEncoderWriteTimestamp(WGPUCommandEncoder e, WGPUQuerySet q, uint
     r->timed = true;
     r->waited = false;
     @autoreleasepool {
-        bool blit = r->blit;
         bgn_rec_close(r);
-        if (blit) [[r->cb computeCommandEncoder] endEncoding]; /* directly behind another blit pass Metal drops the sample */
+        [[r->cb computeCommandEncoder] endEncoding]; /* directly behind another blit pass Metal drops the sample */
         MTLBlitPassDescriptor *p = [MTLBlitPassDescriptor new];
         p.sampleBufferAttachments[0].sampleBuffer = q->samples;
         p.sampleBufferAttachments[0].startOfEncoderSampleIndex = MTLCounterDontSample;

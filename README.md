@@ -55,9 +55,9 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
 | [Compute shaders](tests/native/compute/), result against result | 269 shaders: 183 the same, 86 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs. |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
-| [Programs for past bugs](tests/native/regress/) | **38 / 38** |
+| [Programs for past bugs](tests/native/regress/) | **40 / 40** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
-| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 70 programs on the M4 Max. Under Apple's validation also none on the M1 Max, and none from the 64 there were before on GitHub's Apple silicon runners |
+| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 72 programs on the M4 Max. Under Apple's validation also none on the M1 Max, and none from the 64 there were before on GitHub's Apple silicon runners |
 | The same programs with a data race checker, and all but the API ones with a leak checker | no reports from 68 and 52 programs, on the M4 Max |
 
 [`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29, apart from [known faults and limits of `naga`](tests/native/shader_diff/accepted.txt). Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
@@ -74,6 +74,8 @@ Where the official library breaks the WebGPU or WGSL specification, this one fol
 - writes Metal code that Apple's compiler refuses for a constant structure with a `vec3`, something right behind it and padding, and for `s.v + w` when `v` is such a `vec3<i32>` of a value `s`.
 - divides numbers from `0xffffff80` up wrongly when Apple's compiler can work them out but not the divisor. `0xffffff80u % n` is `0xffffff82` for `n = 1`, not 0.
 - decides while a command encoder is recorded whether a texture still has contents. If another encoder, submitted first, drops them with `StoreOp_Discard`, it shows the dropped contents instead of zeros, and may zero what was stored afterwards.
+- gives old timestamps on an M4. There the GPU stores them some time after the pass, and `wgpuCommandEncoderResolveQuerySet` in the same submission reads what was there before: wrong in 40 to 60 of 60 tries, depending on the pass. An M1 Max has them in time. This library lets the resolve start only when the passes have finished, which costs about 0.1 ms per frame.
+- never returns from waiting after `wgpuCommandEncoderWriteTimestamp`.
 
 ### Against Rust `wgpu` and `naga` 31.0.1
 
@@ -138,6 +140,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. On the M4 Max, this library gave the right numbers for all 9,600 random programs with loops, and the official one was wrong for 64 of the 4,800 that it ran too ([`run_loops.sh`](tests/native/run_loops.sh)). On the M1 Max, this library got all of 2,400 right, and the official one was wrong for 28.
 - Very rarely Apple's compiler crashes on valid Metal code. It did on 1 of 1,200 random programs through this library and on 2 of 1,000 through the official one. The library then tries once more with a slower guard in the loops, which works for the only such program known.
 - **Version 0.1.0 has faults that are fixed since.** In the library: without the fence, 57 of 8,000 random programs with loops were wrong on the M4 Max (87 with the official library); there is no second try when Apple's compiler crashes; and with 64-bit integers, `/` and `%` don't compile and a `vec3` followed by another struct member is read from the wrong place, as with the official library. In both, and in the official library: some divisions of numbers near 2^32 are wrong when Apple's compiler can work the number out ([more](#what-the-shader-compiler-refuses)), and so are some bit fields without bits. A struct inside another one is in the wrong place when only an `@align` makes its alignment that large. In the library, as in the official one, a constant structure with a `vec3` and padding, and sums of a `vec3<i32>` that is a member of a value, may not compile. In the `blood-gpu` command: a shift that is used twice gets the type of its count, so `u64(x) << 33u` loses its upper half and a shifted `i32` is divided and compared as unsigned. On an M1, `>>` of a vector of `u16` can bring back bits that a conversion had cut off.
+- **Timestamps have limits.** An M1 Max never writes the time at which a render pass without draws ends, with either library. About 4,000 resolves behind timed passes that are recorded but not submitted yet use up Metal's command buffers, and then the next one never returns. With `presentsWithTransaction` on the layer, presenting a frame that resolves timestamps waits until the GPU has done the frame's timed passes.
 - SPIR-V, HLSL and GLSL output is checked less than MSL. In the last run, of 1,045 outputs for 349 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 762 and rejected 16, all of them shaders whose output from Rust `naga` they reject too. Blood refused to write the remaining 267. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this. No Vulkan, Direct3D or OpenGL driver has run any of it: the GPU results come from reading it back and running it on Metal.
 - Everything here has only been run on macOS.
 
@@ -522,7 +525,7 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
 | [`blood_gpu`](pkg/blood_gpu/) | 4,406 | 39 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,581 | 40 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,581 | 40 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,600 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 

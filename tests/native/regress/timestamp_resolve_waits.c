@@ -109,7 +109,8 @@ int main(void) {
                     break;
                 case 9:
                     wgpuCommandEncoderWriteTimestamp(a, qs, 0);
-                    if (i & 1) wgpuCommandEncoderCopyBufferToBuffer(a, big, 0, big2, 0, MB);
+                    if (i % 3) wgpuCommandEncoderCopyBufferToBuffer(a, big, 0, big2, 0, MB);
+                    if (i % 3 == 2) wgpuCommandEncoderPushDebugGroup(a, bt_sv("group")), wgpuCommandEncoderPopDebugGroup(a);
                     wgpuCommandEncoderWriteTimestamp(a, qs, 1);
                     resolve(a, 0, 1);
                     break;

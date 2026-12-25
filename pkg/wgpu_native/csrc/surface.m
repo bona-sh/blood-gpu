@@ -211,11 +211,11 @@ WGPUStatus wgpuSurfacePresent(WGPUSurface s) {
         bool with_transaction = s->layer.presentsWithTransaction;
         if (!with_transaction) [cb presentDrawable:dr];
         [cb commit];
-        if (with_transaction) { [cb waitUntilScheduled]; [dr present]; }
         t->drawable = nil;
+        atomic_store(&t->obj.destroyed, true);
+        pthread_mutex_unlock(&d->qlock);
+        if (with_transaction) { [cb waitUntilScheduled]; [dr present]; }
     }
-    atomic_store(&t->obj.destroyed, true);
-    pthread_mutex_unlock(&d->qlock);
     pthread_mutex_unlock(&s->lock);
     bgn_unref(t);
     return WGPUStatus_Success;
