@@ -57,7 +57,7 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
 | [Programs for past bugs](tests/native/regress/) | **38 / 38** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
-| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 68 programs on the M4 Max, and from the 64 there were before on GitHub's Apple silicon runners |
+| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 70 programs on the M4 Max. Under Apple's validation also none on the M1 Max, and none from the 64 there were before on GitHub's Apple silicon runners |
 | The same programs with a data race checker, and all but the API ones with a leak checker | no reports from 68 and 52 programs, on the M4 Max |
 
 [`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29, apart from [known faults and limits of `naga`](tests/native/shader_diff/accepted.txt). Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
@@ -121,7 +121,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,023 tests** |
+| `blood test --release` | **1,028 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 71 tests, 41 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
@@ -509,9 +509,9 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_types`](pkg/wgpu_types/) | 10,782 | 133 | Packed format tables, limits, copy math, C layouts |
 | [`naga_ir_core`](pkg/naga_ir_core/) | 387 | 1 | Shared shader IR |
 | [`naga_ir`](pkg/naga_ir/) | 12,359 | 47 | Layout, type inference, constant evaluation, compaction |
-| [`naga_wgsl`](pkg/naga_wgsl/) | 16,013 | 98 | WGSL parser and lowering |
+| [`naga_wgsl`](pkg/naga_wgsl/) | 16,049 | 99 | WGSL parser and lowering |
 | [`naga_valid`](pkg/naga_valid/) | 17,093 | 260 | IR validator |
-| [`naga_msl`](pkg/naga_msl/) | 16,475 | 65 | Metal output |
+| [`naga_msl`](pkg/naga_msl/) | 16,530 | 65 | Metal output |
 | [`naga_spv`](pkg/naga_spv/) | 19,001 | 45 | SPIR-V reader, verifier and writer |
 | [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 13,432 | 19 | GLSL parser; HLSL, GLSL and WGSL output |
 | [`naga_glsl`](pkg/naga_glsl/) | 5,270 | 6 | GLSL reader |
@@ -521,8 +521,8 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_hal_metal`](pkg/wgpu_hal_metal/) | 9,095 | 38 | Metal backend, over a small Objective-C bridge |
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
-| [`blood_gpu`](pkg/blood_gpu/) | 4,399 | 38 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,556 | 37 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
+| [`blood_gpu`](pkg/blood_gpu/) | 4,406 | 39 | WGSL-to-Metal pipeline and command-line tool |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,581 | 40 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 
