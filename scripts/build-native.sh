@@ -10,6 +10,7 @@
 #   DIST_DIR   - Output directory (default: <repo>/dist/wgpu-native)
 #   SANITIZE   - e.g. "address,undefined": instruments the runtime (default output: <repo>/dist/wgpu-native-sanitize)
 #   SHADER_LIB - Use this static library instead of building the shader compiler
+#   JOBS       - Files compiled at the same time (default: 4)
 #   KEEP_SYMBOLS - Set: the dylib keeps the names of its internal functions, for debuggers and checkers
 
 set -euo pipefail
@@ -52,7 +53,7 @@ for f in "$SRC"/*.m; do
     OBJECTS+=("$o")
     "$CC" "${FLAGS[@]}" -c "$f" -o "$o" &
     PIDS+=($!)
-    if ((${#PIDS[@]} == 4)); then
+    if ((${#PIDS[@]} == ${JOBS:-4})); then
         wait "${PIDS[0]}"
         PIDS=("${PIDS[@]:1}")
     fi

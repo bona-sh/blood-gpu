@@ -274,6 +274,81 @@ static void texture_array(uint32_t i0) {
     wgpuBindGroupRelease(bg); wgpuBufferRelease(o); wgpuComputePipelineRelease(p); wgpuShaderModuleRelease(m); wgpuPipelineLayoutRelease(pl); wgpuBindGroupLayoutRelease(l);
     for (int i = 0; i < 4; i++) { wgpuTextureViewRelease(v[i]); wgpuTextureRelease(t[i]); }
 }
+/* Which layouts may hold arrays: limits that are 0 unless asked for, counted by stage over the whole pipeline
+ * layout, and no uniform buffer or dynamic offset in the same group. */
+typedef struct { char kind; uint32_t count, vis; } ArrayEntry; /* t texture, s sampler, w storage texture; u uniform, d dynamic uniform, b storage buffer, y dynamic storage buffer; h texture with the count of webgpu.h */
+#define ACS WGPUShaderStage_Compute
+#define AVS WGPUShaderStage_Vertex
+#define AFS WGPUShaderStage_Fragment
+static const struct { const char *name; uint32_t limits; ArrayEntry e[2][3]; } ARRAY_LAYOUTS[] = { /* limits: none given, or 8 elements and 4 samplers */
+    {"default/one-texture", 0, {{{'t', 1, ACS}}}},
+    {"default/one-sampler", 0, {{{'s', 1, ACS}}}},
+    {"default/count-0", 0, {{{'t', 0, ACS}}}},
+    {"default/no-stage", 0, {{{'t', 100, 0}}}},
+    {"default/webgpu.h-count", 0, {{{'h', 2, ACS}}}},
+    {"textures-8", 1, {{{'t', 8, ACS}}}},
+    {"textures-9", 1, {{{'t', 9, ACS}}}},
+    {"textures-5+4", 1, {{{'t', 5, ACS}, {'t', 4, ACS}}}},
+    {"textures-5+4-two-stages", 1, {{{'t', 5, AVS}, {'t', 4, AFS}}}},
+    {"textures-5+4-shared-stage", 1, {{{'t', 5, AVS | AFS}, {'t', 4, AFS}}}},
+    {"textures-huge", 1, {{{'t', 0x80000001u, ACS}, {'t', 0x7fffffffu, AFS}}}},
+    {"samplers-4", 1, {{{'s', 4, AFS}}}},
+    {"samplers-5", 1, {{{'s', 5, AFS}}}},
+    {"textures-5-samplers-4", 1, {{{'t', 5, AFS}, {'s', 4, AFS}}}},
+    {"textures-4-samplers-4", 1, {{{'t', 4, AFS}, {'s', 4, AFS}}}},
+    {"storage-textures-8", 1, {{{'w', 8, ACS}}}},
+    {"storage-textures-9", 1, {{{'w', 9, ACS}}}},
+    {"groups/textures-5+4", 1, {{{'t', 5, ACS}}, {{'t', 4, ACS}}}},
+    {"groups/textures-5+4-two-stages", 1, {{{'t', 5, AVS}}, {{'t', 4, AFS}}}},
+    {"groups/samplers-3+2", 1, {{{'s', 3, ACS}}, {{'s', 2, ACS}}}},
+    {"groups/array-uniform", 1, {{{'t', 2, ACS}}, {{'u', 0, ACS}}}},
+    {"groups/array-dynamic", 1, {{{'t', 2, ACS}}, {{'y', 0, ACS}}}},
+    {"with-uniform", 1, {{{'t', 2, ACS}, {'u', 0, ACS}}}},
+    {"with-uniform-before", 1, {{{'u', 0, ACS}, {'s', 2, ACS}}}},
+    {"with-uniform-other-stage", 1, {{{'t', 2, AFS}, {'u', 0, AVS}}}},
+    {"with-uniform-no-stage", 1, {{{'t', 2, ACS}, {'u', 0, 0}}}},
+    {"with-uniform-array-no-stage", 1, {{{'t', 2, 0}, {'u', 0, ACS}}}},
+    {"with-dynamic-uniform-no-stage", 1, {{{'t', 2, ACS}, {'d', 0, 0}}}},
+    {"with-storage", 1, {{{'t', 2, ACS}, {'b', 0, ACS}}}},
+    {"with-dynamic-storage", 1, {{{'t', 2, ACS}, {'y', 0, ACS}}}},
+    {"with-texture-and-sampler", 1, {{{'t', 2, AFS}, {'t', 0, AFS}, {'s', 0, AFS}}}},
+};
+static void array_layouts(uint32_t n) {
+    cf_name("array-layouts/%s", ARRAY_LAYOUTS[n].name);
+    if (!cf_has(WGPUNativeFeature_TextureBindingArray) || !cf_has(WGPUNativeFeature_StorageResourceBindingArray)) { cf_out(NULL, "not supported"); return; }
+    WGPUFeatureName f[] = {(WGPUFeatureName)WGPUNativeFeature_TextureBindingArray, (WGPUFeatureName)WGPUNativeFeature_StorageResourceBindingArray};
+    WGPUNativeLimits native = WGPU_NATIVE_LIMITS_INIT;
+    native.maxBindingArrayElementsPerShaderStage = 8;
+    native.maxBindingArraySamplerElementsPerShaderStage = 4;
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    limits.nextInChain = &native.chain;
+    WGPUDevice d = cf_request((WGPUDeviceDescriptor){.requiredFeatureCount = 2, .requiredFeatures = f, .requiredLimits = ARRAY_LAYOUTS[n].limits ? &limits : NULL});
+    if (!d) return;
+    WGPUBindGroupLayout l[2];
+    for (int i = 0; i < 2; i++) {
+        WGPUBindGroupLayoutEntry e[3];
+        WGPUBindGroupLayoutEntryExtras x[3];
+        size_t k = 0;
+        for (; k < 3 && ARRAY_LAYOUTS[n].e[i][k].kind; k++) {
+            ArrayEntry a = ARRAY_LAYOUTS[n].e[i][k];
+            x[k] = (WGPUBindGroupLayoutEntryExtras){.chain = {.sType = (WGPUSType)WGPUSType_BindGroupLayoutEntryExtras}, .count = a.count};
+            e[k] = (WGPUBindGroupLayoutEntry){.nextInChain = a.kind == 'h' ? NULL : &x[k].chain, .binding = (uint32_t)k, .visibility = a.vis, .bindingArraySize = a.kind == 'h' ? a.count : 0};
+            if (a.kind == 't' || a.kind == 'h') e[k].texture = (WGPUTextureBindingLayout){.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D};
+            else if (a.kind == 's') e[k].sampler.type = WGPUSamplerBindingType_Filtering;
+            else if (a.kind == 'w') e[k].storageTexture = (WGPUStorageTextureBindingLayout){.access = WGPUStorageTextureAccess_WriteOnly, .format = WGPUTextureFormat_RGBA8Unorm, .viewDimension = WGPUTextureViewDimension_2D};
+            else e[k].buffer = (WGPUBufferBindingLayout){.type = a.kind == 'u' || a.kind == 'd' ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_Storage, .hasDynamicOffset = a.kind == 'd' || a.kind == 'y'};
+        }
+        cf_at(i ? "second-group" : "group");
+        l[i] = wgpuDeviceCreateBindGroupLayout(d, &(WGPUBindGroupLayoutDescriptor){.entryCount = k, .entries = e});
+    }
+    if (!cf_pending_errors()) {
+        cf_at("pipeline-layout");
+        wgpuPipelineLayoutRelease(wgpuDeviceCreatePipelineLayout(d, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 2, .bindGroupLayouts = l}));
+    }
+    cf_result();
+    wgpuBindGroupLayoutRelease(l[0]); wgpuBindGroupLayoutRelease(l[1]);
+    wgpuDeviceRelease(d);
+}
 /* Reads and writes beyond a binding: reads give zero, writes do nothing, and arrayLength follows the bound size. */
 static void out_of_bounds(uint32_t i0) {
     (void)i0;
@@ -334,5 +409,5 @@ static void barriers(uint32_t i0) {
 }
 
 static const CfCheck CHECKS[] = {{"dynamic-offsets", dynamic_offsets, 0}, {"group-reuse", group_reuse, 0}, {"auto-layout", auto_layout, 0}, {"constants", constants, 0}, {"render-constants", render_constants, 0}, {"immediates", immediates, 2},
-                                 {"storage-texture", storage_texture, 7}, {"texture-array", texture_array, 0}, {"out-of-bounds", out_of_bounds, 0}, {"uniform-layout", uniform_layout, 0}, {"workgroups", workgroups, 0}, {"barriers", barriers, 0}};
+                                 {"storage-texture", storage_texture, 7}, {"texture-array", texture_array, 0}, {"array-layouts", array_layouts, sizeof ARRAY_LAYOUTS / sizeof ARRAY_LAYOUTS[0]}, {"out-of-bounds", out_of_bounds, 0}, {"uniform-layout", uniform_layout, 0}, {"workgroups", workgroups, 0}, {"barriers", barriers, 0}};
 CF_GROUP(cf_binding, CHECKS, false);

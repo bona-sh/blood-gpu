@@ -66,13 +66,18 @@ void bgn_bind_group_layout_free(WGPUBindGroupLayout l) {
     free(l);
 }
 
-typedef struct { uint32_t dyn_uniform, dyn_storage, uniform[3], storage[3], tex[3], stex[3], smp[3]; } Counts;
+typedef struct { uint32_t dyn_uniform, dyn_storage, uniform[3], storage[3], tex[3], stex[3], smp[3]; uint64_t elements[3], smp_elements[3]; bool arrays; } Counts;
 static void count(Counts *c, const BgnBinding *e, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         if (e[i].dynamic) { if (e[i].kind == BGN_KIND_UNIFORM) c->dyn_uniform++; else c->dyn_storage++; }
-        if (e[i].count) continue; /* arrays have limits of their own */
+        c->arrays |= e[i].count != 0;
         for (int s = 0; s < 3; s++) {
             if (!(e[i].vis & stage_bits[s])) continue;
+            if (e[i].count) { /* arrays have limits of their own */
+                c->elements[s] += e[i].count;
+                if (is_sampler(e[i].kind)) c->smp_elements[s] += e[i].count;
+                continue;
+            }
             uint32_t *k = e[i].kind == BGN_KIND_UNIFORM ? c->uniform : is_buffer(e[i].kind) ? c->storage : is_sampler(e[i].kind) ? c->smp : e[i].kind == BGN_KIND_TEXTURE ? c->tex : c->stex;
             k[s]++;
         }
@@ -80,17 +85,28 @@ static void count(Counts *c, const BgnBinding *e, uint32_t n) {
 }
 static char *count_problem(WGPUDevice d, const Counts *c) {
     const WGPULimits *l = &d->limits;
-#define CHECK(have, limit, what, where) if ((have) > (limit)) return bgn_format_text("Too many bindings of type %s in %s, limit is %u, count was %u. Check the limit `" #limit "` passed to wgpuAdapterRequestDevice", what, where, limit, have)
-    CHECK(c->dyn_uniform, l->maxDynamicUniformBuffersPerPipelineLayout, "dynamic uniform buffers", "the pipeline layout");
-    CHECK(c->dyn_storage, l->maxDynamicStorageBuffersPerPipelineLayout, "dynamic storage buffers", "the pipeline layout");
+    const WGPUNativeLimits *native = &d->native;
+#define CHECK(have, from, limit, what, where) if ((have) > from->limit) return bgn_format_text("Too many bindings of type %s in %s, limit is %u, count was %llu. Check the limit `" #limit "` passed to wgpuAdapterRequestDevice", what, where, from->limit, (unsigned long long)(have))
+    CHECK(c->dyn_uniform, l, maxDynamicUniformBuffersPerPipelineLayout, "dynamic uniform buffers", "the pipeline layout");
+    CHECK(c->dyn_storage, l, maxDynamicStorageBuffersPerPipelineLayout, "dynamic storage buffers", "the pipeline layout");
     for (int s = 0; s < 3; s++) {
-        CHECK(c->uniform[s], l->maxUniformBuffersPerShaderStage, "UniformBuffers", stage_names[s]);
-        CHECK(c->storage[s], l->maxStorageBuffersPerShaderStage, "StorageBuffers", stage_names[s]);
-        CHECK(c->tex[s], l->maxSampledTexturesPerShaderStage, "SampledTextures", stage_names[s]);
-        CHECK(c->stex[s], l->maxStorageTexturesPerShaderStage, "StorageTextures", stage_names[s]);
-        CHECK(c->smp[s], l->maxSamplersPerShaderStage, "Samplers", stage_names[s]);
+        CHECK(c->uniform[s], l, maxUniformBuffersPerShaderStage, "UniformBuffers", stage_names[s]);
+        CHECK(c->storage[s], l, maxStorageBuffersPerShaderStage, "StorageBuffers", stage_names[s]);
+        CHECK(c->tex[s], l, maxSampledTexturesPerShaderStage, "SampledTextures", stage_names[s]);
+        CHECK(c->stex[s], l, maxStorageTexturesPerShaderStage, "StorageTextures", stage_names[s]);
+        CHECK(c->smp[s], l, maxSamplersPerShaderStage, "Samplers", stage_names[s]);
+        CHECK(c->elements[s], native, maxBindingArrayElementsPerShaderStage, "BindingArrayElements", stage_names[s]);
+        CHECK(c->smp_elements[s], native, maxBindingArraySamplerElementsPerShaderStage, "BindingArraySamplerElements", stage_names[s]);
     }
 #undef CHECK
+    return NULL;
+}
+
+/* Metal has no such rule, but the official library keeps it on every system because Vulkan needs it. */
+static char *mix_problem(const Counts *c) {
+    if (!c->arrays) return NULL;
+    if (c->dyn_uniform || c->dyn_storage) return bgn_format_text("Bind groups may not contain both a binding array and a dynamically offset buffer");
+    if (c->uniform[0] || c->uniform[1] || c->uniform[2]) return bgn_format_text("Bind groups may not contain both a binding array and a uniform buffer");
     return NULL;
 }
 
@@ -166,6 +182,7 @@ WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice d, WGPUBindGroupL
         Counts c = {0};
         count(&c, e, n);
         why = count_problem(d, &c);
+        if (!why) why = mix_problem(&c);
     }
     if (!why) return bgn_layout_make(d, e, n, false, desc->label);
     free(e);
@@ -369,10 +386,14 @@ WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice d, WGPUBindGroupDescriptor co
             uint64_t size = in->size;
             if (!size) bgn_panic("%s: invalid size for buffer binding %u", fn, in->binding);
             if ((why = buffer_problem(d, e, b, in->offset, &size))) break;
+            os_unfair_lock_lock(&d->life); /* another thread may be destroying the buffer */
+            id<MTLBuffer> mtl = b->mtl;
+            os_unfair_lock_unlock(&d->life);
+            if (!mtl) { why = bgn_format_text("Buffer with '%s' label has been destroyed", bgn_label(b)); break; }
             bgn_ref(b);
             g->buf_uses[g->nbuf_uses++] = (BgnBufUse){b, e->kind == BGN_KIND_UNIFORM ? USE_UNIFORM : e->kind == BGN_KIND_STORAGE_READ ? USE_STORAGE_READ : USE_STORAGE_RW};
             g->sizes[k] = size;
-            bind = (BgnBufBind){b->mtl, in->offset, e->dynamic ? e->dyn_index : BGN_NONE};
+            bind = (BgnBufBind){mtl, in->offset, e->dynamic ? e->dyn_index : BGN_NONE};
             if (e->dynamic) g->dyn[e->dyn_index] = (BgnDyn){b->size - in->offset - size, e->binding, e->kind == BGN_KIND_UNIFORM ? d->limits.minUniformBufferOffsetAlignment : d->limits.minStorageBufferOffsetAlignment};
             if (e->kind == BGN_KIND_STORAGE_READ_WRITE) {
                 g->writes = true;
