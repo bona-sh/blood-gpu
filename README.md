@@ -21,7 +21,7 @@
   <a href="#architecture">Architecture</a>
 </p>
 
-`blood-gpu` is a from-scratch implementation of the `wgpu` runtime and the `naga` shader compiler in [Blood](https://github.com/anomalyco/blood). It has 18 packages, about 174,000 lines of Blood, and no dependency on the Rust code it reimplements.
+`blood-gpu` is a from-scratch implementation of the `wgpu` runtime and the `naga` shader compiler in [Blood](https://github.com/anomalyco/blood). It has 18 packages, about 175,000 lines of Blood, and no dependency on the Rust code it reimplements.
 
 - **A drop-in `libwgpu_native.dylib` for Apple silicon.** It has the same headers and the same 228 functions as the official `wgpu-native` 29.0.1.1, so a program built against that release runs on it without a rebuild. Available as a [GitHub Release](https://github.com/julionav/blood-gpu/releases) tarball or via `npm install blood-gpu`. The shader compiler is Blood; the Metal runtime is Objective-C.
 - **The same pictures.** Twelve test scenes, most of them demanding, and thirteen official WebGPU samples render on both libraries. They come out **bit for bit** the same. In one scene the official library itself alternates between two pictures on an M4 Max, and this one draws one of the two.
@@ -53,7 +53,7 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 |---|---|
 | [Scenes](tests/native/scenes/): PBR with shadows, deferred lighting, ocean, clouds, fluid, path tracer, GPU culling, reflection probe, 10,000s of draws | **12 / 12** bit-identical. On the M4 Max the official library draws GPU culling in one of two ways from run to run, and this one matches one of them exactly. On a busy M4 Max a few pixels of the ocean and of the many draws change from run to run with either library; both then have to give the same picture at least once |
 | [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
-| [Compute shaders](tests/native/compute/), result against result | 261 shaders: 183 the same, 78 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs. |
+| [Compute shaders](tests/native/compute/), result against result | 266 shaders: 183 the same, 83 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs. |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
 | [Programs for past bugs](tests/native/regress/) | **38 / 38** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
@@ -70,6 +70,7 @@ Where the official library breaks the WebGPU or WGSL specification, this one fol
 - doesn't reset a variable declared in a loop.
 - adds up old numbers in a loop that reads a buffer and writes to it: Apple's compiler takes the first value for all rounds, unless a [fence](pkg/naga_msl/module_writer.blood) stops it.
 - gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
+- divides numbers from `0xffffff80` up wrongly when Apple's compiler can work them out but not the divisor. `0xffffff80u % n` is `0xffffff82` for `n = 1`, not 0.
 - decides while a command encoder is recorded whether a texture still has contents. If another encoder, submitted first, drops them with `StoreOp_Discard`, it shows the dropped contents instead of zeros, and may zero what was stored afterwards.
 
 ### Against Rust `wgpu` and `naga` 31.0.1
@@ -118,7 +119,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 |---|---|
 | `blood check --all-errors` | All 18 packages |
 | `blood lint` | All 18 packages, with style advisories remaining |
-| `blood test --release` | **1,046 tests** |
+| `blood test --release` | **1,023 tests** |
 | Apple's Metal API validation (`MTL_DEBUG_LAYER=1`) | 71 tests, 41 of them on the GPU, with **no errors or warnings**: compute, render, MSAA, MRT, queries, argument buffers, ray tracing, mesh shaders, BC1/ASTC, indirect command buffers |
 | Zero-allocation proofs, `@budget(max_heap_allocs: 0)` | Hot paths in `wgpu_types`, `wgpu_core`, `naga_valid`, `naga_msl` and the Vulkan allocator |
 | Malformed SPIR-V | 5,000 mutations; the fast and full verifiers must agree on each |
@@ -134,7 +135,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max.
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. On the M4 Max, this library gave the right numbers for all 9,600 random programs with loops, and the official one was wrong for 64 of the 4,800 that it ran too ([`run_loops.sh`](tests/native/run_loops.sh)). On the M1 Max, this library got all of 2,400 right, and the official one was wrong for 28.
 - Very rarely Apple's compiler crashes on valid Metal code. It did on 1 of 1,200 random programs through this library and on 2 of 1,000 through the official one. The library then tries once more with a slower guard in the loops, which works for the only such program known.
-- **Version 0.1.0 has faults that are fixed since.** In the library: without the fence, 57 of 8,000 random programs with loops were wrong on the M4 Max (87 with the official library); there is no second try when Apple's compiler crashes; and with 64-bit integers, `/` and `%` don't compile and a `vec3` followed by another struct member is read from the wrong place, as with the official library. In the `blood-gpu` command: a shift that is used twice gets the type of its count, so `u64(x) << 33u` loses its upper half and a shifted `i32` is divided and compared as unsigned.
+- **Version 0.1.0 has faults that are fixed since.** In the library: without the fence, 57 of 8,000 random programs with loops were wrong on the M4 Max (87 with the official library); there is no second try when Apple's compiler crashes; and with 64-bit integers, `/` and `%` don't compile and a `vec3` followed by another struct member is read from the wrong place, as with the official library. In both, and in the official library: some divisions of numbers near 2^32 are wrong when Apple's compiler can work the number out ([more](#what-the-shader-compiler-refuses)), and so are some bit fields without bits. In the `blood-gpu` command: a shift that is used twice gets the type of its count, so `u64(x) << 33u` loses its upper half and a shifted `i32` is divided and compared as unsigned.
 - SPIR-V, HLSL and GLSL output is checked less than MSL. In the last run, of 1,045 outputs for 349 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 762 and rejected 16, all of them shaders whose output from Rust `naga` they reject too. Blood refused to write the remaining 267. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this. No Vulkan, Direct3D or OpenGL driver has run any of it: the GPU results come from reading it back and running it on Metal.
 - Everything here has only been run on macOS.
 
@@ -306,7 +307,7 @@ A shader that Blood can't translate fails with a reason. How much of the other o
 
 `@early_depth_test` is accepted but has no effect in MSL.
 
-In the C library, MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong. A zero that is hidden in the same way is added to the numerator of an integer division, unless the divisor is a constant: Apple's compiler divides numerators from `0xffffff80` to `0xffffffff` wrongly when it can work them out, which it even does with a value from a buffer inside `if a == 0xffffffffu`. A shader that reads and writes the same buffer starts with a memory fence, because Apple's compiler can otherwise read a value before the loop that changes it. The fence needs Metal 3.2, which the C library always uses. The `blood-gpu` command, the npm package's `compileWgsl` and `naga_msl.write_string` use an older writer: its loops read a `volatile` flag instead of counting, and it writes no fence.
+In the C library, MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong. A zero that is hidden in the same way is added to the numerator of an integer division, unless the divisor is a constant: Apple's compiler divides numerators from `0xffffff80` to `0xffffffff` wrongly when it can work them out, which it even does with a value from a buffer inside `if a == 0xffffffffu`. The bits of `extractBits` and `insertBits` are guarded too when there may be none of them. A shader that reads and writes the same buffer starts with a memory fence, because Apple's compiler can otherwise read a value before the loop that changes it. The fence needs Metal 3.2, which the C library always uses. The `blood-gpu` command, the npm package's `compileWgsl` and `naga_msl.write_string` use an older writer. It treats divisions and bit fields in the same way, but its loops read a `volatile` flag instead of counting, and it writes no fence.
 
 **Next:** finish the SPIR-V output, make the HLSL and GLSL writers faster, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
 
@@ -505,21 +506,21 @@ Solid lines work today; dotted lines aren't connected. `wgpu_native` has a Metal
 | [`wgpu_types_core`](pkg/wgpu_types_core/) | 377 | 1 | Shared enums, limits and usage flags |
 | [`wgpu_types`](pkg/wgpu_types/) | 10,782 | 133 | Packed format tables, limits, copy math, C layouts |
 | [`naga_ir_core`](pkg/naga_ir_core/) | 387 | 1 | Shared shader IR |
-| [`naga_ir`](pkg/naga_ir/) | 12,316 | 47 | Layout, type inference, constant evaluation, compaction |
-| [`naga_wgsl`](pkg/naga_wgsl/) | 15,946 | 98 | WGSL parser and lowering |
+| [`naga_ir`](pkg/naga_ir/) | 12,359 | 47 | Layout, type inference, constant evaluation, compaction |
+| [`naga_wgsl`](pkg/naga_wgsl/) | 16,013 | 98 | WGSL parser and lowering |
 | [`naga_valid`](pkg/naga_valid/) | 17,093 | 260 | IR validator |
-| [`naga_msl`](pkg/naga_msl/) | 16,178 | 65 | Metal output |
+| [`naga_msl`](pkg/naga_msl/) | 16,475 | 65 | Metal output |
 | [`naga_spv`](pkg/naga_spv/) | 19,001 | 45 | SPIR-V reader, verifier and writer |
 | [`naga_hlsl_glsl`](pkg/naga_hlsl_glsl/) | 13,432 | 19 | GLSL parser; HLSL, GLSL and WGSL output |
 | [`naga_glsl`](pkg/naga_glsl/) | 5,270 | 6 | GLSL reader |
-| [`naga_text`](pkg/naga_text/) | 514 | 3 | Writes the MSL of a list of shaders, for comparisons |
+| [`naga_text`](pkg/naga_text/) | 517 | 3 | Writes the MSL of a list of shaders, for comparisons |
 | [`wgpu_core`](pkg/wgpu_core/) | 12,694 | 51 | Handles, state tracking, barriers, validation |
 | [`wgpu_hal`](pkg/wgpu_hal/) | 14,283 | 119 | Direct3D 12, OpenGL ES and Noop backends |
 | [`wgpu_hal_metal`](pkg/wgpu_hal_metal/) | 9,095 | 38 | Metal backend, over a small Objective-C bridge |
 | [`wgpu_hal_vulkan`](pkg/wgpu_hal_vulkan/) | 15,050 | 48 | Vulkan 1.3 backend and memory allocator |
 | [`wgpu_api`](pkg/wgpu_api/) | 5,985 | 13 | Public API and C library, with a C fast path for recording |
-| [`blood_gpu`](pkg/blood_gpu/) | 4,297 | 33 | WGSL-to-Metal pipeline and command-line tool |
-| [`wgpu_native`](pkg/wgpu_native/) | 1,368 | 25 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
+| [`blood_gpu`](pkg/blood_gpu/) | 4,399 | 38 | WGSL-to-Metal pipeline and command-line tool |
+| [`wgpu_native`](pkg/wgpu_native/) | 1,556 | 37 | The drop-in `libwgpu_native.dylib`: a shader service in Blood and about 6,500 lines of Objective-C on Metal |
 
 Three ideas run through the code:
 
