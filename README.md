@@ -69,6 +69,7 @@ Where the official library breaks the WebGPU or WGSL specification, this one fol
 - doesn't reset a variable declared in a loop.
 - adds up old numbers in a loop that reads a buffer and writes to it: Apple's compiler takes the first value for all rounds, unless a [fence](pkg/naga_msl/module_writer.blood) stops it.
 - gives `firstLeadingBit(0xffffffffu)` as `0xffffffff`.
+- decides while a command encoder is recorded whether a texture still has contents. If another encoder, submitted first, drops them with `StoreOp_Discard`, it shows the dropped contents instead of zeros, and may zero what was stored afterwards.
 
 ### Against Rust `wgpu` and `naga` 31.0.1
 
@@ -171,7 +172,7 @@ And on an **Apple M4 Max** that other programs were using too, measured in the s
 | GPU-driven culling | 3.5 | **3.4** (1.03×) | 0.8 | **0.4** | 2.9 | 2.9 |
 | Clouds | 4.4 | 4.4 (1.00×) | 0.7 | **0.3** | **4.2** | 4.3 |
 
-**Starting** takes about as long as with the official library, or less. This is the time to create the device, the shader modules and the pipelines, in milliseconds. It's the middle of five runs with a filled shader cache, and each library had a cache of its own. Both machines were busy with other programs, and in most scenes the single runs of the two libraries overlap:
+**Starting** takes about as long as with the official library, or less. This is the time to create the device, the shader modules and the pipelines, in milliseconds. It's the middle of five runs with a filled shader cache, and each library had a cache of its own. Both machines were busy with other programs. On the M4 Max every run of this library was faster than every run of the official one; on the M1 Max the runs of the two overlap in most scenes:
 
 | Scene | M1 Max: `wgpu-native` | `blood-gpu` | M4 Max: `wgpu-native` | `blood-gpu` |
 |---|---:|---:|---:|---:|
@@ -185,6 +186,8 @@ And on an **Apple M4 Max** that other programs were using too, measured in the s
 With an empty cache, measured on the M4 Max only, both need 0.9 to 2.5 seconds for a scene.
 
 An earlier version of this page said that creating pipelines is much slower here. That was a fault of the measurement. The first shader a program compiles also has to open Metal's shader cache. `wgpu-native` does that while it creates the device, which wasn't timed; here it happens in the first pipeline, which was.
+
+One slow start is still unexplained. Command line programs share one shader cache, and where that had grown past 1 GB, Metal compiled some shaders again in every run for more than an hour. That hit both libraries, but this one more often: starting the particles then took about 0.9 seconds here and 0.5 with `wgpu-native`. Later, on the same machine, it was gone.
 
 [`tests/native/bench_scenes.sh`](tests/native/bench_scenes.sh) runs both libraries in turn and prints medians.
 
