@@ -346,27 +346,34 @@ priv fn unused_result(source: str, fn_ident: TemplateIdent) -> WgslError {
     wgsl_error(.UnusedMustUse, fn_ident.name_span, "unused return value from function annotated with @must_use")
 }
 
-/// Whether control can leave `body` at its end, judged like `naga::proc::ensure_block_returns`: by the
-/// last statement alone, so a loop counts as falling through even when nothing leaves it.
-priv fn falls_off_end(tu: TranslationUnit, body: SliceRange) -> bool {
-    let i = (body.start + body.len).to_u64()
-    while i > body.start.to_u64() {
-        i -= 1
-        match tu.stmts[tu.u32_pool[i].to_u64()].kind {
-            // These leave nothing behind.
-            .ConstAssert { .. } | .LocalDecl { kind: .Const, .. } | .LocalDecl { kind: .Var, init: NONE_U32, .. } => {}
-            .LocalDecl { init, .. } if tu.exprs[init.to_u64()].kind is .NumberLit { .. } | .BoolLit { .. } => {}
-            .Return { .. } | .Discard | .Break | .Continue => return false
-            .Block { stmts } => return falls_off_end(tu, stmts)
-            .If { accept, reject, .. } => return falls_off_end(tu, accept) || falls_off_end(tu, reject)
+/// Whether control can leave `body` at its end. naga looks at the last statement alone, so it refuses functions with
+/// unreachable code after a `return`, or that end in a loop without a `break`, which WGSL allows.
+priv fn falls_off_end(tu: TranslationUnit, body: SliceRange) -> bool { exits(tu, body) & EXIT_NEXT != 0 }
+
+const EXIT_NEXT: u32 = 1
+const EXIT_BREAK: u32 = 2
+
+/// Where control goes from `body`: on, or to the end of the loop or `switch` around it.
+priv fn exits(tu: TranslationUnit, body: SliceRange) -> u32 {
+    let breaks: u32 = 0
+    for i in body.start..body.start + body.len {
+        let to = match tu.stmts[tu.u32_pool[i.to_u64()].to_u64()].kind {
+            .Break => EXIT_BREAK
+            .Return { .. } | .Discard | .Continue => 0
+            .Block { stmts } => exits(tu, stmts)
+            .If { accept, reject, .. } => exits(tu, accept) | exits(tu, reject)
             .Switch { cases, .. } => {
-                for ci in cases.start..cases.start + cases.len {
-                    if falls_off_end(tu, tu.switch_cases[ci.to_u64()].body) { return true }
-                }
-                return false
+                let any: u32 = 0
+                for c in cases.start..cases.start + cases.len { any |= exits(tu, tu.switch_cases[c.to_u64()].body) }
+                if any != 0 { EXIT_NEXT } else { 0 }
             }
-            _ => return true
+            .Loop { body: inner, break_if, .. } => {
+                if break_if != NONE_U32 || exits(tu, inner) & EXIT_BREAK != 0 { EXIT_NEXT } else { 0 }
+            }
+            _ => EXIT_NEXT
         }
+        breaks |= to & EXIT_BREAK
+        if to & EXIT_NEXT == 0 { return breaks }
     }
-    true
+    breaks | EXIT_NEXT
 }

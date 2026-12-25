@@ -21,12 +21,14 @@ fn ModuleWriter.line(mut w: ModuleWriter, level: u32, s: str) {
     w.out.push_byte(10)
 }
 
-fn ModuleWriter.choose_baked(mut w: ModuleWriter, cx: ExprContext, info: FunctionInfo) {
+fn ModuleWriter.choose_baked(mut w: ModuleWriter, cx: ExprContext, info: naga_ir.FunctionInfo) {
     w.named.clear()
     w.baked.clear()
+    w.hoisted.clear()
     let n = cx.exprs.data.len()
     for i in 0..n {
         w.named.push(.None)
+        w.hoisted.push(.None)
         w.baked.push(bake_ref_count(cx.exprs.data[i]) <= info.ref_counts[i])
     }
     // Operands that end up in the text more than once.
@@ -55,9 +57,16 @@ fn ModuleWriter.bake(mut w: ModuleWriter, h: Option<naga_ir.Handle>) {
     if h is .Some(h) { w.baked[h.index.to_u64()] = true }
 }
 
-/// `type name = `; from the end of the statement on, the expression is `name`.
-fn ModuleWriter.start_temporary(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, name: str) fails { MslError } {
-    w.emit("${value_type_name(cx.module, w.names, cx.types[h.index.to_u64()])?} $name = ")
+/// `type name = `, or `name = ` for a variable that exists already. Returns the name, which the expression has from the
+/// end of the statement on.
+fn ModuleWriter.start_temporary(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, move name: str) -> str fails { MslError } {
+    if w.hoisted[h.index.to_u64()] is .Some(variable) {
+        name = variable.clone()
+    } else {
+        w.emit("${value_type_name(cx.module, w.names, cx.types[h.index.to_u64()])?} ")
+    }
+    w.emit("$name = ")
+    name
 }
 
 fn ModuleWriter.set_name(mut w: ModuleWriter, h: naga_ir.Handle, move name: str) {
@@ -66,15 +75,13 @@ fn ModuleWriter.set_name(mut w: ModuleWriter, h: naga_ir.Handle, move name: str)
 
 /// Start `type _eN = ` for a statement's result.
 fn ModuleWriter.start_result(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
-    let name = "_e${h.index}"
-    w.start_temporary(cx, h, name)?
+    let name = w.start_temporary(cx, h, "_e${h.index}")?
     w.set_name(h, move name)
 }
 
 /// The same with a name nobody has asked for.
 fn ModuleWriter.start_unnamed_result(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle) fails { MslError } {
-    let name = namer_call(mut w.namer, "")
-    w.start_temporary(cx, h, name)?
+    let name = w.start_temporary(cx, h, namer_call(mut w.namer, ""))?
     w.set_name(h, move name)
 }
 
@@ -108,16 +115,16 @@ fn ModuleWriter.put_emit(
     if cx.ty(h).pointer_space(cx.module.types).is_some() { return }
     let name: str = if f.named_expressions.lookup(h) is .Some(given) {
         namer_call(mut w.namer, given)
-    } else if w.baked[h.index.to_u64()] {
+    } else if w.baked[h.index.to_u64()] || w.hoisted[h.index.to_u64()].is_some() {
         "_e${h.index}"
     } else {
         return
     }
     w.indent(level)
-    w.start_temporary(cx, h, name)?
+    let variable = w.start_temporary(cx, h, move name)?
     w.put_expression(cx, h, true)?
     w.emit(";\n")
-    w.set_name(h, move name)
+    w.set_name(h, move variable)
 }
 
 fn ends_block(b: naga_ir.Block) -> bool {
@@ -135,11 +142,25 @@ fn ModuleWriter.put_block(
     b: naga_ir.Block,
     level: u32,
 ) fails { MslError } {
+    w.put_statements(cx, f, b, level)?
+    w.end_temporaries(b)
+}
+
+fn ModuleWriter.put_statements(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    f: naga_ir.Function,
+    b: naga_ir.Block,
+    level: u32,
+) fails { MslError } {
     w.nesting += 1
     if w.nesting > MAX_NESTING { fail unsupported("blocks this deep") }
     for s in b.stmts { w.put_statement(cx, f, s, level)? }
     w.nesting -= 1
-    // Their temporaries end with the block.
+}
+
+/// What the statements of a block named isn't there after it.
+fn ModuleWriter.end_temporaries(mut w: ModuleWriter, b: naga_ir.Block) {
     for s in b.stmts {
         if s is .Emit { range } {
             for i in range.start..range.end { w.named[i.to_u64()] = .None }
@@ -200,6 +221,9 @@ fn ModuleWriter.put_statement(
         .Kill => w.line(level, "metal::discard_fragment();")
         .ControlBarrier { flags } | .MemoryBarrier { flags } => w.put_barrier(flags, level)
         .Store { pointer, value } => {
+            if cx.ty(pointer) is .Pointer { base, space: .Storage { .. } } {
+                if has_padding(cx.module, base)? { return w.put_padded_store(cx, pointer, value, base, level)? }
+            }
             w.indent(level)
             let policy = cx.policy(pointer)
             if cx.is_atomic_pointer(pointer) {
@@ -261,6 +285,62 @@ fn ModuleWriter.put_statement(
     }
 }
 
+/// WGSL never writes the bytes between the members of a structure, the columns of a matrix or the elements of an array;
+/// Metal's assignment of a whole value copies them, and so does naga's text.
+fn ModuleWriter.put_padded_store(
+    mut w: ModuleWriter,
+    cx: ExprContext,
+    pointer: naga_ir.Handle,
+    value: naga_ir.Handle,
+    ty: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    let to = namer_call(mut w.namer, "to")
+    let stored = namer_call(mut w.namer, "stored")
+    w.line(level, "{")
+    w.indent(level + 1)
+    w.emit("device auto& $to = ")
+    w.put_chain(cx, pointer, cx.policy(pointer))?
+    w.emit(";\n")
+    w.indent(level + 1)
+    w.put_between(cx, "const auto $stored = ", value, ";\n")?
+    w.put_parts(cx.module, to, stored, ty, level + 1)?
+    w.line(level, "}")
+}
+
+fn ModuleWriter.put_parts(
+    mut w: ModuleWriter,
+    m: naga_ir.Module,
+    to: str,
+    value: str,
+    ty: naga_ir.Handle,
+    level: u32,
+) fails { MslError } {
+    if !has_padding(m, ty)? {
+        w.line(level, "$to = $value;")
+        return
+    }
+    match m.types.data[ty.index.to_u64()].inner {
+        .Struct { members, .. } => {
+            for i in 0..members.len() {
+                let name = w.names.members[ty.index.to_u64()][i].clone()
+                w.put_parts(m, "$to.$name", "$value.$name", members[i].ty, level)?
+            }
+        }
+        .Matrix { columns, .. } => {
+            for i in 0..columns.count() { w.line(level, "$to[$i] = $value[$i];") }
+        }
+        .Array { base, size, .. } => {
+            let count = array_count(m, size)? ?? fail invalid("stored an array without a length")
+            let i = namer_call(mut w.namer, "i")
+            w.line(level, "for (uint $i = 0; $i < $count; $i++) {")
+            w.put_parts(m, "$to.$WRAPPED_ARRAY_FIELD[$i]", "$value.$WRAPPED_ARRAY_FIELD[$i]", base, level + 1)?
+            w.line(level, "}")
+        }
+        _ => {}
+    }
+}
+
 fn ModuleWriter.put_loop(
     mut w: ModuleWriter,
     cx: ExprContext,
@@ -272,36 +352,73 @@ fn ModuleWriter.put_loop(
 ) fails { MslError } {
     let gated = !continuing.is_empty() || break_if.is_some()
     let gate = if gated { namer_call(mut w.namer, "loop_init") } else { "" }
-    // Metal may assume every loop ends, and delete or misplace code around one that doesn't, so every loop counts its
-    // rounds, as in naga. naga starts at a constant though, and Apple's compiler (metalfe-32023.928.1, macOS 26.6) gets
-    // up to 4% of random programs with such loops wrong. A first value it doesn't know, and that may differ between
-    // threads as far as it knows, also keeps it from running the loop once for all threads, which can go wrong as well.
-    let bounded = cx.options.force_loop_bounding
-    let bound = if bounded { namer_call(mut w.namer, "loop_bound") } else { "" }
-    if bounded {
+    // Metal may assume every loop ends, and delete or misplace code around one that doesn't. naga makes every loop end
+    // with a counter, and Apple's compiler (metalfe-32023.928.1, macOS 26.6) gets about 3% of random programs with such
+    // loops wrong. It doesn't when the counter's first value is unknown to it.
+    //
+    // Loops that surely end need no counter, but without one Metal unrolls them, which rounds differently from naga's.
+    let counted = cx.options.force_loop_bounding
+    let bound = if counted { namer_call(mut w.namer, "loop_bound") } else { "" }
+    if counted {
         if w.loop_limit.is_empty() { w.loop_limit = namer_call(mut w.namer, "loop_limit") }
         w.line(level, "uint2 $bound = uint2(${w.loop_limit});")
     }
-    if gated { w.line(level, "bool $gate = true;") }
+    let hoisted: Vec<naga_ir.Handle> = []
+    if gated {
+        w.line(level, "bool $gate = true;")
+        hoisted = values_from_body(cx, body, continuing, break_if)
+        for h in hoisted {
+            let name = namer_call(mut w.namer, "carried")
+            w.line(level, "${value_type_name(cx.module, w.names, cx.types[h.index.to_u64()])?} $name;")
+            w.hoisted[h.index.to_u64()] = .Some(name.clone())
+            w.set_name(h, move name)
+        }
+    }
     w.line(level, "while(true) {")
-    if bounded {
+    if counted {
         w.line(level + 1, "if (metal::all($bound == uint2(0u))) { break; }")
         w.line(level + 1, "$bound -= uint2($bound.y == 0u, 1u);")
     }
     if gated {
         w.line(level + 1, "if (!$gate) {")
-        w.put_block(cx, f, continuing, level + 2)?
+        w.put_statements(cx, f, continuing, level + 2)?
         if break_if is .Some(condition) {
             w.indent(level + 2)
             w.put_between(cx, "if (", condition, ") {\n")?
             w.line(level + 3, "break;")
             w.line(level + 2, "}")
         }
+        w.end_temporaries(continuing)
         w.line(level + 1, "}")
         w.line(level + 1, "$gate = false;")
+        for h in hoisted { w.named[h.index.to_u64()] = .None }
     }
     w.put_block(cx, f, body, level + 1)?
     w.line(level, "}")
+}
+
+/// Values that a loop's `continuing` uses and its body works out: a `let`, or what a `let` for a pointer indexes with.
+fn values_from_body(
+    cx: ExprContext,
+    body: naga_ir.Block,
+    continuing: naga_ir.Block,
+    break_if: Option<naga_ir.Handle>,
+) -> Vec<naga_ir.Handle> {
+    let from_body: Vec<naga_ir.Handle> = []
+    let seen: Set<u32> = Set.new()
+    let next = continuing.operands()
+    continuing.push_emitted(mut next)
+    if break_if is .Some(h) { next.push(h) }
+    loop {
+        let h = next.pop() catch { NotFound { .. } => break }
+        if !seen.insert(h.index) { continue }
+        if cx.ty(h).pointer_space(cx.module.types).is_none() && body.evaluates(h) {
+            from_body.push(h)
+        } else {
+            next.append_copy(cx.at(h).operands())
+        }
+    }
+    from_body
 }
 
 fn ModuleWriter.put_return(
@@ -362,7 +479,7 @@ fn ModuleWriter.put_function_call(
         first = false
         w.put_expression(cx, a, true)?
     }
-    let uses: view FunctionInfo = cx.info.functions[function.index.to_u64()]
+    let uses: view naga_ir.FunctionInfo = cx.info.functions[function.index.to_u64()]
     let needs_sizes = false
     for g in 0..uses.globals.len() {
         if uses.globals[g] == 0 { continue }

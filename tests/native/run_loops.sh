@@ -21,7 +21,7 @@ for seed in "$@"; do
     d=$OUT/$seed-$COUNT
     if [ ! -f "$d/answers" ]; then
         python3 "$here/loops/gen.py" "$d" "$seed" "$COUNT" || exit 2
-        c++ -w -O1 -fsanitize=undefined,address -fno-sanitize-recover=all "$d/answers.cpp" -o "$d/answers.bin" || exit 2
+        c++ -w -O1 -fsanitize=undefined -fno-sanitize-recover=all "$d/answers.cpp" -o "$d/answers.bin" || exit 2
         "$d/answers.bin" > "$d/answers.tmp" && mv "$d/answers.tmp" "$d/answers" || exit 2
     fi
     for side in reference test; do

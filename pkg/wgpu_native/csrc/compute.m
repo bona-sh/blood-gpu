@@ -11,8 +11,6 @@ bool bgn_check_timestamps(BgnRec *r, const char *fn, WGPUDevice d, const WGPUPas
     if (a == b) { bgn_rec_error(r, fn, NULL, a == BGN_NONE ? "At least one of the beginning and end timestamps must be written" : "The beginning and end of a pass cannot write the same timestamp query"); return false; }
     if ((a != BGN_NONE && a >= q->count) || (b != BGN_NONE && b >= q->count)) { bgn_rec_error(r, fn, NULL, "Timestamp query index is out of range for a query set of size %u", q->count); return false; }
     bgn_rec_use(r, q);
-    if (a != BGN_NONE) atomic_store(&q->written[a], 1);
-    if (b != BGN_NONE) atomic_store(&q->written[b], 1);
     return true;
 }
 
@@ -23,7 +21,7 @@ WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, 
     WGPUComputePassEncoder p = bgn_new(sizeof *p, BGN_COMPUTE_PASS, d, desc ? desc->label : (WGPUStringView){0});
     BgnRec *r = bgn_encoder_rec(e, fn);
     p->obj.error = true;
-    if (!r) return p;
+    if (!r) { p->end_error = e->finished || e->open; return p; }
     const WGPUPassTimestampWrites *ts = desc ? desc->timestampWrites : NULL;
     if (ts && !bgn_check_timestamps(r, fn, d, ts)) return p;
     if (r->ndiscards) bgn_flush_discards(r);
@@ -79,10 +77,13 @@ static void close_pass(WGPUComputePassEncoder p) {
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
     NEED(p, "compute pass encoder");
     const char *fn = "wgpuComputePassEncoderEnd";
+    bool again = p->end_error;
+    p->end_error = true;
     if (!p->rec) {
-        if (!p->obj.error) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended");
+        if (again) bgn_error(p->obj.device, fn, bgn_label(p), "The compute pass has already ended, or its encoder could not begin it");
         return;
     }
+    if (p->parent->finished) bgn_error(p->obj.device, fn, bgn_label(p), "The command encoder was finished before the compute pass ended");
     if (p->debug_depth) bgn_rec_error(p->rec, fn, NULL, "A debug group was not popped before the pass ended");
     close_pass(p);
 }
@@ -93,7 +94,7 @@ void bgn_compute_pass_free(WGPUComputePassEncoder p) {
         close_pass(p);
     }
     bgn_unref(p->parent);
-    free(p->scope.t);
+    bgn_scope_free(&p->scope);
     free(p);
 }
 
@@ -128,11 +129,13 @@ static bool check_scope(WGPUComputePassEncoder p, BgnRec *r, const char *fn, WGP
     bool writes = false;
     for (uint32_t i = 0; i < l->ngroups; i++) writes |= l->groups[i] && p->b.bg[i] && p->b.bg[i]->writes;
     if (!writes) return true;
-    p->scope.id = bgn_pass_id();
-    p->scope.n = 0;
-    for (uint32_t i = 0; i < l->ngroups; i++)
-        if (l->groups[i] && p->b.bg[i] && !bgn_scope_group(&p->scope, r, fn, p->b.bg[i])) return false;
-    return !indirect || bgn_scope_buffer(&p->scope, r, fn, indirect, USE_FIXED);
+    bgn_scope_begin(&p->scope);
+    bool ok = true;
+    for (uint32_t i = 0; i < l->ngroups && ok; i++)
+        if (l->groups[i] && p->b.bg[i]) ok = bgn_scope_group(&p->scope, r, fn, p->b.bg[i]);
+    if (ok && indirect) ok = bgn_scope_buffer(&p->scope, r, fn, indirect, USE_FIXED);
+    bgn_scope_end(&p->scope);
+    return ok;
 }
 
 static void use_arrays(id<MTLComputeCommandEncoder> enc, WGPUBindGroup g) {
@@ -156,7 +159,7 @@ static bool prepare(WGPUComputePassEncoder p, BgnRec *r, const char *fn, WGPUBuf
         if (!same && g->has_arrays) use_arrays(p->enc, g);
         b->applied[i] = g;
     }
-    bgn_put_sizes(p->enc, BGN_STAGE_COMPUTE, &p->s, &p->pipe->cs, b, NULL);
+    bgn_put_sizes(p->enc, BGN_STAGE_COMPUTE, &p->s, &p->pipe->cs, b, NULL, NULL);
     if (b->dirty & DIRTY_IMM && l->immediates && p->pipe->cs.uses_immediates) bgn_put_bytes(p->enc, BGN_STAGE_COMPUTE, &p->s, 0, b->imm, l->immediates);
     b->dirty = 0;
     return true;

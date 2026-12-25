@@ -69,9 +69,11 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     BgnSubmission *s = bgn_calloc(1, sizeof *s);
     s->index = index;
     s->recs = recs;
-    uint32_t n = 0;
+    /* A list of its own, because the recordings may be recycled as soon as the last one is committed. */
+    NSMutableArray<id<MTLCommandBuffer>> *list = [NSMutableArray new];
     for (BgnRec *r = recs; r; r = r->next) {
-        n += 1 + (uint32_t)r->before.count;
+        if (r->before.count) [list addObjectsFromArray:r->before];
+        [list addObject:r->cb];
         for (uint32_t i = 0; i < r->nused; i++) {
             if (r->used[i]->kind != BGN_BUFFER) continue;
             WGPUBuffer b = (WGPUBuffer)r->used[i];
@@ -81,7 +83,7 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     }
     for (BgnChunk *c = d->chunks; c; c = c->next)
         if (c->last_submit == IN_USE) c->last_submit = index;
-    atomic_store(&s->remaining, n);
+    atomic_store(&s->remaining, (uint32_t)list.count);
     atomic_fetch_add(&d->inner, 1);
     os_unfair_lock_lock(&d->life);
     *d->running_tail = s;
@@ -89,17 +91,9 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     os_unfair_lock_unlock(&d->life);
     atomic_store(&d->submitted, index);
     @autoreleasepool {
-        /* The recordings may be recycled as soon as the last commit happens. */
-        for (BgnRec *r = recs; n;) {
-            BgnRec *next = r->next;
-            NSArray *before = r->before.count ? [r->before copy] : nil;
-            id<MTLCommandBuffer> last = r->cb;
-            for (NSUInteger i = 0; i <= before.count; i++, n--) {
-                id<MTLCommandBuffer> cb = i < before.count ? before[i] : last;
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
-                [cb commit];
-            }
-            r = next;
+        for (id<MTLCommandBuffer> cb in list) {
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
+            [cb commit];
         }
     }
     return index;
@@ -447,7 +441,7 @@ static id<MTLBuffer> zeros(WGPUDevice d) {
 }
 
 void bgn_clear_texture(WGPUDevice d, BgnRec *r, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers) {
-    if (!t->mtl) return; /* destroyed */
+    if (t->obj.destroyed) return;
     @autoreleasepool {
         bool d3 = t->dim == WGPUTextureDimension_3D, pass = t->mtl.usage & MTLTextureUsageRenderTarget;
         if (pass) bgn_rec_close(r);
@@ -490,7 +484,7 @@ void bgn_apply_init(WGPUDevice d, const BgnInit *i) {
 }
 
 void bgn_clear_plane(BgnRec *r, WGPUTexture t, uint32_t mip, uint32_t plane) {
-    if (!t->mtl) return; /* destroyed */
+    if (t->obj.destroyed) return;
     @autoreleasepool {
         bgn_rec_close(r);
         clear_with_pass(r, t, ASPECT_COLOR, mip, plane);

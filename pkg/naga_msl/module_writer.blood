@@ -1,6 +1,6 @@
 /// Writes a `naga_ir.Module` as MSL, with the text of naga 29's `back::msl` (see `module_expr.blood` for why it has to
-/// be the same). Three differences are deliberate: how loops are kept from being assumed finite (`put_loop`), buffers that are
-/// hidden from Metal's optimizer (`is_hidden`), and the array layer of texture atomics, which naga leaves out.
+/// be the same). Two differences are deliberate: how loops are kept from being assumed finite (`put_loop`), and the array
+/// layer of texture atomics, which naga leaves out.
 namespace naga_msl
 
 struct ModuleWriter {
@@ -11,6 +11,8 @@ struct ModuleWriter {
     named: Vec<Option<str>>
     /// Per expression, whether evaluating it gets a temporary.
     baked: Vec<bool>
+    /// Variables for values of a loop's body that its `continuing` uses, which is written before the body.
+    hoisted: Vec<Option<str>>
     /// Helper functions written so far.
     helpers: Set<str>
     /// Per struct type, which members have padding before them.
@@ -20,8 +22,6 @@ struct ModuleWriter {
     nesting: u32
     /// The function's variable for the guards of its loops, once one has needed it.
     loop_limit: str
-    /// Per global, the parameter of the entry point that `is_hidden` gives it.
-    hidden: Vec<str>
 }
 
 /// How a `@location` is spelled depends on what it belongs to.
@@ -45,7 +45,7 @@ struct FlatArgument {
 pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptions) -> WriteOutput fails { MslError } {
     let p = options.bounds_check_policies
     if policies_contains(p, .ReadZeroSkipWrite) { fail unsupported("bounds checks that read zero and skip writes") }
-    let info = module_info(m)?
+    let info = naga_ir.module_info(m) catch { e => fail .GenericValidation { detail: e.message() } }
     let namer = new_module_namer()
     let names = name_module(mut namer, m)
     let w = ModuleWriter {
@@ -54,14 +54,13 @@ pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptio
         namer: move namer,
         named: [],
         baked: [],
+        hoisted: [],
         helpers: Set.new(),
         pads: [],
         result_struct: "",
         nesting: 0,
         loop_limit: "",
-        hidden: [],
     }
-    for _ in m.global_variables.data { w.hidden.push("") }
     let v = options.lang_version
     w.emit("// language: metal${v.major}.${v.minor}\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\n")
     w.put_buffer_sizes(m, pipeline)
@@ -191,7 +190,7 @@ fn ModuleWriter.put_predeclared(mut w: ModuleWriter, m: naga_ir.Module) fails { 
     for i in 0..m.types.data.len() {
         for kind in m.special_types.predeclared_types.keys() {
             if m.special_types.predeclared_types.lookup(kind) is .Some(ty) && ty.index.to_u64() == i {
-                w.put_predeclared_function(kind, w.names.types[i].clone())?
+                w.put_predeclared_function(kind, w.names.types[i].clone(), i)?
             }
         }
     }
@@ -201,11 +200,12 @@ fn ModuleWriter.put_predeclared_function(
     mut w: ModuleWriter,
     kind: naga_ir.PredeclaredType,
     move name: str,
+    ty: u64,
 ) fails { MslError } {
     match kind {
         .ModfResult { size, scalar } => {
             let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
-            w.put_split_function(MODF_FUNCTION, "modf", name, argument, argument)
+            w.put_split_function(MODF_FUNCTION, "modf", name, argument, argument, w.pads[ty][1])
         }
         .FrexpResult { size, scalar } => {
             let argument = vector_name(size, naga_ir.Scalar.float(scalar.width))?
@@ -213,7 +213,7 @@ fn ModuleWriter.put_predeclared_function(
                 .Some(n) => "int${n.count()}"
                 .None => "int"
             }
-            w.put_split_function(FREXP_FUNCTION, "frexp", name, argument, exponent)
+            w.put_split_function(FREXP_FUNCTION, "frexp", name, argument, exponent, w.pads[ty][1])
         }
         .AtomicCompareExchangeWeakResult { scalar } => {
             let of = scalar_name(scalar)?
@@ -236,15 +236,17 @@ fn ModuleWriter.put_split_function(
     result: str,
     argument: str,
     other: str,
+    padded: bool,
 ) {
+    let pad = if padded { "{}, " } else { "" }
     w.emit("\n$result $name($argument arg) {\n    $other other;\n    $argument fract = metal::$called(arg, other);\n")
-    w.emit("    return $result{ fract, other };\n}\n")
+    w.emit("    return $result{ fract, ${pad}other };\n}\n")
 }
 
 fn ModuleWriter.put_constants(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
 ) fails { MslError } {
@@ -258,7 +260,7 @@ fn ModuleWriter.put_constants(
     }
 }
 
-fn constant_context(m: naga_ir.Module, info: ModuleInfo, options: Options, pipeline: PipelineOptions) -> ExprContext {
+fn constant_context(m: naga_ir.Module, info: naga_ir.ModuleInfo, options: Options, pipeline: PipelineOptions) -> ExprContext {
     ExprContext {
         module: m,
         info,
@@ -307,8 +309,17 @@ fn ModuleWriter.put_helpers(mut w: ModuleWriter, cx: ExprContext) fails { MslErr
                     let name = dot_function_name(size, scalar)?
                     if w.is_new_helper(name.clone()) {
                         let ty = vector_name(.Some(size), scalar)?
-                        w.emit("${scalar_name(scalar)?} $name($ty a, $ty b) {\n    return (")
-                        for c in 0..size.count().to_u64() { w.emit(" + a.${COMPONENTS[c]} * b.${COMPONENTS[c]}") }
+                        w.emit("${scalar_name(scalar)?} $name($ty a, $ty b) {\n")
+                        // Signed overflow is undefined in Metal.
+                        if scalar.kind is .Sint {
+                            let bits = vector_name(.Some(size), unsigned(scalar))?
+                            w.line(1, "$bits c = as_type<$bits>(a) * as_type<$bits>(b);")
+                            w.emit("    return static_cast<${scalar_name(scalar)?}>(")
+                            for c in 0..size.count().to_u64() { w.emit(if c == 0 { "c.x" } else { " + c.${COMPONENTS[c]}" }) }
+                        } else {
+                            w.emit("    return (")
+                            for c in 0..size.count().to_u64() { w.emit(" + a.${COMPONENTS[c]} * b.${COMPONENTS[c]}") }
+                        }
                         w.emit(");\n}\n\n")
                     }
                 }
@@ -386,17 +397,6 @@ fn ModuleWriter.put_cast_helper(
 
 /// Declaration of a global variable: by reference as a parameter, or as a variable of the entry point.
 fn ModuleWriter.put_global(mut w: ModuleWriter, m: naga_ir.Module, g: u64, usage: u8, by_reference: bool) fails { MslError } {
-    w.put_global_as(m, g, usage, by_reference, w.names.globals[g].clone())?
-}
-
-fn ModuleWriter.put_global_as(
-    mut w: ModuleWriter,
-    m: naga_ir.Module,
-    g: u64,
-    usage: u8,
-    by_reference: bool,
-    name: str,
-) fails { MslError } {
     let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
     let of: naga_ir.Handle = match m.types.data[v.ty.index.to_u64()].inner {
         .BindingArray { base, .. } => base
@@ -414,12 +414,12 @@ fn ModuleWriter.put_global_as(
     if by_reference && !space.is_empty() {
         if v.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT != 0 { w.emit("coherent ") }
         w.emit("$space $ty")
-        if v.space is .Storage { .. } && usage & USE_WRITE == 0 { w.emit(" const") }
+        if v.space is .Storage { .. } && usage & naga_ir.USE_WRITE == 0 { w.emit(" const") }
         w.emit("& ")
     } else {
         w.emit("$ty ")
     }
-    w.out.push_str(name)
+    w.out.push_str(w.names.globals[g])
 }
 
 fn ModuleWriter.put_locals(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Function) fails { MslError } {
@@ -438,6 +438,10 @@ fn ModuleWriter.put_body(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Functi
     let before = std.mem.take(mut w.out)
     w.loop_limit.clear()
     w.put_block(cx, f, f.body, 1)?
+    // Metal sees a way past the end where WGSL doesn't: the guard of a loop that only a `return` leaves.
+    if f.result.is_some() && !(f.body.stmts.len() > 0 && f.body.stmts[f.body.stmts.len() - 1] is .Return { .. }) {
+        w.line(1, "return {};")
+    }
     let body = std.mem.replace(mut w.out, move before)
     // All ones, which Metal doesn't work out. A volatile would do as well, but having one makes some shaders half as fast.
     if !w.loop_limit.is_empty() { w.line(1, "const uint ${w.loop_limit} = ~metal::simd_or(0u);") }
@@ -456,13 +460,13 @@ fn ModuleNames.local(names: ModuleNames, scope: Scope, h: naga_ir.Handle) -> vie
 fn ModuleWriter.put_function(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
     index: u64,
 ) fails { MslError } {
     let f: view naga_ir.Function = m.functions.data[index]
-    let fi: view FunctionInfo = info.functions[index]
+    let fi: view naga_ir.FunctionInfo = info.functions[index]
     let cx = ExprContext {
         module: m,
         info,
@@ -656,7 +660,7 @@ fn missing_target(
 fn ModuleWriter.put_entry_point(
     mut w: ModuleWriter,
     m: naga_ir.Module,
-    info: ModuleInfo,
+    info: naga_ir.ModuleInfo,
     options: Options,
     pipeline: PipelineOptions,
     pulling: VertexPulling,
@@ -664,7 +668,7 @@ fn ModuleWriter.put_entry_point(
 ) -> EntryPointNameResult fails { MslError } {
     let ep: view naga_ir.EntryPoint = m.entry_points[index]
     let f: view naga_ir.Function = ep.function
-    let fi: view FunctionInfo = info.entry_points[index]
+    let fi: view naga_ir.FunctionInfo = info.entry_points[index]
     let cx = ExprContext {
         module: m,
         info,
@@ -770,7 +774,7 @@ fn ModuleWriter.put_entry_point(
     if pulls { w.put_pulled(cx, pulling, vertex_id ?? pulling.vertex_id, instance_id ?? pulling.instance_id, arguments)? }
     if clears_workgroup { w.put_workgroup_clear(m, fi.globals, local_id ?? "__local_invocation_id")? }
     for g in 0..fi.globals.len() {
-        if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g, fi.globals[g])? }
+        if fi.globals[g] != 0 { w.put_entry_global(cx, ep.name, g)? }
     }
     let at: u64 = 0
     for i in 0..f.arguments.len() {
@@ -788,10 +792,10 @@ fn ModuleWriter.put_entry_point(
             }
             w.emit(" };\n")
         } else {
-            at += 1
             if argument.binding is .Some(b) && is_varying(b) && has_varyings {
-                w.line(1, "const auto $argument_name = $varyings.$argument_name;")
+                w.line(1, "const auto $argument_name = $varyings.${arguments[at].name};")
             }
+            at += 1
         }
     }
     w.result_struct = move output_name
@@ -825,7 +829,9 @@ fn ModuleWriter.flatten_arguments(mut w: ModuleWriter, m: naga_ir.Module, f: nag
                 flat.push(FlatArgument { name, ty: members[k].ty, binding: members[k].binding })
             }
         } else {
-            flat.push(FlatArgument { name: w.names.entry_points[index].arguments[i].clone(), ty: a.ty, binding: a.binding })
+            let name = w.names.entry_points[index].arguments[i].clone()
+            if a.binding is .Some(b) && is_varying(b) && !pulls { name = namer_call(mut varyings, name) }
+            flat.push(FlatArgument { name, ty: a.ty, binding: a.binding })
         }
     }
     flat
@@ -858,12 +864,13 @@ fn ModuleWriter.put_output_struct(
             has_point_size = true
             if !force_point_size { continue }
         }
+        // Metal wants the length of `clip_distance` after the attribute; naga writes it before.
         let length: str = match cx.module.types.data[field.ty.index.to_u64()].inner {
             .Array { size: .Constant { count }, .. } => " [$count]"
             _ => ""
         }
         let attribute = binding_attribute(cx.options, binding, mode)?
-        w.line(1, "${type_name(cx.module, w.names, field.ty, 0, true)?} ${field.name}$length$attribute;")
+        w.line(1, "${type_name(cx.module, w.names, field.ty, 0, true)?} ${field.name}$attribute$length;")
     }
     if force_point_size && mode is .VertexOutput && !has_point_size { w.line(1, "float _point_size [[point_size]];") }
     w.line(0, "};")
@@ -914,12 +921,7 @@ fn ModuleWriter.put_resource(
         return true
     }
     w.emit("$separator ")
-    if is_hidden(options, v, usage) {
-        w.hidden[g] = namer_call(mut w.namer, "${w.names.globals[g]}_place")
-        w.put_global_as(m, g, usage, true, w.hidden[g].clone())?
-    } else {
-        w.put_global(m, g, usage, true)?
-    }
+    w.put_global(m, g, usage, true)?
     if !(v.space is .WorkGroup) { w.emit(target_attribute(target)?) }
     if v.init is .Some(init) {
         w.emit(" = ")
@@ -960,30 +962,10 @@ fn check_resource_version(
     if lang_version_lt(version, needed.0, 0) { fail .UnsupportedArrayOf { detail: needed.1 } }
 }
 
-/// Whether Metal must not see that every thread uses the same buffer. Words that all threads read alike are read once
-/// before the threads start, and Apple's compiler (metalfe-32023.928.1, macOS 26.6) also does so for words that a loop
-/// reads again after writing them. It never does for a coherent buffer.
-fn is_hidden(options: Options, v: naga_ir.GlobalVariable, usage: u8) -> bool {
-    options.force_loop_bounding && v.space is .Storage { .. } && usage & USE_READ != 0 && usage & USE_WRITE != 0
-        && v.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT == 0
-}
-
 /// Globals that live in the entry point itself.
-fn ModuleWriter.put_entry_global(
-    mut w: ModuleWriter,
-    cx: ExprContext,
-    ep: str,
-    g: u64,
-    usage: u8,
-) fails { MslError } {
+fn ModuleWriter.put_entry_global(mut w: ModuleWriter, cx: ExprContext, ep: str, g: u64) fails { MslError } {
     let m: view naga_ir.Module = cx.module
     let v: view naga_ir.GlobalVariable = m.global_variables.data[g]
-    if is_hidden(cx.options, v, usage) {
-        w.emit("    ")
-        w.put_global(m, g, usage, true)?
-        w.emit(" = (&${w.hidden[g]})[metal::simd_or(0u)];\n")
-        return
-    }
     if v.space is .Private {
         w.emit("    ")
         w.put_global(m, g, 0, false)?

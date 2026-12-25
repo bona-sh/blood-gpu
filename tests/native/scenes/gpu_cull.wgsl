@@ -59,6 +59,9 @@ var<workgroup> mine: array<u32, 256>;
 
 @compute @workgroup_size(256)
 fn mark(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
+    // not every implementation clears workgroup memory, and a wrong count here can keep the GPU busy for ever
+    if (li < BUCKETS) { atomicStore(&counts[li], 0u); }
+    workgroupBarrier();
     let i = id.x;
     var bucket = NONE;
     if (i < cull.count) {

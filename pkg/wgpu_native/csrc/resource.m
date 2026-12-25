@@ -37,6 +37,7 @@ WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *desc
     @autoreleasepool {
         /* Room behind the end: a zero-sized binding at offset == size must still be valid. */
         uint64_t length = MAX2(ALIGN_UP(desc->size, 4), 4) + (desc->usage & (WGPUBufferUsage_Vertex | WGPUBufferUsage_Index) ? 4 : 0);
+        length = MIN2(length, d->mtl.maxBufferLength);
         MTLResourceOptions opt = map ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         if (map == WGPUBufferUsage_MapWrite) opt |= MTLResourceCPUCacheModeWriteCombined;
         b->mtl = [d->mtl newBufferWithLength:length options:opt];
@@ -184,9 +185,7 @@ void wgpuBufferDestroy(WGPUBuffer b) {
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&b->obj.destroyed, true)) {
         if (b->map_state != MAP_NONE) unmap(d, b);
-        id<MTLBuffer> m = b->mtl;
-        b->mtl = nil;
-        bgn_retire_id(d, m);
+        bgn_retire_mtl(b);
     }
     pthread_mutex_unlock(&d->qlock);
     bgn_deliver(d);
@@ -354,9 +353,7 @@ void wgpuTextureDestroy(WGPUTexture t) {
     WGPUDevice d = t->obj.device;
     pthread_mutex_lock(&d->qlock);
     if (!atomic_exchange(&t->obj.destroyed, true)) {
-        id<MTLTexture> m = t->mtl;
-        t->mtl = nil;
-        bgn_retire_id(d, m);
+        bgn_retire_mtl(t);
     }
     pthread_mutex_unlock(&d->qlock);
 }
@@ -369,7 +366,7 @@ WGPUTextureFormat wgpuTextureGetFormat(WGPUTexture t) { NEED(t, "texture"); retu
 uint32_t wgpuTextureGetMipLevelCount(WGPUTexture t) { NEED(t, "texture"); return t->mips; }
 uint32_t wgpuTextureGetSampleCount(WGPUTexture t) { NEED(t, "texture"); return t->samples; }
 WGPUTextureUsage wgpuTextureGetUsage(WGPUTexture t) { NEED(t, "texture"); return t->usage; }
-void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { NEED(t, "texture"); return (__bridge void *)t->mtl; }
+void *wgpuTextureGetNativeMetalTexture(WGPUTexture t) { NEED(t, "texture"); return t->obj.destroyed ? NULL : (__bridge void *)t->mtl; }
 
 /* ---- Views -------------------------------------------------------------------------------------- */
 static WGPUTextureFormat aspect_format(WGPUTextureFormat f, uint32_t aspects) {
@@ -440,7 +437,8 @@ WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor c
     bool many = v->dim == WGPUTextureViewDimension_2DArray || v->dim == WGPUTextureViewDimension_CubeArray;
     v->layers = desc->arrayLayerCount != WGPU_ARRAY_LAYER_COUNT_UNDEFINED ? desc->arrayLayerCount
               : v->dim == WGPUTextureViewDimension_Cube ? 6 : !many ? 1 : bgn_layers(t) > v->layer ? bgn_layers(t) - v->layer : 0;
-    v->usage = desc->usage ? desc->usage : t->usage;
+    /* wgpu-native drops the storage bit, which leaves such a view all usages of its texture. Programs depend on it. */
+    v->usage = desc->usage & ~(WGPUTextureUsage)WGPUTextureUsage_StorageBinding ? desc->usage : t->usage;
     char *why = view_problem(t, desc, v);
     if (why) {
         bgn_error(d, fn, bgn_label(v), "%s", why);
@@ -451,7 +449,9 @@ WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor c
     bool bound = v->usage & (WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding);
     if (bound || v->format != aspect_format(t->format, v->aspects)) @autoreleasepool {
         static const MTLTextureType types[] = {MTLTextureType2D, MTLTextureType1D, MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureTypeCubeArray, MTLTextureType3D};
+        os_unfair_lock_lock(&d->life); /* another thread may be destroying the texture */
         id<MTLTexture> base = t->mtl;
+        os_unfair_lock_unlock(&d->life);
         if (!base) { bgn_error(d, fn, bgn_label(v), "Texture with '%s' label has been destroyed", bgn_label(t)); return v; }
         MTLTextureType type = t->samples > 1 ? MTLTextureType2DMultisample : types[v->dim];
         MTLPixelFormat pf = bgn_format(v->format)->mtl;
@@ -585,7 +585,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
             if (*label) m.label = ns_label(label);
             NSError *e = nil;
             q->samples = [d->mtl newCounterSampleBufferWithDescriptor:m error:&e];
-            q->written = bgn_calloc(q->count, sizeof *q->written);
         }
         if (!q->buf && !q->samples) { bgn_error_typed(d, WGPUErrorType_OutOfMemory, fn, label, "Metal could not create the query set"); return q; }
     }
@@ -596,7 +595,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice d, WGPUQuerySetDescriptor const
 void bgn_query_set_free(WGPUQuerySet q) {
     q->buf = nil;
     q->samples = nil;
-    free(q->written);
     free(q);
 }
 

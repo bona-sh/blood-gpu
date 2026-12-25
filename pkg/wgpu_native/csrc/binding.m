@@ -111,6 +111,7 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
     bool buf = in->buffer.type != WGPUBufferBindingType_BindingNotUsed, smp = in->sampler.type != WGPUSamplerBindingType_BindingNotUsed;
     bool tex = in->texture.sampleType != WGPUTextureSampleType_BindingNotUsed, sto = in->storageTexture.access != WGPUStorageTextureAccess_BindingNotUsed;
     if (buf + smp + tex + sto == 0) bgn_panic("invalid bind group layout entry for binding %u: no type is set", in->binding);
+    if (buf + smp + tex + sto > 1) return bgn_format_text("Binding %u entry is invalid: only one of buffer, sampler, texture and storageTexture may be set", in->binding);
     if (buf) {
         e->kind = in->buffer.type == WGPUBufferBindingType_Storage ? BGN_KIND_STORAGE_READ_WRITE : in->buffer.type == WGPUBufferBindingType_ReadOnlyStorage ? BGN_KIND_STORAGE_READ : BGN_KIND_UNIFORM;
         if (in->buffer.minBindingSize == WGPU_WHOLE_SIZE) bgn_panic("invalid min binding size: WGPU_WHOLE_SIZE");
@@ -135,7 +136,8 @@ static char *convert_entry(WGPUDevice d, const WGPUBindGroupLayoutEntry *in, Bgn
     if (e->vis & ~(WGPUShaderStage)7) return bgn_format_text("Binding %u: invalid visibility 0x%llx", e->binding, (unsigned long long)e->vis);
     if (e->count) {
         if (e->dynamic) return bgn_format_text("Binding %u entry is invalid: arrays of bindings can't have dynamic offsets", e->binding);
-        uint32_t need = buf ? WGPUNativeFeature_BufferBindingArray : sto ? WGPUNativeFeature_StorageResourceBindingArray : WGPUNativeFeature_TextureBindingArray;
+        uint32_t need = buf ? WGPUNativeFeature_BufferBindingArray : WGPUNativeFeature_TextureBindingArray;
+        if (sto && bgn_feature(d, need)) need = WGPUNativeFeature_StorageResourceBindingArray; /* both */
         if (!bgn_feature(d, need)) return bgn_format_text("Binding %u entry is invalid: arrays of this binding type need feature 0x%x, which is not enabled on the device", e->binding, need);
     }
     bool writes = e->kind == BGN_KIND_STORAGE_READ_WRITE || (sto && e->access != WGPUStorageTextureAccess_ReadOnly);
@@ -221,7 +223,7 @@ WGPUPipelineLayout bgn_pipeline_layout_make(WGPUDevice d, const char *fn, WGPUBi
         return l;
     }
     for (uint32_t i = 0; i < n; i++)
-        if (groups[i]) { bgn_ref(groups[i]); l->groups[i] = groups[i]; }
+        if (groups[i] && groups[i]->n) { bgn_ref(groups[i]); l->groups[i] = groups[i]; } /* an empty layout is a hole, as WebGPU says */
     return l;
 }
 

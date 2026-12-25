@@ -19,7 +19,7 @@ mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 
 tarball=${TARBALL:-$OUT/wgpu-native-$tag.tar.gz}
-[ -f "$tarball" ] || curl -fsSL -o "$tarball" "https://github.com/gfx-rs/wgpu-native/archive/refs/tags/$tag.tar.gz" || { echo "download failed" >&2; exit 2; }
+[ -f "$tarball" ] || curl -fsSL --connect-timeout 30 --max-time 120 -o "$tarball" "https://github.com/gfx-rs/wgpu-native/archive/refs/tags/$tag.tar.gz" || { echo "download failed" >&2; exit 2; }
 [ "$(shasum -a 256 "$tarball" | cut -d' ' -f1)" = $sha256 ] || { echo "$tarball isn't the pinned release: wrong checksum" >&2; exit 2; }
 src=$OUT/src
 mkdir -p "$src" "$OUT/include/webgpu-headers" "$OUT/ref" "$OUT/test" || exit 2
@@ -33,8 +33,9 @@ build() { # library directory, example, output
         "$src/examples/$2/main.c" "$src/examples/framework/framework.c" -L"$1" -lwgpu_native \
         -framework Foundation -framework CoreFoundation -framework QuartzCore -framework Metal -o "$3"
 }
-# Addresses change from run to run; only null or not is compared.
-steady() { sed -E 's/0x0([^0-9a-f]|$)/NULL\1/g; s/0x[0-9a-f]{6,}/ADDRESS/g'; }
+# Addresses change from run to run; only null or not is compared. The queue is left out: the official library always
+# returns null for it ("wgpu-hal does not expose the raw MTLCommandQueue"), this one the real queue.
+steady() { sed -E 's/0x0([^0-9a-f]|$)/NULL\1/g; s/0x[0-9a-f]{6,}/ADDRESS/g; s/ native_queue=[A-Z]+//; /native_queue is not available/d'; }
 
 failed=0
 for x in "${examples[@]}"; do

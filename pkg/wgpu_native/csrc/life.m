@@ -83,7 +83,7 @@ REF(QuerySet, o) REF(RenderBundle, o) REF(RenderBundleEncoder, o) REF(RenderPass
 REF(RenderPipeline, o) REF(Sampler, o) REF(ShaderModule, o) REF(Surface, o) REF(Texture, o) REF(TextureView, o)
 
 /* ---- Epochs: serials of encoders that may still run, and objects waiting for them ------------- */
-static bool grave_push(WGPUDevice d, void *ptr, bool is_id) {
+static bool grave_push(WGPUDevice d, void *ptr, int what) {
     os_unfair_lock_lock(&d->life);
     if (d->oldest > d->serial) { /* nothing is recorded or running */
         os_unfair_lock_unlock(&d->life);
@@ -98,19 +98,35 @@ static bool grave_push(WGPUDevice d, void *ptr, bool is_id) {
         d->cgraves = cap;
         d->grave_head = 0;
     }
-    d->graves[(d->grave_head + d->ngraves++) % d->cgraves] = (BgnGrave){d->serial, ptr, is_id};
+    d->graves[(d->grave_head + d->ngraves++) % d->cgraves] = (BgnGrave){d->serial, ptr, what};
     os_unfair_lock_unlock(&d->life);
     return true;
 }
 
 void bgn_retire(WGPUDevice d, void *obj) {
-    if (!grave_push(d, obj, false)) bgn_free_object(obj);
+    if (!grave_push(d, obj, GRAVE_OBJECT)) bgn_free_object(obj);
 }
 
 void bgn_retire_id(WGPUDevice d, id object) {
     if (!object) return;
     void *p = (__bridge_retained void *)object;
-    if (!grave_push(d, p, true)) CFRelease(p);
+    if (!grave_push(d, p, GRAVE_ID)) CFRelease(p);
+}
+
+static void drop_mtl(WGPUDevice d, BgnObj *o) {
+    void *m;
+    os_unfair_lock_lock(&d->life); /* against wgpuTextureCreateView */
+    if (o->kind == BGN_BUFFER) { m = (__bridge_retained void *)((WGPUBuffer)o)->mtl; ((WGPUBuffer)o)->mtl = nil; }
+    else { m = (__bridge_retained void *)((WGPUTexture)o)->mtl; ((WGPUTexture)o)->mtl = nil; }
+    os_unfair_lock_unlock(&d->life);
+    if (m) CFRelease(m);
+    bgn_unref(o);
+}
+
+void bgn_retire_mtl(void *obj) {
+    BgnObj *o = obj;
+    bgn_ref(o);
+    if (!grave_push(o->device, o, GRAVE_MTL)) drop_mtl(o->device, o);
 }
 
 uint64_t bgn_epoch_begin(WGPUDevice d) {
@@ -144,7 +160,8 @@ void bgn_epoch_end(WGPUDevice d, uint64_t serial) {
         if (!n) break;
         os_unfair_lock_unlock(&d->life);
         for (uint32_t i = 0; i < n; i++) {
-            if (batch[i].is_id) CFRelease(batch[i].ptr);
+            if (batch[i].what == GRAVE_ID) CFRelease(batch[i].ptr);
+            else if (batch[i].what == GRAVE_MTL) drop_mtl(d, batch[i].ptr);
             else bgn_free_object(batch[i].ptr);
         }
         os_unfair_lock_lock(&d->life);

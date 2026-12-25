@@ -208,7 +208,7 @@ typedef struct { WGPUQueueWorkDoneCallbackInfo cb; uint64_t submit; } BgnDone;
 struct WGPUQueueImpl { BgnObj obj; };
 
 typedef struct { WGPUErrorFilter filter; WGPUErrorType type; char *message; } BgnScope;
-typedef struct { uint64_t tag; void *ptr; bool is_id; } BgnGrave;
+typedef struct { uint64_t tag; void *ptr; enum { GRAVE_OBJECT, GRAVE_ID, GRAVE_MTL } what; } BgnGrave;
 
 struct WGPUDeviceImpl {
     _Atomic uint32_t refs;   /* held by the user */
@@ -258,7 +258,7 @@ struct WGPUDeviceImpl {
     WGPUBindGroupLayout layouts; /* weak, linked through next */
     __strong NSMutableDictionary *samplers, *depth_states, *libraries;
     __strong id<MTLDepthStencilState> no_depth;
-    __strong id<MTLComputePipelineState> check; /* indirect.m */
+    __strong id<MTLComputePipelineState> check, unwritten; /* indirect.m */
 };
 void bgn_device_unref_inner(WGPUDevice d);
 static inline bool bgn_feature(WGPUDevice d, uint32_t f) { return bgn_has(&d->features, f); }
@@ -276,6 +276,7 @@ char *bgn_format_text(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 /* ---- Lifetime and the queue (life.m, queue.m) ------------------------------------------------ */
 void bgn_retire(WGPUDevice d, void *obj);     /* BgnObj with no references left */
 void bgn_retire_id(WGPUDevice d, id object);  /* a Metal object recorded work may still use */
+void bgn_retire_mtl(void *obj);               /* `mtl` of a destroyed buffer or texture; another thread may be recording with it */
 uint64_t bgn_epoch_begin(WGPUDevice d);
 void bgn_epoch_end(WGPUDevice d, uint64_t serial);
 void bgn_free_object(BgnObj *o);              /* runs the destructor */
@@ -289,6 +290,7 @@ void bgn_rec_use_slow(BgnRec *r, BgnObj *o);
 uint64_t bgn_args_dispatch(BgnRec *r, id<MTLComputeCommandEncoder> e, WGPUBuffer b, uint64_t offset); /* replaces the pipeline and buffers 29 and 30 */
 uint64_t bgn_args_draw(BgnRec *r, WGPUBuffer b, uint64_t offset, bool indexed, uint64_t first, uint64_t instances);
 void bgn_args_flush(BgnRec *r);
+void bgn_zero_unwritten(BgnRec *r, id<MTLBuffer> b, uint64_t offset, uint32_t n); /* resolved timestamps */
 void bgn_args_end(BgnRec *r);
 void bgn_rec_split(BgnRec *r);                /* continues in a new Metal command buffer */
 static inline void bgn_rec_use(BgnRec *r, void *obj) {
@@ -373,7 +375,6 @@ struct WGPUQuerySetImpl {
     uint32_t count;
     __strong id<MTLBuffer> buf;                 /* occlusion: one u64 each */
     __strong id<MTLCounterSampleBuffer> samples; /* timestamps */
-    _Atomic uint8_t *written;                   /* timestamps recorded at least once */
 };
 
 /* ---- Bindings and pipelines (binding.m, pipeline.m) ------------------------------------------- */
@@ -440,10 +441,11 @@ struct WGPUShaderModuleImpl {
     const BgnOverride *overrides; uint32_t noverrides;
     const BgnIo *ios;
     const uint32_t *uses;
+    const BgnPair *pairs; uint32_t npairs;
     const char *strings;
 };
 
-typedef struct { uint8_t group, entry; } BgnSizeRef;
+typedef struct { uint16_t group, entry; } BgnSizeRef;
 enum { BGN_NO_GROUP = 0xff, BGN_VERTEX_BUFFER = 0xfe }; /* a size the shader declares but doesn't use; `entry` is a vertex buffer's index */
 typedef struct {
     BgnSizeRef sizes[BGN_BUFFER_SLOTS]; uint32_t nsizes;
@@ -452,7 +454,7 @@ typedef struct {
     bool uses_immediates;
     uint8_t sizes_slot;
 } BgnStageInfo;
-typedef struct { uint8_t group, entry; uint64_t size; } BgnLateSize; /* checked when drawing */
+typedef struct { uint16_t group, entry; uint64_t size; } BgnLateSize; /* checked when drawing */
 
 struct WGPUComputePipelineImpl {
     BgnObj obj;
@@ -478,9 +480,9 @@ struct WGPURenderPipelineImpl {
     float bias, bias_slope, bias_clamp;
     bool strip;
     WGPUIndexFormat strip_format;
-    BgnVertexLayout vb[BGN_MAX_VBUFS]; uint32_t nvb; uint32_t vb_used;
+    BgnVertexLayout vb[BGN_MAX_VBUFS]; uint32_t nvb; uint32_t vb_used; /* with attributes */ uint32_t vb_needed; /* must be set, and big enough */
     BgnLateSize *late; uint32_t nlate;
-    bool needs_blend_constant, writes_depth, writes_stencil;
+    bool writes_depth, writes_stencil;
     WGPUTextureFormat color[BGN_MAX_COLOR]; uint32_t ncolor;
     WGPUTextureFormat depth;
     uint32_t samples;
@@ -492,6 +494,7 @@ struct WGPUCommandEncoderImpl {
     BgnObj obj;
     BgnRec *rec;                      /* NULL once finished */
     BgnObj *open;                     /* the pass being recorded */
+    bool finished;
     uint32_t debug_depth;
 };
 /* Records the first error of an encoder; it is reported when the encoder is finished. */
@@ -500,12 +503,14 @@ void bgn_rec_error(BgnRec *r, const char *fn, const char *label, const char *fmt
 BgnRec *bgn_encoder_rec(WGPUCommandEncoder e, const char *fn);
 /* True when `o` can be used with this device; records the error otherwise. */
 bool bgn_check(BgnRec *r, const char *fn, const void *o);
-uint64_t bgn_pass_id(void);
 bool bgn_check_timestamps(BgnRec *r, const char *fn, WGPUDevice d, const WGPUPassTimestampWrites *t);
 
-typedef struct { WGPUTexture tex; uint32_t mip, mips, layer, layers, aspects; uint8_t use; } BgnTexScope;
-typedef struct { BgnTexScope *t; uint32_t n, cap; uint64_t id; } BgnScopeList;
+typedef struct { const void *obj; uint32_t mip, mips, layer, layers, aspects; uint8_t use, seen; } BgnScopeUse; /* seen: all uses of obj so far */
+typedef struct { BgnScopeUse *t; uint32_t n, cap; uint32_t *hash, nhash, hashed; uint64_t id, floor; } BgnScopeList;
 /* Usage scope tracking: false after recording a conflict. */
+void bgn_scope_begin(BgnScopeList *s);
+void bgn_scope_end(BgnScopeList *s);
+static inline void bgn_scope_free(BgnScopeList *s) { bgn_scope_end(s); free(s->t); free(s->hash); }
 bool bgn_scope_texture(BgnScopeList *s, BgnRec *r, const char *fn, WGPUTexture t, uint32_t aspects, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, uint8_t use);
 bool bgn_scope_buffer(BgnScopeList *s, BgnRec *r, const char *fn, WGPUBuffer b, uint8_t use);
 
@@ -542,6 +547,7 @@ struct WGPUComputePassEncoderImpl {
     BgnObj obj;
     WGPUCommandEncoder parent;        /* referenced */
     BgnRec *rec;                      /* NULL once ended */
+    bool end_error;                   /* another End is an error: it was called, or the pass never began */
     __unsafe_unretained id<MTLComputeCommandEncoder> enc;
     WGPUComputePipeline pipe;
     uint32_t debug_depth;
@@ -561,6 +567,7 @@ struct WGPURenderPassEncoderImpl {    /* also the validation state of a bundle e
     BgnObj obj;
     WGPUCommandEncoder parent;        /* referenced */
     BgnRec *rec;                      /* NULL once ended */
+    bool end_error;                   /* another End is an error: it was called, or the pass never began */
     __strong id<MTLRenderCommandEncoder> enc;
     BgnTargets targets;
     bool depth_ro, stencil_ro;
@@ -570,7 +577,6 @@ struct WGPURenderPassEncoderImpl {    /* also the validation state of a bundle e
     WGPUBuffer ib; __unsafe_unretained id<MTLBuffer> ib_mtl; uint64_t ib_offset, ib_size; WGPUIndexFormat ib_format;
     uint64_t vertex_limit, instance_limit, index_limit;
     uint32_t vertex_slot, instance_slot;
-    bool blend_set;
     uint32_t debug_depth;
     WGPUQuerySet occlusion; uint32_t query; uint8_t *query_used;
     BgnScopeList scope;

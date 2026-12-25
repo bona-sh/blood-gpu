@@ -37,6 +37,8 @@ static bool read_reflection(WGPUShaderModule m) {
     TAKE(overrides, BgnOverride, w[3]);
     TAKE(ios, BgnIo, w[4]);
     TAKE(uses, uint32_t, w[5]);
+    TAKE(pairs, BgnPair, w[7]);
+    m->npairs = w[7];
 #undef TAKE
     m->strings = (const char *)(w + at);
     m->nentries = w[1];
@@ -133,7 +135,9 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     }
     if (!bgn_result_ok(m->handle)) {
         char *t = result_text(m->handle);
-        bgn_error(d, fn, bgn_label(m), "\nShader '%s' parsing error: %s", bgn_label(m), t);
+        static const char parsing[] = "Shader parsing error: ";
+        if (!strncmp(t, parsing, sizeof parsing - 1)) bgn_error(d, fn, bgn_label(m), "\nShader '%s' parsing error: %s", bgn_label(m), t + sizeof parsing - 1);
+        else bgn_error(d, fn, bgn_label(m), "\n%s", t);
         free(t);
         return m;
     }
@@ -151,14 +155,17 @@ static WGPUShaderModule module_new(WGPUDevice d, const char *fn, const WGPUShade
     return m;
 }
 
+/* WGSL says workgroup memory starts at zero. The official library leaves out the code for it, and on an M1 its shaders
+ * do read what the last ones left there. It isn't one of the checks a trusted module can turn off. */
 WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice d, WGPUShaderModuleDescriptor const *desc) {
     NEED(d, "device");
-    return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS);
+    return module_new(d, "wgpuDeviceCreateShaderModule", desc, BGN_TRANSLATE_BOUNDS_CHECKS | BGN_TRANSLATE_LOOP_BOUNDS | BGN_TRANSLATE_ZERO_WORKGROUP);
 }
 
 WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice d, WGPUShaderModuleDescriptor const *desc, WGPUShaderRuntimeChecks checks) {
     NEED(d, "device");
-    uint32_t c = (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
+    uint32_t c = BGN_TRANSLATE_ZERO_WORKGROUP;
+    c |= (checks & WGPUShaderRuntimeChecks_BoundsChecks ? BGN_TRANSLATE_BOUNDS_CHECKS : 0) | (checks & WGPUShaderRuntimeChecks_ForceLoopBounding ? BGN_TRANSLATE_LOOP_BOUNDS : 0);
     return module_new(d, "wgpuDeviceCreateShaderModuleTrusted", desc, c);
 }
 
@@ -267,16 +274,25 @@ static WGPUPipelineLayout derive_layout(WGPUDevice d, const char *fn, Stage *sta
         return NULL;
     }
     WGPUBindGroupLayout l[BGN_MAX_GROUPS] = {0};
-    for (uint32_t i = 0; i < ngroups; i++) l[i] = bgn_layout_make(d, groups[i].e ? groups[i].e : bgn_calloc(1, sizeof(BgnBinding)), groups[i].n, true, (WGPUStringView){0});
+    for (uint32_t i = 0; i < ngroups; i++) {
+        if (!groups[i].n) continue;
+        l[i] = bgn_layout_make(d, groups[i].e, groups[i].n, true, (WGPUStringView){0});
+        for (uint32_t j = 0; j < i; j++) /* equal groups of one pipeline are interchangeable */
+            if (l[j] && l[j]->n == l[i]->n && !memcmp(l[j]->e, l[i]->e, l[i]->n * sizeof *l[i]->e)) {
+                bgn_unref(l[i]);
+                bgn_ref(l[j]);
+                l[i] = l[j];
+                break;
+            }
+    }
     WGPUPipelineLayout p = bgn_pipeline_layout_make(d, fn, l, ngroups, immediates, (WGPUStringView){0});
     for (uint32_t i = 0; i < ngroups; i++) bgn_unref(l[i]);
     return p;
 }
 
 /* Checks an entry point's globals against the layout and collects sizes to check at draw time. */
-static char *match_layout(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, BgnLateSize **late, uint32_t *nlate) {
+static char *match_layout(const Stage *s, WGPUPipelineLayout l, bool given, BgnLateSize **late, uint32_t *nlate) {
     WGPUShaderModule m = s->m;
-    bool filtering_sampler = false, relaxed_sampler = false;
 #define BAD(...) do { char *t_ = bgn_format_text(__VA_ARGS__); char *o_ = bgn_format_text("Error matching %s shader requirements against the pipeline: Shader global at group %u, binding %u is not available in the pipeline layout: %s", stage_names[s->stage], g->group, g->binding, t_); free(t_); return o_; } while (0)
     for (uint32_t u = 0; u < s->e->use_count; u++) {
         const BgnGlobal *g = &m->globals[m->uses[s->e->first_use + u]];
@@ -299,31 +315,31 @@ static char *match_layout(WGPUDevice d, const Stage *s, WGPUPipelineLayout l, Bg
                 while (i < *nlate && !((*late)[i].group == g->group && (*late)[i].entry == k)) i++;
                 if (i == *nlate) {
                     *late = bgn_realloc(*late, (*nlate + 1) * sizeof **late);
-                    (*late)[(*nlate)++] = (BgnLateSize){(uint8_t)g->group, (uint8_t)k, 0};
+                    (*late)[(*nlate)++] = (BgnLateSize){(uint16_t)g->group, (uint16_t)k, 0};
                 }
                 (*late)[i].size = MAX2((*late)[i].size, g->min_size);
             }
         } else if (is_sampler(g->kind)) {
             if (g->kind != e->kind) BAD("Comparison flag doesn't match the shader");
-            if (g->kind == BGN_KIND_SAMPLER) { if (e->sample_type) relaxed_sampler = true; else filtering_sampler = true; }
         } else if (g->kind == BGN_KIND_TEXTURE) {
             if (g->view_dimension != e->view_dim) BAD("View dimension %u doesn't match the binding's %u", g->view_dimension, e->view_dim);
             bool a = g->sample_type == WGPUTextureSampleType_Float || g->sample_type == WGPUTextureSampleType_UnfilterableFloat, b = e->sample_type == WGPUTextureSampleType_Float || e->sample_type == WGPUTextureSampleType_UnfilterableFloat;
             if (g->multisampled != e->multisampled || (a != b) || (!a && g->sample_type != e->sample_type)) BAD("Texture class of the binding (sample type %u, multisampled %u) doesn't match the shader (%u, %u)", e->sample_type, e->multisampled, g->sample_type, g->multisampled);
         } else {
             if (g->view_dimension != e->view_dim) BAD("View dimension %u doesn't match the binding's %u", g->view_dimension, e->view_dim);
-            if (g->storage_format != e->format || g->storage_access != e->access) BAD("Texture class of the binding (format %s, access %u) doesn't match the shader (%s, %u)", bgn_format_name(e->format), e->access, bgn_format_name(g->storage_format), g->storage_access);
+            if (g->storage_format != e->format || (g->storage_access != e->access && !(g->storage_access == WGPUStorageTextureAccess_WriteOnly && e->access == WGPUStorageTextureAccess_ReadWrite))) BAD("Texture class of the binding (format %s, access %u) doesn't match the shader (%s, %u)", bgn_format_name(e->format), e->access, bgn_format_name(g->storage_format), g->storage_access);
         }
     }
-    if (filtering_sampler && !relaxed_sampler) /* which sampler is used with which texture only matters when they differ */
-        for (uint32_t u = 0; u < s->e->use_count; u++) {
-            const BgnGlobal *g = &m->globals[m->uses[s->e->first_use + u]];
-            if (g->kind != BGN_KIND_TEXTURE || !(g->flags & BGN_GLOBAL_SAMPLED_WITH_FILTERING)) continue;
-            const BgnBinding *e = &l->groups[g->group]->e[bgn_layout_find(l->groups[g->group], g->binding)];
+    if (given)
+        for (uint32_t i = 0; i < m->npairs; i++) {
+            if (m->pairs[i].entry != (uint32_t)(s->e - m->entries)) continue;
+            const BgnGlobal *g = &m->globals[m->pairs[i].texture], *o = &m->globals[m->pairs[i].sampler];
+            const BgnBinding *e = &l->groups[g->group]->e[bgn_layout_find(l->groups[g->group], g->binding)], *x = &l->groups[o->group]->e[bgn_layout_find(l->groups[o->group], o->binding)];
+            if (x->kind != BGN_KIND_SAMPLER || x->sample_type) continue; /* doesn't filter */
             if (e->sample_type == WGPUTextureSampleType_UnfilterableFloat) BAD("Non-filterable float textures can't be sampled with a filtering sampler");
+            if (e->sample_type == WGPUTextureSampleType_Sint || e->sample_type == WGPUTextureSampleType_Uint) BAD("Integer textures can't be sampled with a filtering sampler");
         }
 #undef BAD
-    (void)d;
     return NULL;
 }
 
@@ -436,10 +452,10 @@ static id<MTLFunction> translate(WGPUDevice d, const Stage *s, WGPUPipelineLayou
         for (uint32_t i = 0; i < z; i++) {
             uint32_t group = w[8 + i * 2], binding = w[9 + i * 2];
             if (group == BGN_NONE) { info->sizes[i] = (BgnSizeRef){BGN_NO_GROUP, 0}; continue; }
-            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint8_t)(30 - binding)}; continue; }
+            if (group == BGN_NONE - 1) { info->sizes[i] = (BgnSizeRef){BGN_VERTEX_BUFFER, (uint16_t)(30 - binding)}; continue; }
             int k = group < l->ngroups && l->groups[group] ? bgn_layout_find(l->groups[group], binding) : -1;
             if (k < 0) bgn_panic("the shader compiler asked for the size of an unknown binding (%u, %u)", group, binding);
-            info->sizes[i] = (BgnSizeRef){(uint8_t)group, (uint8_t)k};
+            info->sizes[i] = (BgnSizeRef){(uint16_t)group, (uint16_t)k};
         }
         info->ntg = t;
         memcpy(info->tg_sizes, w + 8 + z * 2, t * 4);
@@ -508,7 +524,7 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
     char *why = find_entry(d, &s);
     if (!why) p->layout = pick_layout(d, fn, desc->layout, &s, 1, &why);
     if (!why && p->layout->obj.error) return p; /* already reported */
-    if (!why) why = match_layout(d, &s, p->layout, &p->late, &p->nlate);
+    if (!why) why = match_layout(&s, p->layout, desc->layout, &p->late, &p->nlate);
     if (!why) @autoreleasepool {
         id<MTLFunction> f = translate(d, &s, p->layout, 0, BGN_BUFFER_SLOTS, NULL, NULL, &p->cs, &why);
         const WGPULimits *l = &d->limits;
@@ -574,10 +590,13 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
     p->nvb = (uint32_t)v->bufferCount;
     for (uint32_t i = 0; i < p->nvb; i++) {
         const WGPUVertexBufferLayout *b = &v->buffers[i];
-        if (!b->attributeCount) continue; /* a hole */
-        p->vb_used |= 1u << i;
+        if (!b->attributeCount && b->stepMode == WGPUVertexStepMode_Undefined) continue; /* a hole */
         if (b->arrayStride > l->maxVertexBufferArrayStride) return bgn_format_text("Vertex buffer %u stride %llu exceeds the limit %u", i, b->arrayStride, l->maxVertexBufferArrayStride);
         if (b->arrayStride % 4) return bgn_format_text("Vertex buffer %u stride %llu does not respect `VERTEX_ALIGNMENT` (4)", i, b->arrayStride);
+        p->vb_needed |= 1u << i;
+        p->vb[i] = (BgnVertexLayout){b->arrayStride, 0, b->stepMode == WGPUVertexStepMode_Instance};
+        if (!b->attributeCount) continue;
+        p->vb_used |= 1u << i;
         uint64_t max = b->arrayStride ? b->arrayStride : l->maxVertexBufferArrayStride, end = 0;
         for (size_t k = 0; k < b->attributeCount; k++) {
             const WGPUVertexAttribute *a = &b->attributes[k];
@@ -595,12 +614,11 @@ static char *vertex_state(WGPUDevice d, const WGPUVertexState *v, WGPURenderPipe
             end = MAX2(end, a->offset + f->size);
         }
         attrs += (uint32_t)b->attributeCount;
-        bool instance = b->stepMode == WGPUVertexStepMode_Instance;
         MTLVertexBufferLayoutDescriptor *y = m.layouts[30 - i];
         y.stride = b->arrayStride ? b->arrayStride : ALIGN_UP(end, 4);
-        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        y.stepFunction = !b->arrayStride ? MTLVertexStepFunctionConstant : p->vb[i].instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
         y.stepRate = b->arrayStride ? 1 : 0;
-        p->vb[i] = (BgnVertexLayout){b->arrayStride, end, instance};
+        p->vb[i].last_end = end;
     }
     if (attrs > l->maxVertexAttributes) return bgn_format_text("The total number of vertex attributes %u exceeds the limit %u", attrs, l->maxVertexAttributes);
     return NULL;
@@ -622,8 +640,12 @@ static char *match_io(WGPUDevice d, const Stage *vs, const Stage *fs, const uint
         if (!have) return bgn_format_text("Error matching VERTEX shader requirements against the pipeline: Location[%u] %s is not provided by the previous stage outputs: Input is not provided by the earlier stage in the pipeline", vio[i].location, scalar_names[vio[i].scalar & 3]);
         if (have != vio[i].scalar) return bgn_format_text("Error matching VERTEX shader requirements against the pipeline: Location[%u] %s is not provided by the previous stage outputs: Input type is not compatible with the provided %s", vio[i].location, scalar_names[vio[i].scalar & 3], scalar_names[have & 3]);
     }
-    if (outs > max) return bgn_format_text("found %u user-defined vertex shader output variables, which exceeds the `max_inter_stage_shader_variables` limit (%u)", outs, max);
+    bool points = desc->primitive.topology == WGPUPrimitiveTopology_PointList;
+    if (outs + points > max) return bgn_format_text("found %u user-defined vertex shader output variables, which exceeds the `max_inter_stage_shader_variables` limit (%u)%s", outs, max, points ? ", from which a point list takes 1" : "");
     if (!fs) return NULL;
+    uint32_t taken = (uint32_t)__builtin_popcount(fs->e->flags >> BGN_ENTRY_BUILTIN_INPUTS), ins = 0;
+    for (uint32_t i = 0; i < fs->e->io_count; i++) ins += !fs->m->ios[fs->e->first_io + i].is_output;
+    if (ins + taken > max) return bgn_format_text("found %u user-defined fragment shader input variables, which exceeds the `max_inter_stage_shader_variables` limit (%u), from which built-in inputs take %u", ins, max, taken);
     const BgnIo *fio = fs->m->ios + fs->e->first_io;
     for (uint32_t i = 0; i < fs->e->io_count; i++) {
         const BgnIo *x = &fio[i];
@@ -691,7 +713,6 @@ static char *color_targets(WGPUDevice d, const WGPUFragmentState *f, uint32_t sa
                 if (i) return bgn_format_text("Color state [%u] is invalid: Blend factors with a second source are only valid for render target 0", i);
                 *dual = true;
             }
-            p->needs_blend_constant |= s == WGPUBlendFactor_Constant || s == WGPUBlendFactor_OneMinusConstant || o == WGPUBlendFactor_Constant || o == WGPUBlendFactor_OneMinusConstant;
             if ((op == WGPUBlendOperation_Min || op == WGPUBlendOperation_Max) && ((s && s != WGPUBlendFactor_One) || o != WGPUBlendFactor_One))
                 return bgn_format_text("Color state [%u] is invalid: Blend factors for min and max operations must be `One`, but are %u and %u", i, s, o);
         }
@@ -767,7 +788,8 @@ static char *depth_stencil(WGPUDevice d, const WGPURenderPipelineDescriptor *des
     if (desc->multisample.count > 1 && (!(bgn_format_flags(d, s->format) & FMT_MSAA) || !bgn_samples_ok(d, desc->multisample.count))) return bgn_format_text("Depth/stencil state is invalid: Sample count %u is not supported by format %s on this device", desc->multisample.count, f->name);
     bool tri = desc->primitive.topology == WGPUPrimitiveTopology_TriangleList || desc->primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
     if ((s->depthBias || s->depthBiasSlopeScale != 0 || s->depthBiasClamp != 0) && !tri) return bgn_format_text("Depth/stencil state is invalid: Depth bias is not compatible with non-triangle topology %u", (unsigned)desc->primitive.topology);
-    k.on = on = on && stencil; /* ignored without a stencil aspect, as the official library does */
+    if (on && !stencil && (s->stencilReadMask || s->stencilWriteMask)) return bgn_format_text("Depth/stencil state is invalid: Format %s does not have a stencil aspect, but stencil test/write is enabled", f->name);
+    k.on = on = on && stencil; /* as in the official library, two zero masks also mean that no stencil is wanted */
     if (on) { k.rmask = s->stencilReadMask; k.wmask = s->stencilWriteMask; } else memset(k.f, 0, sizeof k.f);
     p->ds = depth_state(d, &k);
     p->depth = s->format;
@@ -833,7 +855,7 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
         for (uint32_t i = 0; i < n && !why; i++) why = find_entry(d, &s[i]);
         if (!why) p->layout = pick_layout(d, fn, desc->layout, s, n, &why);
         if (!why && p->layout->obj.error) return p; /* already reported */
-        for (uint32_t i = 0; i < n && !why; i++) why = match_layout(d, &s[i], p->layout, &p->late, &p->nlate);
+        for (uint32_t i = 0; i < n && !why; i++) why = match_layout(&s[i], p->layout, desc->layout, &p->late, &p->nlate);
         if (!why) why = match_io(d, &s[0], f ? &s[1] : NULL, scalars, desc);
         if (!why && f && s[1].e->flags & BGN_ENTRY_WRITES_DEPTH && !(desc->depthStencil && bgn_format(desc->depthStencil->format)->aspects & ASPECT_DEPTH))
             why = bgn_format_text("Error matching FRAGMENT shader requirements against the pipeline: Fragment shader writes depth, but pipeline does not have a depth attachment");

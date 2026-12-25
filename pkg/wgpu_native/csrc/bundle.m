@@ -21,7 +21,7 @@ WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURe
     if (!bgn_alive(d, fn, label)) return e;
     if (desc->colorFormatCount > d->limits.maxColorAttachments || desc->colorFormatCount > BGN_MAX_COLOR) { bgn_error(d, fn, label, "The number of color attachments %zu exceeds the limit %u", desc->colorFormatCount, d->limits.maxColorAttachments); return e; }
     uint32_t count = desc->sampleCount;
-    if (!count || count > 32 || count & (count - 1) || ![d->mtl supportsTextureSampleCount:count]) { bgn_error(d, fn, label, "Invalid sample count %u", count); return e; }
+    if (!count || count > 32 || count & (count - 1)) { bgn_error(d, fn, label, "Invalid sample count %u", count); return e; }
     WGPURenderPassEncoder p = e->state = bgn_new(sizeof *p, BGN_RENDER_PASS, d, desc->label);
     bgn_render_state_init(p);
     p->targets.ncolor = (uint32_t)desc->colorFormatCount;
@@ -41,7 +41,6 @@ WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice d, WGPURe
     e->depth_ro = p->depth_ro;
     e->stencil_ro = p->stencil_ro;
     p->rec = &e->rec;
-    p->blend_set = true; /* bundles use the constant of the pass */
     e->obj.error = false;
     return e;
 }
@@ -154,6 +153,7 @@ WGPURenderBundle wgpuRenderBundleEncoderFinish(WGPURenderBundleEncoder e, WGPURe
         return b;
     }
     e->finished = true;
+    bgn_scope_end(&e->state->scope);
     if (e->rec.err) { bgn_error(d, fn, bgn_label(e), "%s", e->rec.err); return b; }
     b->targets = e->state->targets;
     b->depth_ro = e->depth_ro;
@@ -192,22 +192,26 @@ void bgn_bundle_free(WGPURenderBundle b) {
 
 /* ---- Replay ---------------------------------------------------------------------------------------------------------- */
 static void replay(WGPURenderPassEncoder p, WGPURenderBundle b) {
-    for (const BgnCmd *c = b->cmds, *end = c + b->ncmds; c < end; c++) switch (c->op) {
+    for (uint32_t i = 0; i < b->ncmds; i++) {
+        const BgnCmd *c = &b->cmds[i];
+        switch (c->op) {
         case OP_PIPELINE: wgpuRenderPassEncoderSetPipeline(p, c->obj); break;
-        case OP_GROUP: wgpuRenderPassEncoderSetBindGroup(p, c->a, c->obj, c->b, (const uint32_t *)(b->data + c->c)); break;
-        case OP_IMMEDIATES: wgpuRenderPassEncoderSetImmediates(p, c->a, b->data + c->c, c->b); break;
+        case OP_GROUP: wgpuRenderPassEncoderSetBindGroup(p, c->a, c->obj, c->b, c->b ? (const uint32_t *)(b->data + c->c) : NULL); break;
+        case OP_IMMEDIATES: wgpuRenderPassEncoderSetImmediates(p, c->a, c->b ? b->data + c->c : NULL, c->b); break;
         case OP_VERTEX: wgpuRenderPassEncoderSetVertexBuffer(p, c->a, c->obj, c->offset, c->size); break;
         case OP_INDEX: wgpuRenderPassEncoderSetIndexBuffer(p, c->obj, (WGPUIndexFormat)c->a, c->offset, c->size); break;
         case OP_DRAW: wgpuRenderPassEncoderDraw(p, c->a, c->b, c->c, c->d); break;
         case OP_DRAW_INDEXED: wgpuRenderPassEncoderDrawIndexed(p, c->a, c->b, c->c, (int32_t)c->d, c->e); break;
         case OP_DRAW_INDIRECT: wgpuRenderPassEncoderDrawIndirect(p, c->obj, c->offset); break;
         case OP_DRAW_INDEXED_INDIRECT: wgpuRenderPassEncoderDrawIndexedIndirect(p, c->obj, c->offset); break;
+        }
     }
 }
 
-/* Bundles neither see nor leave pipelines, bind groups and buffers of the pass. */
+/* Bundles neither see nor leave pipelines, bind groups, immediates and buffers of the pass. */
 static void reset(WGPURenderPassEncoder p) {
     p->pipe = NULL;
+    p->b.layout = NULL; /* so that the next pipeline starts with immediates of 0 */
     memset(p->b.bg, 0, sizeof p->b.bg);
     memset(p->vb, 0, sizeof p->vb);
     p->ib = NULL;
@@ -223,8 +227,6 @@ void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder p, size_t n, WGPU
         return;
     }
     reset(p);
-    bool blend_set = p->blend_set;
-    p->blend_set = true;
     for (size_t i = 0; i < n && !r->err; i++) {
         WGPURenderBundle b = list[i];
         if (!bgn_check(r, fn, b)) return;
@@ -236,5 +238,4 @@ void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder p, size_t n, WGPU
         replay(p, b);
         reset(p);
     }
-    p->blend_set = blend_set;
 }

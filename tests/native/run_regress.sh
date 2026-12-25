@@ -34,7 +34,7 @@ for name in "${tests[@]}"; do
     src="$here/regress/$name.c"
     [ -f "$src" ] || { echo "missing test source: $src" >&2; exit 2; }
     cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../../pkg/wgpu_native/include" -I "$here/common" \
-        "$src" "$OUT/bin/bt.o" -L"$REF_LIB" -lwgpu_native -lm -pthread -o "$OUT/bin/$name" || exit 2
+        "$src" "$OUT/bin/bt.o" -L"$REF_LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc -o "$OUT/bin/$name" || exit 2
 done
 
 # Tests that catch Metal API misuse via the Metal validation layer.
@@ -68,7 +68,8 @@ for name in "${tests[@]}"; do
     want=$here/regress/$name.expected
     if [ -f "$want" ] && [ "$trc" = 0 ] && cmp -s "$want" "$OUT/test/$name.out"; then
         same=$((same + 1))
-        printf 'OK    %-32s as expected; the reference differs (rc=%s)\n' "$name" "$rrc"
+        cmp -s "$want" "$OUT/ref/$name.out" && how="so is the reference's" || how="the reference's isn't (rc=$rrc)"
+        printf 'OK    %-32s as expected; %s\n' "$name" "$how"
     elif [ -f "$want" ] || [ "$rrc" != "$trc" ] || ! cmp -s "$OUT/ref/$name.out" "$OUT/test/$name.out"; then
         diff_count=$((diff_count + 1))
         printf 'DIFF  %-32s ref_rc=%-3s test_rc=%-3s\n' "$name" "$rrc" "$trc"

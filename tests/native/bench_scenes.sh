@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compares the speed of two builds of libwgpu_native.dylib on the native scenes.
-#   REF_LIB=dir TEST_LIB=dir [ROUNDS=5] [GPU_RUN="wrapper args"] [OUT=dir] [FRAMES=n] tests/native/bench_scenes.sh [scene...]
+#   REF_LIB=dir TEST_LIB=dir [ROUNDS=5] [COLD=1] [GPU_RUN="wrapper args"] [OUT=dir] [FRAMES=n] tests/native/bench_scenes.sh [scene...]
 # Both libraries run in turn, the first one alternating, so that a busy or throttled machine hurts both alike. The
 # table has the median of the rounds with the fastest and the slowest in brackets, and the ratio of the medians.
 # GPU_RUN goes in front of one command per scene, which does all rounds of that scene.
@@ -11,6 +11,7 @@
 #   shaders      all wgpuDeviceCreateShaderModule calls
 #   pipelines    all wgpuDeviceCreate{Compute,Render}Pipeline calls, with Metal's shader cache filled
 #   cold         shaders and pipelines when Metal has never seen the program: a fresh signature has an empty cache
+#                (only with COLD=1: it can take longer than all the rest)
 #   peak memory  largest footprint of the process, GPU memory included
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,7 +28,7 @@ if [ "${1:-}" = --measure ]; then # scene; everything else comes from the outer 
         echo "$(sed -n 's/.*"frames":\([0-9]*\).*"cpu_ms_per_frame":\([0-9.]*\).*"wall_ms_per_frame":\([0-9.]*\).*/\1 \2 \3/p' <<< "$line") $hook" >> "$3"
     }
     rm -f "$OUT/$s".{ref,test,coldref,coldtest}
-    for i in 1 2; do
+    [ "$COLD" = 1 ] && for i in 1 2; do
         for side in ref test; do
             [ $side = ref ] && lib=$REF_LIB || lib=$TEST_LIB
             fresh=$OUT/$s-$side-$$-$i
@@ -54,8 +55,11 @@ for d in "$REF_LIB" "$TEST_LIB"; do [ -f "$d/libwgpu_native.dylib" ] || { echo "
 OUT=${OUT:-$here/../../target/native-bench}
 mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 2
 ROUNDS=${ROUNDS:-5}
-export REF_LIB TEST_LIB OUT ROUNDS
+COLD=${COLD:-0}
+export REF_LIB TEST_LIB OUT ROUNDS COLD
 read -r -a wrapper <<< "${GPU_RUN:-}"
+# A wrapper that hands the program to a queue may not pass the environment on.
+settings=(/usr/bin/env REF_LIB="$REF_LIB" TEST_LIB="$TEST_LIB" OUT="$OUT" ROUNDS="$ROUNDS" COLD="$COLD" FRAMES="${FRAMES:-}")
 
 inc=(-I "$here/../../pkg/wgpu_native/include")
 cc -dynamiclib -fobjc-arc -Wall -Wextra -Werror -O2 "${inc[@]}" "$here/bench_hook.m" -framework Metal -framework Foundation \
@@ -82,7 +86,7 @@ printf '%-12s %-15s %-30s  %-30s  %s\n' scene '' 'reference [min max]' 'test [mi
 failed=0
 for s in "${scenes[@]}"; do
     if ! cc -std=c11 -Wall -Wextra -Werror -O2 "${inc[@]}" "$here/scenes/$s.c" "${helpers[@]}" -L"$REF_LIB" -lwgpu_native -o "$OUT/$s" ||
-        ! ${wrapper[@]+"${wrapper[@]}"} /bin/bash "$here/bench_scenes.sh" --measure "$s"; then failed=1; continue; fi
+        ! ${wrapper[@]+"${wrapper[@]}"} "${settings[@]}" /bin/bash "$here/bench_scenes.sh" --measure "$s"; then failed=1; continue; fi
     # columns: frames, cpu, wall, shader, pipeline, gpu, process cpu, peak
     row "$s" 'cpu/frame ms' '$2' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'wall/frame ms' '$3' "$OUT/$s.ref" "$OUT/$s.test"
@@ -90,7 +94,7 @@ for s in "${scenes[@]}"; do
     row '' 'process cpu ms' '$7' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'shaders ms' '$4' "$OUT/$s.ref" "$OUT/$s.test"
     row '' 'pipelines ms' '$5' "$OUT/$s.ref" "$OUT/$s.test"
-    row '' 'cold ms' '$4 + $5' "$OUT/$s.coldref" "$OUT/$s.coldtest"
+    [ "$COLD" = 1 ] && row '' 'cold ms' '$4 + $5' "$OUT/$s.coldref" "$OUT/$s.coldtest"
     row '' 'peak memory MB' '$8' "$OUT/$s.ref" "$OUT/$s.test"
 done
 exit $failed

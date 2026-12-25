@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
     /* A real leak grows in both parts and by more than the noise of the allocators. */
     bool leak = first > 512 && last > 512 && m[2] > m[0] + (2u << 20);
     printf("{\"soak\":\"%s\",\"frames\":%d,\"threads\":%d,\"ms_per_frame\":%.3f,\"mb\":[%.1f,%.1f,%.1f],\"bytes_per_frame\":[%.0f,%.0f],\"objects_left\":%lld,\"wrong_results\":%d,\"errors\":%d,\"result\":\"%s\"}\n",
-           threads > 1 ? "threads" : "single", frames, threads, (bt_now_ms() - t0) / frames, (double)m[0] / 1048576, (double)m[1] / 1048576, (double)m[2] / 1048576, first, last, left, (int)g_wrong, g.errors,
-           out_of_time ? "out of time" : leak ? "memory grows" : left || g_wrong || g.errors ? "wrong" : "ok");
-    return out_of_time || leak || left || g_wrong || g.errors;
+           threads > 1 ? "threads" : "single", frames, threads, (bt_now_ms() - t0) / frames, (double)m[0] / 1048576, (double)m[1] / 1048576, (double)m[2] / 1048576, first, last, left, (int)g_wrong, bt_errors(),
+           out_of_time ? "out of time" : leak ? "memory grows" : left || g_wrong || bt_errors() ? "wrong" : "ok");
+    return out_of_time || leak || left || g_wrong || bt_errors();
 }

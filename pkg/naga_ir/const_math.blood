@@ -31,7 +31,7 @@ priv fn MathGroup.takes_kind(g: MathGroup, kind: ScalarKind) -> bool {
     }
 }
 
-priv fn out_of_range(what: str) -> EvalError {
+fn out_of_range(what: str) -> EvalError {
     eval_error("$what built-in function argument is out of valid range")
 }
 
@@ -77,7 +77,7 @@ priv fn math_int(fun: MathFunction, like: Literal, a: [i64]) -> Literal fails { 
 }
 
 /// `v` rounded to the precision of `s`.
-priv fn narrow(s: Scalar, v: f64) -> f64 {
+fn narrow(s: Scalar, v: f64) -> f64 {
     Literal.from_f64(s, v).float_value() ?? v
 }
 
@@ -120,7 +120,7 @@ priv fn math_float(fun: MathFunction, s: Scalar, a: [f64]) -> f64 fails { EvalEr
         .Atan => x.atan()
         .Atan2 => x.atan2(a[1])
         .Asinh => asinh(x)
-        .Acosh => acosh(x)
+        .Acosh => if x >= 1.0 { acosh(x) } else { fail out_of_range("acosh") }
         .Atanh => if x.abs() < 1.0 { atanh(x) } else { fail out_of_range("atanh") }
         .Radians => {
             let factor = if s.kind is .AbstractFloat { std.f64.PI / 180.0 } else { (std.f64.PI / 180.0).to_f32().to_f64() }
@@ -148,6 +148,7 @@ priv fn math_float(fun: MathFunction, s: Scalar, a: [f64]) -> f64 fails { EvalEr
         .Step => if x <= a[1] { 1.0 } else { 0.0 }
         .Sqrt => if x >= 0.0 { x.sqrt() } else { fail out_of_range("sqrt") }
         .InverseSqrt => {
+            if x <= 0.0 { fail out_of_range("inverseSqrt") }
             let single = if s.width == 2 { SCALAR_F32 } else { s }
             narrow(single, 1.0 / narrow(single, x.sqrt()))
         }
@@ -218,7 +219,7 @@ priv fn Evaluator.component_wise(
 }
 
 /// Scalars of a constant vector, or of a scalar if `allow_single`.
-priv fn Evaluator.vector_literals(mut ev: Evaluator, h: Handle, allow_single: bool) -> (Vec<Literal>, Option<Handle>) fails { EvalError } {
+fn Evaluator.vector_literals(mut ev: Evaluator, h: Handle, allow_single: bool) -> (Vec<Literal>, Option<Handle>) fails { EvalError } {
     let h = ev.expand(h)?
     match ev.expr_owned(h) {
         .Literal { value } if allow_single => ([value], .None)
@@ -236,7 +237,7 @@ priv fn Evaluator.vector_literals(mut ev: Evaluator, h: Handle, allow_single: bo
     }
 }
 
-priv fn floats(lits: Vec<Literal>) -> Vec<f64> fails { EvalError } {
+fn floats(lits: Vec<Literal>) -> Vec<f64> fails { EvalError } {
     let out: Vec<f64> = []
     for l in lits {
         match l.float_value() {
@@ -248,7 +249,7 @@ priv fn floats(lits: Vec<Literal>) -> Vec<f64> fails { EvalError } {
 }
 
 /// Sum of `a[i] * b[i]`, each step rounded to `s`.
-priv fn dot_floats(s: Scalar, a: Vec<f64>, b: Vec<f64>) -> f64 {
+fn dot_floats(s: Scalar, a: Vec<f64>, b: Vec<f64>) -> f64 {
     let acc = 0.0
     for i in 0..a.len() { acc = narrow(s, acc + narrow(s, a[i] * b[i])) }
     acc
@@ -296,7 +297,7 @@ priv fn packed_dot(a: u32, b: u32, signed: bool) -> i64 {
     acc
 }
 
-priv fn Evaluator.u32_literal(ev: Evaluator, h: Handle) -> u32 fails { EvalError } {
+fn Evaluator.u32_literal(ev: Evaluator, h: Handle) -> u32 fails { EvalError } {
     match ev.expr(h) {
         .Literal { value: .U32 { v } } => v
         _ => fail invalid_math_arg()
@@ -363,20 +364,31 @@ pub fn Evaluator.math(
                 for i in 0..a.len() { a[i] = narrow(s, a[i] - b[i]) }
             }
             let len = if a.len() == 1 { a[0].abs() } else { dot_floats(s, a, a).sqrt() }
-            ev.register(.Literal { value: Literal.from_f64(s, len) })?
+            ev.register(.Literal { value: Literal.from_f64(s, narrow(s, len)) })?
         }
         .Normalize => {
             let (la, _) = ev.vector_literals(args[0], true)?
             let s = la[0].scalar()
             let a = floats(la)?
             let len = narrow(s, dot_floats(s, a, a).sqrt())
-            if a.len() == 1 { return ev.register(.Literal { value: Literal.from_f64(s, a[0] / len) })? }
+            if len == 0.0 { fail out_of_range("normalize") }
+            if a.len() == 1 { return ev.register(.Literal { value: Literal.from_f64(s, narrow(s, a[0] / len)) })? }
             let size = VectorSize.from_u32(a.len().to_u32()) ?? .Quad
             let ty = ev.insert_type(.Vector { size, scalar: s })
             let out: Vec<Handle> = []
-            for v in a { out.push(ev.register(.Literal { value: Literal.from_f64(s, v / len) })?) }
+            for v in a { out.push(ev.register(.Literal { value: Literal.from_f64(s, narrow(s, v / len)) })?) }
             ev.register(.Compose { ty, components: move out })?
         }
-        _ => fail EvalError { kind: .Unfoldable, message: "Not implemented as constant expression: $fun built-in function" }
+        // Where the value isn't needed at compile time naga has the GPU compute it, and so do we, except for abstract
+        // arguments, which only exist at compile time.
+        _ => {
+            if ev.mode is .Runtime && !ev.has_abstract(args)? { fail EvalError { kind: .Unfoldable, message: "" } }
+            ev.other_math(fun, args)?
+        }
     }
+}
+
+priv fn Evaluator.has_abstract(ev: Evaluator, args: Vec<Handle>) -> bool fails { EvalError } {
+    for h in args { if ev.const_type(h)?.is_abstract(ev.module.types) { return true } }
+    false
 }

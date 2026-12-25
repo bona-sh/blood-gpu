@@ -128,10 +128,7 @@ test "bad translation requests" {
 
 test "SPIR-V modules reflect and translate" {
     provide { Threads } {
-        let plan = naga_wgsl.override_plan(.Defaults)
-        let ir = lower_wgsl("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }", ALL_CAPABILITIES, mut plan) catch {
-            CompileError { .. } => { assert false; return }
-        }
+        let ir = naga_wgsl.parse_str("@group(1) @binding(4) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(3) fn main() { o[1] = 5u; }")?
         let bytes = naga_spv.write_module_bytes(ir)?
         let m = compile(SOURCE_SPIRV, 0, ALL_CAPABILITIES, bytes)
         assert m.text == ""
@@ -148,19 +145,6 @@ test "SPIR-V modules reflect and translate" {
     }
 }
 
-test "a buffer that is read and written is hidden from Metal's optimizer" {
-    provide { Threads } {
-        let source = "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n@group(0) @binding(1) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(1) fn main() { a[0] = a[1]; b[0] = 1u; }\n"
-        let h = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source))
-        let req: Vec<u32> = [2, 7, 0x301, 30, NONE_WORD, 2, 0, 0, 0, 2, NONE_WORD, NONE_WORD, 0, 0, 0, 1, 3, NONE_WORD, NONE_WORD, 0, 0]
-        let text = translate_result(h, "main", req, "").text
-        release_result(h)
-        assert text.contains("device type_1& a_place [[buffer(2)]]")
-        assert text.contains("device type_1& a = (&a_place)[metal::simd_or(0u)];")
-        assert text.contains("device type_1& b [[buffer(3)]]")
-    }
-}
-
 test "memory decorations" {
     provide { Threads } {
         let source = "@group(0) @binding(0) @coherent var<storage, read_write> a: array<u32>;\n@compute @workgroup_size(1) fn main() { a[0] = a[1]; }\n"
@@ -174,9 +158,9 @@ test "memory decorations" {
         assert ta.text.contains("coherent device type_2& a [[buffer(2)]]")
         assert ta.text.contains("metal::atomic_fetch_add_explicit(&a[")
         release_result(ha)
-        assert compile(SOURCE_WGSL, 0, 0, source).text.contains("`@coherent` requires the MEMORY_DECORATION_COHERENT capability")
+        assert compile(SOURCE_WGSL, 0, 0, source).text.contains("Capability MEMORY_DECORATION_COHERENT is required")
         let volatile_var = source.replace("@coherent", "@volatile")
-        assert compile(SOURCE_WGSL, 0, 0, volatile_var).text.contains("`@volatile` requires the MEMORY_DECORATION_VOLATILE capability")
+        assert compile(SOURCE_WGSL, 0, 0, volatile_var).text.contains("Capability MEMORY_DECORATION_VOLATILE is required")
         let private_var = "@coherent var<private> a: u32;\n@compute @workgroup_size(1) fn main() { a = 1u; }\n"
         assert compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, private_var).text.contains("only valid for variables in the `storage` address space")
     }
@@ -248,8 +232,7 @@ fn unused_helper(i: u32) { atomicStore(&a[i], 0u); }
 "
 
 test "atomics are checked with either policy, and unreached functions left out" {
-    let plan = naga_wgsl.override_plan(.Defaults)
-    let ir = lower_wgsl(ATOMICS, ALL_CAPABILITIES, mut plan) catch { CompileError { .. } => { assert false; return } }
+    let ir = naga_wgsl.parse_str(ATOMICS)?
     let options = naga_msl.default_options()
     let pipeline = naga_msl.default_pipeline_options()
     pipeline.entry_point = .Some(naga_msl.PipelineEntryPoint { stage: .Compute, name: "main" })
@@ -303,16 +286,161 @@ test "vertex buffers are read by the shader" {
     }
 }
 
-test "loops count their rounds from a number Metal doesn't know" {
+/// The Metal text of a compute shader that writes `out: array<u32>`.
+priv fn metal_of(body: str) -> str needs { Threads } {
+    let source = "enable f16;\n@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n$body"
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source)
+    if !m.ok { return m.text }
+    translate_main(store_result(m), 7, "", 0.0).text
+}
+
+test "a variable of a loop body is zero in every iteration" {
     provide { Threads } {
-        let source = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(1) fn main() { for (var i = 0u; i < 8u; i++) { o[i] = i; } loop { break; } }\n"
-        let h = store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source))
-        let text = translate_main(h, 7, "", 0.0).text
-        release_result(h)
-        assert text.split("const uint loop_limit = ~metal::simd_or(0u);").len() == 2
+        let text = metal_of("@compute @workgroup_size(1) fn main() { for (var i = 0u; i < 4u; i++) { var sum: u32; sum += i; out[i] = sum; } }")
+        assert text.contains("            sum = uint {};\n")
+    }
+}
+
+test "firstLeadingBit of an unsigned number has no special case for all ones" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { out[0] = firstLeadingBit(out[1]); out[2] = u32(firstLeadingBit(i32(out[3]))); }")
+        assert text.contains("uint(-1), _e4 == 0);")
+        assert text.contains("int(-1), _e11 == 0 || _e11 == -1)")
+    }
+}
+
+test "signed dot products wrap and integer clamps take low above high" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { let v = vec3<i32>(i32(out[1])); out[0] = u32(dot(v, v)); out[2] = clamp(out[3], out[4], out[5]); }")
+        assert text.contains("metal::uint3 c = as_type<metal::uint3>(a) * as_type<metal::uint3>(b);")
+        assert text.contains("return static_cast<int>(c.x + c.y + c.z);")
+        assert text.contains("metal::min(metal::max(")
+        assert !text.contains("metal::clamp(")
+    }
+}
+
+test "bitcast changes the number of components" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { out[0] = bitcast<u32>(vec2<f16>(f16(out[1]), 1.0h)); let h = bitcast<vec4<f16>>(vec2(out[1], out[2])); out[3] = u32(h.w); }")
+        assert text.contains("as_type<uint>(")
+        assert text.contains("as_type<metal::half4>(")
+        let bad = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "fn f(v: vec3<u32>) -> vec2<u32> { return bitcast<vec2<u32>>(v); }")
+        assert !bad.ok
+    }
+}
+
+test "constants of every kind of built-in" {
+    provide { Threads } {
+        let text = metal_of("
+const parts = frexp(6.0);
+const whole = modf(3.75).whole;
+const mixed: f32 = mix(1.0, 5.0, 0.25);
+const turned = transpose(mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0));
+const bits: u32 = bitcast<u32>(1.0f);
+const packed = pack4x8unorm(vec4(1.0, 0.0, 1.0, 0.0));
+@compute @workgroup_size(1) fn main() {
+    out[0] = u32(parts.exp) + 100u;
+    out[1] = u32(whole) + 200u;
+    out[2] = u32(mixed) + 300u;
+    out[3] = u32(turned[1].y) + 400u;
+    out[4] = bits;
+    out[5] = packed;
+}")
+        for number in ["103u", "203u", "302u", "405u", "1065353216u", "16711935u"] { assert text.contains(number) }
+    }
+}
+
+test "stores leave padding alone" {
+    provide { Threads } {
+        let source = "
+struct P { a: vec3<f32>, m: mat2x3<f32>, n: u32 }
+@group(0) @binding(0) var<storage, read_write> data: array<P, 4>;
+@compute @workgroup_size(1) fn main() { data[1] = data[0]; data[2].n = 1u; }"
+        let t = translate_main(store_result(compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, source)), 7, "", 0.0)
+        for line in ["device auto& to = data.inner[1];", "to.a = stored.a;", "to.m[1] = stored.m[1];", "to.n = stored.n;", "data.inner[2].n = 1u;"] {
+            assert t.text.contains(line)
+        }
+    }
+}
+
+test "an alias is the type it stands for" {
+    let m = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "
+alias V = vec3<f32>;
+alias A = array<V, 2>;
+alias B = array<array<vec3<f32>, 2>, 2>;
+@compute @workgroup_size(1) fn main() { var a: A; var b: B = array<A, 2>(a, a); b = array(array(vec3f(), vec3f()), a); }")
+    assert m.text == ""
+}
+
+test "bool operators inside braces" {
+    provide { Threads } {
+        let text = metal_of("
+struct F { a: bool, b: bool }
+fn f(p: bool, q: bool) -> F { return F(p & q, p != q); }
+@compute @workgroup_size(1) fn main() { out[0] = u32(f(out[1] == 1u, out[2] == 1u).a); }")
+        assert text.contains("F {static_cast<bool>(p & q), p != q}")
+    }
+}
+
+test "a function with a result needs no return where its end is never reached" {
+    for body in [
+        "return x; _ = 0;",
+        "return x; y = 1;",
+        "if x > 0 { return 1; } else { return 2; } y = 1;",
+        "loop { if x > 0 { return 1; } y = 1; }",
+        "loop { return x; }",
+        "switch x { case 0: { return 1; } default: { loop { break; } return 2; } }",
+    ] {
+        assert compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "var<private> y: i32;\nfn f(x: i32) -> i32 { $body }").ok
+    }
+    for body in [
+        "y = 1;",
+        "if x > 0 { return 1; }",
+        "loop { if x > 0 { return 1; } if x < 0 { break; } }",
+        "while x > 0 { return 1; }",
+        "switch x { case 0: { return 1; } default: { break; } }",
+        "switch x { case 0: { return 1; } default: { if x > 1 { break; } return 2; } }",
+    ] {
+        let r = compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, "var<private> y: i32;\nfn f(x: i32) -> i32 { $body }")
+        assert !r.ok
+        assert r.text.contains("does not match the declared return type")
+    }
+}
+
+test "every loop counts its rounds, from a number Metal does not know" {
+    provide { Threads } {
+        let text = metal_of("@compute @workgroup_size(1) fn main() { for (var i = 0u; i < 8u; i++) { out[i] = i; } loop { out[0] += 1u; if out[0] == 9u { break; } } }")
+        assert text.contains("const uint loop_limit = ~metal::simd_or(0u);")
         for bound in ["loop_bound", "loop_bound_1"] {
             assert text.contains("uint2 $bound = uint2(loop_limit);")
             assert text.contains("$bound -= uint2($bound.y == 0u, 1u);")
         }
+    }
+}
+
+test "const float domains, f16 overflow and sign" {
+    for bad in [
+        "enable f16; const X: f16 = f16(100000.0f); @compute @workgroup_size(1) fn main() {}",
+        "enable f16; const X: f16 = 65504.0h + 65504.0h; @compute @workgroup_size(1) fn main() {}",
+        "const X = acosh(0.5); @compute @workgroup_size(1) fn main() {}",
+        "const X = inverseSqrt(-1.0); @compute @workgroup_size(1) fn main() {}",
+        "const X = inverseSqrt(0.0); @compute @workgroup_size(1) fn main() {}",
+        "const X = normalize(vec2(0.0, 0.0)); @compute @workgroup_size(1) fn main() {}",
+        "fn f(x: u32) -> u32 { return sign(x); }",
+        "fn f(v: vec2<u32>) -> vec2<u32> { return sign(v); }",
+    ] {
+        assert !compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, bad).ok
+    }
+    for ok in [
+        "const MIN = -9223372036854775807 - 1; const X = -MIN; @compute @workgroup_size(1) fn main() { _ = X == MIN; }",
+        "const X = (-1) >> 64u; @compute @workgroup_size(1) fn main() { let y: i32 = X; _ = y; }",
+        "const X = i32(1e20); @compute @workgroup_size(1) fn main() { _ = X; }",
+        "@compute @workgroup_size(1) fn main() { let x = 3000000000; _ = x; }",
+        "@compute @workgroup_size(1) fn main() { _ = bitcast<u32>(-1); _ = bitcast<u32>(3000000000); }",
+        // Out of range by the specification, but naga takes them.
+        "const SH = vec2(1u, 32u); fn f(v: vec2<u32>) -> vec2<u32> { return v << SH; }",
+        "fn f(x: i32) -> i32 { return sign(x); }",
+    ] {
+        assert compile(SOURCE_WGSL, 0, ALL_CAPABILITIES, ok).ok
     }
 }

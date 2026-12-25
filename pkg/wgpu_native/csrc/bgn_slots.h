@@ -25,6 +25,7 @@ BGN_INLINE void bgn_put_buffer(id enc, int stage, BgnSlots *s, uint32_t slot, __
 
 BGN_INLINE void bgn_put_bytes(id enc, int stage, BgnSlots *s, uint32_t slot, const void *data, size_t n) {
     s->buf[slot] = NULL;
+    if (slot == s->sizes_slot) s->nsizes = 0;
     if (stage == BGN_STAGE_VERTEX) [(id<MTLRenderCommandEncoder>)enc setVertexBytes:data length:n atIndex:slot];
     else if (stage == BGN_STAGE_FRAGMENT) [(id<MTLRenderCommandEncoder>)enc setFragmentBytes:data length:n atIndex:slot];
     else [(id<MTLComputeCommandEncoder>)enc setBytes:data length:n atIndex:slot];
@@ -77,18 +78,23 @@ BGN_INLINE void bgn_put_group(id enc, int stage, BgnSlots *s, WGPUPipelineLayout
 }
 
 /* Byte sizes of the bound buffers, for arrayLength(), bounds checks and vertex fetches. */
-BGN_INLINE void bgn_put_sizes(id enc, int stage, BgnSlots *s, const BgnStageInfo *info, const BgnBindings *b, const BgnVertexBinding *vb) {
+BGN_INLINE void bgn_put_sizes(id enc, int stage, BgnSlots *s, const BgnStageInfo *info, const BgnBindings *b, const BgnVertexBinding *vb, const BgnVertexLayout *vl) {
     uint32_t v[BGN_BUFFER_SLOTS], n = info->nsizes;
     if (!n) return;
     for (uint32_t k = 0; k < n; k++) {
         BgnSizeRef x = info->sizes[k];
-        uint64_t size = x.group == BGN_NO_GROUP ? 0 : stage == BGN_STAGE_VERTEX && x.group == BGN_VERTEX_BUFFER ? vb[x.entry].size : b->bg[x.group]->sizes[x.entry];
+        uint64_t size = 0;
+        if (stage == BGN_STAGE_VERTEX && x.group == BGN_VERTEX_BUFFER) {
+            /* The shader divides by the stride. The last vertex needs no more than its attributes. */
+            size = vb[x.entry].size;
+            if (vl[x.entry].stride) size += vl[x.entry].stride - vl[x.entry].last_end;
+        } else if (x.group != BGN_NO_GROUP) size = b->bg[x.group]->sizes[x.entry];
         v[k] = (uint32_t)MIN2(size, 0xffffffffull);
     }
     if (s->nsizes >= n && s->sizes_slot == info->sizes_slot && !memcmp(s->sizes, v, n * 4)) return;
+    bgn_put_bytes(enc, stage, s, info->sizes_slot, v, n * 4);
     memcpy(s->sizes, v, n * 4);
     s->nsizes = n;
     s->sizes_slot = info->sizes_slot;
-    bgn_put_bytes(enc, stage, s, info->sizes_slot, v, n * 4);
 }
 #endif

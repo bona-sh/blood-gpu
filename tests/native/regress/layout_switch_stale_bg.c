@@ -36,11 +36,11 @@ int main(void) {
     WGPUComputePipeline pA = bt_compute(&bt, "pA", mA, "main", L1);
     WGPUComputePipeline pB = bt_compute(&bt, "pB", mB, "main", L2);
 
-    uint32_t vA = 11, vB = 22, zero = 0;
-    WGPUBuffer srcA = bt_buffer(&bt, "sA", 16, WGPUBufferUsage_Storage, &vA);
-    WGPUBuffer dstA = bt_buffer(&bt, "dA", 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, &zero);
-    WGPUBuffer srcB = bt_buffer(&bt, "sB", 16, WGPUBufferUsage_Storage, &vB);
-    WGPUBuffer dstB = bt_buffer(&bt, "dB", 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, &zero);
+    uint32_t vA[4] = {11}, vB[4] = {22}, zero[4] = {0};
+    WGPUBuffer srcA = bt_buffer(&bt, "sA", 16, WGPUBufferUsage_Storage, vA);
+    WGPUBuffer dstA = bt_buffer(&bt, "dA", 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, zero);
+    WGPUBuffer srcB = bt_buffer(&bt, "sB", 16, WGPUBufferUsage_Storage, vB);
+    WGPUBuffer dstB = bt_buffer(&bt, "dB", 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, zero);
 
     WGPUBindGroupEntry gAe[2] = {{.binding = 0, .buffer = srcA, .size = 16}, {.binding = 1, .buffer = dstA, .size = 16}};
     WGPUBindGroupEntry gBe[2] = {{.binding = 0, .buffer = srcB, .size = 16}, {.binding = 1, .buffer = dstB, .size = 16}};

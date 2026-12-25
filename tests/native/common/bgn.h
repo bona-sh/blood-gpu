@@ -92,7 +92,7 @@ static BgnModule bgn_module_from(uint32_t kind, uint32_t stage, const void *src,
     m.globals = (const BgnGlobal *)w;    w += m.global_count * (sizeof(BgnGlobal) / 4);
     m.overrides = (const BgnOverride *)w; w += m.override_count * (sizeof(BgnOverride) / 4);
     m.ios = (const BgnIo *)w;            w += m.io_count * (sizeof(BgnIo) / 4);
-    m.uses = w;                          w += m.use_count;
+    m.uses = w;                          w += m.use_count + m.words[7] * (sizeof(BgnPair) / 4);
     m.strings = (const char *)w;
     return m;
 }

@@ -3,8 +3,8 @@
 
 compare.py REFERENCE OURS [LIST] [--show N]
 
-Two texts count as the same if they differ in nothing but the language version line and what is different on purpose:
-how loops are kept from being assumed finite (ModuleWriter.put_loop) and hidden buffers (is_hidden).
+Two texts count as the same if they differ in nothing but the language version line and how loops are kept from being
+assumed finite, which is different on purpose (see ModuleWriter.put_loop).
 """
 import collections
 import os
@@ -14,16 +14,10 @@ import sys
 GUARD = re.compile(
     r"^ *(uint2 loop_bound\w* = uint2\(\w+\);"
     r"|if \(metal::all\(loop_bound\w* == uint2\(0u\)\)\) \{ break; \}\n *loop_bound\w* -= .*"
-    r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);)\n",
+    r"|const uint loop_limit\w* = ~metal::simd_or\(0u\);"
+    r"|if \(loop_limit\w* == 0u\) \{ break; \})\n",
     re.M,
 )
-HIDDEN = re.compile(r"^    device .*& (\w+) = \(&(\w+)\)\[metal::simd_or\(0u\)\];\n", re.M)
-
-
-def shown(text):
-    for name, place in HIDDEN.findall(text):
-        text = text.replace("& %s [[" % place, "& %s [[" % name)
-    return HIDDEN.sub("", text)
 
 
 def entries(path):
@@ -36,7 +30,7 @@ def entries(path):
         head, body = part.split("\n", 1)
         if not body.startswith("//ERR"):
             body = re.sub(r"^// language: metal.*\n", "", body, count=1, flags=re.M)
-            body = shown(GUARD.sub("", body))
+            body = GUARD.sub("", body)
         out[tuple(head.split(" ", 1))] = body
     return out
 
