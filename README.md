@@ -27,7 +27,7 @@
 - **An oracle, not a promise.** The repo compares its answers with the real Rust crates and the real `wgpu-native`. One command reruns the checks and another the benchmarks.
 
 > [!IMPORTANT]
-> This is a young project. It draws on **macOS 15 or later with Apple silicon only**: Vulkan, DX12 and GLES don't talk to a real driver yet. One of the scenes, GPU-driven culling, takes [about twice as long](#benchmarks) as with the official library. See [Status](#status) before you build on it.
+> This is a young project. It draws on **macOS 15 or later with Apple silicon only**: Vulkan, DX12 and GLES don't talk to a real driver yet. See [Status](#status) before you build on it.
 
 ## Verification
 
@@ -55,7 +55,7 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
 | [Programs for past bugs](tests/native/regress/) | **32 / 32** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
-| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 64 programs, on GitHub's Apple silicon runners |
+| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 64 programs, on the M4 Max and on GitHub's Apple silicon runners |
 
 [`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29, apart from [known faults and limits of `naga`](tests/native/shader_diff/accepted.txt). Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
 
@@ -127,7 +127,7 @@ Blood refuses the rest, except for the two mismatches named above.
 - The 2,250 validation vectors test the rules in [`pkg/wgpu_api`](pkg/wgpu_api/). `pkg/wgpu_core` has its own tests but isn't compared with Rust yet.
 - The W3C WebGPU conformance suite has been run only in part, to find bugs ([`run_cts.py`](tests/native/run_cts.py)). The conformance programs in this repo compare two libraries with each other.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max. The GPU culling scene hasn't run on the M1 Max since it was changed to clear its own workgroup memory.
-- Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. Of 800 random programs with loops on the M1 Max, 5 gave a wrong number through this library and 8 through the official one ([`run_loops.sh`](tests/native/run_loops.sh)).
+- Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. Of 800 random programs with loops, 5 gave a wrong number through this library and 8 through the official one on the M1 Max, and 3 against 4 of 800 on the M4 Max ([`run_loops.sh`](tests/native/run_loops.sh)).
 - SPIR-V, HLSL and GLSL output isn't reliable yet. In the last run, of 1,012 outputs for 338 shaders, `spirv-val`, Microsoft's `dxc` and `glslangValidator` accepted 386 and rejected 71; Rust `naga` gets 12 of those wrong too. Blood refused to write the remaining 555. [`scripts/check-backends.sh`](scripts/check-backends.sh) repeats this.
 - Everything here has only been run on macOS.
 
@@ -148,7 +148,15 @@ Milliseconds per frame on an M1 Max, one GPU program at a time. Each figure is t
 | Clouds | 8.8 | **7.8** | 1.3 | **0.4** | **7.4** | 7.7 |
 | Fluid | 34.4 | **33.2** | 4.5 | **1.7** | **32.1** | 32.7 |
 
-GPU-driven culling was only timed on the M4 Max, with other programs running: 3.1 ms a frame against 3.3 for `wgpu-native`, and 0.22 ms of CPU time against 0.40 (middle of five runs).
+And on an M4 Max that other programs were using too, measured in the same way:
+
+| Scene | Whole frame: `wgpu-native` | `blood-gpu` | CPU: `wgpu-native` | `blood-gpu` | GPU: `wgpu-native` | `blood-gpu` |
+|---|---:|---:|---:|---:|---:|---:|
+| Many draws | 27.8 | **10.4** | 27.6 | **10.3** | 3.1 | **2.1** |
+| PBR with shadows | 6.0 | **3.5** | 5.9 | **3.2** | **2.5** | 3.3 |
+| Ocean | 4.5 | **4.3** | 1.2 | **0.5** | **4.0** | 4.1 |
+| GPU-driven culling | 3.5 | **3.4** | 0.8 | **0.4** | 2.9 | 2.9 |
+| Clouds | 4.4 | 4.4 | 0.7 | **0.3** | **4.2** | 4.3 |
 
 The time to start, on the same M4 Max: creating the device, the shader modules and the pipelines, in milliseconds. Each library had a shader cache of its own. With a filled one it's the middle of five runs, with an empty one the middle of three:
 
@@ -158,8 +166,14 @@ The time to start, on the same M4 Max: creating the device, the shader modules a
 | Ocean | 12.6 | **8.0** | 2,445 | 2,320 |
 | Clouds | 14.0 | **9.8** | 2,468 | 2,339 |
 | Particles | 10.8 | **7.4** | 1,420 | 1,401 |
+| PBR with shadows | 16.2 | **8.5** | 1,575 | 1,608 |
+| Many draws | 21.4 | **11.2** | 1,083 | **941** |
 
-With an empty cache the single runs of the two overlap, so call that a draw. Creating the pipelines alone takes 0.4 to 1.2 ms longer here in three of the four: the first shader a program compiles also has to set up Metal's compiler and its cache. `wgpu-native` pays for that while it creates the device, because it compiles shaders of its own there; here the first pipeline does. These times haven't been repeated on the M1 Max.
+With an empty cache the single runs of the two overlap in all scenes but the last.
+
+Creating the pipelines alone takes 0.4 to 1.2 ms longer here for ocean, clouds and particles. The first shader a program compiles also opens Metal's shader cache. `wgpu-native` pays for that while it creates the device, because it compiles shaders of its own there; here the first pipeline does. Programs that aren't in an app bundle share one cache, and where that has grown to gigabytes, opening it takes 50 ms to half a second.
+
+On the M1 Max only the pipelines were timed, without the device: 19 ms against 5 for ocean, and 15 against 6 for clouds. That is probably the same effect, but it hasn't been measured there.
 
 [`tests/native/bench_scenes.sh`](tests/native/bench_scenes.sh) runs both libraries in turn and prints medians.
 
@@ -268,7 +282,7 @@ From WGSL to MSL, a shader that Blood can't translate fails with a reason. The o
 
 MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong.
 
-**Next:** find what makes GPU-driven culling slower, finish the SPIR-V, HLSL and GLSL output, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
+**Next:** finish the SPIR-V, HLSL and GLSL output, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
 
 ## Quickstart
 
