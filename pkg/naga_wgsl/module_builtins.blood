@@ -476,7 +476,68 @@ fn ModuleBuilder.bitcast(mut b: ModuleBuilder, ty: naga_ir.Handle, expr: naga_ir
         let bits = b.append(.Math { fun: .BitsFromHalves, arg: expr, arg1: .None, arg2: .None, arg3: .None }, span)?
         return if target.kind is .Uint { bits } else { b.append(.As { expr: bits, kind: target.kind, convert: .None }, span)? }
     }
+    let kinds_fit = target.kind is .Sint | .Uint | .Float && scalar.kind is .Sint | .Uint | .Float
+    if fits && kinds_fit && scalar.width == 8 && !(scalar.kind is .Float) {
+        let bits = if scalar.kind is .Uint { expr } else { b.append(.As { expr, kind: .Uint, convert: .None }, span)? }
+        return b.cast_words(ty, target, b.split_words(bits, from_count, span)?, span)?
+    }
+    if fits && kinds_fit && target.width == 8 && !(target.kind is .Float) {
+        let u32s = b.words_of(expr, scalar, span)?
+        let wide = b.join_words(u32s, count, span)?
+        return if target.kind is .Uint { wide } else { b.append(.As { expr: wide, kind: target.kind, convert: .None }, span)? }
+    }
     fail b.bad_cast(ty, expr)
+}
+
+/// A vector of 32-bit or 16-bit scalars as a vector of `u32`.
+fn ModuleBuilder.words_of(mut b: ModuleBuilder, expr: naga_ir.Handle, scalar: naga_ir.Scalar, span: Span) -> naga_ir.Handle fails { WgslError } {
+    if scalar.width == 2 { return b.append(.Math { fun: .BitsFromHalves, arg: expr, arg1: .None, arg2: .None, arg3: .None }, span)? }
+    if scalar.kind is .Uint { expr } else { b.append(.As { expr, kind: .Uint, convert: .None }, span)? }
+}
+
+/// The reverse of `words_of`, for a vector of type `ty`.
+fn ModuleBuilder.cast_words(mut b: ModuleBuilder, ty: naga_ir.Handle, target: naga_ir.Scalar, words: naga_ir.Handle, span: Span) -> naga_ir.Handle fails { WgslError } {
+    if target.kind is .Uint { words } else { b.bitcast(ty, words, span)? }
+}
+
+fn ModuleBuilder.number(mut b: ModuleBuilder, v: u32, count: u32, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let value = b.append(.Literal { value: .U32 { v } }, span)?
+    if count == 1 { value } else { b.append(.Splat { size: .Bi, value }, span)? }
+}
+
+/// The `u32` pairs, lowest first, of one or two `u64`.
+fn ModuleBuilder.split_words(mut b: ModuleBuilder, expr: naga_ir.Handle, count: u32, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let by = b.number(32, count, span)?
+    let shifted = b.append(.Binary { op: .ShiftRight, left: expr, right: by }, span)?
+    let low = b.append(.As { expr, kind: .Uint, convert: .Some(4) }, span)?
+    let high = b.append(.As { expr: shifted, kind: .Uint, convert: .Some(4) }, span)?
+    let components: Vec<naga_ir.Handle> = [low, high]
+    if count == 2 {
+        components.clear()
+        for index in 0u32..2 {
+            for base in [low, high] { components.push(b.append(.AccessIndex { base, index }, span)?) }
+        }
+    }
+    let ty = b.add_type(.None, .Vector { size: if count == 1 { .Bi } else { .Quad }, scalar: naga_ir.SCALAR_U32 })
+    b.append(.Compose { ty, components: move components }, span)?
+}
+
+/// The reverse of `split_words`: `count` numbers.
+fn ModuleBuilder.join_words(mut b: ModuleBuilder, expr: naga_ir.Handle, count: u32, span: Span) -> naga_ir.Handle fails { WgslError } {
+    let halves: Vec<naga_ir.Handle> = []
+    for i in 0u32..2 {
+        let half = if count == 1 {
+            b.append(.AccessIndex { base: expr, index: i }, span)?
+        } else {
+            let odd = i == 1
+            let pattern: [naga_ir.SwizzleComponent; 4] = [if odd { .Y } else { .X }, if odd { .W } else { .Z }, .X, .X]
+            b.append(.Swizzle { size: .Bi, vector: expr, pattern }, span)?
+        }
+        halves.push(b.append(.As { expr: half, kind: .Uint, convert: .Some(8) }, span)?)
+    }
+    let by = b.number(32, count, span)?
+    let high = b.append(.Binary { op: .ShiftLeft, left: halves[1], right: by }, span)?
+    b.append(.Binary { op: .InclusiveOr, left: halves[0], right: high }, span)?
 }
 
 fn component_count(size: Option<naga_ir.VectorSize>) -> u32 {

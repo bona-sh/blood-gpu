@@ -109,6 +109,11 @@ priv fn invalid_binary_args() -> EvalError {
     EvalError { kind: .Unfoldable, message: "Cannot apply the binary op to the arguments" }
 }
 
+/// A 64-bit operation without a value. naga evaluates none of them, so a shader may still leave this one to the GPU.
+priv fn wide_error(message: str) -> EvalError {
+    EvalError { kind: .Unfoldable, message: message.clone() }
+}
+
 pub fn invalid_math_arg() -> EvalError {
     eval_error("Cannot apply math function to type")
 }
@@ -709,7 +714,7 @@ priv fn lossy(value: str, ty: str) -> EvalError {
 priv fn convert_literal(lit: Literal, target: Scalar) -> Option<Literal> fails { EvalError } {
     let from = lit.scalar()
     if from == target { return .Some(lit) }
-    let wide_source = from == SCALAR_F64 || from == SCALAR_I64 || from == SCALAR_U64
+    let wide_source = from == SCALAR_F64
     if from.width == 2 && from.kind != .Float { return .None }
     let float = lit.float_value()
     let bits = lit.int_bits() ?? 0
@@ -930,6 +935,15 @@ priv fn int_op(op: BinaryOperator, a: i64, b: i64) -> i64 fails { EvalError } {
     }
 }
 
+/// `int_op` on the bits of two `u64`.
+priv fn u64_op(op: BinaryOperator, a: u64, b: u64) -> u64 fails { EvalError } {
+    match op {
+        .Divide => a / b
+        .Modulo => a % b
+        _ => int_op(op, a.to_i64(), b.to_i64())?.to_u64()
+    }
+}
+
 /// `int_op` on abstract integers, which must not overflow.
 priv fn abstract_int_op(op: BinaryOperator, a: i64, b: i64) -> i64 fails { EvalError } {
     match op {
@@ -965,7 +979,18 @@ priv fn shift_literal(op: BinaryOperator, left: Literal, by: u32) -> Literal fai
         _ => fail invalid_binary_args()
     }
     let amount = by.to_u64()
+    if left is .I64 { .. } | .U64 { .. } && by >= 64 { fail wide_error("RHS of shift operation is greater than or equal to 64") }
     match left {
+        .I64 { v } => {
+            if !left_shift { return .I64 { v: v >> by.to_i64() } }
+            if sign_folded(v).to_u64().leading_zeros() <= amount { fail wide_error("<< operation overflowed") }
+            .I64 { v: v << by.to_i64() }
+        }
+        .U64 { v } => {
+            if !left_shift { return .U64 { v: v >> amount } }
+            if v.leading_zeros() < amount { fail wide_error("<< operation overflowed") }
+            .U64 { v: v << amount }
+        }
         .I32 { v } => {
             if left_shift {
                 if sign_folded(v.to_i64()).to_u64().leading_zeros() - 32 <= amount { fail overflowed("<<") }
@@ -1022,6 +1047,10 @@ priv fn binary_literal(op: BinaryOperator, left: Literal, right: Literal) -> Lit
         .I32 { .. } => .I32 { v: int_op(op, a, b)?.to_i32() }
         .U32 { .. } => .U32 { v: int_op(op, a, b)?.to_u32() }
         .AbstractInt { .. } => .AbstractInt { v: abstract_int_op(op, a, b)? }
+        .I64 { .. } | .U64 { .. } => {
+            if op is .Divide | .Modulo && b == 0 { fail wide_error(if op is .Divide { "Division by zero" } else { "Remainder by zero" }) }
+            if left is .U64 { .. } { .U64 { v: u64_op(op, a.to_u64(), b.to_u64())? } } else { .I64 { v: int_op(op, a, b)? } }
+        }
         .Bool { v } => match op {
             .And | .LogicalAnd => .Bool { v: v && b != 0 }
             .InclusiveOr | .LogicalOr => .Bool { v: v || b != 0 }
