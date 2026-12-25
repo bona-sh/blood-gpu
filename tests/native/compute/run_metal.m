@@ -29,6 +29,9 @@ static NSString *run(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLBuff
     [encoder setBuffer:input offset:0 atIndex:0];
     [encoder setBuffer:output offset:0 atIndex:1];
     [encoder setBytes:sizes length:sizeof sizes atIndex:SIZES_SLOT];
+    /* The command makes each workgroup variable an argument, which reads as zero when it gets no memory. */
+    NSUInteger shared = [source componentsSeparatedByString:@", threadgroup "].count - 1;
+    for (NSUInteger i = 0; i < shared; i++) [encoder setThreadgroupMemoryLength:1024 atIndex:i];
     [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder endEncoding];
     [commands commit];

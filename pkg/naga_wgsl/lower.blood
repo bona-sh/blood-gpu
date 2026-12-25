@@ -54,6 +54,8 @@ priv struct FnEntry {
 priv struct StructMemberMeta {
     sym: u32
     ty: naga_ir_core.Handle
+    /// Its alignment, from `@align` or its type.
+    align: u32
 }
 
 @derive(Copy, Eq)
@@ -800,6 +802,20 @@ priv fn lower_binding_attr(source: str, mut lw: Lowerer, attr: Option<BindingAtt
     }
 }
 
+/// The alignment of a type. The IR has none for a struct: its members' types don't tell when a member has an `@align`.
+priv fn alignment_of(lw: Lowerer, ty: naga_ir_core.Handle) -> u32 {
+    match lw.module.types[ty.index.to_u64()].inner {
+        .Array { base, .. } => alignment_of(lw, base)
+        .Struct { .. } => {
+            let meta = lw.struct_meta_range[ty.index.to_u64()]
+            let most: u32 = 1
+            for i in meta.start..meta.start + meta.len { most = std.num.max(most, lw.struct_meta_pool[i.to_u64()].align) }
+            most
+        }
+        _ => compute_type_layout(lw.module.types, ty).align
+    }
+}
+
 @inline(never)
 priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails { WgslError } {
     let m_start = decl.members.start.to_u64()
@@ -815,14 +831,15 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
         let mty = resolve_type_spec(source, mut lw, lw.tu.ty_pool[m.ty_idx.to_u64()])?
         check_array_is_sized(lw, mty, m.name_span)?
         let natural = compute_type_layout(lw.module.types, mty)
-        let member_align = natural.align
+        let natural_align = alignment_of(lw, mty)
+        let member_align = natural_align
         let member_size = natural.size
 
         if m.align is .Some(a_expr) {
             let a_span = lw.tu.exprs[a_expr.to_u64()].span
             let a = const_val_as_u32(eval_const_expr(source, mut lw, a_expr)?, a_span)?
-            if !is_power_of_two(a) || a < natural.align {
-                fail wgsl_error(.InvalidLayoutAttribute, a_span, "@align($a) must be a power of two >= natural alignment (${natural.align})")
+            if !is_power_of_two(a) || a < natural_align {
+                fail wgsl_error(.InvalidLayoutAttribute, a_span, "@align($a) must be a power of two >= natural alignment ($natural_align)")
             }
             member_align = a
         }
@@ -839,7 +856,7 @@ priv fn lower_struct_decl(source: str, mut lw: Lowerer, decl: StructDecl) fails 
         let binding = lower_binding_attr(source, mut lw, m.binding)?
         let mname = sym_text(source, lw.tu.syms, m.sym).to_owned()
         ir_members.push(naga_ir_core.StructMember { name: .Some(mname), ty: mty, binding, offset })
-        lw.struct_meta_pool.push(StructMemberMeta { sym: m.sym, ty: mty })
+        lw.struct_meta_pool.push(StructMemberMeta { sym: m.sym, ty: mty, align: member_align })
         if offset.to_u64() + member_size.to_u64() > MAX_TYPE_SIZE { fail wgsl_error(.InvalidLayoutAttribute, m.name_span, "struct member is too large: the most a type can take is $MAX_TYPE_SIZE bytes") }
         offset += member_size
         i += 1
@@ -1675,8 +1692,8 @@ priv fn result_struct_type(source: str, mut lw: Lowerer, bid: u8, arg_ty: naga_i
     let offset = round_up(a.size, b.align)
     let span = round_up(offset + b.size, if a.align > b.align { a.align } else { b.align })
     let meta_start = lw.struct_meta_pool.len().to_u32()
-    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, first_name), ty: first })
-    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, second_name), ty: second })
+    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, first_name), ty: first, align: a.align })
+    lw.struct_meta_pool.push(StructMemberMeta { sym: find_sym(source, lw.tu.syms, second_name), ty: second, align: b.align })
     let members: Vec<naga_ir_core.StructMember> = [
         naga_ir_core.StructMember { name: .Some(first_name), ty: first, binding: .None, offset: 0 },
         naga_ir_core.StructMember { name: .Some(second_name), ty: second, binding: .None, offset },
