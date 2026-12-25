@@ -2,8 +2,8 @@
 /// limits, and the same expressions and statements in the same order.
 ///
 /// Every input and output becomes a private variable; the function of an entry point is wrapped in another one that
-/// loads the inputs and returns the outputs. The IR only knows column-major matrices, so a row-major one has
-/// its transpose in memory (`RowMajor`).
+/// loads the inputs and returns the outputs. The IR only knows column-major matrices without gaps, so another one has
+/// a type of its own in memory (`MatrixLayout`).
 namespace naga_spv
 
 pub struct ModuleError {
@@ -14,6 +14,8 @@ pub struct ModuleError {
 const MAX_NESTING: u32 = 256
 /// Members an `OpCompositeInsert` copies one by one.
 const MAX_COPIED_MEMBERS: u32 = 65_536
+/// Bytes of an array of matrices that is copied one by one because its layout in memory is another.
+const MAX_CONVERTED_BYTES: u32 = 1_048_576
 
 /// The sections of a module, in the order they have to come in.
 const AT_CAPABILITY: u32 = 1
@@ -81,7 +83,7 @@ struct ConstantRef {
 
 @derive(Copy, Eq, Hash)
 struct MemberKey {
-    /// Id of the struct or its type handle.
+    /// Id of the struct.
     owner: u32
     index: u32
 }
@@ -89,6 +91,15 @@ struct MemberKey {
 @derive(Copy)
 struct MemberRef {
     type_id: u32
+    /// Set if the member has another type in memory than `type_id`.
+    layout: Option<MatrixLayout>
+}
+
+/// How the matrices in a struct member lie in memory. The transpose of a row-major one is there, and where the vectors
+/// are further apart than those of a matrix in the IR, an array of them.
+@derive(Copy, Eq)
+struct MatrixLayout {
+    stride: Option<u32>
     row_major: bool
 }
 
@@ -162,7 +173,10 @@ struct ModuleReader {
     decorations: Map<u32, Decoration>
     member_decorations: Map<MemberKey, Decoration>
     types: Map<u32, TypeRef>
+    /// By the ids of the structs: two that only differ in the layout of their matrices can be one type of the IR.
     members: Map<MemberKey, MemberRef>
+    /// Strides of the arrays that hold matrices, by id. The type of their values has no gaps between the matrices.
+    matrix_array_strides: Map<u32, u32>
     /// Access of the structs that make a variable a storage buffer.
     buffers: Map<naga_ir.Handle, u32>
     constants: Map<u32, ConstantRef>
@@ -201,6 +215,7 @@ pub fn parse_module(bytes: [u8]) -> naga_ir.Module fails { ModuleError } {
         member_decorations: Map.new(),
         types: Map.new(),
         members: Map.new(),
+        matrix_array_strides: Map.new(),
         buffers: Map.new(),
         constants: Map.new(),
         variables: Map.new(),
@@ -788,6 +803,9 @@ fn ModuleReader.type_instruction(mut r: ModuleReader, inst: Inst) fails { Module
             let stride = r.layout(base)?.to_stride()
             let inner: naga_ir.TypeInner = if r.inner(base) is .Image { .. } | .Sampler { .. } {
                 .BindingArray { base, size }
+            } else if r.holds_matrix(base) {
+                r.matrix_array_strides.insert(id, d.array_stride ?? stride)
+                .Array { base, size, stride }
             } else {
                 .Array { base, size, stride: d.array_stride ?? stride }
             }
@@ -862,9 +880,9 @@ fn ModuleReader.struct_type(mut r: ModuleReader, inst: Inst, id: u32) fails { Mo
         let ty = t.handle
         let d = r.member_decorations.remove(MemberKey { owner: id, index: i }) ?? Decoration {}
         access |= d.access()
-        let row_major = d.row_major && r.holds_matrix(ty)
-        if row_major { ty = r.transposed(ty) }
-        refs.push(MemberRef { type_id, row_major })
+        let matrices = r.converted(type_id, MatrixLayout { stride: d.matrix_stride, row_major: d.row_major })?
+        if matrices is .Some(l) { ty = r.in_memory(type_id, l)? }
+        refs.push(MemberRef { type_id, layout: matrices })
         let layout = r.layout(ty)?
         let a = layout.alignment.value.to_u64()
         end = (end + a - 1) / a * a
@@ -873,13 +891,6 @@ fn ModuleReader.struct_type(mut r: ModuleReader, inst: Inst, id: u32) fails { Mo
         let offset = end
         end += layout.size.to_u64()
         if end >= naga_ir.MAX_TYPE_SIZE.to_u64() { fail wrong("the struct %$id is too large") }
-        if d.matrix_stride is .Some(stride) {
-            if r.inner(ty) is .Matrix { columns, rows, scalar } {
-                if stride != naga_ir.Alignment.from_vector_size(rows).value * scalar.width.to_u32() {
-                    fail wrong("unsupported matrix stride $stride for a ${columns.count()}x${rows.count()} matrix with scalar width=${scalar.width}")
-                }
-            }
-        }
         if t.depth > depth { depth = t.depth }
         members.push(naga_ir.StructMember { name: d.name.clone(), ty, binding: d.optional_binding(), offset: offset.to_u32() })
     }
@@ -889,7 +900,7 @@ fn ModuleReader.struct_type(mut r: ModuleReader, inst: Inst, id: u32) fails { Mo
         r.span,
     )
     if parent.storage_buffer { r.buffers.insert(handle, access) }
-    for i in 0..refs.len() { r.members.insert(MemberKey { owner: handle.index, index: i.to_u32() }, refs[i]) }
+    for i in 0..refs.len() { r.members.insert(MemberKey { owner: id, index: i.to_u32() }, refs[i]) }
     r.types.insert(id, TypeRef { handle, base: .None, depth: depth + 1 })
 }
 
@@ -901,18 +912,36 @@ fn ModuleReader.holds_matrix(r: ModuleReader, ty: naga_ir.Handle) -> bool {
     }
 }
 
-/// The type of a row-major matrix, or array of them, in memory.
-fn ModuleReader.transposed(mut r: ModuleReader, ty: naga_ir.Handle) -> naga_ir.Handle {
-    match r.inner(ty).clone() {
+/// The type of a matrix, or array of them, in memory.
+fn ModuleReader.in_memory(mut r: ModuleReader, type_id: u32, layout: MatrixLayout) -> naga_ir.Handle fails { ModuleError } {
+    let t = r.type_ref(type_id)?
+    match r.inner(t.handle).clone() {
         .Matrix { columns, rows, scalar } => {
-            if columns == rows { ty } else { r.unnamed(.Matrix { columns: rows, rows: columns, scalar }) }
+            let (count, size) = if layout.row_major { (rows, columns) } else { (columns, rows) }
+            let natural = naga_ir.Alignment.from_vector_size(size).value * scalar.width.to_u32()
+            let stride = layout.stride ?? natural
+            if stride == natural {
+                return if columns == rows || !layout.row_major { t.handle } else { r.unnamed(.Matrix { columns: count, rows: size, scalar }) }
+            }
+            if stride < natural || stride % natural != 0 {
+                fail wrong("unsupported matrix stride $stride for a ${columns.count()}x${rows.count()} matrix with scalar width=${scalar.width}")
+            }
+            let vector = r.unnamed(.Vector { size, scalar })
+            r.unnamed(.Array { base: vector, size: .Constant { count: count.count() }, stride })
         }
-        .Array { base, size, stride } => {
-            let new = r.transposed(base)
-            if new == base { ty } else { r.unnamed(.Array { base: new, size, stride }) }
+        .Array { base, size, stride: packed } => {
+            let new = r.in_memory(r.base_id(type_id)?, layout)?
+            let stride = r.matrix_array_strides.lookup(type_id) ?? packed
+            if new == base && stride == packed { t.handle } else { r.unnamed(.Array { base: new, size, stride }) }
         }
-        _ => ty
+        _ => t.handle
     }
+}
+
+/// The layout if values of the type have to be converted between it and that of the IR.
+fn ModuleReader.converted(mut r: ModuleReader, type_id: u32, layout: MatrixLayout) -> Option<MatrixLayout> fails { ModuleError } {
+    let ty = r.type_ref(type_id)?.handle
+    if r.holds_matrix(ty) && (layout.row_major || r.in_memory(type_id, layout)? != ty) { .Some(layout) } else { .None }
 }
 
 /// Components a texture coordinate has without the array layer; none for a scalar.
@@ -1022,6 +1051,9 @@ fn ModuleReader.constant(mut r: ModuleReader, inst: Inst) fails { ModuleError } 
         44 | 51 => {
             let components: Vec<naga_ir.Handle> = []
             while r.at < r.end {
+                if r.members.lookup(MemberKey { owner: type_id, index: components.len().to_u32() }) is .Some(m) {
+                    if m.layout.is_some() { fail wrong("a constant with a matrix that is row-major or has a stride of its own is not supported") }
+                }
                 let c = r.constant_ref(r.next()?)?
                 components.push(r.add_global_expression(c.expression()))
             }

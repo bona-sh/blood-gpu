@@ -11,6 +11,8 @@ namespace naga_msl
 
 pub const MSL_NAMESPACE: str = "metal"
 pub const WRAPPED_ARRAY_FIELD: str = "inner"
+/// Holds the element of an array inside of the struct that also holds its padding.
+const PADDED_ELEMENT_FIELD: str = "value"
 pub const INDENT: str = "    "
 
 @derive(Copy, Eq, Hash)
@@ -68,7 +70,7 @@ priv struct EmitCtx {
 priv enum WgAccessStep {
     Global { idx: u32 }
     Member { ty: u32, idx: u32 }
-    Array { depth: u32 }
+    Array { depth: u32, padded: bool }
 }
 
 pub struct Writer {
@@ -1026,20 +1028,29 @@ priv fn write_type_defs(mut w: Writer, module: naga_ir_core.Module) fails { MslE
             continue
         }
         match ty.inner {
-            naga_ir_core.TypeInner.Array { base, size, .. } => {
+            naga_ir_core.TypeInner.Array { base, size, stride } => {
+                let padding = array_element_padding(module, base.index, stride)?
                 match size {
                     .Some(len) => {
                         w.out.push_str("struct ")
                         push_type_ident(mut w.out, w.names, ty_idx)
-                        w.out.push_str(" {\n    metal::array<")
-                        put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                        w.out.push_str(" {\n")
+                        if padding > 0 {
+                            w.out.push_str("    struct __Element { ")
+                            put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                            w.out.push_str(" $PADDED_ELEMENT_FIELD; char _pad[$padding]; };\n    metal::array<__Element")
+                        } else {
+                            w.out.push_str("    metal::array<")
+                            put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                        }
                         w.out.push_str(", ")
                         w.out.push_u64(len.to_u64())
                         w.out.push_str("> inner;\n};\n")
                     }
                     .None => {
-                        w.out.push_str("typedef ")
+                        w.out.push_str(if padding > 0 { "typedef struct { " } else { "typedef " })
                         put_type_name(mut w.out, module, w.names, base.index, 0, false)?
+                        if padding > 0 { w.out.push_str(" $PADDED_ELEMENT_FIELD; char _pad[$padding]; }") }
                         w.out.push_byte(32)
                         push_type_ident(mut w.out, w.names, ty_idx)
                         w.out.push_str("[1];\n")
@@ -1153,6 +1164,15 @@ priv fn put_constant(mut w: Writer, module: naga_ir_core.Module, i: u64) fails {
             let is_array = inner is naga_ir_core.TypeInner.Array { .. }
             let is_struct = inner is naga_ir_core.TypeInner.Struct { .. }
             w.out.push_str(if is_array { " { { { " } else if is_struct { " { " } else { "(" })
+            if inner is naga_ir_core.TypeInner.Array { base, stride, .. } && array_element_padding(module, base.index, stride)? > 0 {
+                for k in 0..components.len() {
+                    w.out.push_str(if k > 0 { ", { " } else { "{ " })
+                    put_constant(mut w, module, components[k].index.to_u64())?
+                    w.out.push_str(" }")
+                }
+                w.out.push_str(" } } }")
+                return
+            }
             for k in 0..components.len() {
                 if k > 0 { w.out.push_str(", ") }
                 if is_struct && struct_member_is_padded(w, ty.index, k.to_u32()) { w.out.push_str("{}, ") }
@@ -1174,6 +1194,20 @@ priv fn put_constant(mut w: Writer, module: naga_ir_core.Module, i: u64) fails {
         }
         _ => fail MslError.GenericValidation { detail: "constant isn't a literal, a zero value or made of constants" }
     }
+}
+
+/// Unused bytes after each element of an array whose stride is larger than what Metal gives the element: SPIR-V and GLSL
+/// lay out a `float` array in a std140 block with 16 bytes for each. WGSL's own arrays have none.
+priv fn array_element_padding(module: naga_ir_core.Module, base: u32, stride: u32) -> u32 fails { MslError } {
+    // Three-component vectors take the room of four. A `bool` is never in a buffer, and has 4 bytes in the IR but 1 in Metal.
+    let size: u32 = match module.types[base.to_u64()].inner {
+        naga_ir_core.TypeInner.Scalar { scalar } | naga_ir_core.TypeInner.Vector { scalar, .. } if scalar.kind == .Bool => return 0
+        naga_ir_core.TypeInner.Vector { size: .Tri, scalar } => 4 * scalar.width.to_u32()
+        _ => type_byte_size(module, base)
+    }
+    if stride == 0 { return 0 }
+    if stride < size { fail MslError.GenericValidation { detail: "the elements of an array are $size bytes large and only $stride bytes apart" } }
+    stride - size
 }
 
 /// Metal doesn't evaluate `float2x3 {}` or a conversion to `packed_float3` while compiling, and
@@ -1206,11 +1240,14 @@ priv fn put_zero_constant(mut w: Writer, module: naga_ir_core.Module, ty: u32) f
             }
             w.out.push_byte(41)
         }
-        naga_ir_core.TypeInner.Array { base, size, .. } => {
+        naga_ir_core.TypeInner.Array { base, size, stride } => {
+            let padded = array_element_padding(module, base.index, stride)? > 0
             w.out.push_str(" { { { ")
             for k in 0..size ?? 0 {
                 if k > 0 { w.out.push_str(", ") }
+                if padded { w.out.push_str("{ ") }
                 put_zero_constant(mut w, module, base.index)?
+                if padded { w.out.push_str(" }") }
             }
             w.out.push_str(" } } }")
         }
@@ -1688,7 +1725,9 @@ priv fn put_dynamic_array_max_index(
     }
     match module.types[arr_u].inner {
         naga_ir_core.TypeInner.Array { base, stride, .. } => {
-            let elem_size = type_byte_size(module, base.index)
+            // Only whole elements count, with the padding that is part of them in Metal.
+            let padded = array_element_padding(module, base.index, stride)? > 0
+            let elem_size = if padded { stride } else { type_byte_size(module, base.index) }
             let eff_stride = if stride == 0 { elem_size } else { stride }
             w.out.push_str("(_buffer_sizes.size")
             w.out.push_u64(global_idx.to_u64())
@@ -1920,6 +1959,11 @@ priv fn put_subscripted_access_chain(
 
     w.out.push_byte(93)
     if is_binding_array { w.out.push_str(".inner") }
+    if base_deref is .Handle { ty } {
+        if module.types[ty.to_u64()].inner is naga_ir_core.TypeInner.Array { base: element, stride, .. } {
+            if array_element_padding(module, element.index, stride)? > 0 { w.out.push_str(".$PADDED_ELEMENT_FIELD") }
+        }
+    }
 }
 
 @overflow(wrap)
@@ -2212,12 +2256,15 @@ priv fn put_unnamed_expression(
                     }
                     w.out.push_byte(41)
                 }
-                naga_ir_core.TypeInner.Array { .. } => {
+                naga_ir_core.TypeInner.Array { base, stride, .. } => {
+                    let padded = array_element_padding(module, base.index, stride)? > 0
                     w.out.push_str(" { { { ")
                     let c_i: u64 = 0
                     while c_i < components.len() {
                         if c_i > 0 { w.out.push_str(", ") }
+                        if padded { w.out.push_str("{ ") }
                         put_maybe_unpacked_expr(mut w, module, fun, expr_types, expr_flags, origin, policies, components[c_i].index, true)?
+                        if padded { w.out.push_str(" }") }
                         c_i += 1
                     }
                     w.out.push_str(" } } }")
@@ -2675,6 +2722,11 @@ priv fn put_return_value(
                 while m_i < members.len() {
                     if m_i > 0 { w.out.push_str(", ") }
                     if clip_distance_len(module, members[m_i]) is .Some(n) {
+                        let padded = if module.types[members[m_i].ty.index.to_u64()].inner is .Array { base, stride, .. } {
+                            array_element_padding(module, base.index, stride)? > 0
+                        } else {
+                            false
+                        }
                         w.out.push_str("{ ")
                         for k in 0u32..n {
                             if k > 0 { w.out.push_str(", ") }
@@ -2684,6 +2736,7 @@ priv fn put_return_value(
                             w.out.push_str(".inner[")
                             w.out.push_u64(k.to_u64())
                             w.out.push_byte(93)
+                            if padded { w.out.push_str(".$PADDED_ELEMENT_FIELD") }
                         }
                         w.out.push_str(" }")
                     } else {
@@ -3058,10 +3111,11 @@ priv fn push_wg_access_stack(mut out: std.bytes.Bytes, names: NameTable, stack: 
                 out.push_byte(46)
                 push_member_ident(mut out, names, ty, idx)
             }
-            WgAccessStep.Array { depth } => {
+            WgAccessStep.Array { depth, padded } => {
                 out.push_str(".inner[__i")
                 out.push_u64(depth.to_u64())
                 out.push_byte(93)
+                if padded { out.push_str(".$PADDED_ELEMENT_FIELD") }
             }
         }
     }
@@ -3097,8 +3151,9 @@ priv fn write_workgroup_var_init_recursive(
             }
             w.out.push_str(zero_lit)
         }
-        naga_ir_core.TypeInner.Array { base, size, .. } => {
+        naga_ir_core.TypeInner.Array { base, size, stride } => {
             if size is .Some(count) {
+                let padded = array_element_padding(module, base.index, stride)? > 0
                 push_indent(mut w.out, level)
                 w.out.push_str("for (int __i")
                 w.out.push_u64(array_depth.to_u64())
@@ -3109,7 +3164,7 @@ priv fn write_workgroup_var_init_recursive(
                 w.out.push_str("; __i")
                 w.out.push_u64(array_depth.to_u64())
                 w.out.push_str("++) {\n")
-                stack.push(WgAccessStep.Array { depth: array_depth })
+                stack.push(WgAccessStep.Array { depth: array_depth, padded })
                 write_workgroup_var_init_recursive(mut w, module, base.index, mut stack, array_depth + 1, level + 1)?
                 stack.truncate(stack.len() - 1)
                 push_indent(mut w.out, level)

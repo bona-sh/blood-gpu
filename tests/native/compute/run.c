@@ -1,4 +1,4 @@
-/* Runs every shader file given as an argument and prints one line for each:
+/* Runs every shader file given as an argument (WGSL, SPIR-V, or GLSL that starts with #version) and prints one line for each:
  *   <name> ok hash=<fnv64> nz=<nonzero_count> <idx>=<hex> ... [| <what> hash=... nz=... ...]
  *   <name> error: <message>
  *
@@ -209,7 +209,8 @@ static char *case_name_from_path(const char *path) {
     const char *slash = strrchr(path, '/');
     const char *base = slash ? slash + 1 : path;
     size_t n = strlen(base);
-    if (n > 5 && strcmp(base + n - 5, ".wgsl") == 0) n -= 5;
+    const char *dot = strrchr(base, '.');
+    if (dot && (!strcmp(dot, ".wgsl") || !strcmp(dot, ".spv") || !strcmp(dot, ".comp"))) n = (size_t)(dot - base);
     char *out = malloc(n + 1);
     if (!out) abort();
     memcpy(out, base, n);
@@ -228,7 +229,7 @@ static void add_case(CaseFile **list, size_t *count, size_t *cap, const char *pa
     (*count)++;
 }
 
-static char *read_text_file(const char *path) {
+static char *read_file(const char *path, size_t *size) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
@@ -243,6 +244,7 @@ static char *read_text_file(const char *path) {
         return NULL;
     }
     buf[len] = '\0';
+    *size = (size_t)len;
     fclose(f);
     return buf;
 }
@@ -556,7 +558,22 @@ static void runner_destroy(Runner *r) {
 /* ---- Textures ---- */
 static uint32_t smaller(uint32_t size, uint32_t mip) { return size >> mip ? size >> mip : 1; }
 
-static WGPUShaderModule module_of(Runner *r, const char *name, const char *source) {
+static WGPUShaderModule module_of(Runner *r, const char *name, const char *source, size_t size) {
+    uint32_t magic = 0;
+    if (size >= sizeof magic) memcpy(&magic, source, sizeof magic);
+    if (magic == 0x07230203) {
+        uint32_t *words = malloc(size);
+        if (!words) abort();
+        memcpy(words, source, size);
+        WGPUShaderSourceSPIRV spirv = {.chain = {.sType = WGPUSType_ShaderSourceSPIRV}, .codeSize = (uint32_t)(size / 4), .code = words};
+        WGPUShaderModule module = wgpuDeviceCreateShaderModule(r->device, &(WGPUShaderModuleDescriptor){.nextInChain = &spirv.chain, .label = sv(name)});
+        free(words);
+        return module;
+    }
+    if (size > 8 && !strncmp(source, "#version", 8)) {
+        WGPUShaderSourceGLSL glsl = {.chain = {.sType = (WGPUSType)WGPUSType_ShaderSourceGLSL}, .stage = WGPUShaderStage_Compute, .code = sv(source)};
+        return wgpuDeviceCreateShaderModule(r->device, &(WGPUShaderModuleDescriptor){.nextInChain = &glsl.chain, .label = sv(name)});
+    }
     WGPUShaderSourceWGSL wgsl = {.chain = {.sType = WGPUSType_ShaderSourceWGSL}, .code = sv(source)};
     return wgpuDeviceCreateShaderModule(r->device, &(WGPUShaderModuleDescriptor){.nextInChain = &wgsl.chain, .label = sv(name)});
 }
@@ -600,7 +617,7 @@ static void fill_samples(Runner *r, WGPUTexture t, const Binding *b) {
               : "@location(0) vec4<f32>",
         depth ? "f32(k) / 16.0" : strcmp(type, "f32") ? strcmp(type, "u32") ? "vec4<i32>(i32(k), -i32(k), i32(s), 1)" : "vec4<u32>(k, s, k * s, 1u)"
               : "vec4<f32>(f32(k), f32(s) * 5.0, f32(k ^ s), 15.0) / 15.0");
-    WGPUShaderModule module = module_of(r, "fill", source);
+    WGPUShaderModule module = module_of(r, "fill", source, strlen(source));
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(r->device, &(WGPURenderPipelineDescriptor){
         .vertex = {.module = module, .entryPoint = sv("vs")},
         .primitive = {.topology = WGPUPrimitiveTopology_TriangleList},
@@ -726,7 +743,8 @@ static WGPUTexture target_texture(Runner *r, const Format *f, uint32_t samples) 
 static void run_one_case(Runner *r, const CaseFile *cf) {
     static const uint32_t zeros[OUTPUT_WORDS] = {0};
     static char buf[MAX_LINE];
-    char *src = read_text_file(cf->path);
+    size_t size = 0;
+    char *src = read_file(cf->path, &size);
     if (!src) {
         int n = snprintf(buf, sizeof buf, "%s error: cannot read file\n", cf->name);
         emit_raw(buf, (size_t)n);
@@ -737,7 +755,7 @@ static void run_one_case(Runner *r, const CaseFile *cf) {
     parse_directives(src, &d);
     g_err_count = 0;
     g_err_msg[0] = '\0';
-    WGPUShaderModule mod = module_of(r, cf->name, src);
+    WGPUShaderModule mod = module_of(r, cf->name, src, size);
     wgpuDevicePoll(r->device, false, NULL);
 
     Resources res = {0};
@@ -911,7 +929,7 @@ int main(int argc, char **argv) {
         }
     }
     if (count == 0) {
-        fprintf(stderr, "usage: %s case.wgsl...\n", argv[0]);
+        fprintf(stderr, "usage: %s case.{wgsl,spv,comp}...\n", argv[0]);
         return 2;
     }
 

@@ -250,20 +250,108 @@ fn ModuleReader.insert_dynamic(mut r: ModuleReader, inst: Inst) fails { ModuleEr
 fn ModuleReader.member(r: ModuleReader, type_id: u32, index: u32) -> MemberRef fails { ModuleError } {
     let t = r.type_ref(type_id)?
     if r.inner(t.handle) is .Struct { .. } {
-        return r.members.lookup(MemberKey { owner: t.handle.index, index }) ?? { fail wrong("invalid access type %$type_id") }
+        return r.members.lookup(MemberKey { owner: type_id, index }) ?? { fail wrong("invalid access type %$type_id") }
     }
     if !(r.inner(t.handle) is .Array { .. } | .Vector { .. } | .Matrix { .. }) { fail wrong("unsupported type %$type_id") }
     if r.inner(t.handle).components() is .Some(n) { if index >= n { fail wrong("invalid access index %$index") } }
-    MemberRef { type_id: t.base ?? { fail wrong("invalid access type %$type_id") }, row_major: false }
+    MemberRef { type_id: t.base ?? { fail wrong("invalid access type %$type_id") }, layout: .None }
 }
 
-/// A member as the shader sees it from the one in memory, or the other way around.
-fn ModuleReader.flip(mut r: ModuleReader, m: MemberRef, value: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
-    if !m.row_major { return value }
-    if !(r.inner(r.type_ref(m.type_id)?.handle) is .Matrix { .. }) {
-        fail wrong("copying a whole array of row-major matrices is not supported")
+/// The `count` parts of a composite.
+fn ModuleReader.parts(mut r: ModuleReader, base: naga_ir.Handle, count: u32) -> Vec<naga_ir.Handle> {
+    let parts: Vec<naga_ir.Handle> = []
+    for index in 0..count { parts.push(r.append(.AccessIndex { base, index })) }
+    parts
+}
+
+/// Number of matrices in an array that is about to be converted.
+fn ModuleReader.converted_count(mut r: ModuleReader, ty: naga_ir.Handle) -> u32 fails { ModuleError } {
+    let count = r.inner(ty).components() ?? { fail wrong("copying an array of unknown length is not supported") }
+    let size = r.layout(ty)?.size
+    if size > MAX_CONVERTED_BYTES { fail wrong("copying $size bytes of matrices that are row-major or have a stride of their own is not supported") }
+    count
+}
+
+/// A member as the shader sees it from the one in memory.
+fn ModuleReader.from_memory(mut r: ModuleReader, m: MemberRef, value: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
+    let .Some(layout) = m.layout else { return value }
+    let ty = r.type_ref(m.type_id)?.handle
+    if r.inner(ty) is .Matrix { columns, rows, scalar } {
+        let whole = value
+        if r.inner(r.in_memory(m.type_id, layout)?) is .Array { .. } {
+            let flipped = layout.row_major && columns != rows
+            let of = if flipped { r.unnamed(.Matrix { columns: rows, rows: columns, scalar }) } else { ty }
+            let components = r.parts(value, if layout.row_major { rows.count() } else { columns.count() })
+            whole = r.append(.Compose { ty: of, components: move components })
+        }
+        return if layout.row_major { r.math(.Transpose, [whole]) } else { whole }
     }
-    r.math(.Transpose, [value])
+    let element = r.element_ref(m.type_id, layout)?
+    let components = r.parts(value, r.converted_count(ty)?)
+    for i in 0..components.len() { components[i] = r.from_memory(element, components[i])? }
+    r.append(.Compose { ty, components: move components })
+}
+
+/// A member as it is in memory from the one the shader sees.
+fn ModuleReader.to_memory(mut r: ModuleReader, m: MemberRef, value: naga_ir.Handle) -> naga_ir.Handle fails { ModuleError } {
+    let .Some(layout) = m.layout else { return value }
+    let ty = r.type_ref(m.type_id)?.handle
+    let memory = r.in_memory(m.type_id, layout)?
+    if r.inner(ty) is .Matrix { columns, rows, .. } {
+        let whole = if layout.row_major { r.math(.Transpose, [value]) } else { value }
+        if !(r.inner(memory) is .Array { .. }) { return whole }
+        let components = r.parts(whole, if layout.row_major { rows.count() } else { columns.count() })
+        return r.append(.Compose { ty: memory, components: move components })
+    }
+    let element = r.element_ref(m.type_id, layout)?
+    let components = r.parts(value, r.converted_count(ty)?)
+    for i in 0..components.len() { components[i] = r.to_memory(element, components[i])? }
+    r.append(.Compose { ty: memory, components: move components })
+}
+
+/// An element of an array of matrices, whose layout is that of the array.
+fn ModuleReader.element_ref(mut r: ModuleReader, type_id: u32, layout: MatrixLayout) -> MemberRef fails { ModuleError } {
+    let element = r.base_id(type_id)?
+    MemberRef { type_id: element, layout: r.converted(element, layout)? }
+}
+
+/// Whether two types that match except for their layout also have the same one in the IR.
+fn ModuleReader.same_layout(r: ModuleReader, a: u32, b: u32) -> bool fails { ModuleError } {
+    if a == b { return true }
+    let (x, y) = (r.type_ref(a)?, r.type_ref(b)?)
+    if x.handle != y.handle { return false }
+    match r.inner(x.handle) {
+        .Struct { members, .. } => {
+            for i in 0..members.len().to_u32() {
+                let (m, n) = (r.member(a, i)?, r.member(b, i)?)
+                if m.layout != n.layout || !r.same_layout(m.type_id, n.type_id)? { return false }
+            }
+            true
+        }
+        .Array { .. } => r.same_layout(r.base_id(a)?, r.base_id(b)?)?
+        _ => true
+    }
+}
+
+/// A value of the type `from` as one of `to`, whose layout may be another.
+fn ModuleReader.copy_logical(mut r: ModuleReader, value: naga_ir.Handle, from: u32, to: u32, mut copied: u32) -> naga_ir.Handle fails { ModuleError } {
+    if r.same_layout(from, to)? { return value }
+    let ty = r.type_ref(to)?.handle
+    let count: Option<u32> = match (r.inner(r.type_ref(from)?.handle), r.inner(ty)) {
+        (.Struct { .. }, .Struct { .. }) | (.Array { .. }, .Array { .. }) => r.inner(ty).components()
+        _ => .None
+    }
+    let .Some(count) = count else { fail wrong("the types %$from and %$to of a copy don't match") }
+    if r.inner(r.type_ref(from)?.handle).components() != .Some(count) { fail wrong("the types %$from and %$to of a copy don't match") }
+    copied += count
+    if count > MAX_COPIED_MEMBERS || copied > MAX_COPIED_MEMBERS { fail wrong("copying a composite of $count parts to another layout is not supported") }
+    let components = r.parts(value, count)
+    for i in 0..components.len() {
+        let (m, n) = (r.member(from, i.to_u32())?, r.member(to, i.to_u32())?)
+        let part = r.copy_logical(r.from_memory(m, components[i])?, m.type_id, n.type_id, mut copied)?
+        components[i] = r.to_memory(n, part)?
+    }
+    r.append(.Compose { ty, components: move components })
 }
 
 fn ModuleReader.composite_extract(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
@@ -278,7 +366,7 @@ fn ModuleReader.composite_extract(mut r: ModuleReader, inst: Inst) fails { Modul
         let index = r.next()?
         let m = r.member(type_id, index)?
         type_id = m.type_id
-        value = r.flip(m, r.append(.AccessIndex { base: value, index }))?
+        value = r.from_memory(m, r.append(.AccessIndex { base: value, index }))?
     }
     r.define(id, ty, value)
 }
@@ -307,15 +395,14 @@ fn ModuleReader.composite_insert(mut r: ModuleReader, inst: Inst) fails { Module
         let count = r.inner(owner).components() ?? { fail wrong("invalid access type %$type_id") }
         if count > MAX_COPIED_MEMBERS || copied > MAX_COPIED_MEMBERS { fail wrong("inserting into a composite of $count parts is not supported") }
         copied += count
-        let parts: Vec<naga_ir.Handle> = []
-        for index in 0..count { parts.push(r.append(.AccessIndex { base: root, index })) }
-        root = r.flip(member, parts[selection.to_u64()])?
+        let parts = r.parts(root, count)
+        root = r.from_memory(member, parts[selection.to_u64()])?
         layers.push(Layer { ty: owner, parts: move parts, selection, member })
         type_id = member.type_id
     }
     layers.reverse()
     for layer in move layers {
-        layer.parts[layer.selection.to_u64()] = r.flip(layer.member, value)?
+        layer.parts[layer.selection.to_u64()] = r.to_memory(layer.member, value)?
         value = r.append(.Compose { ty: layer.ty, components: move layer.parts })
     }
     r.define(id, ty, value)
@@ -334,7 +421,7 @@ fn ModuleReader.composite_construct(mut r: ModuleReader, inst: Inst) fails { Mod
     }
     let ty = r.type_ref(type_id)?.handle
     if r.inner(ty) is .Struct { .. } {
-        for i in 0..components.len() { components[i] = r.flip(r.member(type_id, i.to_u32())?, components[i])? }
+        for i in 0..components.len() { components[i] = r.to_memory(r.member(type_id, i.to_u32())?, components[i])? }
         same = false
     }
     if same {
@@ -514,7 +601,7 @@ fn ModuleReader.access_chain(mut r: ModuleReader, inst: Inst) fails { ModuleErro
     let e = r.lookup(base_id)?
     let type_id = if r.inner(r.type_of(e)?) is .BindingArray { .. } { e.type_id } else { r.base_id(e.type_id)? }
     let base = r.usable(base_id, e)?
-    let part = r.f.row_major.lookup(base_id)
+    let part = r.f.matrix_parts.lookup(base_id)
     while r.at < r.end {
         let index_id = r.next()?
         let i = r.lookup(index_id)?
@@ -528,19 +615,24 @@ fn ModuleReader.access_chain(mut r: ModuleReader, inst: Inst) fails { ModuleErro
         let t = r.type_ref(type_id)?
         if r.inner(t.handle) is .Struct { members, .. } {
             let .Some(k) = known else { fail wrong("invalid access with the index %$index_id") }
-            let m = r.members.lookup(MemberKey { owner: t.handle.index, index: k }) ?? { fail wrong("invalid access type %$type_id") }
+            let m = r.members.lookup(MemberKey { owner: type_id, index: k }) ?? { fail wrong("invalid access type %$type_id") }
             if members[k.to_u64()].binding is .Some(.BuiltIn { builtin }) { let _ = r.used_builtins.insert(builtin) }
             base = r.append(.AccessIndex { base, index: k })
             type_id = m.type_id
-            part = if m.row_major { .Some(.Whole) } else { .None }
+            part = if m.layout is .Some(layout) { .Some(.Whole { layout }) } else { .None }
             continue
         }
         let element = t.base ?? { fail wrong("invalid access type %$type_id") }
         let matrix = r.inner(t.handle) is .Matrix { .. }
         match part {
-            .Some(.Whole) => {
-                // A column is spread over the vectors in memory, so `base` stays at the matrix.
-                if matrix { part = .Some(.Column { index, known }) } else { base = r.append(.Access { base, index }) }
+            .Some(.Whole { layout }) => {
+                if matrix && layout.row_major {
+                    // A column is spread over the vectors in memory, so `base` stays at the matrix.
+                    part = .Some(.Column { index, known })
+                } else {
+                    base = if matrix { r.index_into(base, index, known) } else { r.append(.Access { base, index }) }
+                    part = if r.converted(element, layout)? is .Some(l) { .Some(.Whole { layout: l }) } else { .None }
+                }
             }
             .Some(.Column { index: column, known: known_column }) => {
                 base = r.index_into(r.index_into(base, index, known), column, known_column)
@@ -550,7 +642,7 @@ fn ModuleReader.access_chain(mut r: ModuleReader, inst: Inst) fails { ModuleErro
         }
         type_id = element
     }
-    if part is .Some(p) { r.f.row_major.insert(id, p) }
+    if part is .Some(p) { r.f.matrix_parts.insert(id, p) }
     r.define(id, ty, base)
 }
 
@@ -564,11 +656,11 @@ fn ModuleReader.loaded(mut r: ModuleReader, pointer: u32) -> naga_ir.Handle fail
     let e = r.lookup(pointer)?
     let base = r.usable(pointer, e)?
     if r.inner(r.type_of(e)?) is .Image { .. } | .Sampler { .. } { return base }
-    match r.f.row_major.lookup(pointer) {
+    match r.f.matrix_parts.lookup(pointer) {
         .None => r.append(.Load { pointer: base })
-        .Some(.Whole) => {
+        .Some(.Whole { layout }) => {
             let whole = r.append(.Load { pointer: base })
-            r.flip(MemberRef { type_id: r.base_id(e.type_id)?, row_major: true }, whole)?
+            r.from_memory(MemberRef { type_id: r.base_id(e.type_id)?, layout: .Some(layout) }, whole)?
         }
         .Some(.Column { index, known }) => {
             let components: Vec<naga_ir.Handle> = []
@@ -584,10 +676,10 @@ fn ModuleReader.loaded(mut r: ModuleReader, pointer: u32) -> naga_ir.Handle fail
 fn ModuleReader.store(mut r: ModuleReader, pointer: u32, value: naga_ir.Handle) fails { ModuleError } {
     let e = r.lookup(pointer)?
     let base = r.usable(pointer, e)?
-    match r.f.row_major.lookup(pointer) {
+    match r.f.matrix_parts.lookup(pointer) {
         .None => r.push(.Store { pointer: base, value })
-        .Some(.Whole) => {
-            let whole = r.flip(MemberRef { type_id: r.base_id(e.type_id)?, row_major: true }, value)?
+        .Some(.Whole { layout }) => {
+            let whole = r.to_memory(MemberRef { type_id: r.base_id(e.type_id)?, layout: .Some(layout) }, value)?
             r.push(.Store { pointer: base, value: whole })
         }
         .Some(.Column { index, known }) => {
@@ -650,7 +742,7 @@ fn ModuleReader.call(mut r: ModuleReader, inst: Inst) fails { ModuleError } {
     let arguments: Vec<naga_ir.Handle> = []
     while r.at < r.end {
         let a = r.next()?
-        if r.f.row_major.contains(a) { fail wrong("passing a pointer to a row-major matrix is not supported") }
+        if r.f.matrix_parts.contains(a) { fail wrong("passing a pointer to a matrix that is row-major or has a stride of its own is not supported") }
         arguments.push(r.value(a)?)
     }
     let .Some(index) = r.function_order.lookup(callee) else { fail bad_id(callee) }
@@ -1131,8 +1223,19 @@ fn ModuleReader.instruction(mut r: ModuleReader, inst: Inst) fails { ModuleError
                 r.f.sampled_images.insert(id, s)
             } else {
                 r.define(id, ty, r.value(operand)?)
-                if r.f.row_major.lookup(operand) is .Some(p) { r.f.row_major.insert(id, p) }
+                if r.f.matrix_parts.lookup(operand) is .Some(p) { r.f.matrix_parts.insert(id, p) }
             }
+        }
+        // OpCopyLogical
+        400 => {
+            inst.expect(4)?
+            let ty = r.next()?
+            let id = r.next()?
+            let operand = r.next()?
+            let e = r.lookup(operand)?
+            let value = r.usable(operand, e)?
+            let copied: u32 = 0
+            r.define(id, ty, r.copy_logical(value, e.type_id, ty, mut copied)?)
         }
         // OpArrayLength
         68 => {

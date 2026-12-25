@@ -352,3 +352,108 @@ var<workgroup> w: array<u32, 4>;
     options.zero_initialize_workgroup_memory = false
     assert !write_glsl(parse_wgsl_module(source)?, options)?.contains("arrier()")
 }
+
+/// What glslang makes of a shader whose arrays have the strides of std140, for SPIR-V 1.5:
+///
+///     struct S { float a; };
+///     layout(std140, binding = 0) uniform In { float f[4]; S s[2]; };
+///     layout(std140, binding = 1) buffer Out { float g[4]; S t[2]; vec2 o[]; };
+///     void main() {
+///         uint i = gl_LocalInvocationIndex;
+///         float a[4] = f;
+///         a[i] += s[i].a;
+///         g = a;
+///         t = s;
+///         o[i].y = float(o.length());
+///     }
+priv const STD140: str = "
+17 1 | 11 1 1280527431 1685353262 808793134 0 | 14 0 1 | 15 5 2 1852399981 0 3 4 5 | 16 2 17 1 1 1 | 71 3 11 29
+71 6 6 16 | 72 7 0 35 0 | 71 8 6 16 | 71 9 2 | 72 9 0 35 0 | 72 9 1 35 64 | 71 4 33 0 | 71 4 34 0 | 71 10 6 16
+71 11 6 16 | 71 12 6 16 | 71 13 2 | 72 13 0 35 0 | 72 13 1 35 64 | 72 13 2 35 96 | 71 5 33 1 | 71 5 34 0 | 71 14 11 25
+19 15 | 33 16 15 | 21 17 32 0 | 32 18 7 17 | 32 19 1 17 | 59 19 3 1 | 22 20 32 | 43 17 21 4 | 28 22 20 21 | 32 23 7 22
+28 6 20 21 | 30 7 20 | 43 17 24 2 | 28 8 7 24 | 30 9 6 8 | 32 25 2 9 | 59 25 4 2 | 21 26 32 1 | 43 26 27 0 | 32 28 2 6
+43 26 29 1 | 32 30 2 20 | 32 31 7 20 | 28 10 20 21 | 28 11 7 24 | 23 32 20 2 | 29 12 32 | 30 13 10 11 12 | 32 33 12 13
+59 33 5 12 | 32 34 12 10 | 32 35 2 8 | 32 36 12 11 | 43 26 37 2 | 43 17 38 1 | 32 39 12 20 | 23 40 17 3
+44 40 14 38 38 38 | 54 15 2 0 16 | 248 41 | 59 18 42 7 | 59 23 43 7 | 61 17 44 3 | 62 42 44 | 65 28 45 4 27
+61 6 46 45 | 400 22 47 46 | 62 43 47 | 61 17 48 42 | 61 17 49 42 | 65 30 50 4 29 49 27 | 61 20 51 50 | 65 31 52 43 48
+61 20 53 52 | 129 20 54 53 51 | 65 31 55 43 48 | 62 55 54 | 61 22 56 43 | 65 34 57 5 27 | 400 10 58 56 | 62 57 58
+65 35 59 4 29 | 61 8 60 59 | 65 36 61 5 29 | 400 11 62 60 | 62 61 62 | 61 17 63 42 | 68 17 64 5 2 | 124 26 65 64
+111 20 66 65 | 65 39 67 5 37 63 38 | 62 67 66 | 253 | 56
+"
+
+/// SPIR-V from instructions in decimal: `op operand ...`, with `|` or a new line between them.
+priv fn assemble(text: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u32> = [0x0723_0203, 0x1_0500, 0, 256, 0]
+    for instruction in text.replace("\n", "|").split("|") {
+        let words: Vec<u32> = []
+        for word in instruction.split(" ") { if word != "" { words.push(std.text.parse_u64(word)?.to_u32()) } }
+        if words.is_empty() { continue }
+        words[0] = words[0] | words.len().to_u32() << 16
+        for w in words { out.push(w) }
+    }
+    out
+}
+
+test "spir-v array strides reach every language" {
+    let sc = ShaderCompiler.new()
+    let words = assemble(STD140)?
+    let module = sc.read_and_validate_spv(words)?
+    let _ = sc.compile_msl_into(module)?
+    let msl = sc.msl_str()
+    for line in [
+        "struct type_4 {\n    metal::array<float, 4> inner;\n};",
+        "    struct __Element { float value; char _pad[12]; };\n    metal::array<__Element, 4> inner;",
+        "    struct __Element { type_7 value; char _pad[12]; };\n    metal::array<__Element, 2> inner;",
+        "typedef struct { metal::float2 value; char _pad[8]; } type_18[1];",
+        // The copy at the start and at the end, an access with an index, and the length.
+        "local_1 = type_4 { { { _e4.inner[0].value, _e4.inner[1].value, ",
+        "global_1.member = type_15 { { { { _e21.inner[0] }, { _e21.inner[1] }, ",
+        "global.member_1.inner[_e12].value.member;",
+        "1u + (_buffer_sizes.size1 - 96 - 16) / 16;",
+        "global_1.member_2[_e39].value.y = ",
+    ] { assert msl.contains(line) }
+
+    let bytes: Vec<u8> = []
+    for w in words { for k in 0u32..4 { bytes.push((w >> (8 * k) & 255).to_u8()) } }
+    let full = naga_spv.parse_module(bytes) catch { _ => return assert false }
+    let hlsl = write_hlsl(full, naga_hlsl_glsl.HlslOptions.default())?
+    for line in [
+        "asfloat(global_1_data[place + index].x)",
+        "global_2.Store(place + index * 16u, asuint(value[index]))",
+        "global_2.Store(_e40 * 16u + 100u, asuint(float(asint(((buffer_size() - 96u) / 16u)))));",
+    ] { assert hlsl.contains(line) }
+    let glsl = write_glsl(full, naga_hlsl_glsl.GlslOptions.default())?
+    for line in [
+        "uintBitsToFloat(global_1.data[place + index].x)",
+        "global_2.data[place + index * 4u] = floatBitsToUint(value[index]);",
+        "float(int(((uint(global_2.data.length()) - 24u) / 4u)))",
+    ] { assert glsl.contains(line) }
+
+    let again = naga_spv.read_module(naga_spv.write_module(module)?)?
+    let _ = sc.compile_msl_into(again)?
+    assert sc.msl_str().contains("struct __Element { float value; char _pad[12]; };")
+    assert (try naga_hlsl_glsl.write_wgsl(module)) is .Err(.Custom { message: "WGSL has no array whose elements are 16 bytes apart where they need 4" })
+}
+
+test "spir-v constants and workgroup memory with a stride" {
+    let sc = ShaderCompiler.new()
+    let text = STD140.replace("44 40 14 38 38 38", "44 40 14 38 38 38 | 43 20 70 1065353216 | 44 10 71 70 70 70 70 | 46 10 72 | 32 73 4 10 | 59 73 74 4")
+    text = text.replace("62 57 58", "62 57 58 | 62 57 71 | 62 57 72 | 61 10 75 74 | 62 57 75")
+    let module = sc.read_and_validate_spv(assemble(text)?)?
+    let _ = sc.compile_msl_into(module)?
+    let msl = sc.msl_str()
+    for line in [
+        "global_1.member = type_15 { { { { 1.0 }, { 1.0 }, { 1.0 }, { 1.0 } } } };",
+        "global_1.member = type_15 {};",
+        "threadgroup type_15& global_2",
+        "global_1.member = _e33;",
+    ] { assert msl.contains(line) }
+}
+
+test "spir-v array strides too small for the elements are refused" {
+    let sc = ShaderCompiler.new()
+    for stride in ["2", "6"] {
+        let changed = assemble(STD140.replace("71 6 6 16", "71 6 6 $stride"))?
+        assert (try sc.read_and_validate_spv(changed)) is .Err(.Validation { .. })
+    }
+}
