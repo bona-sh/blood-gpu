@@ -162,6 +162,9 @@ typedef struct {
 } BgnInit;
 enum { INIT_NEEDED = 0, INIT_WRITTEN = 1, INIT_DISCARDED = 2 };
 
+/* The command buffer behind `at` others of the recording reads timestamps. */
+typedef struct { uint32_t at; bool timed; /* the recording writes some before it */ } BgnWait;
+
 typedef struct BgnRec {
     WGPUDevice device;
     __strong id<MTLCommandBuffer> cb;
@@ -177,12 +180,21 @@ typedef struct BgnRec {
     __strong id<MTLBuffer> args; uint32_t nargs, cargs; /* checked indirect arguments */
     __unsafe_unretained id<MTLBuffer> run_src; uint32_t run_first, run; /* arguments not given to `check` yet */
     bool wrote_indirect;   /* since the last split, some buffer with INDIRECT usage */
+    bool timed;            /* since the last of `waits`, some pass writes timestamps */
+    bool waited;           /* cb is the last of `waits`, and no pass has written timestamps since */
+    BgnWait *waits; uint32_t nwaits, cwaits;
     char *err;             /* first validation error, reported by wgpuCommandEncoderFinish */
     struct BgnRec *next;
 } BgnRec;
 
+typedef struct BgnHeld {
+    __unsafe_unretained id<MTLCommandBuffer> cb; /* has its place in the queue; its recording can't finish before it */
+    struct BgnHeld *next;
+} BgnHeld;
+
 typedef struct BgnSubmission {
     uint64_t index;
+    BgnHeld *held;         /* to commit when it has finished; guarded by the device's `life` */
     _Atomic uint32_t remaining;
     BgnRec *recs;
     struct BgnSubmission *next;
@@ -247,6 +259,7 @@ struct WGPUDeviceImpl {
 
     pthread_mutex_t qlock;       /* queue timeline: everything down to `dones` */
     _Atomic uint64_t submitted;
+    uint64_t timed;              /* last submission that writes timestamps */
     BgnRec *pending;             /* writes that go in front of the next submit */
     uint64_t pending_bytes;
     BgnChunk *chunks, *chunk;    /* all; the one being filled */
@@ -293,6 +306,7 @@ void bgn_args_flush(BgnRec *r);
 void bgn_zero_unwritten(BgnRec *r, id<MTLBuffer> b, uint64_t offset, uint32_t n); /* resolved timestamps */
 void bgn_args_end(BgnRec *r);
 void bgn_rec_split(BgnRec *r);                /* continues in a new Metal command buffer */
+void bgn_rec_wait_timestamps(BgnRec *r);      /* what follows sees the timestamps of every earlier pass */
 static inline void bgn_rec_use(BgnRec *r, void *obj) {
     BgnObj *o = obj;
     if (atomic_load_explicit(&o->mark, memory_order_relaxed) != r->serial) bgn_rec_use_slow(r, o);
@@ -374,7 +388,7 @@ struct WGPUQuerySetImpl {
     WGPUQueryType type;
     uint32_t count;
     __strong id<MTLBuffer> buf;                 /* occlusion: one u64 each */
-    __strong id<MTLCounterSampleBuffer> samples; /* timestamps */
+    __strong id<MTLCounterSampleBuffer> samples; /* timestamps, see bgn_rec_wait_timestamps */
 };
 
 /* ---- Bindings and pipelines (binding.m, pipeline.m) ------------------------------------------- */

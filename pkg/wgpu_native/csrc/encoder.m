@@ -502,6 +502,18 @@ void wgpuCommandEncoderClearTexture(WGPUCommandEncoder e, WGPUTexture t, WGPUIma
 }
 
 /* ---- Queries ---------------------------------------------------------------------------------------------------------- */
+/* An M4 stores the timestamps of a pass some time after the pass, and neither barriers nor fences nor an MTLEvent make a
+ * resolve wait for them. They are there once their command buffer has finished, so the resolve goes into another one,
+ * which is committed only then. The GPU can't do the waiting: Metal ends a command buffer that waits for 5 seconds. */
+void bgn_rec_wait_timestamps(BgnRec *r) {
+    if (r->waited) return;
+    bgn_rec_split(r);
+    BGN_GROW(r->waits, r->nwaits, r->cwaits);
+    r->waits[r->nwaits++] = (BgnWait){(uint32_t)r->before.count, r->timed};
+    r->timed = false;
+    r->waited = true;
+}
+
 void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder e, WGPUQuerySet q, uint32_t first, uint32_t count, WGPUBuffer dst, uint64_t offset) {
     const char *fn = "wgpuCommandEncoderResolveQuerySet";
     BgnRec *r = bgn_encoder_rec(e, fn);
@@ -512,6 +524,7 @@ void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder e, WGPUQuerySet q, uin
     if (offset > dst->size || bytes > dst->size - offset) { bgn_rec_error(r, fn, NULL, "Resolving queries %u..%u would end up overrunning the bounds of the destination buffer of size %llu using offsets %llu..%llu", first, first + count, dst->size, offset, offset + bytes); return; }
     bgn_rec_use(r, q);
     if (!count) return;
+    if (q->type == WGPUQueryType_Timestamp) bgn_rec_wait_timestamps(r);
     bgn_rec_wrote(r, dst);
     id<MTLBlitCommandEncoder> blit = bgn_rec_blit(r);
     if (q->type == WGPUQueryType_Occlusion) {
@@ -532,8 +545,12 @@ void wgpuCommandEncoderWriteTimestamp(WGPUCommandEncoder e, WGPUQuerySet q, uint
     if (q->type != WGPUQueryType_Timestamp) { bgn_rec_error(r, fn, NULL, "The query set is not a timestamp query set"); return; }
     if (index >= q->count) { bgn_rec_error(r, fn, NULL, "Query %u is out of range for a query set of size %u", index, q->count); return; }
     bgn_rec_use(r, q);
+    r->timed = true;
+    r->waited = false;
     @autoreleasepool {
+        bool blit = r->blit;
         bgn_rec_close(r);
+        if (blit) [[r->cb computeCommandEncoder] endEncoding]; /* directly behind another blit pass Metal drops the sample */
         MTLBlitPassDescriptor *p = [MTLBlitPassDescriptor new];
         p.sampleBufferAttachments[0].sampleBuffer = q->samples;
         p.sampleBufferAttachments[0].startOfEncoderSampleIndex = MTLCounterDontSample;

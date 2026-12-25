@@ -25,6 +25,11 @@ static void submission_done(WGPUDevice d, BgnSubmission *s) {
     }
     os_unfair_lock_unlock(&d->life);
     if (!upto) return;
+    for (BgnSubmission *x = finished; x; x = x->next)
+        for (BgnHeld *h; (h = x->held); free(h)) {
+            x->held = h->next;
+            [h->cb commit];
+        }
     /* First the release of what they used, so that waiting for the GPU also waits for that. */
     for (BgnSubmission *x = finished; x; x = x->next)
         while (x->recs) {
@@ -63,26 +68,26 @@ void bgn_wait_for(WGPUDevice d, uint64_t submission) {
     pthread_mutex_unlock(&d->done_lock);
 }
 
-/* qlock held. Takes the list of closed recordings and commits them as one submission. */
-static uint64_t commit(WGPUDevice d, BgnRec *recs) {
-    uint64_t index = atomic_load(&d->submitted) + 1;
+/* Commits once submission `after` has finished. What is committed meanwhile stays behind it. */
+static void commit_after(WGPUDevice d, uint64_t after, id<MTLCommandBuffer> cb) {
+    [cb enqueue];
+    os_unfair_lock_lock(&d->life);
+    BgnSubmission *s = d->running;
+    while (s && s->index != after) s = s->next;
+    if (s) {
+        BgnHeld *h = bgn_calloc(1, sizeof *h);
+        *h = (BgnHeld){cb, s->held};
+        s->held = h;
+    }
+    os_unfair_lock_unlock(&d->life);
+    if (!s) [cb commit];
+}
+
+/* qlock held. Commits `list` as submission `index`, those in `waiting` after the last one with timestamps. */
+static void commit_list(WGPUDevice d, uint64_t index, BgnRec *recs, NSMutableArray<id<MTLCommandBuffer>> *list, NSMutableIndexSet *waiting) {
     BgnSubmission *s = bgn_calloc(1, sizeof *s);
     s->index = index;
     s->recs = recs;
-    /* A list of its own, because the recordings may be recycled as soon as the last one is committed. */
-    NSMutableArray<id<MTLCommandBuffer>> *list = [NSMutableArray new];
-    for (BgnRec *r = recs; r; r = r->next) {
-        if (r->before.count) [list addObjectsFromArray:r->before];
-        [list addObject:r->cb];
-        for (uint32_t i = 0; i < r->nused; i++) {
-            if (r->used[i]->kind != BGN_BUFFER) continue;
-            WGPUBuffer b = (WGPUBuffer)r->used[i];
-            atomic_store_explicit(&b->last_submit, index, memory_order_relaxed);
-            atomic_store_explicit(&b->pending_write, false, memory_order_relaxed);
-        }
-    }
-    for (BgnChunk *c = d->chunks; c; c = c->next)
-        if (c->last_submit == IN_USE) c->last_submit = index;
     atomic_store(&s->remaining, (uint32_t)list.count);
     atomic_fetch_add(&d->inner, 1);
     os_unfair_lock_lock(&d->life);
@@ -90,11 +95,60 @@ static uint64_t commit(WGPUDevice d, BgnRec *recs) {
     d->running_tail = &s->next;
     os_unfair_lock_unlock(&d->life);
     atomic_store(&d->submitted, index);
-    @autoreleasepool {
-        for (id<MTLCommandBuffer> cb in list) {
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
-            [cb commit];
+    NSUInteger i = 0;
+    for (id<MTLCommandBuffer> cb in list) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { command_buffer_done(d, s, c); }];
+        if ([waiting containsIndex:i++]) commit_after(d, d->timed, cb);
+        else [cb commit];
+    }
+    [list removeAllObjects];
+    [waiting removeAllIndexes];
+}
+
+/* qlock held. Takes the list of closed recordings and commits them, as one submission or, when some of it reads
+ * timestamps written in front of it, as several. */
+static uint64_t commit(WGPUDevice d, BgnRec *recs) {
+    uint64_t index = atomic_load(&d->submitted) + 1, last = index;
+    bool timed = false;
+    for (BgnRec *r = recs; r; r = r->next) {
+        for (uint32_t i = 0; i < r->nwaits; i++) {
+            if (timed || r->waits[i].timed) last++;
+            timed = false;
         }
+        timed |= r->timed;
+    }
+    for (BgnRec *r = recs; r; r = r->next)
+        for (uint32_t i = 0; i < r->nused; i++) {
+            if (r->used[i]->kind != BGN_BUFFER) continue;
+            WGPUBuffer b = (WGPUBuffer)r->used[i];
+            atomic_store_explicit(&b->last_submit, last, memory_order_relaxed);
+            atomic_store_explicit(&b->pending_write, false, memory_order_relaxed);
+        }
+    for (BgnChunk *c = d->chunks; c; c = c->next)
+        if (c->last_submit == IN_USE) c->last_submit = last;
+    timed = false;
+    @autoreleasepool {
+        /* A list of its own, because the recordings may be recycled as soon as the last command buffer is committed. */
+        NSMutableArray<id<MTLCommandBuffer>> *list = [NSMutableArray new];
+        NSMutableIndexSet *waiting = [NSMutableIndexSet new];
+        for (BgnRec *r = recs; r; r = r->next) {
+            uint32_t n = (uint32_t)r->before.count, w = 0;
+            for (uint32_t i = 0; i <= n; i++) {
+                if (w < r->nwaits && r->waits[w].at == i) {
+                    if (timed || r->waits[w].timed) {
+                        commit_list(d, index, NULL, list, waiting);
+                        d->timed = index++;
+                    }
+                    timed = false;
+                    w++;
+                    [waiting addIndex:list.count];
+                }
+                [list addObject:i < n ? r->before[i] : r->cb];
+            }
+            timed |= r->timed;
+        }
+        commit_list(d, index, recs, list, waiting);
+        if (timed) d->timed = index;
     }
     return index;
 }
@@ -388,6 +442,7 @@ void bgn_queue_free(WGPUDevice d) {
         free(r->used);
         free(r->inits);
         free(r->discards);
+        free(r->waits);
         r->before = nil;
         r->groups = nil;
         r->args = nil;
