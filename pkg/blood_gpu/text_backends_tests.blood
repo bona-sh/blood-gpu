@@ -1,0 +1,280 @@
+/// What the other backends do with shaders, checked without a GPU: GLSL and WGSL output has to be
+/// read back as a valid module, and HLSL and SPIR-V are held to the rules of their APIs.
+namespace blood_gpu
+
+test "rewritten_glsl_and_wgsl_are_valid_modules_again" {
+    let sc = ShaderCompiler.new()
+    let wrong = ""
+    for c in result_cases(glsl_cases())? {
+        let source = glsl_source(c)
+        let bools = c.name.starts_with("bool_") && c.flags.contains("!buffer")
+        if bools {
+            // WGSL has no bools in buffers. The GLSL writer makes them integers.
+            assert (try sc.parse_and_validate_glsl(source, .Compute)) is .Err(.Validation { .. })
+        } else {
+            let module = sc.parse_and_validate_glsl(source, .Compute) catch { e => {
+                wrong.push("\n${c.name}: ${pipeline_error_message(e)}")
+                continue
+            } }
+            if !c.flags.contains("!once") && (try sc.parse_and_validate(naga_hlsl_glsl.write_wgsl(module)?)) is .Err(e) {
+                wrong.push("\n${c.name}, WGSL: ${pipeline_error_message(e)}")
+            }
+        }
+        if c.flags.contains("!once") { continue }
+        let again = naga_hlsl_glsl.glsl_to_glsl(source, .Compute, naga_hlsl_glsl.GlslOptions.default())?
+        if (try sc.parse_and_validate_glsl(again, .Compute)) is .Err(e) { wrong.push("\n${c.name}, GLSL: ${pipeline_error_message(e)}") }
+    }
+    for c in result_cases(wgsl_cases())? {
+        let source = wgsl_source(c)
+        let module = sc.parse_and_validate(source)?
+        let _ = compile_wgsl_to_hlsl(source)?
+        if c.flags.contains("!spv") { continue }
+        if (try sc.parse_and_validate_glsl(compile_wgsl_to_glsl(source)?, .Compute)) is .Err(e) { wrong.push("\n${c.name}, GLSL: ${pipeline_error_message(e)}") }
+        if (try sc.parse_and_validate(naga_hlsl_glsl.write_wgsl(module)?)) is .Err(e) { wrong.push("\n${c.name}, WGSL: ${pipeline_error_message(e)}") }
+    }
+    assert wrong == ""
+}
+
+/// How often `part` is in `text`.
+priv fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "hlsl_keeps_direct3ds_rules" {
+    // Shader stages are matched by the order of the registers, with SV_Position first among the built-ins.
+    let fragment = """
+struct V {
+    @builtin(front_facing) front: bool,
+    @location(1) uv: vec2<f32>,
+    @builtin(sample_index) sample: u32,
+    @builtin(position) at: vec4<f32>,
+    @location(0) @interpolate(flat) id: u32,
+}
+@fragment fn main(v: V) -> @location(0) vec4<f32> { return v.at + vec4<f32>(v.uv, f32(v.id + v.sample), select(0.0, 1.0, v.front)); }
+"""
+    let hlsl = compile_wgsl_to_hlsl(fragment)?
+    let order: [str; 5] = [": LOC0", ": LOC1", ": SV_Position", ": SV_IsFrontFace", ": SV_SampleIndex"]
+    let from: u64 = 0
+    for semantic in order { from = hlsl.find_from(semantic, from)? + semantic.len() }
+    assert hlsl.contains("nointerpolation uint")
+
+    // Without a suffix, dxc cuts these off at 32 bits.
+    let wide = compile_wgsl_to_hlsl("""
+@group(0) @binding(0) var<storage, read_write> a: array<i64, 2>;
+@group(0) @binding(1) var<storage, read_write> b: array<u64, 2>;
+@compute @workgroup_size(1) fn main() {
+    a[0] = a[1] * 9223372036854775807li;
+    b[0] = b[1] ^ 18446744073709551615lu;
+}
+""")?
+    assert wide.contains("9223372036854775807LL") && wide.contains("18446744073709551615uLL")
+
+    // A bool in a buffer is a word of 32 bits.
+    let bools = naga_hlsl_glsl.glsl_to_hlsl("""
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer B { bool flag; uint next; bvec3 three; uint last; } b;
+void main() { b.last = b.next; b.flag = b.three.z; }
+""", .Compute, naga_hlsl_glsl.HlslOptions.default())?
+    assert bools.contains(".Load(4u)") && bools.contains(".Store(28u,") && bools.contains(".Load(24u) != 0u") && bools.contains(".Store(0u,")
+
+    // Shader model 6 has no barrier for a subgroup alone, so a stronger one stands for it.
+    let barrier = parse_wgsl_module("enable subgroups;\n@compute @workgroup_size(1) fn main() { subgroupBarrier(); }")?
+    let options = naga_hlsl_glsl.HlslOptions.default()
+    options.shader_model = .V6_0
+    assert write_hlsl(barrier, options)?.contains("AllMemoryBarrierWithGroupSync()")
+}
+
+test "hlsl_adds_a_buffers_dynamic_offset_once" {
+    let module = parse_wgsl_module("""
+struct Part { at: vec3<f32>, turn: mat2x2<f32>, tags: array<u32, 3> }
+@group(1) @binding(4) var<storage, read_write> parts: array<Part>;
+@compute @workgroup_size(1) fn main() { var p = parts[2]; p.tags[1] = 7u; parts[1] = p; }
+""")?
+    let options = naga_hlsl_glsl.HlslOptions.default()
+    for index in 0u32..6u32 {
+        options.dynamic_offsets.insert(1, naga_hlsl_glsl.HlslBindTarget.new(9, 0))
+        options.binding_map.insert(
+            naga_ir_core.ResourceBinding { group: 1, binding: 4 },
+            naga_hlsl_glsl.HlslBindTarget { space: 1, register: 4, dynamic_storage_buffer_offsets_index: .Some(index) },
+        )
+        let hlsl = write_hlsl(module, options)?
+        // Offsets are 32-bit words, four to a register.
+        let word = "dynamic_offsets1[${index / 4}].${"xyzw"[(index % 4).to_u64()..(index % 4).to_u64() + 1]}"
+        // The whole struct is read and written by functions that get the finished address.
+        let main = hlsl[hlsl.find("void main(")?..hlsl.len()].clone()
+        assert count_of(main, word) == 2
+        assert count_of(hlsl, word) == 2
+    }
+}
+
+/// Calls `f` with the start and the length of each instruction of a SPIR-V module.
+priv fn each_instruction(words: [u32], f: (u64, u64) -> ()) {
+    let at: u64 = 5
+    while at < words.len() {
+        let n = (words[at] >> 16).to_u64()
+        f(at, n)
+        at += n
+    }
+}
+
+test "spirv_defines_what_vulkan_leaves_open" {
+    let words = compile_wgsl_to_spv_checked("""
+@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+@group(0) @binding(1) var<storage, read_write> wide: array<i64>;
+var<private> p: array<u32, 4>;
+var<workgroup> w: array<vec2<u32>, 5>;
+@compute @workgroup_size(1) fn main() {
+    var l: array<u32, 4>;
+    l[1] = 5u;
+    let i = o[1];
+    o[0] = l[i] + p[i] + w[i].x + o[i];
+    wide[0] = i64(o[2]);
+}
+""")?
+    let ints: Map<u32, u32> = Map.new()
+    let lengths: u64 = 0
+    let variables: u64 = 0
+    let ok = true
+    each_instruction(words) { at, n =>
+        let op = words[at] & 0xffff
+        // OpTypeInt id width signedness
+        if op == 21 { ints.insert(words[at + 1], words[at + 3]) }
+        // OpUConvert makes an unsigned integer only.
+        if op == 113 && ints.lookup(words[at + 1]) is .Some(signed) && signed != 0 { ok = false }
+        // OpArrayLength, for the bounds of `o`
+        if op == 68 { lengths += 1 }
+        // A variable of a function or a module, storage class 7 or 6, has a fifth word: its first value.
+        if op == 59 && (words[at + 3] == 7 || words[at + 3] == 6) {
+            variables += 1
+            if n != 5 { ok = false }
+        }
+    }
+    assert ok
+    assert lengths > 0 && variables >= 2
+}
+
+test "spirv_declares_each_built_in_once_and_what_it_needs" {
+    // Zeroing the workgroup memory needs the index that the shader has in a struct.
+    let compute = compile_wgsl_to_spv_checked("""
+struct In { @builtin(local_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) index: u32 }
+var<workgroup> w: u32;
+@compute @workgroup_size(4) fn main(in: In) { w = in.index + in.id.x; }
+""")?
+    let fragment = compile_wgsl_to_spv_checked("@fragment fn main(@builtin(sample_index) i: u32) -> @location(0) f32 { return f32(i); }")?
+    let indices: u64 = 0
+    each_instruction(compute) { at, n =>
+        // OpDecorate id BuiltIn LocalInvocationIndex
+        if compute[at] & 0xffff == 71 && n == 4 && compute[at + 2] == 11 && compute[at + 3] == 29 { indices += 1 }
+    }
+    assert indices == 1
+    let shades_samples = false
+    each_instruction(fragment) { at, _ =>
+        // OpCapability SampleRateShading
+        if fragment[at] & 0xffff == 17 && fragment[at + 1] == 35 { shades_samples = true }
+    }
+    assert shades_samples
+}
+
+/// What Metal is told besides the calculations: every `[[attribute]]` and barrier of `msl`, in order.
+priv fn metal_attributes(msl: str) -> str {
+    let out = ""
+    for part in msl.replace("threadgroup_barrier(", "[[barrier ").replace(");", "]]").split("[[") {
+        let end = part.find("]]") catch { NotFound { .. } => { continue } }
+        out.push("${part[0..end]}\n")
+    }
+    out
+}
+
+test "rewritten_wgsl_keeps_extensions_pointers_and_stage_attributes" {
+    // Each needs something that the rewritten text has to say again, or it is refused.
+    let sources: [str; 4] = [
+        """
+enable f16;
+@group(0) @binding(0) var<storage, read_write> h: array<f16>;
+fn least(p: ptr<function, i32>) { *p = -2147483647 - 1; }
+@compute @workgroup_size(2, 3) fn main() { var x: i32; least(&x); h[0] = h[1] * 0.5h + f16(x); }
+""",
+        """
+struct V { @location(0) @interpolate(flat) id: u32, @location(1) @interpolate(linear, centroid) uv: vec2<f32>, @builtin(position) at: vec4<f32> }
+struct F { @location(1) color: vec4<f32>, @builtin(frag_depth) depth: f32 }
+@fragment fn main(v: V) -> F { if (v.id == 3u) { discard; } return F(vec4<f32>(v.uv, v.at.xy), 0.5); }
+""",
+        """
+var<workgroup> w: array<u32, 4>;
+@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+    w[i] = i;
+    workgroupBarrier();
+    var k = 0u;
+    loop { k += w[(i + 1u) % 4u]; continuing { k += 1u; break if k > 9u; } }
+    storageBarrier();
+    o[i] = k;
+}
+""",
+        """
+@group(2) @binding(1) var t: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(3) var a: texture_depth_2d;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(t, id.xy, vec4<f32>(textureLoad(a, id.xy, 0)));
+}
+""",
+    ]
+    let sc = ShaderCompiler.new()
+    for source in sources {
+        let module = sc.parse_and_validate(source)?
+        let again = sc.parse_and_validate(naga_hlsl_glsl.write_wgsl(module)?)?
+        let _ = sc.compile_msl_into(module)?
+        let before = metal_attributes(sc.msl_str())
+        let _ = sc.compile_msl_into(again)?
+        assert before.len() > 20
+        assert metal_attributes(sc.msl_str()) == before
+    }
+}
+
+test "storage_formats_have_their_names_in_glsl_and_hlsl" {
+    let formats: [(str, str, str); 13] = [
+        ("rgba8unorm", "rgba8", "unorm float4"), ("rgba8snorm", "rgba8_snorm", "snorm float4"), ("rgba8uint", "rgba8ui", "uint4"),
+        ("rgba8sint", "rgba8i", "int4"), ("rgba16uint", "rgba16ui", "uint4"), ("rgba16float", "rgba16f", "float4"),
+        ("r32uint", "r32ui", "uint"), ("r32sint", "r32i", "int"), ("r32float", "r32f", "float"), ("rg32uint", "rg32ui", "uint2"),
+        ("rg32float", "rg32f", "float2"), ("rgba32uint", "rgba32ui", "uint4"), ("rgba32float", "rgba32f", "float4"),
+    ]
+    let source = """
+@group(0) @binding(0) var t: texture_storage_2d<FORMAT, write>;
+@compute @workgroup_size(1) fn main() { textureStore(t, vec2<u32>(0u), vec4<KIND>()); }
+"""
+    let wrong = ""
+    for f in formats {
+        let kind = if f.0.ends_with("uint") { "u32" } else if f.0.ends_with("sint") { "i32" } else { "f32" }
+        let wgsl = source.replace("FORMAT", f.0).replace("KIND", kind)
+        let glsl = compile_wgsl_to_glsl(wgsl)?
+        if !glsl.contains("(${f.1}, ") && !glsl.contains(", ${f.1})") && !glsl.contains(", ${f.1}, ") { wrong.push("\n${f.0}: $glsl") }
+        let hlsl = compile_wgsl_to_hlsl(wgsl)?
+        if !hlsl.contains("RWTexture2D<${f.2}>") { wrong.push("\n${f.0}: $hlsl") }
+    }
+    assert wrong == ""
+    // OpenGL has no such format.
+    let bgra = source.replace("FORMAT", "bgra8unorm").replace("KIND", "f32")
+    assert (try compile_wgsl_to_glsl(bgra)) is .Err(.Glsl { .. })
+}
+
+test "compute_built_ins_and_zeroed_workgroup_memory" {
+    let source = """
+var<workgroup> w: array<u32, 4>;
+@group(0) @binding(0) var<storage, read_write> o: array<vec3<u32>>;
+@compute @workgroup_size(4) fn main(
+    @builtin(global_invocation_id) a: vec3<u32>, @builtin(local_invocation_id) b: vec3<u32>, @builtin(local_invocation_index) c: u32,
+    @builtin(workgroup_id) d: vec3<u32>, @builtin(num_workgroups) e: vec3<u32>,
+) { o[c] = a + b + d + e + w[c]; }
+"""
+    let hlsl = compile_wgsl_to_hlsl(source)?
+    for name in ["SV_DispatchThreadID", "SV_GroupThreadID", "SV_GroupIndex", "SV_GroupID", "[numthreads(4, 1, 1)]"] { assert hlsl.contains(name) }
+    let glsl = compile_wgsl_to_glsl(source)?
+    for name in ["gl_GlobalInvocationID", "gl_LocalInvocationID", "gl_LocalInvocationIndex", "gl_WorkGroupID", "gl_NumWorkGroups"] { assert glsl.contains(name) }
+    // Zeroing the memory needs a barrier, and the shader has none of its own.
+    assert hlsl.contains("GroupMemoryBarrierWithGroupSync()") && glsl.contains("barrier()")
+    let options = naga_hlsl_glsl.HlslOptions.default()
+    options.zero_initialize_workgroup_memory = false
+    assert !write_hlsl(parse_wgsl_module(source)?, options)?.contains("Barrier")
+    let options = naga_hlsl_glsl.GlslOptions.default()
+    options.zero_initialize_workgroup_memory = false
+    assert !write_glsl(parse_wgsl_module(source)?, options)?.contains("arrier()")
+}
