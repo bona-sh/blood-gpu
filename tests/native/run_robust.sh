@@ -2,8 +2,8 @@
 # Runs the unit, conformance, regression, soak and scene programs on one libwgpu_native.dylib under a checker, and lists its reports.
 #   [GPU_RUN="wrapper args"] [OUT=dir] tests/native/run_robust.sh asan|tsan|metal|leaks LIB [program...]
 # asan and tsan need a library built with SANITIZE=address,undefined or SANITIZE=thread (scripts/build-native.sh);
-# metal turns on Apple's API and shader validation; leaks looks for unreachable memory when each program exits,
-# and needs the clang of LLVM 17 or later (LLVM=directory, default Homebrew's), as Apple's has no leak checker.
+# metal turns on Apple's API and shader validation; leaks looks for unreachable memory when each program exits. It needs
+# a library built with KEEP_SYMBOLS=1 and LLVM's clang (LLVM=directory, default Homebrew's), as Apple's has no leak checker.
 # GPU_RUN goes in front of each batch of BATCH=2 programs, e.g. a script that takes a lock and sets a time limit.
 # Programs: runtime, faults, soak, soak-threads, regress-NAME, conform-GROUP, scene-NAME (default: all). Exits 1 on any report or failure.
 set -u
@@ -27,7 +27,8 @@ case $mode in
     metal) vars=(MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1); frames=150
         bad+='|failed assertion|MTLDebug|Invalid device (load|store)|Invalid (load|store)|Shader Validation Error| Validation$' ;;
     leaks) cc=$llvm/clang; [ -x "$cc" ] || { echo "leaks needs LLVM's clang, not found in $llvm" >&2; exit 2; }
-        flags+=(-fsanitize=leak); vars=(LSAN_OPTIONS=$names); bad+='|ERROR: LeakSanitizer' ;;
+        nm "$LIB/libwgpu_native.dylib" | grep -q ' _bgn_panic$' || { echo "leaks needs a library built with KEEP_SYMBOLS=1" >&2; exit 2; }
+        flags+=(-fsanitize=address); vars=(ASAN_OPTIONS=detect_leaks=1:exitcode=0:$names); bad+='|^leak in the runtime' ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 # Metal opens the shader cache that all command line programs share, which takes a checker minutes once it is large.
@@ -49,7 +50,8 @@ link=(-L"$LIB" -lwgpu_native -framework QuartzCore -framework Foundation -lobjc)
 programs=("$@")
 if [ ${#programs[@]} -eq 0 ]; then
     programs=(runtime faults soak soak-threads)
-    while read -r x; do programs+=("conform-$x"); done < <(/usr/bin/env DYLD_LIBRARY_PATH="$LIB" "$OUT/conform" --list)
+    # The conform program ends with _exit, before anything can look for leaks.
+    [ $mode = leaks ] || while read -r x; do programs+=("conform-$x"); done < <(/usr/bin/env DYLD_LIBRARY_PATH="$LIB" "$OUT/conform" --list)
     for f in "$here"/regress/*.c; do programs+=("regress-$(basename "$f" .c)"); done
     for f in "$here"/scenes/*.c; do programs+=("scene-$(basename "$f" .c)"); done
 fi
@@ -81,6 +83,15 @@ for b in "$OUT"/part.??; do ${run[@]+"${run[@]}"} /bin/bash "$b"; rm "$b"; done
 # Metal also gives advice, such as a state set twice or a binding that the shader doesn't use, often as a line
 # "... Validation" and then the advice. faults asks for a buffer of the largest size there is, which it calls too large.
 problems() { awk '/ redundant setting of / { next } / Validation$/ { held = $0; next } held && /^(unused binding in|endEncoding without|previous setVisibilityResultMode was unused|newBufferWith.*must not exceed)/ { held = ""; next } held { print held; held = "" } { print } END { if (held) print held }' "$1"; }
+
+# The leaks that count: made by a call into the library, but neither in the shader compiler, whose lists of free blocks the
+# checker can't follow (soak.c checks that they stop growing), nor a page of an autorelease pool, which every thread keeps.
+[ $mode = leaks ] && problems() {
+    awk 'function end() { if (ours && !known) print "leak in the runtime: " head }
+        /^(Direct|Indirect) leak/ { end(); head = $0; ours = known = 0; page = / of 4096 byte/; next }
+        /^ *#/ { if (/ in blood\$/ || (page && /#[12] .*libobjc/)) known = 1; if (/libwgpu_native/) ours = 1; next }
+        { print } END { end() }' "$1"
+}
 
 failed=0
 for p in "${programs[@]}"; do
