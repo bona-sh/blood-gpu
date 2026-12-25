@@ -258,11 +258,7 @@ pub fn Evaluator.append(mut ev: Evaluator, move expr: Expression) -> Handle fail
 }
 
 priv fn check_literal(lit: Literal) fails { EvalError } {
-    let v = match lit {
-        .F64 { bits } => std.f64.from_bits(bits)
-        .F32 { bits } => std.f32.from_bits(bits).to_f64()
-        _ => return
-    }
+    let .Some(v) = lit.float_value() else { return }
     if v.is_nan() { fail eval_error("Float literal is NaN") }
     if !v.is_finite() { fail eval_error("Float literal is infinite") }
 }
@@ -722,11 +718,8 @@ priv fn convert_literal(lit: Literal, target: Scalar) -> Option<Literal> fails {
             if wide_source { return .None }
             let signed = target.kind is .Sint
             if float is .Some(v) {
-                let v = if from.kind is .AbstractFloat {
-                    v
-                } else {
-                    v.clamp(min_float_representable_by(from, target), max_float_representable_by(from, target))
-                }
+                let src = if from.kind is .AbstractFloat { SCALAR_F64 } else { from }
+                let v = v.clamp(min_float_representable_by(src, target), max_float_representable_by(src, target))
                 return .Some(if signed { Literal.I32 { v: v.to_i32() } } else { Literal.U32 { v: v.to_u32() } })
             }
             if from.kind is .AbstractInt {
@@ -993,7 +986,7 @@ priv fn shift_literal(op: BinaryOperator, left: Literal, by: u32) -> Literal fai
                 if sign_folded(v).to_u64().leading_zeros() <= amount { fail overflowed("<<") }
                 return .AbstractInt { v: if by < 64 { v << by.to_i64() } else { 0 } }
             }
-            .AbstractInt { v: if by < 64 { v >> by.to_i64() } else { 0 } }
+            .AbstractInt { v: if by < 64 { v >> by.to_i64() } else if v < 0 { -1 } else { 0 } }
         }
         _ => fail invalid_binary_args()
     }
@@ -1030,8 +1023,8 @@ priv fn binary_literal(op: BinaryOperator, left: Literal, right: Literal) -> Lit
         .U32 { .. } => .U32 { v: int_op(op, a, b)?.to_u32() }
         .AbstractInt { .. } => .AbstractInt { v: abstract_int_op(op, a, b)? }
         .Bool { v } => match op {
-            .LogicalAnd => .Bool { v: v && b != 0 }
-            .LogicalOr => .Bool { v: v || b != 0 }
+            .And | .LogicalAnd => .Bool { v: v && b != 0 }
+            .InclusiveOr | .LogicalOr => .Bool { v: v || b != 0 }
             _ => fail invalid_binary_args()
         }
         _ => fail invalid_binary_args()
@@ -1170,15 +1163,16 @@ priv fn Evaluator.binary_compose(
     }
 }
 
-priv fn Evaluator.compose_parts(ev: Evaluator, h: Handle) -> Vec<Handle> fails { EvalError } {
-    match ev.expr(h) {
-        .Compose { components, .. } => components.clone()
+priv fn Evaluator.compose_parts(mut ev: Evaluator, h: Handle) -> Vec<Handle> fails { EvalError } {
+    let h = ev.expand(h)?
+    match ev.expr_owned(h) {
+        .Compose { ty, components } => ev.flatten(ty, components)
         _ => fail invalid_binary_args()
     }
 }
 
 /// Cells of a matrix given its columns, column by column.
-priv fn Evaluator.matrix_cells(ev: Evaluator, columns: Vec<Handle>) -> Vec<Handle> fails { EvalError } {
+priv fn Evaluator.matrix_cells(mut ev: Evaluator, columns: Vec<Handle>) -> Vec<Handle> fails { EvalError } {
     let out: Vec<Handle> = []
     for c in columns {
         for cell in ev.compose_parts(c)? { out.push(cell) }
@@ -1220,29 +1214,40 @@ priv fn Evaluator.select(mut ev: Evaluator, reject: Handle, accept: Handle, cond
             }
             _ => fail eval_error("Expected boolean expression for condition argument of `select`, got something else")
         }
-        (.Compose { ty, components: rc }, .Compose { components: ac, .. }) => {
+        (.Compose { ty, components: rc }, .Compose { ty: at, components: ac }) => {
+            let rc = ev.flatten(ty, rc)
+            let ac = ev.flatten(at, ac)
             if rc.len() != ac.len() { fail eval_error("Expected vectors of the same size for reject and accept args.") }
-            let out: Vec<Handle> = []
-            for i in 0..rc.len() {
-                let flag = match c {
-                    .Literal { value: .Bool { v } } => v
-                    .Compose { components: cc, .. } => {
-                        if cc.len() != rc.len() {
-                            fail eval_error("Expected same number of vector components between condition, accept, and reject args., got something else")
-                        }
-                        match ev.expr(cc[i]) {
-                            .Literal { value: .Bool { v } } => v
+            let cond_flags: Vec<bool> = match c {
+                .Literal { value: .Bool { v } } => {
+                    let flags: Vec<bool> = []
+                    for _ in 0..rc.len() { flags.push(v) }
+                    move flags
+                }
+                .Compose { ty: ct, components: cc } => {
+                    let cc = ev.flatten(ct, cc)
+                    if cc.len() != rc.len() {
+                        fail eval_error("Expected same number of vector components between condition, accept, and reject args., got something else")
+                    }
+                    let flags: Vec<bool> = []
+                    for ch in cc {
+                        match ev.expr(ch) {
+                            .Literal { value: .Bool { v } } => flags.push(v)
                             _ => fail eval_error("Expected boolean vector for condition arg., got something else")
                         }
                     }
-                    _ => fail eval_error("Expected boolean vector for condition arg., got something else")
+                    move flags
                 }
+                _ => fail eval_error("Expected boolean vector for condition arg., got something else")
+            }
+            let out: Vec<Handle> = []
+            for i in 0..rc.len() {
                 let scalar = match ev.expr(rc[i]) {
                     .Literal { value } => value.scalar()
                     _ => fail eval_error("Expected reject and accept args. to be scalars of vectors of the same type, got something else")
                 }
                 let converted = ev.cast(ac[i], scalar)?
-                out.push(if flag { converted } else { rc[i] })
+                out.push(if cond_flags[i] { converted } else { rc[i] })
             }
             ev.register(.Compose { ty, components: move out })?
         }

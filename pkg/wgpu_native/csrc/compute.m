@@ -11,8 +11,6 @@ bool bgn_check_timestamps(BgnRec *r, const char *fn, WGPUDevice d, const WGPUPas
     if (a == b) { bgn_rec_error(r, fn, NULL, a == BGN_NONE ? "At least one of the beginning and end timestamps must be written" : "The beginning and end of a pass cannot write the same timestamp query"); return false; }
     if ((a != BGN_NONE && a >= q->count) || (b != BGN_NONE && b >= q->count)) { bgn_rec_error(r, fn, NULL, "Timestamp query index is out of range for a query set of size %u", q->count); return false; }
     bgn_rec_use(r, q);
-    if (a != BGN_NONE) atomic_store(&q->written[a], 1);
-    if (b != BGN_NONE) atomic_store(&q->written[b], 1);
     return true;
 }
 

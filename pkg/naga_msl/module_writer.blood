@@ -20,6 +20,8 @@ struct ModuleWriter {
     result_struct: str
     /// Expressions and blocks being written inside one another.
     nesting: u32
+    /// The function's variable for the guards of its loops, once one has needed it.
+    loop_limit: str
 }
 
 /// How a `@location` is spelled depends on what it belongs to.
@@ -57,6 +59,7 @@ pub fn write_module(m: naga_ir.Module, options: Options, pipeline: PipelineOptio
         pads: [],
         result_struct: "",
         nesting: 0,
+        loop_limit: "",
     }
     let v = options.lang_version
     w.emit("// language: metal${v.major}.${v.minor}\n#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing metal::uint;\n\n")
@@ -306,8 +309,17 @@ fn ModuleWriter.put_helpers(mut w: ModuleWriter, cx: ExprContext) fails { MslErr
                     let name = dot_function_name(size, scalar)?
                     if w.is_new_helper(name.clone()) {
                         let ty = vector_name(.Some(size), scalar)?
-                        w.emit("${scalar_name(scalar)?} $name($ty a, $ty b) {\n    return (")
-                        for c in 0..size.count().to_u64() { w.emit(" + a.${COMPONENTS[c]} * b.${COMPONENTS[c]}") }
+                        w.emit("${scalar_name(scalar)?} $name($ty a, $ty b) {\n")
+                        // Signed overflow is undefined in Metal.
+                        if scalar.kind is .Sint {
+                            let bits = vector_name(.Some(size), unsigned(scalar))?
+                            w.line(1, "$bits c = as_type<$bits>(a) * as_type<$bits>(b);")
+                            w.emit("    return static_cast<${scalar_name(scalar)?}>(")
+                            for c in 0..size.count().to_u64() { w.emit(if c == 0 { "c.x" } else { " + c.${COMPONENTS[c]}" }) }
+                        } else {
+                            w.emit("    return (")
+                            for c in 0..size.count().to_u64() { w.emit(" + a.${COMPONENTS[c]} * b.${COMPONENTS[c]}") }
+                        }
                         w.emit(");\n}\n\n")
                     }
                 }
@@ -420,13 +432,20 @@ fn ModuleWriter.put_locals(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Func
     }
 }
 
-/// Everything after the variables, and the closing brace.
+/// Everything between the braces, and the closing one.
 fn ModuleWriter.put_body(mut w: ModuleWriter, cx: ExprContext, f: naga_ir.Function) fails { MslError } {
+    w.put_locals(cx, f)?
+    let before = std.mem.take(mut w.out)
+    w.loop_limit.clear()
     w.put_block(cx, f, f.body, 1)?
     // Metal sees a way past the end where WGSL doesn't: the guard of a loop that only a `return` leaves.
     if f.result.is_some() && !(f.body.stmts.len() > 0 && f.body.stmts[f.body.stmts.len() - 1] is .Return { .. }) {
         w.line(1, "return {};")
     }
+    let body = std.mem.replace(mut w.out, move before)
+    // All ones, which Metal doesn't work out. A volatile would do as well, but having one makes some shaders half as fast.
+    if !w.loop_limit.is_empty() { w.line(1, "const uint ${w.loop_limit} = ~metal::simd_or(0u);") }
+    w.out.push_bytes(body)
     w.emit("}\n")
 }
 
@@ -480,7 +499,6 @@ fn ModuleWriter.put_function(
     if needs_sizes { w.emit("${separator}constant _mslBufferSizes& _buffer_sizes") }
     w.emit("\n) {\n")
     w.choose_baked(cx, fi)
-    w.put_locals(cx, f)?
     w.put_body(cx, f)?
 }
 
@@ -782,7 +800,6 @@ fn ModuleWriter.put_entry_point(
     }
     w.result_struct = move output_name
     w.choose_baked(cx, fi)
-    w.put_locals(cx, f)?
     w.put_body(cx, f)?
     if index + 1 != m.entry_points.len() { w.emit("\n") }
     .Ok { name }

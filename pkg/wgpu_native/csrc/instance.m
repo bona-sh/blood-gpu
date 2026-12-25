@@ -122,8 +122,8 @@ static void adapter_limits(id<MTLDevice> m, WGPULimits *l) {
 #undef X
     l->maxBufferSize = m.maxBufferLength;
     l->maxUniformBufferBindingSize = MIN2(l->maxUniformBufferBindingSize, l->maxBufferSize);
-    l->maxStorageBufferBindingSize = MIN2(l->maxStorageBufferBindingSize, l->maxBufferSize);
-    if (![m supportsFamily:MTLGPUFamilyApple7]) l->maxColorAttachmentBytesPerSample = 64;
+    l->maxStorageBufferBindingSize = MIN2(l->maxStorageBufferBindingSize, l->maxBufferSize) & ~3ull;
+    if (![m supportsFamily:MTLGPUFamilyApple7]) l->maxColorAttachmentBytesPerSample = [m supportsFamily:MTLGPUFamilyApple4] ? 64 : 32;
     MTLSize wg = m.maxThreadsPerThreadgroup;
     l->maxComputeWorkgroupSizeX = (uint32_t)wg.width;
     l->maxComputeWorkgroupSizeY = (uint32_t)wg.height;
@@ -180,11 +180,11 @@ static void add(BgnFeatures *f, uint32_t name) {
 }
 static void adapter_features(id<MTLDevice> m, BgnFeatures *f) {
     for (size_t i = 0; i < COUNT_OF(always); i++) add(f, always[i]);
-    if (m.supports32BitFloatFiltering) add(f, WGPUFeatureName_Float32Filterable);
-    if (m.supportsBCTextureCompression) { add(f, WGPUFeatureName_TextureCompressionBC); add(f, WGPUFeatureName_TextureCompressionBCSliced3D); }
+    if ([m supportsFamily:MTLGPUFamilyMac2] || m.supports32BitFloatFiltering) add(f, WGPUFeatureName_Float32Filterable);
+    if ([m supportsFamily:MTLGPUFamilyMac2] || m.supportsBCTextureCompression) { add(f, WGPUFeatureName_TextureCompressionBC); add(f, WGPUFeatureName_TextureCompressionBCSliced3D); }
     if ([m supportsFamily:MTLGPUFamilyApple7]) add(f, WGPUFeatureName_TextureCompressionETC2);
-    add(f, WGPUFeatureName_TextureCompressionASTC);
-    add(f, WGPUFeatureName_TextureCompressionASTCSliced3D);
+    if ([m supportsFamily:MTLGPUFamilyApple2]) add(f, WGPUFeatureName_TextureCompressionASTC);
+    if ([m supportsFamily:MTLGPUFamilyApple3]) add(f, WGPUFeatureName_TextureCompressionASTCSliced3D);
     if ([m supportsFamily:MTLGPUFamilyApple9] || ([m supportsFamily:MTLGPUFamilyApple8] && [m supportsFamily:MTLGPUFamilyMac2])) add(f, WGPUNativeFeature_ShaderInt64AtomicMinMax);
     if ([m supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) { add(f, WGPUFeatureName_TimestampQuery); add(f, WGPUNativeFeature_TimestampQueryInsideEncoders); }
 }
@@ -208,7 +208,10 @@ static WGPUAdapter adapter_new(WGPUInstance i, id<MTLDevice> m) {
     adapter_features(m, &a->features);
     adapter_limits(m, &a->limits);
     a->native = adapter_native;
-    a->native.maxBindingArraySamplerElementsPerShaderStage = (uint32_t)a->mtl.maxArgumentBufferSamplerCount;
+    a->native.maxBindingArraySamplerElementsPerShaderStage =
+        [m supportsFamily:MTLGPUFamilyApple9] ? 500000
+        : ([m supportsFamily:MTLGPUFamilyApple7] || [m supportsFamily:MTLGPUFamilyMac2]) ? 1024
+        : [m supportsFamily:MTLGPUFamilyApple6] ? 128 : 16;
     return a;
 }
 void bgn_adapter_free(WGPUAdapter a) {
@@ -393,7 +396,7 @@ void bgn_device_unref_inner(WGPUDevice d) {
         bgn_queue_free(d);
         d->samplers = d->depth_states = d->libraries = nil;
         d->no_depth = nil;
-        d->check = nil;
+        d->check = d->unwritten = nil;
         d->zeros = d->scratch = nil;
         d->mq = nil;
         d->mtl = nil;

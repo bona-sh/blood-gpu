@@ -350,14 +350,19 @@ fn ModuleWriter.put_loop(
     break_if: Option<naga_ir.Handle>,
     level: u32,
 ) fails { MslError } {
-    let bounded = cx.options.force_loop_bounding
     let gated = !continuing.is_empty() || break_if.is_some()
-    let bound = if bounded { namer_call(mut w.namer, "loop_bound") } else { "" }
     let gate = if gated { namer_call(mut w.namer, "loop_init") } else { "" }
-    // Metal may assume every loop ends, and delete or misplace code around one that doesn't. A volatile read each time
-    // round stops it from assuming that. naga counts down a `uint2` instead, but Apple's compiler (metalfe-32023.928.1,
-    // macOS 26.6) miscompiles that form: a counted loop with a `continue` stops after its first iteration.
-    if bounded { w.line(level, "volatile bool $bound = true;") }
+    // Metal may assume every loop ends, and delete or misplace code around one that doesn't. naga makes every loop end
+    // with a counter, and Apple's compiler (metalfe-32023.928.1, macOS 26.6) gets about 3% of random programs with such
+    // loops wrong. It doesn't when the counter's first value is unknown to it.
+    //
+    // Loops that surely end need no counter, but without one Metal unrolls them, which rounds differently from naga's.
+    let counted = cx.options.force_loop_bounding
+    let bound = if counted { namer_call(mut w.namer, "loop_bound") } else { "" }
+    if counted {
+        if w.loop_limit.is_empty() { w.loop_limit = namer_call(mut w.namer, "loop_limit") }
+        w.line(level, "uint2 $bound = uint2(${w.loop_limit});")
+    }
     let hoisted: Vec<naga_ir.Handle> = []
     if gated {
         w.line(level, "bool $gate = true;")
@@ -370,7 +375,10 @@ fn ModuleWriter.put_loop(
         }
     }
     w.line(level, "while(true) {")
-    if bounded { w.line(level + 1, "if (!$bound) { break; }") }
+    if counted {
+        w.line(level + 1, "if (metal::all($bound == uint2(0u))) { break; }")
+        w.line(level + 1, "$bound -= uint2($bound.y == 0u, 1u);")
+    }
     if gated {
         w.line(level + 1, "if (!$gate) {")
         w.put_statements(cx, f, continuing, level + 2)?
@@ -402,7 +410,7 @@ fn values_from_body(
     continuing.push_emitted(mut next)
     if break_if is .Some(h) { next.push(h) }
     loop {
-        let h = next.pop() catch { _ => break }
+        let h = next.pop() catch { NotFound { .. } => break }
         if !seen.insert(h.index) { continue }
         if cx.ty(h).pointer_space(cx.module.types).is_none() && body.evaluates(h) {
             from_body.push(h)
