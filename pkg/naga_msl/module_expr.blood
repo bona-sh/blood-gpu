@@ -448,16 +448,50 @@ fn ModuleWriter.put_compose(
             }
             w.emit("}}")
         }
-        .Struct { .. } => {
+        .Struct { members, span } => {
             w.emit("$name {")
             for i in 0..components.len() {
                 if i > 0 { w.emit(", ") }
                 if w.pads[ty.index.to_u64()][i] { w.emit("{}, ") }
-                w.put_initializer(cx, components[i])?
+                if cx.scope is .Module && packed_member(cx.module, members, span, i) is .Some(scalar) {
+                    w.put_packed_constant(cx, components[i], scalar)?
+                } else {
+                    w.put_initializer(cx, components[i])?
+                }
             }
             w.emit("}")
         }
         _ => fail .UnsupportedCompose { ty_index: ty.index }
+    }
+}
+
+/// Next to padding, Metal doesn't turn a plain vector into a packed one while compiling, and then refuses the constant when
+/// it links the library. It does make a packed one of numbers.
+fn ModuleWriter.put_packed_constant(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, scalar: naga_ir.Scalar) fails { MslError } {
+    w.emit("metal::packed_${scalar_name(scalar)?}3(")
+    let written: u32 = 0
+    w.put_lanes(cx, h, mut written)?
+    w.emit(")")
+}
+
+fn ModuleWriter.put_lanes(mut w: ModuleWriter, cx: ExprContext, h: naga_ir.Handle, mut written: u32) fails { MslError } {
+    match cx.at(h) {
+        .Constant { handle } => w.put_lanes(cx, cx.module.constants.data[handle.index.to_u64()].init, mut written)?
+        .Compose { components, .. } => for c in components { w.put_lanes(cx, c, mut written)? }
+        .Splat { size, value } => for _ in 0..size.count() { w.put_lanes(cx, value, mut written)? }
+        .ZeroValue { .. } => {
+            let .Some(p) = cx.ty(h).vector_parts(cx.module.types) else { fail invalid("a vector is made of something else") }
+            let lanes: u32 = if p.0 is .Some(size) { size.count() } else { 1 }
+            for _ in 0..lanes {
+                w.emit(if written > 0 { ", 0" } else { "0" })
+                written += 1
+            }
+        }
+        _ => {
+            if written > 0 { w.emit(", ") }
+            w.put_expression(cx, h, true)?
+            written += 1
+        }
     }
 }
 
@@ -538,9 +572,9 @@ fn ModuleWriter.put_binary(
     // Signed overflow is undefined in Metal.
     if arithmetic && cx.kind(left) is .Some(.Sint) {
         w.emit("as_type<${cx.integer_name(h, false)?}>(")
-        w.put_between(cx, "as_type<${cx.integer_name(left, true)?}>(", left, ")")?
+        w.put_reinterpreted(cx, cx.integer_name(left, true)?, left)?
         w.emit(" $text ")
-        w.put_between(cx, "as_type<${cx.integer_name(right, true)?}>(", right, ")")?
+        w.put_reinterpreted(cx, cx.integer_name(right, true)?, right)?
         w.emit(")")
         return
     }
@@ -557,6 +591,14 @@ fn ModuleWriter.put_binary(
         w.put_expression(cx, right, false)?
     }
     if !scoped { w.emit(")") }
+}
+
+/// The bits of `h` as another type of the same size. A packed vector is smaller than a plain one.
+fn ModuleWriter.put_reinterpreted(mut w: ModuleWriter, cx: ExprContext, to: str, h: naga_ir.Handle) fails { MslError } {
+    if cx.packed(h).is_none() { return w.put_between(cx, "as_type<$to>(", h, ")")? }
+    w.emit("as_type<$to>(")
+    w.put_unpacked(cx, h)?
+    w.emit(")")
 }
 
 /// An operand that may be a packed vector, where Metal only takes a plain one.
@@ -586,8 +628,9 @@ fn ModuleWriter.put_as(
     if p.1.kind is .Float && convert.is_some() && (kind is .Sint || kind is .Uint) {
         return w.put_call(cx, float_to_int_name(target)?, [expr])?
     }
-    let op = if convert.is_some() { "static_cast" } else { "as_type" }
-    w.put_between(cx, "$op<${vector_name(p.0, target)?}>(", expr, ")")?
+    let name = vector_name(p.0, target)?
+    if convert.is_none() { return w.put_reinterpreted(cx, name, expr)? }
+    w.put_between(cx, "static_cast<$name>(", expr, ")")?
 }
 
 fn float_to_int_name(target: naga_ir.Scalar) -> str fails { MslError } {
