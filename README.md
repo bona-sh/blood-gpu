@@ -55,9 +55,10 @@ It builds `libwgpu_native.dylib`, downloads the official release, and runs the s
 | [Official WebGPU samples](tests/native/samples/), with their WGSL unmodified | **13 / 13** bit-identical. On the M1 Max the official library doesn't draw `imageBlur` the same way twice, and this one stays within that |
 | [Compute shaders](tests/native/compute/), result against result | 261 shaders: 183 the same, 78 where the official library is [wrong by the specification](#where-the-official-library-is-wrong) on at least one of the two GPUs. |
 | [Every group of API calls](tests/native/conform/), right and wrong: results, errors, limits, lifetimes | no unexplained difference; the [accepted ones](tests/native/conform/accepted.txt) are listed with their reasons |
-| [Programs for past bugs](tests/native/regress/) | **33 / 33** |
+| [Programs for past bugs](tests/native/regress/) | **38 / 38** |
 | `wgpu-native`'s own C examples | 5 / 5 the same, apart from Metal's command queue, which the official library leaves null; the 2 that open a window aren't run |
-| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 64 programs, on the M4 Max and on GitHub's Apple silicon runners |
+| Unit, soak, API, past-bug and (small) scene programs with address and undefined-behaviour checks, and under Apple's API and shader validation | no reports from 68 programs on the M4 Max, and from the 64 there were before on GitHub's Apple silicon runners |
+| The same programs with a data race checker, and all but the API ones with a leak checker | no reports from 68 and 52 programs, on the M4 Max |
 
 [`scripts/shader-corpus.sh`](scripts/shader-corpus.sh) puts the WGSL of 22 public projects, such as Bevy, Vello, rerun, Ruffle and `wgpu` itself, through both shader compilers. On all **2,062** shaders, Blood accepts and rejects the same ones as `naga` 29, apart from [known faults and limits of `naga`](tests/native/shader_diff/accepted.txt). Apple's compiler takes 2,124 of the 2,129 Metal files that Blood writes for them. Four of the others use more vertex attributes than Metal has, and the fifth fails in the same way with the code `naga` writes.
 
@@ -129,7 +130,7 @@ No result differs. In the rest Blood refuses to write or to read the shader, Rus
 ### What this doesn't prove
 
 - The 2,250 validation vectors test the rules in [`pkg/wgpu_api`](pkg/wgpu_api/). `pkg/wgpu_core` has its own tests but isn't compared with Rust yet.
-- The W3C WebGPU conformance suite has been run only in part, to find bugs ([`run_cts.py`](tests/native/run_cts.py)). The conformance programs in this repo compare two libraries with each other.
+- The W3C WebGPU conformance suite has been run only in part, through its C++ port ([`run_cts.py`](tests/native/run_cts.py)): 15,080 of its 283,799 cases, which aren't a random choice. Of those, 11,684 pass here and 9,569 with the official library; 832 and 1,213 fail, 583 and 1,808 end the process, here mostly at functions that `wgpu-native` doesn't implement, and the rest are skipped. The official library passes 13 cases that this one fails, [with their reason](tests/native/cts_accepted.txt). The conformance programs in this repo compare two libraries with each other.
 - The comparison with `wgpu-native` ran on two real GPUs, an M4 Max and an M1 Max.
 - Apple's shader compiler gets a few unusual loops wrong, whoever writes the Metal code. On the M4 Max, this library gave the right numbers for all 9,600 random programs with loops, and the official one was wrong for 64 of the 4,800 that it ran too ([`run_loops.sh`](tests/native/run_loops.sh)). On the M1 Max, this library got all of 2,400 right, and the official one was wrong for 28.
 - Very rarely Apple's compiler crashes on valid Metal code. It did on 1 of 1,200 random programs through this library and on 2 of 1,000 through the official one. The library then tries once more with a slower guard in the loops, which works for the only such program known.
@@ -266,7 +267,7 @@ In the end-to-end Rust `wgpu 31.0.1` GPU comparison on the same M1 Max, 1M-eleme
 
 - **CPU-bound scenes with many draws.** In `many_draws` on the M1 Max, whole-frame time drops from 42.2 ms to 17.3 ms (2.4×) and peak memory drops from 482 MB to 247 MB.
 - **Shader loading and hot reload.** Translating WGSL to MSL saves about 58 µs per shader on the M1 Max (58 ms per 1,000 shaders). Apple's own Metal compile step still follows and usually costs more.
-- **Steadier frame times and lower RAM.** Allocation-free hot paths remove one source of stutter, and 11 of 12 scenes use 10–55% less peak memory than `wgpu-native`.
+- **Steadier frame times and lower RAM.** Allocation-free hot paths remove one source of stutter, and 11 of 12 scenes use 4–55% less peak memory than `wgpu-native`.
 - **Apple hardware features.** The Metal backend exposes memoryless tile attachments, indirect command buffers, mesh shaders and ray tracing directly.
 
 **Where it can't**
@@ -299,8 +300,8 @@ A shader that Blood can't translate fails with a reason. How much of the other o
 
 - **WGSL to MSL:** `@interpolate(per_vertex)`, and what `naga` 29 refuses too.
 - **SPIR-V out:** any call to a WGSL built-in function except `arrayLength`, such as `dot`, `textureSample` or `atomicAdd`: 66 of the 138 GPU shaders. Also a uniform buffer with a matrix of two rows, and a pointer to part of a variable as an argument.
-- **GLSL out:** 16-bit floats, 64-bit integers, atomic floats, `bgra8unorm` storage, one texture with two samplers, and binding arrays, which GLSL doesn't have.
-- **HLSL out:** atomic floats, arrays of buffers, `draw_index`, and 64-bit bit counting.
+- **GLSL out:** 16-bit floats, 64-bit integers, atomic floats, `bgra8unorm` storage, one texture with two samplers, a depth texture that is both compared and read, and binding arrays, which GLSL doesn't have.
+- **HLSL out:** atomic floats, arrays of buffers, `draw_index`, 64-bit bit counting, and `frexp`, `modf` and vector `bitcast` of 16-bit floats.
 - **GLSL in, on the command line:** `continue` inside `switch`, `row_major`, array sizes that aren't numbers, atomics and textures.
 
 `@early_depth_test` is accepted but has no effect in MSL.
