@@ -3,7 +3,7 @@
 This document records the exact hardware, compiler toolchains, benchmark methodology, **Round 1 → Final** optimization progression, head-to-head results against **Rust `wgpu 31.0.1` + `naga 31.0.1`**, and what does and does not translate to real-world game frame times.
 
 > [!NOTE]
-> These figures come from an earlier version of the code. Later fixes changed what some of it does: the shader writers and readers now handle more or refuse, and the C library checks handles and buffers and copies its recorded commands. Some figures got faster and some slower. Current ones are in the [README](../README.md#benchmarks).
+> These figures come from an earlier version of the code. Later fixes changed what some of it does: the shader writers and readers now handle more or refuse, and the C library checks handles and buffers and copies its recorded commands. Some figures got faster and some slower: the HLSL and GLSL writers have been rewritten to give right results, no longer reuse buffers, and take about six times as long as the versions in sections 3 and 4. Current ones are in the [README](../README.md#benchmarks).
 
 ---
 
@@ -145,7 +145,7 @@ It is critical to separate **CPU-side API overhead** from **GPU hardware executi
 2. **Reduced micro-stutter & allocation jitter (p99 / p99.9 frame times):**
    - LIFO-recycled 64-byte pass slabs, generational flat-array hubs, and zero-allocation reusable shader compiler workspaces eliminate per-frame allocator churn. Peak RSS stays at **1.6–2.6 MiB** per subsystem.
 3. **Faster shader translation on load and hot-reload:**
-   - Validating IR in `~0.1–0.5 µs` and emitting MSL/SPIR-V/HLSL/GLSL in `~1–4 µs` per shader makes the Naga front/middle/backend stage a small part of the cost of asset hot-reload and level streaming.
+   - Validating IR in `~0.1–0.5 µs` and emitting MSL or SPIR-V in `~1–4 µs` per shader makes the Naga front/middle/backend stage a small part of the cost of asset hot-reload and level streaming.
 
 ### What Remains Bounded by Fixed Silicon & OS Drivers
 1. **GPU memory bandwidth (546 GB/s on M4 Max):**
