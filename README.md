@@ -258,7 +258,7 @@ From WGSL to MSL, a shader that Blood can't translate fails with a reason. The o
 
 `@early_depth_test` is accepted but has no effect in MSL.
 
-MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong.
+MSL output guards loops against running forever with a counter, as Rust `naga` does. Its first value is hidden from Apple's compiler, which otherwise gets about 3% of random programs with loops wrong. A shader that reads and writes the same buffer starts with a memory fence, because Apple's compiler can otherwise read a value before the loop that changes it. The fence needs Metal 3.2, which the C library always uses; text for older versions goes without.
 
 **Next:** find what makes GPU-driven culling slower, finish the SPIR-V, HLSL and GLSL output, add real drivers for Vulkan and DX12, and run the whole W3C conformance suite.
 

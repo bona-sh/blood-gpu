@@ -3,8 +3,9 @@
 #   REF_LIB=dir TEST_LIB=dir [GPU_RUN="wrapper args"] [OUT=dir] [FRAMES=n] [RUNS=6] tests/native/run_scenes.sh [scene...]
 # REF_LIB and TEST_LIB are the directories holding each libwgpu_native.dylib. The same binary runs on both.
 # GPU_RUN goes in front of every program that uses the GPU, e.g. a script that takes a lock and sets a time limit.
-# The official library doesn't always draw the same: many_draws has a few other pixels in some runs on a busy M4. A scene
-# that differs is therefore compared with more runs of the reference, up to RUNS in all, and has to be equal to one of them.
+# A few pixels of many_draws and ocean change from run to run on a busy M4, with the official library too. A scene that
+# differs is therefore drawn again on both, up to RUNS times. It passes if the reference gave more than one result and both
+# gave the same at least once, picture and extra buffers alike.
 # Exits non-zero if a scene does not build, run cleanly, or match.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,14 +18,6 @@ OUT=${OUT:-$here/../../target/native-scenes}
 mkdir -p "$OUT/ref" "$OUT/test" "$OUT/again" && OUT=$(cd "$OUT" && pwd) || exit 2
 read -r -a run <<< "${GPU_RUN:-}"
 RUNS=${RUNS:-6}
-
-# Allowed difference per scene: channel values over T count as different, P percent of the pixels may be, PSNR at
-# least D dB. A scene not listed here must match exactly. Every entry needs its reason.
-# scene | T | P | D | reason
-tolerances='
-pbr_shadows | 1 | 0 | 110 | one pixel on an M4: Metal adds up the shadow filter in another order with our loop guard; the same with the loop unrolled
-'
-tolerance() { printf '%s\n' "$tolerances" | awk -F'|' -v s="$1" '{ gsub(/[ \t]/, "", $1) } $1 == s { print "--over", $2+0, "--percent", $3+0, "--psnr", $4+0 }'; }
 
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -I "$here/../../pkg/wgpu_native/include")
 cc "${flags[@]}" "$here/common/compare.c" -o "$OUT/compare" || exit 2
@@ -69,20 +62,21 @@ for s in "${scenes[@]}"; do
         extras=()
         while IFS= read -r x; do [ -n "$x" ] && extras+=(--extra "$x"); done < <(
             for f in "$OUT/ref/$s".*.raw "$OUT/test/$s".*.raw; do [ -f "$f" ] && basename "$f" .raw | cut -c$((${#s} + 2))-; done | sort -u)
-        read -r -a tol <<< "$(tolerance "$s")"
-        verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${tol[@]+"${tol[@]}"} ${extras[@]+"${extras[@]}"})
+        verdict=$("$OUT/compare" "$OUT/ref/$s" "$OUT/test/$s" ${extras[@]+"${extras[@]}"})
         code=$?
-        if [ $code -eq 1 ]; then
-            # The reference may draw a scene in more than one way. Then one more of its runs has to give exactly what the
-            # library under test gave, picture and extra buffers alike.
-            results=$(digest ref "$s")
+        if [ $code -eq 1 ] && [[ "$verdict" != *BLANK* ]]; then
+            refs=$(digest ref "$s") tests=$(digest test "$s")
             for ((n = 2; n <= RUNS; n++)); do
-                render "$REF_LIB" again "$s" || { verdict="$verdict; run $n of the reference exited $?, see $OUT/again/$s.log"; break; }
-                results+=$'\n'$(digest again "$s")
-                now=$("$OUT/compare" "$OUT/again/$s" "$OUT/test/$s" ${tol[@]+"${tol[@]}"} ${extras[@]+"${extras[@]}"}) && { code=0; break; }
+                render "$REF_LIB" again "$s" && refs+=$'\n'$(digest again "$s") && render "$TEST_LIB" again "$s" && tests+=$'\n'$(digest again "$s") \
+                    || { verdict="$verdict; run $n failed, see $OUT/again/$s.log"; break; }
+                both=$(comm -12 <(sort -u <<< "$refs") <(sort -u <<< "$tests") | head -1)
+                [ -n "$both" ] && [ "$(sort -u <<< "$refs" | grep -c .)" -gt 1 ] && { code=0; break; }
             done
-            varies="$(sort -u <<< "$results" | grep -c .) different results in $(grep -c . <<< "$results") runs of the reference"
-            [ $code -eq 0 ] && verdict="$now, as run $n of the reference (run 1: ${verdict#FAIL }; $varies)" || verdict="$verdict ($varies)"
+            if [ $code -eq 0 ]; then
+                verdict="ok the reference varies: $(grep -c "$both" <<< "$refs") of its $n runs and $(grep -c "$both" <<< "$tests") of $n here gave the same (run 1: ${verdict#FAIL })"
+            else
+                verdict="$verdict ($(sort -u <<< "$refs" | grep -c .) different results in $(grep -c . <<< "$refs") runs of the reference, $(sort -u <<< "$tests" | grep -c .) in $(grep -c . <<< "$tests") here)"
+            fi
         fi
         [ $code -eq 0 ] || case $verdict in FAIL*) ;; *) verdict="FAIL compare exited $code: $verdict" ;; esac
     fi
