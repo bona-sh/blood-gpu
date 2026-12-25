@@ -15,10 +15,20 @@ fn TextNamer.call(mut n: TextNamer, raw: str) -> str {
 }
 
 fn TextWriter.name_function(mut w: TextWriter, move name: str, f: naga_ir.Function) -> FunctionNames {
-    let names = FunctionNames { name: move name, arguments: [], locals: [] }
+    let names = FunctionNames {
+        name: move name,
+        arguments: Vec.with_capacity(f.arguments.len()),
+        locals: Vec.with_capacity(f.local_variables.data.len()),
+    }
     for a in f.arguments { names.arguments.push(w.namer.call(a.name ?? "param")) }
     for v in f.local_variables.data { names.locals.push(w.namer.call(v.name ?? "local")) }
     names
+}
+
+fn new_text_namer(lang: Language, room: u64) -> TextNamer {
+    let n = TextNamer { lang, hlsl: HlslNamer.new(), glsl: GlslNamer.new() }
+    if lang == .Hlsl { n.hlsl.used.reserve(room) } else { n.glsl.used.reserve(room) }
+    n
 }
 
 fn TextWriter.name_module(mut w: TextWriter, m: naga_ir.Module) {
@@ -33,11 +43,16 @@ fn TextWriter.name_module(mut w: TextWriter, m: naga_ir.Module) {
     w.value_name = w.namer.call("value")
     w.draw_constants = w.namer.call("draw_constants")
     w.draw_constants_buffer = w.namer.call("draw_constants_buffer")
+    let member_namer = new_text_namer(w.lang, 16)
+    w.types.reserve(m.types.data.len())
+    w.members.reserve(m.types.data.len())
     for ty in m.types.data {
         let members: Vec<str> = []
         let name: str = match ty.inner {
             .Struct { members: fields, .. } => {
-                let member_namer = TextNamer { lang: w.lang, hlsl: HlslNamer.new(), glsl: GlslNamer.new() }
+                members.reserve(fields.len())
+                member_namer.hlsl.clear()
+                member_namer.glsl.clear()
                 for f in fields { members.push(member_namer.call(f.name ?? "member")) }
                 w.namer.call(ty.name ?? "type")
             }
@@ -52,6 +67,11 @@ fn TextWriter.name_module(mut w: TextWriter, m: naga_ir.Module) {
         let names = w.name_function(move name, f)
         w.functions.push(move names)
     }
+    let globals = m.global_variables.data.len()
+    w.words.reserve(globals)
+    w.blocks.reserve(globals)
+    w.globals.reserve(globals)
+    w.dynamic_offsets.reserve(globals)
     for g in m.global_variables.data {
         let name = w.namer.call(g.name ?? "global")
         w.words.push(if w.lang == .Glsl {
@@ -72,40 +92,48 @@ fn TextWriter.name_module(mut w: TextWriter, m: naga_ir.Module) {
 
 // Types ---------------------------------------------------------------------------------------------------------------
 
+const FLOATS: [str; 4] = ["float", "float2", "float3", "float4"]
+const INTS: [str; 4] = ["int", "int2", "int3", "int4"]
+const UINTS: [str; 4] = ["uint", "uint2", "uint3", "uint4"]
+const BOOLS: [str; 4] = ["bool", "bool2", "bool3", "bool4"]
+const VECS: [str; 4] = ["float", "vec2", "vec3", "vec4"]
+const IVECS: [str; 4] = ["int", "ivec2", "ivec3", "ivec4"]
+const UVECS: [str; 4] = ["uint", "uvec2", "uvec3", "uvec4"]
+const BVECS: [str; 4] = ["bool", "bvec2", "bvec3", "bvec4"]
+const DVECS: [str; 4] = ["double", "dvec2", "dvec3", "dvec4"]
+
 /// A scalar, or a vector of `size`.
 fn TextWriter.vector_name(w: TextWriter, size: Option<naga_ir.VectorSize>, s: naga_ir.Scalar) -> str fails { Refusal } {
-    let bits = s.width.to_u32() * 8
-    let n: str = if size is .Some(size) { "${size.count()}" } else { "" }
+    let at: u64 = if size is .Some(n) { n.count().to_u64() - 1 } else { 0 }
     if w.lang == .Glsl {
-        let scalar: (str, str) = match (s.kind, s.width) {
-            (.Bool, _) => ("bool", "b")
-            (.Sint, 4) => ("int", "i")
-            (.Uint, 4) => ("uint", "u")
-            (.Float, 4) => ("float", "")
+        return match (s.kind, s.width) {
+            (.Bool, _) => BVECS[at]
+            (.Sint, 4) => IVECS[at]
+            (.Uint, 4) => UVECS[at]
+            (.Float, 4) => VECS[at]
             (.Float, 8) => {
                 if w.version.is_es() || w.version.number() < 400 { fail refuse("this GLSL has no 64-bit floats") }
-                ("double", "d")
+                DVECS[at]
             }
-            _ => fail refuse("GLSL has no $bits-bit ${kind_name(s.kind)}")
+            _ => fail refuse("GLSL has no ${s.width.to_u32() * 8}-bit ${kind_name(s.kind)}")
         }
-        return if n.is_empty() { scalar.0 } else { "${scalar.1}vec$n" }
     }
     let scalar: str = match (s.kind, s.width) {
-        (.Bool, _) => "bool"
-        (.Sint, 4) => "int"
-        (.Uint, 4) => "uint"
-        (.Float, 4) => "float"
+        (.Bool, _) => return BOOLS[at]
+        (.Sint, 4) => return INTS[at]
+        (.Uint, 4) => return UINTS[at]
+        (.Float, 4) => return FLOATS[at]
         (.Float, 8) => "double"
         (.Sint, 8) => "int64_t"
         (.Uint, 8) => "uint64_t"
         (.Sint, 2) => "int16_t"
         (.Uint, 2) => "uint16_t"
         (.Float, 2) => "float16_t"
-        _ => fail refuse("HLSL has no $bits-bit ${kind_name(s.kind)}")
+        _ => fail refuse("HLSL has no ${s.width.to_u32() * 8}-bit ${kind_name(s.kind)}")
     }
     if s.width == 2 { w.need_model(.V6_2, "a 16-bit ${kind_name(s.kind)}")? }
     if s.width == 8 && !(s.kind is .Float) { w.need_model(.V6_0, "a 64-bit integer")? }
-    "$scalar$n"
+    if at == 0 { scalar } else { "$scalar${at + 1}" }
 }
 
 fn kind_name(k: naga_ir.ScalarKind) -> str {
@@ -204,6 +232,21 @@ fn digits_of(shown: str) -> str {
 fn int_text(lang: Language, v: i32) -> str {
     if v == std.i32.MIN { return if lang == .Hlsl { "int(-2147483647 - 1)" } else { "(-2147483647 - 1)" } }
     if lang == .Hlsl { "int($v)" } else { "$v" }
+}
+
+fn TextWriter.put_literal(mut w: TextWriter, lit: naga_ir.Literal) fails { Refusal } {
+    match lit {
+        .U32 { v } => {
+            w.emit_number(v)
+            w.emit("u")
+        }
+        .I32 { v } if v != std.i32.MIN => {
+            if w.lang == .Hlsl { w.emit("int(") }
+            w.out.push_i64(v.to_i64())
+            if w.lang == .Hlsl { w.emit(")") }
+        }
+        _ => w.emit(w.literal(lit)?)
+    }
 }
 
 fn TextWriter.literal(w: TextWriter, lit: naga_ir.Literal) -> str fails { Refusal } {
@@ -319,8 +362,8 @@ fn TextWriter.put_types(mut w: TextWriter, m: naga_ir.Module) fails { Refusal } 
         if !w.is_value(m, h) { continue }
         match ty.inner {
             .Struct { members, .. } => {
-                w.emit("struct ${w.types[i]} {\n")
-                for j in 0..members.len() { w.line(1, "${w.type_name(m, members[j].ty)?} ${w.members[i][j]};") }
+                w.line_with(0, "struct ", w.types[i].clone(), " {")
+                for j in 0..members.len() { w.declare(1, w.type_name(m, members[j].ty)?, w.members[i][j].clone()) }
                 w.emit("};\n")
             }
             .Array { base, size, .. } if w.lang == .Hlsl => {
@@ -350,7 +393,10 @@ fn TextWriter.put_constants(mut w: TextWriter, m: naga_ir.Module, info: naga_ir.
         let c: view naga_ir.Constant = m.constants.data[i]
         if c.name.is_none() || !w.is_value(m, c.ty) { continue }
         w.emit(if w.lang == .Hlsl { "static const " } else { "const " })
-        w.emit("${w.type_name(m, c.ty)?} ${w.constants[i]} = ")
+        w.emit(w.type_name(m, c.ty)?)
+        w.emit(" ")
+        w.out.push_str(w.constants[i])
+        w.emit(" = ")
         w.put_initializer(cx, c.init)?
         w.emit(";\n")
     }

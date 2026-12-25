@@ -439,22 +439,46 @@ pub fn parse_wgsl_module(wgsl: str) -> naga_ir.Module fails { PipelineError } {
 
 /// HLSL for the first shader model from `options.shader_model` on that has everything the module uses.
 pub fn write_hlsl(module: naga_ir.Module, options: naga_hlsl_glsl.HlslOptions) -> str fails { PipelineError } {
-    let models: [naga_hlsl_glsl.HlslShaderModel; 6] = [options.shader_model, .V6_0, .V6_1, .V6_2, .V6_6, .V6_7]
+    let info = naga_hlsl_glsl.writer_info(module) catch { e => fail .Hlsl { detail: e.reason } }
+    write_analyzed_hlsl(module, info, options)?
+}
+
+/// GLSL for every entry point, one shader after another.
+pub fn write_glsl(module: naga_ir.Module, options: naga_hlsl_glsl.GlslOptions) -> str fails { PipelineError } {
+    let info = naga_hlsl_glsl.writer_info(module) catch { e => fail .Glsl { detail: e.reason } }
+    write_analyzed_glsl(module, info, options)?
+}
+
+/// `write_hlsl` with what `naga_hlsl_glsl.writer_info` said about the module.
+fn write_analyzed_hlsl(
+    module: naga_ir.Module,
+    info: naga_ir.ModuleInfo,
+    options: naga_hlsl_glsl.HlslOptions,
+) -> str fails { PipelineError } {
+    let needed = options.shader_model
+    let attempt = options.clone()
     let reason = ""
-    for sm in models {
-        if sm.number() < options.shader_model.number() { continue }
-        let attempt = options.clone()
+    for sm in [options.shader_model, .V6_0, .V6_1, .V6_2, .V6_6, .V6_7] {
+        if sm.number() < needed.number() { continue }
         attempt.shader_model = sm
-        match (try naga_hlsl_glsl.write_module_hlsl(module, attempt)) {
-            .Ok(out) => return out.source.clone()
-            .Err(e) => { reason = e.message() }
+        match (try naga_hlsl_glsl.write_analyzed_hlsl(module, info, attempt)) {
+            .Ok(out) => return out.source
+            .Err(.Unsupported { needed: .Some(later), message }) => {
+                needed = later
+                reason = message
+            }
+            .Err(e) => fail .Hlsl { detail: e.message() }
         }
     }
     fail .Hlsl { detail: reason }
 }
 
-/// GLSL for every entry point, one shader after another.
-pub fn write_glsl(module: naga_ir.Module, options: naga_hlsl_glsl.GlslOptions) -> str fails { PipelineError } {
+/// `write_glsl` with what `naga_hlsl_glsl.writer_info` said about the module.
+fn write_analyzed_glsl(
+    module: naga_ir.Module,
+    info: naga_ir.ModuleInfo,
+    options: naga_hlsl_glsl.GlslOptions,
+) -> str fails { PipelineError } {
     if module.entry_points.len() == 0 { fail .NoEntryPoint }
     let shaders: Vec<str> = []
     for ep in module.entry_points {
@@ -465,7 +489,8 @@ pub fn write_glsl(module: naga_ir.Module, options: naga_hlsl_glsl.GlslOptions) -
             _ => fail .Glsl { detail: "only vertex, fragment and compute shaders are supported" }
         }
         let pipe = naga_hlsl_glsl.GlslPipelineOptions { shader_stage: stage, entry_point: ep.name.clone() }
-        let out = naga_hlsl_glsl.write_module_glsl(module, options, pipe) catch { e => fail .Glsl { detail: e.message() } }
+        let out = naga_hlsl_glsl.write_analyzed_glsl(module, info, options, pipe) catch { e => fail .Glsl { detail: e.message() } }
+        if module.entry_points.len() == 1 { return out.source }
         shaders.push(move out.source)
     }
     std.text.join(shaders, "\n")
@@ -518,8 +543,9 @@ pub fn compile_wgsl_all_backends(wgsl: str) -> AllBackendsOutput fails { Pipelin
     let spv_rep = naga_spv.check_structure(spv)
 
     let full = parse_wgsl_module(wgsl)?
-    let hlsl = write_hlsl(full, naga_hlsl_glsl.HlslOptions.default())?
-    let glsl = write_glsl(full, naga_hlsl_glsl.GlslOptions.default())?
+    let info = naga_hlsl_glsl.writer_info(full) catch { e => fail .Hlsl { detail: e.reason } }
+    let hlsl = write_analyzed_hlsl(full, info, naga_hlsl_glsl.HlslOptions.default())?
+    let glsl = write_analyzed_glsl(full, info, naga_hlsl_glsl.GlslOptions.default())?
 
     AllBackendsOutput {
         msl: move msl_final,
@@ -682,6 +708,14 @@ pub fn ShaderCompiler.compile_glsl_into(mut sc: ShaderCompiler, module: naga_ir.
     sc.glsl.len()
 }
 
+/// Write HLSL into `sc.hlsl` and GLSL into `sc.glsl`, and return their lengths.
+pub fn ShaderCompiler.compile_text_into(mut sc: ShaderCompiler, module: naga_ir.Module) -> (u64, u64) fails { PipelineError } {
+    let info = naga_hlsl_glsl.writer_info(module) catch { e => fail .Hlsl { detail: e.reason } }
+    sc.hlsl = write_analyzed_hlsl(module, info, sc.hlsl_options)?
+    sc.glsl = write_analyzed_glsl(module, info, sc.glsl_options)?
+    (sc.hlsl.len(), sc.glsl.len())
+}
+
 /// Compile WGSL -> validate -> MSL + SPIR-V (+ optional verify) + HLSL + GLSL into reused buffers.
 pub fn ShaderCompiler.compile_all_into(
     mut sc: ShaderCompiler,
@@ -697,8 +731,7 @@ pub fn ShaderCompiler.compile_all_into(
         spv_words >= 5
     }
     let full = parse_wgsl_module(wgsl)?
-    let hlsl_bytes = sc.compile_hlsl_into(full)?
-    let glsl_bytes = sc.compile_glsl_into(full)?
+    let (hlsl_bytes, glsl_bytes) = sc.compile_text_into(full)?
     AllBackendsSizes {
         msl_bytes,
         spv_words,

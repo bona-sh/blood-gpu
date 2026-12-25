@@ -12,12 +12,20 @@ enum Language {
 }
 
 /// Why a module can't be written.
-struct Refusal {
-    reason: str
+pub struct Refusal {
+    pub reason: str
+    /// The first shader model that could, if that is the reason.
+    pub needed: Option<HlslShaderModel> = .None
 }
 
 fn refuse(reason: str) -> Refusal {
     Refusal { reason: reason.clone() }
+}
+
+/// What both writers have to know about a validated module without overrides. It serves any number of outputs.
+pub fn writer_info(m: naga_ir.Module) -> naga_ir.ModuleInfo fails { Refusal } {
+    if m.overrides.data.len() > 0 { fail refuse("an override has no value") }
+    naga_ir.module_info(m) catch { e => fail refuse(e.message()) }
 }
 
 /// What is being written around a statement, as far as `continue` and `break` care.
@@ -176,7 +184,7 @@ fn new_text_writer(lang: Language, m: naga_ir.Module) -> TextWriter {
         helpers: std.bytes.Bytes.new(),
         helper_names: Map.new(),
         extensions: [],
-        namer: TextNamer { lang, hlsl: HlslNamer.new(), glsl: GlslNamer.new() },
+        namer: new_text_namer(lang, 64),
         types: [],
         members: [],
         functions: [],
@@ -209,8 +217,41 @@ fn new_text_writer(lang: Language, m: naga_ir.Module) -> TextWriter {
 
 // Emission ------------------------------------------------------------------------------------------------------------
 
+@inline(always)
 fn TextWriter.emit(mut w: TextWriter, s: str) {
     w.out.push_str(s)
+}
+
+/// `type name;` on a line of its own.
+fn TextWriter.declare(mut w: TextWriter, level: u32, ty: str, name: str) {
+    w.indent(level)
+    w.emit(ty)
+    w.emit(" ")
+    w.emit(name)
+    w.emit(";\n")
+}
+
+/// `before name after` on a line of its own.
+fn TextWriter.line_with(mut w: TextWriter, level: u32, before: str, name: str, after: str) {
+    w.indent(level)
+    w.emit(before)
+    w.emit(name)
+    w.emit(after)
+    w.emit("\n")
+}
+
+/// A number, decimal.
+@inline(always)
+fn TextWriter.emit_number(mut w: TextWriter, n: u32) {
+    w.out.push_u64(n.to_u64())
+}
+
+/// Put `prefix` before what was written from `at` on.
+fn TextWriter.insert(mut w: TextWriter, at: u64, prefix: str) {
+    let end = w.out.len()
+    w.out.push_str(prefix)
+    w.out.copy_within(at + prefix.len(), at, end - at)
+    w.out.copy_from_str(at, prefix, 0, prefix.len())
 }
 
 fn TextWriter.indent(mut w: TextWriter, level: u32) {
@@ -223,20 +264,22 @@ fn TextWriter.line(mut w: TextWriter, level: u32, s: str) {
     w.out.push_byte(10)
 }
 
-fn TextWriter.take(mut w: TextWriter) -> std.bytes.Bytes {
-    std.mem.replace(mut w.out, std.bytes.Bytes.new())
+fn finish_text(move out: std.bytes.Bytes) -> str fails { Refusal } {
+    out.into_str() catch { std.Malformed { .. } => fail refuse("the output is not valid UTF-8") }
 }
 
-fn finish_text(out: std.bytes.Bytes) -> str fails { Refusal } {
-    out.to_str() catch { std.Malformed { .. } => fail refuse("the output is not valid UTF-8") }
+/// Take what was written from `at` on out of the output.
+fn TextWriter.cut(mut w: TextWriter, at: u64) -> str fails { Refusal } {
+    let piece = w.out.to_str_range(at, w.out.len()) catch { std.Malformed { .. } => fail refuse("the output is not valid UTF-8") }
+    w.out.truncate(at)
+    piece
 }
 
 /// The text of an expression. `scoped` is whether what surrounds it already keeps operators apart.
 fn TextWriter.text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, scoped: bool) -> str fails { Refusal } {
-    let before = w.take()
+    let at = w.out.len()
     w.put_expression(cx, h, scoped)?
-    let piece = std.mem.replace(mut w.out, move before)
-    finish_text(piece)?
+    w.cut(at)?
 }
 
 /// The name of the helper function `key` stands for, once it is written.
@@ -255,9 +298,17 @@ fn TextWriter.add_helper(mut w: TextWriter, text: str) {
     w.helpers.push_str(text)
 }
 
+/// Add a helper function that was written from `at` on.
+fn TextWriter.move_to_helpers(mut w: TextWriter, at: u64) {
+    w.helpers.push_bytes(w.out.view_range(at, w.out.len()))
+    w.out.truncate(at)
+}
+
 /// Fail unless the shader model is at least this one.
 fn TextWriter.need_model(w: TextWriter, model: HlslShaderModel, what: str) fails { Refusal } {
-    if w.shader_model.number() < model.number() { fail refuse("$what needs shader model ${model.to_str()}") }
+    if w.shader_model.number() < model.number() {
+        fail Refusal { reason: "$what needs shader model ${model.to_str()}", needed: .Some(model) }
+    }
 }
 
 /// Fail unless the version has the feature. `extension` can stand in for it on desktop; `""` when nothing can.
@@ -290,6 +341,9 @@ fn TextWriter.choose_baked(mut w: TextWriter, cx: TextContext) {
     w.hoisted.clear()
     w.flows.clear()
     let counts: view Vec<u32> = cx.function().ref_counts
+    w.named.reserve(counts.len())
+    w.baked.reserve(counts.len())
+    w.hoisted.reserve(counts.len())
     for i in 0..cx.exprs.data.len() {
         w.named.push(.None)
         w.hoisted.push(false)
@@ -307,17 +361,21 @@ fn TextWriter.set_name(mut w: TextWriter, h: naga_ir.Handle, move name: str) {
 
 /// Start `type name = ` for a result; from then on, the expression is `name`.
 fn TextWriter.start_result(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, level: u32) fails { Refusal } {
-    let name = "_e${h.index}"
     w.indent(level)
-    if !w.hoisted[h.index.to_u64()] { w.emit("${w.value_type(cx, h)?} ") }
-    w.emit("$name = ")
+    if !w.hoisted[h.index.to_u64()] {
+        w.emit(w.value_type(cx, h)?)
+        w.emit(" ")
+    }
+    let name = "_e${h.index}"
+    w.emit(name)
+    w.emit(" = ")
     w.set_name(h, move name)
 }
 
 /// Declare the variable for a result that a call fills in, and return its name.
 fn TextWriter.declare_result(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, level: u32) -> str fails { Refusal } {
     let name = "_e${h.index}"
-    if !w.hoisted[h.index.to_u64()] { w.line(level, "${w.value_type(cx, h)?} $name;") }
+    if !w.hoisted[h.index.to_u64()] { w.declare(level, w.value_type(cx, h)?, name) }
     w.set_name(h, name.clone())
     name
 }
@@ -333,10 +391,12 @@ fn TextWriter.put_emit(
     let i = h.index.to_u64()
     if w.hoisted[i] {
         w.indent(level)
-        w.emit("_e${h.index} = ")
+        let name = "_e${h.index}"
+        w.emit(name)
+        w.emit(" = ")
         w.put_expression(cx, h, true)?
         w.emit(";\n")
-        w.set_name(h, "_e${h.index}")
+        w.set_name(h, move name)
         return
     }
     let name: str = if f.named_expressions.lookup(h) is .Some(given) {
@@ -347,7 +407,10 @@ fn TextWriter.put_emit(
         return
     }
     w.indent(level)
-    w.emit("${w.value_type(cx, h)?} $name = ")
+    w.emit(w.value_type(cx, h)?)
+    w.emit(" ")
+    w.emit(name)
+    w.emit(" = ")
     w.put_expression(cx, h, true)?
     w.emit(";\n")
     w.set_name(h, move name)
@@ -357,9 +420,11 @@ fn TextWriter.put_emit(
 fn TextWriter.put_locals(mut w: TextWriter, cx: TextContext, f: naga_ir.Function) fails { Refusal } {
     for i in 0..f.local_variables.data.len() {
         let v: view naga_ir.LocalVariable = f.local_variables.data[i]
-        let name = w.local_names(cx.scope).locals[i].clone()
         w.indent(1)
-        w.emit("${w.type_name(cx.module, v.ty)?} $name = ")
+        w.emit(w.type_name(cx.module, v.ty)?)
+        w.emit(" ")
+        w.emit(w.local_names(cx.scope).locals[i].clone())
+        w.emit(" = ")
         if v.init is .Some(init) {
             w.put_expression(cx, init, true)?
         } else {
@@ -381,7 +446,10 @@ fn TextWriter.put_function(mut w: TextWriter, cx: TextContext, f: naga_ir.Functi
     w.choose_baked(cx)
     let result: str = if f.result is .Some(r) { w.type_name(cx.module, r.ty)? } else { "void" }
     let names = w.local_names(cx.scope).to_owned()
-    w.emit("$result ${names.name}(")
+    w.emit(result)
+    w.emit(" ")
+    w.emit(names.name)
+    w.emit("(")
     let first = true
     for i in 0..f.arguments.len() {
         let declared = w.parameter(cx, f.arguments[i].ty, names.arguments[i], i)?
@@ -528,7 +596,10 @@ fn TextWriter.put_statement(
             }
         }
         .If { condition, accept, reject } => {
-            w.line(level, "if (${w.text(cx, condition, true)?}) {")
+            w.indent(level)
+            w.emit("if (")
+            w.put_expression(cx, condition, true)?
+            w.emit(") {\n")
             w.put_block(cx, f, accept, level + 1)?
             if !reject.is_empty() {
                 w.line(level, "} else {")
@@ -541,7 +612,7 @@ fn TextWriter.put_statement(
         .Break => w.line(level, "break;")
         .Continue => {
             if w.flows.len() > 0 && w.flows[w.flows.len() - 1] is .Switch { flag } {
-                w.line(level, "$flag = true;")
+                w.line_with(level, "", flag, " = true;")
                 w.line(level, "break;")
             } else {
                 w.line(level, "continue;")
@@ -557,9 +628,9 @@ fn TextWriter.put_statement(
         .Store { pointer, value } => w.put_store(cx, pointer, value, level)?
         .ImageStore { image, coordinate, array_index, value } => w.put_image_store(cx, image, coordinate, array_index, value, level)?
         .Call { function, arguments, result } => {
-            let call = w.call_text(cx, function, arguments)?
             if result is .Some(r) { w.start_result(cx, r, level)? } else { w.indent(level) }
-            w.emit("$call;\n")
+            w.put_call_of(cx, function, arguments)?
+            w.emit(";\n")
         }
         .Atomic { pointer, fun, value, result } => w.put_atomic(cx, pointer, fun, value, result, level)?
         .ImageAtomic { image, coordinate, array_index, fun, value } => {
@@ -567,9 +638,9 @@ fn TextWriter.put_statement(
         }
         .WorkGroupUniformLoad { pointer, result } => {
             w.put_barrier(naga_ir.BARRIER_WORK_GROUP, true, level)?
-            let loaded = w.load_text(cx, pointer)?
             w.start_result(cx, result, level)?
-            w.emit("$loaded;\n")
+            w.put_load(cx, pointer)?
+            w.emit(";\n")
             w.put_barrier(naga_ir.BARRIER_WORK_GROUP, true, level)?
         }
         .SubgroupBallot { result, predicate } => {
@@ -603,34 +674,42 @@ fn TextWriter.put_statement(
 
 fn TextWriter.put_empty_return(mut w: TextWriter, cx: TextContext, f: naga_ir.Function, level: u32) fails { Refusal } {
     if cx.scope is .EntryPoint { index } {
-        if f.result.is_some() { w.line(level, "return (${w.io_structs[index].1})0;") } else { w.line(level, "return;") }
+        if f.result.is_some() { w.line_with(level, "return (", w.io_structs[index].1.clone(), ")0;") } else { w.line(level, "return;") }
     } else if f.result is .Some(r) {
-        w.line(level, "return ${w.zero(cx, r.ty)?};")
+        w.line_with(level, "return ", w.zero(cx, r.ty)?, ";")
     } else {
         w.line(level, "return;")
     }
 }
 
-fn TextWriter.call_text(
+fn TextWriter.put_call_of(
     mut w: TextWriter,
     cx: TextContext,
     function: naga_ir.Handle,
     arguments: [naga_ir.Handle],
-) -> str fails { Refusal } {
-    let parts: Vec<str> = []
+) fails { Refusal } {
+    w.out.push_str(w.functions[function.index.to_u64()].name)
+    w.emit("(")
+    let first = true
     for a in arguments {
         if w.lang == .Glsl && cx.pointee(a) is .Handle { handle } && cx.inner(handle) is .Sampler { .. } { continue }
-        if cx.is_pointer(a) && w.place_of(cx, a)?.is_some() { fail refuse("a pointer to a buffer can't be passed to a function") }
-        parts.push(w.text(cx, a, true)?)
+        if cx.is_pointer(a) && w.is_place(cx, a) { fail refuse("a pointer to a buffer can't be passed to a function") }
+        if !first { w.emit(", ") }
+        first = false
+        w.put_expression(cx, a, true)?
     }
-    "${w.functions[function.index.to_u64()].name}(${std.text.join(parts, ", ")})"
+    w.emit(")")
 }
 
 /// `f(a, b, ...)`.
-fn TextWriter.call(mut w: TextWriter, cx: TextContext, name: str, arguments: [naga_ir.Handle]) -> str fails { Refusal } {
-    let parts: Vec<str> = []
-    for a in arguments { parts.push(w.text(cx, a, true)?) }
-    "$name(${std.text.join(parts, ", ")})"
+fn TextWriter.put_call(mut w: TextWriter, cx: TextContext, name: str, arguments: [naga_ir.Handle]) fails { Refusal } {
+    w.emit(name)
+    w.emit("(")
+    for i in 0..arguments.len() {
+        if i > 0 { w.emit(", ") }
+        w.put_expression(cx, arguments[i], true)?
+    }
+    w.emit(")")
 }
 
 fn TextWriter.put_switch(
@@ -652,7 +731,7 @@ fn TextWriter.put_switch(
             outermost = true
         }
     }
-    let before = w.take()
+    let at = w.out.len()
     w.flows.push(.Switch { flag: flag.clone() })
     let bodies: u64 = 0
     for c in cases { if !(c.fall_through && c.body.is_empty()) { bodies += 1 } }
@@ -662,7 +741,7 @@ fn TextWriter.put_switch(
         for c in cases { w.put_block(cx, f, c.body, level + 1)? }
         w.line(level, "} while(false);")
     } else {
-        w.line(level, "switch($selected) {")
+        w.line_with(level, "switch(", selected, ") {")
         for c in cases {
             let label: str = match c.value {
                 .I32 { v } => "case ${int_text(w.lang, v)}:"
@@ -674,7 +753,7 @@ fn TextWriter.put_switch(
                 continue
             }
             if c.fall_through && w.lang == .Hlsl { fail refuse("HLSL can't fall through from a case with statements") }
-            w.line(level + 1, "$label {")
+            w.line_with(level + 1, "", label, " {")
             w.put_block(cx, f, c.body, level + 2)?
             if !c.fall_through && !ends_block(c.body) { w.line(level + 2, "break;") }
             w.line(level + 1, "}")
@@ -682,8 +761,9 @@ fn TextWriter.put_switch(
         w.line(level, "}")
     }
     let _ = w.flows.pop() catch { NotFound => fail refuse("unbalanced control flow") }
-    let written = finish_text(std.mem.replace(mut w.out, move before))?
-    if flag.is_empty() || !written.contains("$flag = true;") {
+    if flag.is_empty() { return }
+    let written = w.cut(at)?
+    if !written.contains("$flag = true;") {
         w.emit(written)
         return
     }
@@ -754,24 +834,33 @@ fn TextWriter.put_loop(
     for h in hoisted { w.line(level, "${w.value_type(cx, h)?} _e${h.index} = ${w.zero_value(cx, h)?};") }
     let gate = if gated { w.namer.call("loop_init") } else { "" }
     let bound = if w.bound_loops { w.namer.call("loop_bound") } else { "" }
-    if w.bound_loops { w.line(level, "uint2 $bound = uint2(4294967295u, 4294967295u);") }
-    if gated { w.line(level, "bool $gate = true;") }
+    if w.bound_loops { w.line_with(level, "uint2 ", bound, " = uint2(4294967295u, 4294967295u);") }
+    if gated { w.line_with(level, "bool ", gate, " = true;") }
     w.line(level, "while(true) {")
     if w.bound_loops {
         // Direct3D leaves loops without an end undefined.
-        w.line(level + 1, "if (all($bound == uint2(0u, 0u))) { break; }")
-        w.line(level + 1, "$bound -= uint2($bound.y == 0u, 1u);")
+        w.line_with(level + 1, "if (all(", bound, " == uint2(0u, 0u))) { break; }")
+        w.indent(level + 1)
+        w.emit(bound)
+        w.emit(" -= uint2(")
+        w.emit(bound)
+        w.emit(".y == 0u, 1u);\n")
     }
     w.flows.push(.Loop)
     if gated {
-        w.line(level + 1, "if (!$gate) {")
+        w.line_with(level + 1, "if (!", gate, ") {")
         for h in hoisted { w.set_name(h, "_e${h.index}") }
         w.put_statements(cx, f, continuing, level + 2)?
         // The condition sees the values of the block, not what memory holds after it.
-        if break_if is .Some(condition) { w.line(level + 2, "if (${w.text(cx, condition, true)?}) { break; }") }
+        if break_if is .Some(condition) {
+            w.indent(level + 2)
+            w.emit("if (")
+            w.put_expression(cx, condition, true)?
+            w.emit(") { break; }\n")
+        }
         w.end_block(continuing)
         w.line(level + 1, "}")
-        w.line(level + 1, "$gate = false;")
+        w.line_with(level + 1, "", gate, " = false;")
         for h in hoisted { w.named[h.index.to_u64()] = .None }
     }
     w.put_block(cx, f, body, level + 1)?

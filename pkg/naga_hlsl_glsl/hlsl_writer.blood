@@ -98,13 +98,14 @@ pub fn HlslOptions.default() -> HlslOptions {
 
 pub enum HlslError {
     MissingBinding { group: u32, binding: u32 }
-    Unsupported { message: str }
+    /// `needed` is the first shader model that has it, if only the one asked for lacks it.
+    Unsupported { message: str, needed: Option<HlslShaderModel> }
 }
 
 pub fn HlslError.message(e: HlslError) -> str {
     match e {
         .MissingBinding { group, binding } => "no register for @group($group) @binding($binding)"
-        .Unsupported { message } => message.clone()
+        .Unsupported { message, .. } => message.clone()
     }
 }
 
@@ -114,20 +115,35 @@ pub struct HlslOutput {
     pub entry_points: Vec<str>
 }
 
+fn hlsl_error(move r: Refusal) -> HlslError {
+    .Unsupported { message: r.reason, needed: r.needed }
+}
+
 /// Write every entry point of a validated module without overrides.
 pub fn write_module_hlsl(m: naga_ir.Module, options: HlslOptions) -> HlslOutput fails { HlslError } {
+    check_registers(m, options)?
+    let info = writer_info(m) catch { e => fail hlsl_error(e) }
+    write_analyzed_hlsl(m, info, options)?
+}
+
+/// `write_module_hlsl` with what `writer_info` said about the module.
+pub fn write_analyzed_hlsl(m: naga_ir.Module, info: naga_ir.ModuleInfo, options: HlslOptions) -> HlslOutput fails { HlslError } {
+    check_registers(m, options)?
+    hlsl_module(m, info, options) catch { e => fail hlsl_error(e) }
+}
+
+fn check_registers(m: naga_ir.Module, options: HlslOptions) fails { HlslError } {
     for g in m.global_variables.data {
         if g.binding is .Some(b) && !options.fake_missing_bindings {
             let key = naga_ir_core.ResourceBinding { group: b.group, binding: b.binding }
             if options.binding_map.lookup(key).is_none() { fail .MissingBinding { group: b.group, binding: b.binding } }
         }
     }
-    hlsl_module(m, options) catch { Refusal { reason } => fail .Unsupported { message: reason } }
 }
 
 /// Write a module of the core IR.
 pub fn write_hlsl(module: naga_ir_core.Module, options: HlslOptions) -> str fails { HlslError } {
-    let m = full_module(module) catch { Refusal { reason } => fail .Unsupported { message: reason } }
+    let m = full_module(module) catch { e => fail hlsl_error(e) }
     let out = write_module_hlsl(m, options)?
     move out.source
 }
@@ -164,11 +180,6 @@ fn visit_callees(m: naga_ir.Module, i: u64, mut states: Vec<u8>, mut order: Vec<
     order.push(i.to_u32())
 }
 
-fn module_info(m: naga_ir.Module) -> naga_ir.ModuleInfo fails { Refusal } {
-    if m.overrides.data.len() > 0 { fail refuse("an override has no value") }
-    naga_ir.module_info(m) catch { e => fail refuse(e.message()) }
-}
-
 /// Something an entry point takes or gives: a whole argument or result, or a member of one.
 struct IoField {
     /// Index of the member, if it is one.
@@ -190,8 +201,7 @@ fn io_fields(m: naga_ir.Module, ty: naga_ir.Handle, binding: Option<naga_ir.Bind
     out
 }
 
-fn hlsl_module(m: naga_ir.Module, options: HlslOptions) -> HlslOutput fails { Refusal } {
-    let info = module_info(m)?
+fn hlsl_module(m: naga_ir.Module, info: naga_ir.ModuleInfo, options: HlslOptions) -> HlslOutput fails { Refusal } {
     let w = new_text_writer(.Hlsl, m)
     w.shader_model = options.shader_model
     w.bound_loops = options.force_loop_bounding
@@ -200,31 +210,57 @@ fn hlsl_module(m: naga_ir.Module, options: HlslOptions) -> HlslOutput fails { Re
     w.emit("\n")
     w.put_constants(m, info)?
     w.put_hlsl_globals(m, info, options)?
-    let declarations = w.take()
+    let declared = w.out.len()
     for i in 0..m.functions.data.len() {
         w.put_function(function_context(m, info, .Function { handle: naga_ir.Handle.from_u64(i) }), m.functions.data[i])?
     }
     for i in 0..m.entry_points.len() { w.put_hlsl_entry_point(m, info, i, options)? }
-    let functions = w.take()
+    let functions_end = w.out.len()
     if w.uses_draw_constants {
-        w.emit("cbuffer ${w.draw_constants_buffer}${w.register("b", options.draw_constants)?} { uint3 ${w.draw_constants}; }\n\n")
+        w.emit("cbuffer ${w.draw_constants_buffer}")
+        w.put_register("b", options.draw_constants)?
+        w.emit(" { uint3 ${w.draw_constants}; }\n\n")
     }
-    let text = std.text.Builder.new()
-    text.push_str(finish_text(w.take())?)
-    text.push_str(finish_text(declarations)?)
+    let text = std.bytes.Bytes.with_capacity(w.out.len() + 1 + w.helpers.len())
+    text.push_bytes(w.out.view_range(functions_end, w.out.len()))
+    text.push_bytes(w.out.view_range(0, declared))
     text.push_str("\n")
-    text.push_str(finish_text(std.mem.replace(mut w.helpers, std.bytes.Bytes.new()))?)
-    text.push_str(finish_text(functions)?)
+    text.push_bytes(w.helpers)
+    text.push_bytes(w.out.view_range(declared, functions_end))
     let names: Vec<str> = []
     for ep in w.entry_points { names.push(ep.name.clone()) }
-    HlslOutput { source: text.finish(), entry_points: move names }
+    HlslOutput { source: finish_text(move text)?, entry_points: move names }
+}
+
+/// `Texture2D<float4> name : register(t0, space1);`.
+fn TextWriter.put_resource(
+    mut w: TextWriter,
+    ty: str,
+    name: str,
+    array: str,
+    class: str,
+    target: HlslBindTarget,
+) fails { Refusal } {
+    w.emit(ty)
+    w.emit(" ")
+    w.emit(name)
+    w.emit(array)
+    w.put_register(class, target)?
+    w.emit(";\n")
 }
 
 /// ` : register(t0, space1)`.
-fn TextWriter.register(w: TextWriter, class: str, target: HlslBindTarget) -> str fails { Refusal } {
-    if w.shader_model.number() > 50 { return " : register($class${target.register}, space${target.space})" }
-    if target.space != 0 { fail refuse("register spaces need shader model 5_1") }
-    " : register($class${target.register})"
+fn TextWriter.put_register(mut w: TextWriter, class: str, target: HlslBindTarget) fails { Refusal } {
+    let spaces = w.shader_model.number() > 50
+    if !spaces && target.space != 0 { fail Refusal { reason: "register spaces need shader model 5_1", needed: .Some(.V5_1) } }
+    w.emit(" : register(")
+    w.emit(class)
+    w.emit_number(target.register)
+    if spaces {
+        w.emit(", space")
+        w.emit_number(target.space.to_u32())
+    }
+    w.emit(")")
 }
 
 /// Offsets there is room for in the constant buffer of a group.
@@ -251,17 +287,21 @@ fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_
             .Uniform | .Immediate => {
                 let words = (uniform_size(m, inner)? + 15) / 16
                 if g.space is .Immediate { target = options.immediates }
-                w.emit("cbuffer $name${w.register("b", target)?} { uint4 ${w.words[i]}[$words]; }\n")
+                w.emit("cbuffer ")
+                w.emit(name)
+                w.put_register("b", target)?
+                w.emit(" { uint4 ")
+                w.out.push_str(w.words[i])
+                w.emit("[")
+                w.emit_number(words)
+                w.emit("]; }\n")
             }
             .Storage { access } => {
                 if inner is .BindingArray { .. } { fail refuse("an array of buffers isn't supported") }
                 let writes = access & (naga_ir.STORAGE_ACCESS_STORE | naga_ir.STORAGE_ACCESS_ATOMIC) != 0
                 let coherent = if g.memory_decorations & naga_ir.MEMORY_DECORATION_COHERENT != 0 { "globallycoherent " } else { "" }
-                w.emit(if writes {
-                    "${coherent}RWByteAddressBuffer $name${w.register("u", target)?};\n"
-                } else {
-                    "ByteAddressBuffer $name${w.register("t", target)?};\n"
-                })
+                if writes { w.emit(coherent) }
+                w.put_resource(if writes { "RWByteAddressBuffer" } else { "ByteAddressBuffer" }, name, "", if writes { "u" } else { "t" }, target)?
             }
             .Handle => {
                 let array = ""
@@ -273,22 +313,29 @@ fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_
                 match element {
                     .Image { class, .. } => {
                         let kind = if class is .Storage { .. } { "u" } else { "t" }
-                        w.emit("${w.hlsl_image_type(element)?} $name$array${w.register(kind, target)?};\n")
+                        w.put_resource(w.hlsl_image_type(element)?, name, array, kind, target)?
                     }
                     .Sampler { comparison } => {
                         let ty = if comparison { "SamplerComparisonState" } else { "SamplerState" }
-                        w.emit("$ty $name$array${w.register("s", target)?};\n")
+                        w.put_resource(ty, name, array, "s", target)?
                     }
                     .AccelerationStructure { .. } => fail refuse("ray tracing isn't supported")
                     _ => fail refuse("a resource has a type that isn't supported")
                 }
             }
             .Private => {
-                w.emit("static ${w.type_name(m, g.ty)?} $name = ")
+                w.emit("static ")
+                w.emit(w.type_name(m, g.ty)?)
+                w.emit(" ")
+                w.emit(name)
+                w.emit(" = ")
                 w.put_global_value(m, info, g)?
                 w.emit(";\n")
             }
-            .WorkGroup => w.emit("groupshared ${w.type_name(m, g.ty)?} $name;\n")
+            .WorkGroup => {
+                w.emit("groupshared ")
+                w.declare(0, w.type_name(m, g.ty)?, name)
+            }
             .Function => fail refuse("a global variable can't be in function memory")
             .TaskPayload => fail refuse("mesh shaders aren't supported")
             .RayPayload | .IncomingRayPayload => fail refuse("ray tracing isn't supported")
@@ -297,7 +344,9 @@ fn TextWriter.put_hlsl_globals(mut w: TextWriter, m: naga_ir.Module, info: naga_
     for g in groups {
         let target = options.dynamic_offsets.lookup(g) ?? fail refuse("no register for the dynamic offsets of group $g")
         // Offsets of one group are in a row, four to a register.
-        w.emit("cbuffer dynamic_offsets_buffer$g${w.register("b", target)?} { uint4 dynamic_offsets${g}[${MAX_DYNAMIC_OFFSETS / 4}]; }\n")
+        w.emit("cbuffer dynamic_offsets_buffer$g")
+        w.put_register("b", target)?
+        w.emit(" { uint4 dynamic_offsets${g}[${MAX_DYNAMIC_OFFSETS / 4}]; }\n")
     }
     if m.global_variables.data.len() > 0 { w.emit("\n") }
 }
@@ -448,11 +497,19 @@ fn TextWriter.draw_constant(mut w: TextWriter) -> str {
     w.draw_constants.clone()
 }
 
-fn TextWriter.put_hlsl_struct(mut w: TextWriter, name: str, fields: Vec<HlslField>) {
-    let sorted = fields.clone()
-    sorted.sort_by { (a: HlslField, b: HlslField) -> Ordering => a.order.cmp(b.order) }
-    w.emit("struct $name {\n")
-    for f in sorted { w.line(1, "${f.modifiers}${f.ty} ${f.name} : ${f.semantic};") }
+fn TextWriter.put_hlsl_struct(mut w: TextWriter, name: str, mut fields: Vec<HlslField>) {
+    fields.sort_by { (a: HlslField, b: HlslField) -> Ordering => a.order.cmp(b.order) }
+    w.line_with(0, "struct ", name, " {")
+    for f in fields {
+        w.indent(1)
+        w.emit(f.modifiers)
+        w.emit(f.ty)
+        w.emit(" ")
+        w.emit(f.name)
+        w.emit(" : ")
+        w.emit(f.semantic)
+        w.emit(";\n")
+    }
     w.emit("};\n\n")
 }
 
@@ -572,16 +629,22 @@ fn TextWriter.put_hlsl_entry_point(
         }
     }
     let first: str = if shared.is_empty() { "" } else { inputs.system("uint", "SV_GroupIndex", "") }
-    if !inputs.fields.is_empty() { w.put_hlsl_struct(w.io_structs[index].0, inputs.fields) }
+    if !inputs.fields.is_empty() { w.put_hlsl_struct(w.io_structs[index].0.clone(), mut inputs.fields) }
     if f.result is .Some(r) {
         let fields: Vec<HlslField> = []
         for o in w.hlsl_outputs(m, ep, r, "")? { fields.push(o.0.clone()) }
-        w.put_hlsl_struct(w.io_structs[index].1, fields)
+        w.put_hlsl_struct(w.io_structs[index].1.clone(), mut fields)
     }
     w.emit(attributes)
-    w.emit(if f.result.is_some() { w.io_structs[index].1 } else { "void" })
-    w.emit(" ${names.name}(")
-    if !inputs.fields.is_empty() { w.emit("${w.io_structs[index].0} ${inputs.name}") }
+    w.emit(if f.result.is_some() { w.io_structs[index].1.clone() } else { "void" })
+    w.emit(" ")
+    w.emit(names.name)
+    w.emit("(")
+    if !inputs.fields.is_empty() {
+        w.emit(w.io_structs[index].0.clone())
+        w.emit(" ")
+        w.emit(inputs.name)
+    }
     w.emit(") {\n")
     if !shared.is_empty() {
         w.line(1, "if ($first == 0u) {")
@@ -608,18 +671,35 @@ fn TextWriter.put_return(
         w.line(level, "return;")
         return
     }
-    let of = w.text(cx, value, true)?
     let .EntryPoint { index } = cx.scope else {
-        w.line(level, "return $of;")
+        w.indent(level)
+        w.emit("return ")
+        w.put_expression(cx, value, true)?
+        w.emit(";\n")
         return
     }
+    let of = w.text(cx, value, true)?
     let ep: view naga_ir.EntryPoint = cx.module.entry_points[index]
     let r = f.result ?? fail refuse("a function without a result returns a value")
     let result = w.namer.call("result")
-    w.line(level, "${w.type_name(cx.module, r.ty)?} $result = $of;")
+    w.indent(level)
+    w.emit(w.type_name(cx.module, r.ty)?)
+    w.emit(" ")
+    w.emit(result)
+    w.emit(" = ")
+    w.emit(of)
+    w.emit(";\n")
     if w.lang == .Glsl { return w.put_glsl_outputs(cx.module, ep, r, result, level)? }
     let out = w.namer.call("output")
-    w.line(level, "${w.io_structs[index].1} $out;")
-    for o in w.hlsl_outputs(cx.module, ep, r, result)? { w.line(level, "$out.${o.0.name} = ${o.1};") }
-    w.line(level, "return $out;")
+    w.declare(level, w.io_structs[index].1.clone(), out)
+    for o in w.hlsl_outputs(cx.module, ep, r, result)? {
+        w.indent(level)
+        w.emit(out)
+        w.emit(".")
+        w.emit(o.0.name)
+        w.emit(" = ")
+        w.emit(o.1)
+        w.emit(";\n")
+    }
+    w.line_with(level, "return ", out, ";")
 }

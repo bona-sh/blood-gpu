@@ -18,19 +18,22 @@ fn TextWriter.put_expression(mut w: TextWriter, cx: TextContext, h: naga_ir.Hand
 }
 
 fn TextWriter.put_unnamed(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, scoped: bool) fails { Refusal } {
-    let written: str = match cx.at(h) {
-        .Literal { value } => w.literal(value)?
+    match cx.at(h) {
+        .Literal { value } => w.put_literal(value)?
         .Constant { handle } => {
             let constant: view naga_ir.Constant = cx.module.constants.data[handle.index.to_u64()]
             if constant.name.is_none() { return w.put_expression(constant_context(cx.module, cx.info), constant.init, scoped)? }
-            w.constants[handle.index.to_u64()].clone()
+            w.out.push_str(w.constants[handle.index.to_u64()])
         }
-        .ZeroValue { ty } => w.zero(cx, ty)?
-        .Compose { ty, components } => w.compose_text(cx, ty, components)?
+        .ZeroValue { ty } => w.emit(w.zero(cx, ty)?)
+        .Compose { ty, components } => w.put_compose(cx, ty, components)?
         .Splat { value, .. } => {
             let name = w.value_type(cx, h)?
-            let v = w.text(cx, value, true)?
-            if w.lang == .Hlsl { "(($name)($v))" } else { "$name($v)" }
+            if w.lang == .Hlsl { w.emit("((") }
+            w.emit(name)
+            w.emit(if w.lang == .Hlsl { ")(" } else { "(" })
+            w.put_expression(cx, value, true)?
+            w.emit(if w.lang == .Hlsl { "))" } else { ")" })
         }
         .Override { .. } => fail refuse("an override has no value")
         .Access { base, index } => {
@@ -45,82 +48,101 @@ fn TextWriter.put_unnamed(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle,
                 _ => fail refuse("a type without elements is indexed")
             }
             let i = w.index_text(cx, index, limit)?
-            let of = w.text(cx, base, false)?
+            w.put_expression(cx, base, false)?
             if limit.is_none() {
                 if w.lang == .Glsl { fail refuse("GLSL has no arrays of resources with bindings of their own") }
-                "$of[NonUniformResourceIndex($i)]"
+                w.emit("[NonUniformResourceIndex(")
+                w.emit(i)
+                w.emit(")]")
             } else {
-                "$of[$i]"
+                w.emit("[")
+                w.emit(i)
+                w.emit("]")
             }
         }
         .AccessIndex { base, index } => {
-            let of = w.text(cx, base, false)?
+            w.put_expression(cx, base, false)?
             match cx.pointee(base) {
-                .Vector { .. } => "$of.${COMPONENTS[index.to_u64()]}"
+                .Vector { .. } => {
+                    w.emit(".")
+                    w.emit(COMPONENTS[index.to_u64()])
+                }
                 .Handle { handle } if cx.inner(handle) is .Struct { .. } => {
-                    "$of.${w.members[handle.index.to_u64()][index.to_u64()]}"
+                    w.emit(".")
+                    w.out.push_str(w.members[handle.index.to_u64()][index.to_u64()])
                 }
                 .Handle { .. } if w.lang == .Glsl => fail refuse("GLSL has no arrays of resources with bindings of their own")
-                _ => "$of[$index]"
+                _ => {
+                    w.emit("[")
+                    w.emit_number(index)
+                    w.emit("]")
+                }
             }
         }
         .Swizzle { size, vector, pattern } => {
-            let out = std.text.Builder.new()
-            out.push_str(w.text(cx, vector, false)?)
-            out.push_str(".")
-            for i in 0..size.count().to_u64() { out.push_str(COMPONENTS[pattern[i].index().to_u64()]) }
-            out.finish()
+            w.put_expression(cx, vector, false)?
+            w.emit(".")
+            for i in 0..size.count().to_u64() { w.emit(COMPONENTS[pattern[i].index().to_u64()]) }
         }
-        .FunctionArgument { index } => w.local_names(cx.scope).arguments[index.to_u64()].clone()
+        .FunctionArgument { index } => w.emit(w.local_names(cx.scope).arguments[index.to_u64()].clone())
         .GlobalVariable { handle } => {
             if w.in_buffer(cx.module.global_variables.data[handle.index.to_u64()].space) {
                 fail refuse("a buffer can't be used as a value")
             }
-            w.globals[handle.index.to_u64()].clone()
+            w.out.push_str(w.globals[handle.index.to_u64()])
         }
-        .LocalVariable { handle } => w.local_names(cx.scope).locals[handle.index.to_u64()].clone()
-        .Load { pointer } => w.load_text(cx, pointer)?
-        .ImageSample { .. } => w.sample_text(cx, h)?
+        .LocalVariable { handle } => w.emit(w.local_names(cx.scope).locals[handle.index.to_u64()].clone())
+        .Load { pointer } => w.put_load(cx, pointer)?
+        .ImageSample { .. } => w.emit(w.sample_text(cx, h)?)
         .ImageLoad { image, coordinate, array_index, sample, level } => {
-            w.image_load_text(cx, image, coordinate, array_index, sample, level)?
+            w.emit(w.image_load_text(cx, image, coordinate, array_index, sample, level)?)
         }
-        .ImageQuery { image, query } => w.image_query_text(cx, image, query)?
-        .Unary { op, expr } => {
-            let of = w.text(cx, expr, false)?
-            match op {
-                .Negate if w.lang == .Hlsl && cx.is_signed(expr) => "asint(0u - ${w.unsigned_text(cx, expr)?})"
-                .Negate => "-${w.enclosed(of)}"
-                .LogicalNot => if w.lang == .Glsl && cx.ty(expr) is .Vector { .. } { "not($of)" } else { "!${w.enclosed(of)}" }
-                .BitwiseNot => "~${w.enclosed(of)}"
+        .ImageQuery { image, query } => w.emit(w.image_query_text(cx, image, query)?)
+        .Unary { op, expr } => match op {
+            .Negate if w.lang == .Hlsl && cx.is_signed(expr) => {
+                w.emit("asint(0u - ")
+                w.put_unsigned(cx, expr)?
+                w.emit(")")
             }
+            .Negate => w.put_operand(cx, "-", expr)?
+            .LogicalNot => if w.lang == .Glsl && cx.ty(expr) is .Vector { .. } {
+                w.emit("not(")
+                w.put_expression(cx, expr, false)?
+                w.emit(")")
+            } else {
+                w.put_operand(cx, "!", expr)?
+            }
+            .BitwiseNot => w.put_operand(cx, "~", expr)?
         }
-        .Binary { op, left, right } => {
-            let text = w.binary_text(cx, h, op, left, right)?
-            if scoped || text.0 { text.1 } else { "(${text.1})" }
-        }
+        .Binary { op, left, right } => w.put_binary(cx, op, left, right, scoped)?
         .Select { condition, accept, reject } => {
             if w.lang == .Glsl && cx.ty(condition) is .Vector { .. } {
-                w.call(cx, "mix", [reject, accept, condition])?
+                w.put_call(cx, "mix", [reject, accept, condition])?
             } else {
-                "(${w.text(cx, condition, false)?} ? ${w.text(cx, accept, false)?} : ${w.text(cx, reject, false)?})"
+                w.emit("(")
+                w.put_expression(cx, condition, false)?
+                w.emit(" ? ")
+                w.put_expression(cx, accept, false)?
+                w.emit(" : ")
+                w.put_expression(cx, reject, false)?
+                w.emit(")")
             }
         }
-        .Derivative { axis, ctrl, expr } => w.derivative_text(cx, axis, ctrl, expr)?
-        .Relational { fun, argument } => w.call(cx, match fun {
+        .Derivative { axis, ctrl, expr } => w.emit(w.derivative_text(cx, axis, ctrl, expr)?)
+        .Relational { fun, argument } => w.put_call(cx, match fun {
             .Any => "any"
             .All => "all"
             .IsNan => "isnan"
             .IsInf => "isinf"
         }, [argument])?
         .Math { fun, arg, arg1, arg2, arg3 } => {
-            let arguments: Vec<naga_ir.Handle> = [arg]
-            for a in [arg1, arg2, arg3] {
-                if a is .Some(a) { arguments.push(a) }
-            }
-            w.math_text(cx, h, fun, arguments)?
+            let arguments: [naga_ir.Handle; 4] = [arg, arg1 ?? arg, arg2 ?? arg, arg3 ?? arg]
+            let count: u64 = if arg3.is_some() { 4 } else if arg2.is_some() { 3 } else if arg1.is_some() { 2 } else { 1 }
+            w.put_math(cx, h, fun, arguments[0..count])?
+            if w.lang == .Glsl { w.need_math(fun)? }
         }
-        .As { expr, kind, convert } => w.cast_text(cx, h, expr, kind, convert)?
-        .ArrayLength { array } => w.array_length_text(cx, array)?
+        .As { expr, kind, convert } => w.put_cast(cx, h, expr, kind, convert)?
+        .ArrayLength { array } => w.emit(w.array_length_text(cx, array)?)
         .CallResult { .. }
         | .AtomicResult { .. }
         | .WorkGroupUniformLoadResult { .. }
@@ -132,29 +154,44 @@ fn TextWriter.put_unnamed(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle,
         | .HitObjectQuery { .. } => fail refuse("ray tracing isn't supported")
         .CooperativeLoad { .. } | .CooperativeMultiplyAdd { .. } => fail refuse("cooperative matrices aren't supported")
     }
-    w.emit(written)
 }
 
-/// An expression in parentheses that an operator can follow. dxc takes the parentheses of `(uint(int(a))) & b` for a
-/// cast, to the type of a function from `int` to `uint`, so such a text gets two pairs.
-fn TextWriter.enclosed(w: TextWriter, text: str) -> str {
-    if w.lang == .Hlsl && is_nested_cast(text) { "(($text))" } else { "($text)" }
+/// A unary operator and what it applies to, in parentheses.
+fn TextWriter.put_operand(mut w: TextWriter, cx: TextContext, op: str, h: naga_ir.Handle) fails { Refusal } {
+    w.emit(op)
+    let at = w.out.len()
+    w.put_expression(cx, h, false)?
+    w.enclose(at)
+}
+
+/// Put what was written from `at` on in parentheses that an operator can be next to. dxc takes the parentheses of
+/// `(uint(int(a))) & b` for a cast, to the type of a function from `int` to `uint`, so such a text gets two pairs.
+fn TextWriter.enclose(mut w: TextWriter, at: u64) {
+    if w.lang == .Hlsl && is_nested_cast(w.out.view_range(at, w.out.len())) {
+        w.insert(at, "((")
+        w.emit("))")
+    } else {
+        w.insert(at, "(")
+        w.emit(")")
+    }
 }
 
 /// Whether a text starts like `uint(int(`.
-fn is_nested_cast(text: str) -> bool {
+fn is_nested_cast(text: [u8]) -> bool {
     let outer = numeric_type_end(text, 0)
     outer > 0 && numeric_type_end(text, outer) > outer
 }
 
 /// Behind the parenthesis after the HLSL scalar, vector or matrix name at `start`, or `start` without one.
-fn numeric_type_end(text: str, start: u64) -> u64 {
-    let bytes: [u8] = text
+fn numeric_type_end(text: [u8], start: u64) -> u64 {
+    let end = start
+    while end < text.len() && (text[end] >= 'a' && text[end] <= 'z' || text[end] >= '0' && text[end] <= '9' || text[end] == '_') { end += 1 }
+    if end == text.len() || text[end] != '(' { return start }
     for name in ["bool", "int", "uint", "float", "double", "int64_t", "uint64_t", "int16_t", "uint16_t", "float16_t"] {
-        if !text[start..text.len()].starts_with(name) { continue }
         let at = start + name.len()
-        while at < bytes.len() && (bytes[at] >= '1' && bytes[at] <= '4' || bytes[at] == 'x') { at += 1 }
-        if at < bytes.len() && bytes[at] == '(' { return at + 1 }
+        if at > end || !eq_bytes_str(text[start..at], name) { continue }
+        while at < end && (text[at] >= '1' && text[at] <= '4' || text[at] == 'x') { at += 1 }
+        if at == end { return at + 1 }
     }
     start
 }
@@ -168,11 +205,32 @@ fn TextContext.is_integer(cx: TextContext, h: naga_ir.Handle) -> bool {
 }
 
 /// A 32-bit integer expression as unsigned bits.
-fn TextWriter.unsigned_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+fn TextWriter.put_unsigned(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) fails { Refusal } {
     let p = cx.parts(h)?
-    let text = w.text(cx, h, true)?
-    if p.1.kind is .Uint { return if text.contains(" ") { "($text)" } else { text } }
-    if w.lang == .Hlsl { "asuint($text)" } else { "${w.vector_name(p.0, naga_ir.SCALAR_U32)?}($text)" }
+    if p.1.kind is .Uint {
+        let at = w.out.len()
+        w.put_expression(cx, h, true)?
+        if w.has_space(at) {
+            w.insert(at, "(")
+            w.emit(")")
+        }
+        return
+    }
+    w.emit(if w.lang == .Hlsl { "asuint" } else { w.vector_name(p.0, naga_ir.SCALAR_U32)? })
+    w.emit("(")
+    w.put_expression(cx, h, true)?
+    w.emit(")")
+}
+
+/// Whether there is a space in what was written from `at` on.
+fn TextWriter.has_space(w: TextWriter, at: u64) -> bool {
+    for c in w.out.view_range(at, w.out.len()) { if c == ' ' { break true } } else { false }
+}
+
+fn TextWriter.unsigned_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle) -> str fails { Refusal } {
+    let at = w.out.len()
+    w.put_unsigned(cx, h)?
+    w.cut(at)?
 }
 
 /// An index as an unsigned integer, not above the last one if there is a limit.
@@ -186,49 +244,73 @@ fn TextWriter.index_text(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, 
     if limit is .Some(n) && w.clamp_indices { "min($unsigned, ${n - 1}u)" } else { unsigned }
 }
 
-fn TextWriter.compose_text(
+fn TextWriter.put_compose(
     mut w: TextWriter,
     cx: TextContext,
     ty: naga_ir.Handle,
     components: [naga_ir.Handle],
-) -> str fails { Refusal } {
+) fails { Refusal } {
     let name = w.type_name(cx.module, ty)?
     match cx.inner(ty) {
-        .Vector { .. } | .Matrix { .. } => return w.call(cx, name, components)?
-        .Scalar { .. } => return w.call(cx, name, components)?
+        .Vector { .. } | .Matrix { .. } | .Scalar { .. } => return w.put_call(cx, name, components)?
         .Array { .. } | .Struct { .. } => {}
         _ => fail refuse("a type can't be composed")
     }
-    if w.lang == .Glsl { return w.call(cx, name, components)? }
+    if w.lang == .Glsl { return w.put_call(cx, name, components)? }
     if cx.scope is .Module { fail refuse("HLSL can't make an array inside a constant expression") }
     let key = "make/$name"
     let made: str = if w.helper(key) is .Some(made) { made } else { w.constructor(cx, ty, key, name)? }
-    w.call(cx, made, components)?
+    w.put_call(cx, made, components)?
 }
 
 /// HLSL has initializer lists only for declarations, so a function makes the arrays and structs.
 fn TextWriter.constructor(mut w: TextWriter, cx: TextContext, ty: naga_ir.Handle, key: str, name: str) -> str fails { Refusal } {
     let made = w.new_helper(key, "make_$name")
     let v = w.value_name.clone()
-    let parameters: Vec<str> = []
-    let body = std.text.Builder.new()
-    match cx.inner(ty) {
-        .Struct { members, .. } => {
-            for i in 0..members.len() {
-                parameters.push("${w.type_name(cx.module, members[i].ty)?} ${v}_$i")
-                body.push_str("    $v.${w.members[ty.index.to_u64()][i]} = ${v}_$i;\n")
-            }
-        }
-        .Array { base, size, .. } => {
-            let element = w.type_name(cx.module, base)?
-            for i in 0..array_count(size)? {
-                parameters.push("$element ${v}_$i")
-                body.push_str("    $v[$i] = ${v}_$i;\n")
-            }
-        }
-        _ => {}
+    let at = w.out.len()
+    w.emit(name)
+    w.emit(" ")
+    w.emit(made)
+    w.emit("(")
+    let count: u32 = match cx.inner(ty) {
+        .Struct { members, .. } => members.len().to_u32()
+        .Array { size, .. } => array_count(size)?
+        _ => 0
     }
-    w.add_helper("$name $made(${std.text.join(parameters, ", ")}) {\n    $name $v;\n${body.finish()}    return $v;\n}\n\n")
+    for i in 0..count {
+        if i > 0 { w.emit(", ") }
+        w.emit(match cx.inner(ty) {
+            .Struct { members, .. } => w.type_name(cx.module, members[i.to_u64()].ty)?
+            .Array { base, .. } => w.type_name(cx.module, base)?
+            _ => ""
+        })
+        w.emit(" ")
+        w.emit(v)
+        w.emit("_")
+        w.emit_number(i)
+    }
+    w.emit(") {\n")
+    w.declare(1, name, v)
+    for i in 0..count {
+        w.emit("    ")
+        w.emit(v)
+        if cx.inner(ty) is .Struct { .. } {
+            w.emit(".")
+            w.out.push_str(w.members[ty.index.to_u64()][i.to_u64()])
+        } else {
+            w.emit("[")
+            w.emit_number(i)
+            w.emit("]")
+        }
+        w.emit(" = ")
+        w.emit(v)
+        w.emit("_")
+        w.emit_number(i)
+        w.emit(";\n")
+    }
+    w.line_with(1, "return ", v, ";")
+    w.emit("}\n\n")
+    w.move_to_helpers(at)
     made
 }
 
@@ -257,22 +339,44 @@ fn operator_text(op: naga_ir.BinaryOperator) -> str {
     }
 }
 
-/// The text, and whether nothing around it can take it apart.
-fn TextWriter.binary_text(
+/// Two operands and the operator between them; in parentheses unless something else keeps them together.
+fn TextWriter.put_operation(
     mut w: TextWriter,
     cx: TextContext,
-    h: naga_ir.Handle,
+    left: naga_ir.Handle,
+    sign: str,
+    right: naga_ir.Handle,
+    scoped: bool,
+) fails { Refusal } {
+    if !scoped { w.emit("(") }
+    w.put_expression(cx, left, false)?
+    w.put_sign(sign)
+    w.put_expression(cx, right, false)?
+    if !scoped { w.emit(")") }
+}
+
+fn TextWriter.put_sign(mut w: TextWriter, sign: str) {
+    w.emit(" ")
+    w.emit(sign)
+    w.emit(" ")
+}
+
+fn TextWriter.put_binary(
+    mut w: TextWriter,
+    cx: TextContext,
     op: naga_ir.BinaryOperator,
     left: naga_ir.Handle,
     right: naga_ir.Handle,
-) -> (bool, str) fails { Refusal } {
-    let matrices = cx.ty(left) is .Matrix { .. } || cx.ty(right) is .Matrix { .. }
-    if matrices {
-        if op is .Multiply && w.lang == .Hlsl && !(cx.ty(left) is .Scalar { .. }) && !(cx.ty(right) is .Scalar { .. }) {
+    scoped: bool,
+) fails { Refusal } {
+    let lt = cx.ty(left)
+    let rt = cx.ty(right)
+    if lt is .Matrix { .. } || rt is .Matrix { .. } {
+        if op is .Multiply && w.lang == .Hlsl && !(lt is .Scalar { .. }) && !(rt is .Scalar { .. }) {
             // Our columns are its rows.
-            return (true, w.call(cx, "mul", [right, left])?)
+            return w.put_call(cx, "mul", [right, left])?
         }
-        return (false, "${w.text(cx, left, false)?} ${operator_text(op)} ${w.text(cx, right, false)?}")
+        return w.put_operation(cx, left, operator_text(op), right, scoped)?
     }
     let lp = cx.parts(left)?
     let rp = cx.parts(right)?
@@ -282,7 +386,7 @@ fn TextWriter.binary_text(
     if kind is .Bool {
         if vector {
             if op is .Equal || op is .NotEqual {
-                if w.lang == .Glsl { return (true, w.call(cx, if op is .Equal { "equal" } else { "notEqual" }, [left, right])?) }
+                if w.lang == .Glsl { return w.put_call(cx, if op is .Equal { "equal" } else { "notEqual" }, [left, right])? }
             } else {
                 let bits = w.vector_name(size, naga_ir.SCALAR_U32)?
                 let sign = match op {
@@ -291,7 +395,13 @@ fn TextWriter.binary_text(
                     _ => "^"
                 }
                 let name = w.vector_name(size, naga_ir.SCALAR_BOOL)?
-                return (true, "$name($bits(${w.text(cx, left, true)?}) $sign $bits(${w.text(cx, right, true)?}))")
+                w.emit(name)
+                w.emit("(")
+                w.put_call(cx, bits, [left])?
+                w.put_sign(sign)
+                w.put_call(cx, bits, [right])?
+                w.emit(")")
+                return
             }
         }
         let sign = match op {
@@ -300,25 +410,29 @@ fn TextWriter.binary_text(
             .ExclusiveOr => "!="
             _ => operator_text(op)
         }
-        return (false, "${w.text(cx, left, false)?} $sign ${w.text(cx, right, false)?}")
+        return w.put_operation(cx, left, sign, right, scoped)?
     }
-    let compared: str = match op {
-        .Equal => "equal"
-        .NotEqual => "notEqual"
-        .Less => "lessThan"
-        .LessEqual => "lessThanEqual"
-        .Greater => "greaterThan"
-        .GreaterEqual => "greaterThanEqual"
-        _ => ""
+    if vector && w.lang == .Glsl {
+        let compared = match op {
+            .Equal => "equal"
+            .NotEqual => "notEqual"
+            .Less => "lessThan"
+            .LessEqual => "lessThanEqual"
+            .Greater => "greaterThan"
+            .GreaterEqual => "greaterThanEqual"
+            _ => ""
+        }
+        if !compared.is_empty() { return w.put_call(cx, compared, [left, right])? }
     }
-    if !compared.is_empty() && vector && w.lang == .Glsl { return (true, w.call(cx, compared, [left, right])?) }
-    let integer = kind is .Sint | .Uint
-    if op is .Divide | .Modulo && (integer || op is .Modulo) {
-        let name = w.division(op, size, lp.1)?
+    if op is .Modulo || op is .Divide && kind is .Sint | .Uint {
+        w.emit(w.division(op, size, lp.1)?)
+        w.emit("(")
         // A scalar operand of a vector operation counts for every component.
-        let a = w.widened(cx, left, size)?
-        let b = w.widened(cx, right, size)?
-        return (true, "$name($a, $b)")
+        w.put_widened(cx, left, size)?
+        w.emit(", ")
+        w.put_widened(cx, right, size)?
+        w.emit(")")
+        return
     }
     if op is .ShiftLeft | .ShiftRight && w.lang == .Glsl {
         // Shifting by the width or more is undefined; WGSL wraps the amount around.
@@ -326,22 +440,34 @@ fn TextWriter.binary_text(
             .Value(v) if v < 32 => "${v}u"
             _ => "(${w.text(cx, right, false)?} & 31u)"
         }
-        return (false, "${w.text(cx, left, false)?} ${operator_text(op)} $amount")
+        if !scoped { w.emit("(") }
+        w.put_expression(cx, left, false)?
+        w.put_sign(operator_text(op))
+        w.emit(amount)
+        if !scoped { w.emit(")") }
+        return
     }
     // Signed overflow is undefined for the compiler of Direct3D.
     if w.lang == .Hlsl && kind is .Sint && lp.1.width == 4 && op is .Add | .Subtract | .Multiply {
-        return (true, "asint(${w.unsigned_text(cx, left)?} ${operator_text(op)} ${w.unsigned_text(cx, right)?})")
+        w.emit("asint(")
+        w.put_unsigned(cx, left)?
+        w.put_sign(operator_text(op))
+        w.put_unsigned(cx, right)?
+        w.emit(")")
+        return
     }
-    let _ = h
-    (false, "${w.text(cx, left, false)?} ${operator_text(op)} ${w.text(cx, right, false)?}")
+    w.put_operation(cx, left, operator_text(op), right, scoped)?
 }
 
-fn TextWriter.widened(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, size: Option<naga_ir.VectorSize>) -> str fails { Refusal } {
+fn TextWriter.put_widened(mut w: TextWriter, cx: TextContext, h: naga_ir.Handle, size: Option<naga_ir.VectorSize>) fails { Refusal } {
     let p = cx.parts(h)?
-    let text = w.text(cx, h, true)?
-    if size.is_none() || p.0.is_some() { return text }
+    if size.is_none() || p.0.is_some() { return w.put_expression(cx, h, true)? }
     let name = w.vector_name(size, p.1)?
-    if w.lang == .Hlsl { "($name)($text)" } else { "$name($text)" }
+    if w.lang == .Hlsl { w.emit("(") }
+    w.emit(name)
+    w.emit(if w.lang == .Hlsl { ")(" } else { "(" })
+    w.put_expression(cx, h, true)?
+    w.emit(")")
 }
 
 /// Division and remainder as WGSL defines them: by zero, and of the lowest integer by -1, the dividend comes back.
@@ -383,52 +509,51 @@ fn TextWriter.division(
     made
 }
 
-fn TextWriter.cast_text(
+fn TextWriter.put_cast(
     mut w: TextWriter,
     cx: TextContext,
     h: naga_ir.Handle,
     expr: naga_ir.Handle,
     kind: naga_ir.ScalarKind,
     convert: Option<u8>,
-) -> str fails { Refusal } {
-    let of = w.text(cx, expr, true)?
+) fails { Refusal } {
+    let at = w.out.len()
+    w.put_expression(cx, expr, true)?
     let name = w.value_type(cx, h)?
-    if cx.ty(expr) is .Matrix { .. } { return "$name($of)" }
-    let p = cx.parts(expr)?
-    let target = naga_ir.Scalar { kind, width: convert ?? p.1.width }
-    if convert.is_none() { return w.bitcast_text(of, name, p.0, p.1, kind)? }
-    if p.1.kind is .Float && kind is .Sint | .Uint { return "${w.float_to_int(p.0, p.1, target)?}($of)" }
-    "$name($of)"
+    if !(cx.ty(expr) is .Matrix { .. }) {
+        let p = cx.parts(expr)?
+        if convert.is_none() {
+            if p.1.kind == kind { return w.enclose(at) }
+            name = w.bitcast_name(name, p.1, kind)?
+        } else if p.1.kind is .Float && kind is .Sint | .Uint {
+            name = w.float_to_int(p.0, p.1, naga_ir.Scalar { kind, width: convert ?? p.1.width })?
+        }
+    }
+    name.push("(")
+    w.insert(at, name)
+    w.emit(")")
 }
 
-fn TextWriter.bitcast_text(
-    w: TextWriter,
-    of: str,
-    name: str,
-    size: Option<naga_ir.VectorSize>,
-    from: naga_ir.Scalar,
-    kind: naga_ir.ScalarKind,
-) -> str fails { Refusal } {
-    if from.kind == kind { return w.enclosed(of) }
+/// The function that reads the bits of a number as another kind; `name` is the type to get.
+fn TextWriter.bitcast_name(w: TextWriter, name: str, from: naga_ir.Scalar, kind: naga_ir.ScalarKind) -> str fails { Refusal } {
     if from.kind is .Bool || kind is .Bool { fail refuse("a bool has no bits to cast") }
     let floats = from.kind is .Float || kind is .Float
     if w.lang == .Hlsl {
         if from.width == 8 && floats { fail refuse("HLSL can't cast the bits of a 64-bit float") }
-        if from.width == 8 { return "$name($of)" }
-        let suffix = if from.width == 2 { "16" } else { "" }
+        if from.width == 8 { return name.clone() }
+        let half = from.width == 2
         return match kind {
-            .Float => "asfloat$suffix($of)"
-            .Sint => "asint$suffix($of)"
-            _ => "asuint$suffix($of)"
+            .Float => if half { "asfloat16" } else { "asfloat" }
+            .Sint => if half { "asint16" } else { "asint" }
+            _ => if half { "asuint16" } else { "asuint" }
         }
     }
-    let _ = size
     match (from.kind, kind) {
-        (.Float, .Sint) => "floatBitsToInt($of)"
-        (.Float, _) => "floatBitsToUint($of)"
-        (.Sint, .Float) => "intBitsToFloat($of)"
-        (_, .Float) => "uintBitsToFloat($of)"
-        _ => "$name($of)"
+        (.Float, .Sint) => "floatBitsToInt"
+        (.Float, _) => "floatBitsToUint"
+        (.Sint, .Float) => "intBitsToFloat"
+        (_, .Float) => "uintBitsToFloat"
+        _ => name.clone()
     }
 }
 
@@ -563,68 +688,112 @@ fn math_name(lang: Language, fun: naga_ir.MathFunction) -> str {
     }
 }
 
-fn TextWriter.math_text(
+fn TextWriter.put_math(
     mut w: TextWriter,
     cx: TextContext,
     h: naga_ir.Handle,
     fun: naga_ir.MathFunction,
     a: [naga_ir.Handle],
-) -> str fails { Refusal } {
+) fails { Refusal } {
     let hlsl = w.lang == .Hlsl
-    let first = w.text(cx, a[0], true)?
     let result = w.value_type(cx, h)?
-    if !hlsl {
-        match fun {
-            .Pack4x8snorm | .Pack4x8unorm | .Unpack4x8snorm | .Unpack4x8unorm | .Pack2x16snorm | .Unpack2x16snorm => {
-                w.need_version(420, 310, "GL_ARB_shading_language_packing", "packing")?
-            }
-            .Pack2x16unorm | .Unpack2x16unorm | .Pack2x16float | .Unpack2x16float => {
-                w.need_version(420, 300, "GL_ARB_shading_language_packing", "packing")?
-            }
-            .Frexp | .Ldexp | .CountOneBits | .ReverseBits | .FirstTrailingBit | .FirstLeadingBit | .CountTrailingZeros
-            | .CountLeadingZeros => w.need_version(400, 310, "GL_ARB_gpu_shader5", "a bit function")?
-            _ => {}
-        }
-    }
     let plain = math_name(w.lang, fun)
     let p = cx.ty(a[0]).vector_parts(cx.module.types)
     if fun is .Abs && hlsl && cx.is_signed(a[0]) {
         // `abs` of the lowest integer is undefined.
+        let first = w.text(cx, a[0], true)?
         let bits = w.unsigned_text(cx, a[0])?
-        return "asint(($first) < 0 ? 0u - $bits : $bits)"
+        w.emit("asint(($first) < 0 ? 0u - $bits : $bits)")
+        return
     }
     // GLSL has no `abs` for these.
-    if fun is .Abs && p is .Some(parts) && parts.1.kind is .Uint { return w.text(cx, a[0], false)? }
+    if fun is .Abs && p is .Some(parts) && parts.1.kind is .Uint { return w.put_expression(cx, a[0], false)? }
     if !plain.is_empty() {
         if fun is .Clamp && !hlsl && cx.is_integer(a[0]) {
             // `clamp` is undefined when the limits cross; WGSL has min(max(e, low), high).
-            return "min(max($first, ${w.text(cx, a[1], true)?}), ${w.text(cx, a[2], true)?})"
+            w.emit("min(max(")
+            w.put_expression(cx, a[0], true)?
+            w.emit(", ")
+            w.put_expression(cx, a[1], true)?
+            w.emit("), ")
+            w.put_expression(cx, a[2], true)?
+            w.emit(")")
+            return
         }
         if p is .Some(parts) && parts.0.is_none() && parts.1.width == 8 { refuse_wide_math(fun)? }
-        return w.call(cx, plain, a)?
+        return w.put_call(cx, plain, a)?
     }
     let .Some(parts) = p else { fail refuse("a built-in function doesn't take this type") }
     let size = parts.0
     let scalar = parts.1
     match fun {
-        .Saturate => "clamp($first, 0.0, 1.0)"
+        .Saturate => {
+            w.emit("clamp(")
+            w.put_expression(cx, a[0], true)?
+            w.emit(", 0.0, 1.0)")
+        }
         .Fma => {
-            if hlsl { return w.call(cx, "mad", a)? }
-            if w.version.number() >= (if w.version.is_es() { 320 } else { 400 }) { return w.call(cx, "fma", a)? }
-            "(${w.text(cx, a[0], false)?} * ${w.text(cx, a[1], false)?} + ${w.text(cx, a[2], false)?})"
+            if hlsl { return w.put_call(cx, "mad", a)? }
+            if w.version.number() >= (if w.version.is_es() { 320 } else { 400 }) { return w.put_call(cx, "fma", a)? }
+            w.emit("(")
+            w.put_expression(cx, a[0], false)?
+            w.emit(" * ")
+            w.put_expression(cx, a[1], false)?
+            w.emit(" + ")
+            w.put_expression(cx, a[2], false)?
+            w.emit(")")
         }
-        .Sign => if hlsl { "$result(sign($first))" } else { "sign($first)" }
+        .Sign => {
+            if hlsl {
+                w.emit(result)
+                w.emit("(")
+            }
+            w.put_call(cx, "sign", a)?
+            if hlsl { w.emit(")") }
+        }
         .Ldexp => {
-            let e = w.text(cx, a[1], true)?
-            if hlsl { "ldexp($first, ${w.vector_name(size, scalar)?}($e))" } else { "ldexp($first, $e)" }
+            if !hlsl { return w.put_call(cx, "ldexp", a)? }
+            w.emit("ldexp(")
+            w.put_expression(cx, a[0], true)?
+            w.emit(", ")
+            w.put_call(cx, w.vector_name(size, scalar)?, a[1..2])?
+            w.emit(")")
         }
-        .Dot if scalar.kind is .Float || hlsl => w.call(cx, "dot", a)?
-        .QuantizeToF16 if hlsl => "f16tof32(f32tof16($first))"
+        .Dot if scalar.kind is .Float || hlsl => w.put_call(cx, "dot", a)?
+        .QuantizeToF16 if hlsl => {
+            w.emit("f16tof32(")
+            w.put_call(cx, "f32tof16", a)?
+            w.emit(")")
+        }
         _ => {
             if scalar.width != 4 { fail refuse("a bit function only takes 32-bit values") }
+            // What the first argument needs comes before the function.
+            let at = w.out.len()
+            w.put_expression(cx, a[0], true)?
             let name = w.math_helper(cx, h, fun, size, scalar, result)?
-            w.call(cx, name, a)?
+            name.push("(")
+            w.insert(at, name)
+            for i in 1..a.len() {
+                w.emit(", ")
+                w.put_expression(cx, a[i], true)?
+            }
+            w.emit(")")
         }
+    }
+}
+
+/// Built-in functions that older versions of GLSL lack.
+fn TextWriter.need_math(mut w: TextWriter, fun: naga_ir.MathFunction) fails { Refusal } {
+    match fun {
+        .Pack4x8snorm | .Pack4x8unorm | .Unpack4x8snorm | .Unpack4x8unorm | .Pack2x16snorm | .Unpack2x16snorm => {
+            w.need_version(420, 310, "GL_ARB_shading_language_packing", "packing")?
+        }
+        .Pack2x16unorm | .Unpack2x16unorm | .Pack2x16float | .Unpack2x16float => {
+            w.need_version(420, 300, "GL_ARB_shading_language_packing", "packing")?
+        }
+        .Frexp | .Ldexp | .CountOneBits | .ReverseBits | .FirstTrailingBit | .FirstLeadingBit | .CountTrailingZeros
+        | .CountLeadingZeros => w.need_version(400, 310, "GL_ARB_gpu_shader5", "a bit function")?
+        _ => {}
     }
 }
 
