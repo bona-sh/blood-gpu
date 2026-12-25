@@ -35,7 +35,7 @@ const native = await resolveNativePaths();
 // native.includeDir -> .../include (webgpu/webgpu.h, webgpu/wgpu.h)
 ```
 
-Currently ships prebuilt binaries for **Apple silicon macOS 15+** (`darwin-arm64`). Full documentation, verification suites, and benchmarks are in [julionav/blood-gpu](https://github.com/julionav/blood-gpu).
+Currently ships prebuilt binaries for **Apple silicon macOS 15+** (`darwin-arm64`). Full documentation, verification suites, and benchmarks are in [bona-sh/blood-gpu](https://github.com/bona-sh/blood-gpu).
 
 ## License
 

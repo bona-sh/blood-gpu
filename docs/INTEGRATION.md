@@ -22,7 +22,7 @@ Package {
         Dep {
             name: "blood_gpu"
             source: .Git {
-                url: "https://github.com/julionav/blood-gpu"
+                url: "https://github.com/bona-sh/blood-gpu"
                 rev: "<commit>"
                 path: "pkg/blood_gpu"
             }
@@ -59,15 +59,15 @@ Package {
     deps: [
         Dep {
             name: "naga_wgsl"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_wgsl" }
+            source: .Git { url: "https://github.com/bona-sh/blood-gpu", rev: "<commit>", path: "pkg/naga_wgsl" }
         }
         Dep {
             name: "naga_valid"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_valid" }
+            source: .Git { url: "https://github.com/bona-sh/blood-gpu", rev: "<commit>", path: "pkg/naga_valid" }
         }
         Dep {
             name: "naga_msl"
-            source: .Git { url: "https://github.com/julionav/blood-gpu", rev: "<commit>", path: "pkg/naga_msl" }
+            source: .Git { url: "https://github.com/bona-sh/blood-gpu", rev: "<commit>", path: "pkg/naga_msl" }
         }
     ]
 }

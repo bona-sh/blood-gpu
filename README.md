@@ -4,12 +4,12 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
-  <a href="https://github.com/julionav/blood-gpu/releases/tag/v0.1.0"><img alt="Release: v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-0969da"></a>
+  <a href="https://github.com/bona-sh/blood-gpu/releases/tag/v0.1.0"><img alt="Release: v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-0969da"></a>
   <a href="https://www.npmjs.com/package/blood-gpu"><img alt="npm: blood-gpu" src="https://img.shields.io/npm/v/blood-gpu?color=cb3837"></a>
   <img alt="Drop-in for wgpu-native 29.0.1.1" src="https://img.shields.io/badge/drop--in%20for-wgpu--native%2029.0.1.1-8a2be2">
   <img alt="Blood 0.0.22" src="https://img.shields.io/badge/Blood-0.0.22-c1121f">
   <img alt="Metal: live" src="https://img.shields.io/badge/Metal-live%20on%20hardware-2ea44f">
-  <a href="https://github.com/julionav/blood-gpu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/julionav/blood-gpu/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/bona-sh/blood-gpu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bona-sh/blood-gpu/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 `blood-gpu` is a from-scratch implementation of the `wgpu` runtime and the `naga` shader compiler in [Blood](https://github.com/anomalyco/blood). It has 18 packages, about 175,000 lines of Blood, and no dependency on the Rust code it reimplements.
 
-- **A drop-in `libwgpu_native.dylib` for Apple silicon.** It has the same headers and the same 228 functions as the official `wgpu-native` 29.0.1.1, so a program built against that release runs on it without a rebuild. Available as a [GitHub Release](https://github.com/julionav/blood-gpu/releases) tarball or via `npm install blood-gpu`. The shader compiler is Blood; the Metal runtime is Objective-C.
+- **A drop-in `libwgpu_native.dylib` for Apple silicon.** It has the same headers and the same 228 functions as the official `wgpu-native` 29.0.1.1, so a program built against that release runs on it without a rebuild. Available as a [GitHub Release](https://github.com/bona-sh/blood-gpu/releases) tarball or via `npm install blood-gpu`. The shader compiler is Blood; the Metal runtime is Objective-C.
 - **The same pictures.** Twelve test scenes, most of them demanding, and thirteen official WebGPU samples render on both libraries. They come out **bit for bit** the same. In one scene the official library itself alternates between two pictures on an M4 Max, and this one draws one of the two.
 - **A fast shader compiler.** WGSL goes in; MSL, SPIR-V, HLSL and GLSL come out. Against Rust `naga 31.0.1` it is [4.7 times as fast](#shader-compiler) to MSL on an M1 Max, and 1.8 times as fast to all four on an M4 Max. MSL is the most complete; [the others have gaps](#what-the-shader-compiler-refuses).
 - **An oracle, not a promise.** The repo compares its answers with the real Rust crates and the real `wgpu-native`. One command reruns the checks and another the benchmarks.
@@ -332,14 +332,14 @@ npx blood-gpu --bench-naga            # time the shader compiler
 npx blood-gpu --dylib-path            # path to libwgpu_native.dylib (29.0.1.1 ABI)
 ```
 
-Or download `blood-gpu-wgpu-native-v0.1.0-macos-arm64.tar.gz` (with `SHA256SUMS.txt`) directly from [GitHub Releases](https://github.com/julionav/blood-gpu/releases/tag/v0.1.0).
+Or download `blood-gpu-wgpu-native-v0.1.0-macos-arm64.tar.gz` (with `SHA256SUMS.txt`) directly from [GitHub Releases](https://github.com/bona-sh/blood-gpu/releases/tag/v0.1.0).
 
 ### From source
 
 You need an Apple Silicon Mac, [Blood 0.0.22](https://github.com/anomalyco/blood), Xcode with its Metal toolchain, and Rust for the oracle.
 
 ```sh
-git clone https://github.com/julionav/blood-gpu
+git clone https://github.com/bona-sh/blood-gpu
 cd blood-gpu
 
 ./scripts/build-native.sh             # build libwgpu_native.dylib into dist/wgpu-native/
@@ -386,7 +386,7 @@ const native = await resolveNativePaths();
 
 ### Instead of `wgpu-native`
 
-Download `blood-gpu-wgpu-native-v0.1.0-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/julionav/blood-gpu/releases/tag/v0.1.0), use `npx blood-gpu --dylib-path`, or build from source:
+Download `blood-gpu-wgpu-native-v0.1.0-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/bona-sh/blood-gpu/releases/tag/v0.1.0), use `npx blood-gpu --dylib-path`, or build from source:
 
 ```sh
 ./scripts/build-native.sh
@@ -409,7 +409,7 @@ Package {
         Dep {
             name: "naga_wgsl"
             source: .Git {
-                url: "https://github.com/julionav/blood-gpu"
+                url: "https://github.com/bona-sh/blood-gpu"
                 tag: "v0.1.0"
                 path: "pkg/naga_wgsl"
             }
@@ -417,7 +417,7 @@ Package {
         Dep {
             name: "naga_msl"
             source: .Git {
-                url: "https://github.com/julionav/blood-gpu"
+                url: "https://github.com/bona-sh/blood-gpu"
                 tag: "v0.1.0"
                 path: "pkg/naga_msl"
             }
